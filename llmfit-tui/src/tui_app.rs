@@ -6316,6 +6316,71 @@ mod tests {
     }
 
     #[test]
+    fn leaderboard_preserves_context_and_verified_user_at_72_columns() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = test_app();
+        app.show_benchmarks = true;
+        app.bench_entries = [32768, 131072]
+            .into_iter()
+            .map(|context| {
+                let mut entry = bench_entry("external", "Model", "ollama", "verified-contributor");
+                entry.context_length = Some(context);
+                entry.user.as_mut().unwrap().verified = Some(true);
+                entry
+            })
+            .collect();
+        let mut terminal = Terminal::new(TestBackend::new(72, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::tui_ui::draw(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = buffer
+            .content
+            .chunks(72)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        let header_y = rows.iter().position(|row| row.contains("Ctx")).unwrap();
+        let header = &buffer.content[header_y * 72..(header_y + 1) * 72];
+        let column = |label: &str| {
+            header
+                .windows(label.len())
+                .position(|cells| {
+                    cells
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .eq(label.split("").filter(|s| !s.is_empty()))
+                })
+                .unwrap()
+        };
+        let ctx_x = column("Ctx");
+        let user_x = column("User");
+        let mut failures = Vec::new();
+        for (i, expected) in ["32768", "131072"].into_iter().enumerate() {
+            let y = header_y + 2 + i;
+            let context: String = buffer.content[y * 72 + ctx_x..y * 72 + user_x]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            let user: String = buffer.content[y * 72 + user_x..(y + 1) * 72 - 1]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            if context.trim() != expected || !user.trim().ends_with(" *") {
+                failures.push(format!(
+                    "expected context {expected} and verified marker, got {context:?} and {user:?}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{}\n{}",
+            failures.join("\n"),
+            rows.join("\n")
+        );
+    }
+
+    #[test]
     fn leaderboard_explains_prompt_eval_without_relabeling_external_values() {
         use ratatui::{Terminal, backend::TestBackend};
 
@@ -6361,9 +6426,296 @@ mod tests {
                 .find(|row| row.contains("External") && row.contains("34ms"))
                 .unwrap();
             assert!(external.contains("llamacpp"));
-            assert!(external.contains(if width >= 100 { "UD-Q4_K_XL" } else { "UD-Q4_" }));
+            assert!(
+                external.contains(if width >= 100 {
+                    "UD-Q4_K_XL"
+                } else {
+                    "UD-Q4…"
+                }),
+                "{width}: {external}"
+            );
             assert!(screen.contains("Historical records may have an unknown measurement method."));
-            println!("{width}×24\n{screen}");
+        }
+    }
+
+    #[test]
+    fn leaderboard_renders_complete_numeric_cells_across_widths() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = test_app();
+        app.show_benchmarks = true;
+        let theme = app.theme.colors();
+        let fixtures = [
+            (
+                Some(2048),
+                Some(0.0),
+                Some(0.0),
+                Some(17.0),
+                Some(0.0),
+                ["0.0", "0.0", "17ms", "0.0G", "2048"],
+            ),
+            (
+                Some(4096),
+                Some(99.9),
+                Some(100.0),
+                Some(34.0),
+                Some(99.9),
+                ["99.9", "100.0", "34ms", "99.9G", "4096"],
+            ),
+            (
+                Some(8192),
+                Some(100.0),
+                Some(999.9),
+                Some(512.4),
+                Some(100.0),
+                ["100.0", "999.9", "512ms", "100.0G", "8192"],
+            ),
+            (
+                Some(16384),
+                Some(999.9),
+                Some(1000.0),
+                Some(12345678.0),
+                Some(999.9),
+                ["999.9", "1000.0", "12345678ms", "999.9G", "16384"],
+            ),
+            (
+                Some(32768),
+                Some(1000.0),
+                Some(9999.9),
+                Some(0.0),
+                Some(1000.0),
+                ["1000.0", "9999.9", "0ms", "1000.0G", "32768"],
+            ),
+            (
+                Some(65536),
+                None,
+                None,
+                None,
+                None,
+                ["", "", "—", "", "65536"],
+            ),
+            (
+                Some(131072),
+                Some(999.96),
+                None,
+                None,
+                Some(9.96),
+                ["1000.0", "", "—", "10.0G", "131072"],
+            ),
+            (
+                Some(262144),
+                None,
+                None,
+                None,
+                None,
+                ["", "", "—", "", "262144"],
+            ),
+            (
+                Some(1_048_576),
+                None,
+                None,
+                None,
+                None,
+                ["", "", "—", "", "1048576"],
+            ),
+            (
+                Some(u32::MAX),
+                None,
+                None,
+                None,
+                None,
+                ["", "", "—", "", "4294967295"],
+            ),
+            (
+                None,
+                Some(f64::MAX),
+                None,
+                None,
+                None,
+                ["…", "", "—", "", ""],
+            ),
+            (
+                None,
+                Some(123456.0),
+                None,
+                Some(1234567890.0),
+                None,
+                ["123456.0", "", "1234567890ms", "", ""],
+            ),
+            (
+                None,
+                Some(1234567.0),
+                None,
+                None,
+                None,
+                ["1234567.0", "", "—", "", ""],
+            ),
+            (
+                None,
+                Some(12345678.0),
+                None,
+                None,
+                None,
+                ["12345678.0", "", "—", "", ""],
+            ),
+        ];
+        app.bench_entries = fixtures
+            .iter()
+            .enumerate()
+            .map(|(i, &(ctx, out, total, timing, vram, _))| {
+                let (id, model, engine, user, verified) = match i {
+                    0 => ("local:run", "Native", "ollama", "you", true),
+                    1 => (
+                        "community:run",
+                        "組織/模型模型模型模型模型模型模型模型模型模型",
+                        "llamacpp",
+                        "合作使用者很長",
+                        true,
+                    ),
+                    2 => (
+                        "external",
+                        "org/Historical",
+                        "vllm",
+                        "ordinary-contributor",
+                        false,
+                    ),
+                    3 => ("external", "Sized", "ollama", "exactly8", false),
+                    _ => ("external", "Missing", "vllm", "", false),
+                };
+                let mut entry = bench_entry(id, model, engine, user);
+                entry.user.as_mut().unwrap().verified = Some(verified);
+                if i >= 4 {
+                    entry.user = None;
+                }
+                if i == 4 {
+                    entry.engine.as_mut().unwrap().quantization = "ＡＢＣＤ".to_owned();
+                }
+                entry.context_length = ctx;
+                entry.tok_s_out = out;
+                entry.tok_s_total = total;
+                entry.ttft_ms = timing;
+                entry.peak_vram_gb = vram;
+                entry
+            })
+            .collect();
+
+        for width in 72..=160 {
+            let mut term = Terminal::new(TestBackend::new(width, 30)).unwrap();
+            term.draw(|frame| crate::tui_ui::draw(frame, &mut app))
+                .unwrap();
+            let buffer = term.backend().buffer();
+            // Match each header in terminal cells, independent of the column allocator.
+            let find = |row: &[ratatui::buffer::Cell], label: &str| {
+                row.windows(label.len()).position(|cells| {
+                    cells
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .eq(label.split("").filter(|s| !s.is_empty()))
+                })
+            };
+            let row_width = usize::from(width);
+            let (header_y, header) = buffer
+                .content
+                .chunks(row_width)
+                .enumerate()
+                .find(|(_, row)| find(row, "Ctx").is_some() && find(row, "TTFT /").is_some())
+                .unwrap_or_else(|| panic!("leaderboard header at {width} columns"));
+            let starts = [
+                "Model", "Eng", "Quant", "tok/s", "Tot/s", "TTFT /", "VRAM", "Ctx", "User",
+            ]
+            .map(|label| {
+                find(header, label).unwrap_or_else(|| panic!("{label} at {width} columns"))
+            });
+            let first_y = header_y + if width < 120 { 2 } else { 1 };
+            for (i, (_, _, _, _, _, expected)) in fixtures.iter().enumerate() {
+                let y = first_y + i;
+                let row = &buffer.content[y * row_width..(y + 1) * row_width];
+                let cell = |column: usize| {
+                    let end = starts
+                        .get(column + 1)
+                        .map_or(row_width - 1, |next| next - 1);
+                    row[starts[column]..end]
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .collect::<String>()
+                };
+                for (j, value) in expected.iter().enumerate() {
+                    let value = match (i, j) {
+                        (11..=13, 0) if usize::from(width) < 74 + i - 11 => "…",
+                        (11, 2) if width == 72 || (74..77).contains(&width) => "…",
+                        _ => *value,
+                    };
+                    assert_eq!(
+                        cell(j + 3).trim(),
+                        value,
+                        "width {width}, row {i}, numeric column {j}: {}",
+                        row.iter().map(|cell| cell.symbol()).collect::<String>(),
+                    );
+                }
+                let quant = cell(2);
+                if i == 4 {
+                    let rendered: String = quant.chars().filter(|c| *c != ' ').collect();
+                    assert_eq!(
+                        rendered,
+                        if width < 100 {
+                            "ＡＢ…"
+                        } else {
+                            "ＡＢＣＤ"
+                        }
+                    );
+                } else {
+                    assert_eq!(
+                        quant.trim(),
+                        "Q4_K_M",
+                        "quantization at width {width}, row {i}"
+                    );
+                }
+                let name = match i {
+                    0 | 3 => "ollama",
+                    1 => "llamacpp",
+                    _ => "vllm",
+                };
+                let engine_width = starts[2] - starts[1] - 1;
+                let engine = cell(1);
+                if name.len() <= engine_width {
+                    assert_eq!(engine.trim(), name);
+                } else {
+                    assert_eq!(engine.trim(), format!("{}…", &name[..engine_width - 1]));
+                }
+                let user = cell(8);
+                match i {
+                    0 => {
+                        assert_eq!(user.trim(), "you *");
+                        assert_eq!(row[starts[8]].fg, theme.accent);
+                    }
+                    1 => {
+                        assert!(
+                            user.trim().ends_with(" *"),
+                            "verified user at {width}: {user:?}"
+                        );
+                        assert_eq!(row[starts[8]].fg, theme.info);
+                        assert!(cell(0).starts_with("組"), "wide character at {width}");
+                    }
+                    2 => {
+                        assert!(user.starts_with("ord") && user.trim().ends_with('…'));
+                        assert_eq!(row[starts[8]].fg, theme.fg);
+                    }
+                    3 => assert_eq!(user.trim(), "exactly8"),
+                    _ => assert_eq!(user.trim(), "anon"),
+                }
+                assert_eq!(
+                    row[row_width - 1].symbol(),
+                    "│",
+                    "right border at width {width}"
+                );
+                for &x in &starts[1..] {
+                    assert_eq!(
+                        row[x - 1].symbol(),
+                        " ",
+                        "column separator at width {width}"
+                    );
+                }
+            }
         }
     }
 

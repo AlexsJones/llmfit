@@ -4935,7 +4935,10 @@ pub(crate) fn leaderboard_notice(
             "H",
         ));
     }
-    if app.bench_visible_indices().is_empty() && !app.bench_search_query.is_empty() {
+    if !app.bench_search_query.is_empty()
+        && leaderboard_table_areas(area).is_some()
+        && app.bench_visible_indices().is_empty()
+    {
         let content =
             Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas::<2>(inner)[1];
         return Some((
@@ -4956,6 +4959,52 @@ pub(crate) fn leaderboard_notice(
 
 pub(crate) fn leaderboard_header_height(area: Rect) -> u16 {
     if area.width < 120 { 2 } else { 1 }
+}
+
+pub(crate) fn leaderboard_table_areas(area: Rect) -> Option<[Rect; 3]> {
+    let inner = area.inner(Margin::new(1, 1));
+    let header = leaderboard_header_height(area);
+    // Leave room for the summary, header, one data row and both notes.
+    (area.width >= 72 && inner.height >= header + 4).then(|| {
+        Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(header),
+            Constraint::Length(2),
+        ])
+        .areas::<3>(inner)
+    })
+}
+
+fn leaderboard_text(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(text) <= width {
+        return text.to_owned();
+    }
+    let mut remaining = width.saturating_sub(1);
+    let mut shortened = String::new();
+    for grapheme in text.graphemes(true) {
+        let cells = UnicodeWidthStr::width(grapheme);
+        if cells > remaining {
+            break;
+        }
+        shortened.push_str(grapheme);
+        remaining -= cells;
+    }
+    shortened.push('…');
+    shortened
+}
+
+#[test]
+fn leaderboard_text_respects_graphemes_and_cell_widths() {
+    assert_eq!(leaderboard_text("", 1), "");
+    assert_eq!(leaderboard_text("vllm", 0), "");
+    assert_eq!(leaderboard_text("vllm", 4), "vllm");
+    assert_eq!(leaderboard_text("vllm", 3), "vl…");
+    assert_eq!(leaderboard_text("模型GGUF", 3), "模…");
+    assert_eq!(leaderboard_text("模型", 1), "…");
+    assert_eq!(leaderboard_text("e\u{301}abc", 2), "e\u{301}…");
 }
 
 fn draw_benchmarks(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColors) {
@@ -4989,6 +5038,14 @@ fn draw_benchmarks(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColor
         }
         return;
     }
+
+    let Some([summary_area, table_area, note_area]) = leaderboard_table_areas(area) else {
+        frame.render_widget(Paragraph::new("Not enough space for leaderboard"), inner);
+        if app.bench_hw_picker_open {
+            draw_bench_hw_picker(frame, app, tc);
+        }
+        return;
+    };
 
     // Header + summary line
     let hw_desc = if let Some(ref label) = app.bench_hw_label {
@@ -5053,36 +5110,6 @@ fn draw_benchmarks(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColor
 
     let header_height = leaderboard_header_height(area);
     let compact = header_height == 2;
-    let header_cells = [
-        " Model",
-        "Engine",
-        "Quant",
-        "tok/s",
-        if compact { "Tot/s" } else { "Total t/s" },
-        if compact {
-            "TTFT /\nprompt eval"
-        } else {
-            "TTFT / prompt eval"
-        },
-        "VRAM",
-        "Ctx",
-        "User",
-    ];
-    let header = Row::new(header_cells.iter().map(|h| {
-        Cell::from(*h).style(
-            Style::default()
-                .fg(tc.accent_secondary)
-                .add_modifier(Modifier::BOLD),
-        )
-    }))
-    .height(header_height);
-
-    let [summary_area, table_area, note_area] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(header_height),
-        Constraint::Length(2),
-    ])
-    .areas::<3>(inner);
     let visible_height = usize::from(table_area.height.saturating_sub(header_height));
     // The cursor indexes into the filtered list; keep it valid and visible.
     if !visible.is_empty() && app.bench_cursor >= visible.len() {
@@ -5096,88 +5123,153 @@ fn draw_benchmarks(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColor
             .saturating_sub(visible_height.saturating_sub(1));
     }
 
-    let rows: Vec<Row> = visible
+    let data: Vec<_> = visible
         .iter()
         .enumerate()
         .skip(app.bench_scroll)
         .take(visible_height)
         .map(|(vi, &i)| {
             let entry = &app.bench_entries[i];
-            let is_selected = vi == app.bench_cursor;
-            let style = if is_selected {
-                Style::default().bg(tc.highlight_bg).fg(tc.fg)
-            } else {
-                Style::default().fg(tc.fg)
-            };
-
-            let tok_out = entry
-                .tok_s_out
-                .map(|v| format!("{:.1}", v))
-                .unwrap_or_default();
-            let tok_total = entry
-                .tok_s_total
-                .map(|v| format!("{:.1}", v))
-                .unwrap_or_default();
-            let timing = entry
-                .ttft_ms
-                .map(|v| format!("{:.0}ms", v))
-                .unwrap_or_else(|| "—".to_string());
-            let vram = entry
-                .peak_vram_gb
-                .map(|v| format!("{:.1}G", v))
-                .unwrap_or_default();
-            let ctx = entry
-                .context_length
-                .map(|v| format!("{}", v))
-                .unwrap_or_default();
-
-            let is_local = entry.id.starts_with("local:");
-            let is_community = entry.id.starts_with("community:");
-            let verified_marker = if entry.verified() { " *" } else { "" };
-            let user = format!("{}{}", entry.username(), verified_marker);
-
-            // Truncate model name to fit
-            let hf_id = entry.hf_id();
-            let max_name = 36;
-            let name = if hf_id.len() > max_name {
-                format!("{}…", &hf_id[..max_name - 1])
-            } else {
-                hf_id.to_string()
-            };
-
-            Row::new(vec![
-                Cell::from(format!(" {}", name)),
-                Cell::from(entry.engine_name()),
-                Cell::from(entry.quantization()),
-                Cell::from(tok_out).style(Style::default().fg(tc.good)),
-                Cell::from(tok_total),
-                Cell::from(timing),
-                Cell::from(vram),
-                Cell::from(ctx),
-                if is_local {
-                    // Your own stored results, pinned above the fetched board.
-                    Cell::from(user).style(Style::default().fg(tc.accent))
-                } else if is_community {
-                    // Repo-contributed runs with matching CPU and GPU, shipped
-                    // inside this build.
-                    Cell::from(user).style(Style::default().fg(tc.info))
-                } else {
-                    Cell::from(user)
-                },
-            ])
-            .style(style)
+            let values = [
+                entry
+                    .tok_s_out
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_default(),
+                entry
+                    .tok_s_total
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_default(),
+                entry
+                    .ttft_ms
+                    .map(|v| format!("{v:.0}ms"))
+                    .unwrap_or_else(|| "—".to_owned()),
+                entry
+                    .peak_vram_gb
+                    .map(|v| format!("{v:.1}G"))
+                    .unwrap_or_default(),
+                entry
+                    .context_length
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+            ];
+            (vi, entry, values)
         })
         .collect();
 
-    let mut widths = if compact {
-        let quant_width = 6 + area.width.saturating_sub(80).min(4);
-        [10, 9, quant_width, 5, 5, 11, 5, 4, 7].map(Constraint::Length)
-    } else {
-        [25, 12, 10, 8, 10, 18, 7, 6, 14].map(Constraint::Length)
-    };
-    widths[0] = Constraint::Min(if compact { 10 } else { 25 });
+    let mut widths: [u16; 9] = [5, 3, 6, 5, 5, if compact { 11 } else { 18 }, 5, 6, 8];
+    // Table spacing is one cell between each pair of columns. Fixed widths
+    // within this budget prevent Ratatui from shrinking a numeric column.
+    let mut remaining = table_area.width - widths.iter().sum::<u16>() - 8;
+    let mut requests = Vec::new();
+    for (_, _, values) in &data {
+        for (offset, value) in values.iter().enumerate() {
+            let index = offset + 3;
+            let needed = UnicodeWidthStr::width(value.as_str()) as u16;
+            if needed > widths[index] && needed <= widths[index] + remaining {
+                requests.push((index != 7, needed, index));
+            }
+        }
+    }
+    // Context has priority. For the other columns, grant the smallest
+    // formatted values first so an outlier cannot crowd out ordinary values.
+    requests.sort_unstable();
+    requests.dedup();
+    for (_, needed, index) in requests {
+        let growth = needed - widths[index];
+        if growth <= remaining {
+            widths[index] = needed;
+            remaining -= growth;
+        }
+    }
+    for (index, preferred) in [
+        (0, 8),
+        (1, if compact { 8 } else { 12 }),
+        (2, if area.width >= 100 { 10 } else { 6 }),
+        (8, if compact { 10 } else { 14 }),
+    ] {
+        let growth = (preferred - widths[index]).min(remaining);
+        widths[index] += growth;
+        remaining -= growth;
+    }
+    widths[0] += remaining;
 
-    let table = Table::new(rows, widths).header(header);
+    let header = Row::new(
+        [
+            "Model",
+            if widths[1] < 6 { "Eng" } else { "Engine" },
+            "Quant",
+            "tok/s",
+            "Tot/s",
+            if compact {
+                "TTFT /\nprompt eval"
+            } else {
+                "TTFT / prompt eval"
+            },
+            "VRAM",
+            "Ctx",
+            "User",
+        ]
+        .map(|label| {
+            Cell::from(label).style(
+                Style::default()
+                    .fg(tc.accent_secondary)
+                    .add_modifier(Modifier::BOLD),
+            )
+        }),
+    )
+    .height(header_height);
+
+    let rows = data.iter().map(|(vi, entry, values)| {
+        let style = if *vi == app.bench_cursor {
+            Style::default().bg(tc.highlight_bg).fg(tc.fg)
+        } else {
+            Style::default().fg(tc.fg)
+        };
+        let marker = if entry.verified() { " *" } else { "" };
+        let user = leaderboard_text(entry.username(), usize::from(widths[8]) - marker.len());
+        let user = Cell::from(format!("{user}{marker}"));
+        let user = if entry.id.starts_with("local:") {
+            user.style(Style::default().fg(tc.accent))
+        } else if entry.id.starts_with("community:") {
+            user.style(Style::default().fg(tc.info))
+        } else {
+            user
+        };
+        let [out, total, timing, vram, context] = std::array::from_fn(|i| {
+            let value = values[i].as_str();
+            // An exceptional value may exceed the entire terminal's budget.
+            // Omit the whole value rather than displaying a plausible prefix.
+            Cell::from(
+                if UnicodeWidthStr::width(value) > usize::from(widths[i + 3]) {
+                    "…"
+                } else {
+                    value
+                },
+            )
+        });
+        Row::new([
+            Cell::from(leaderboard_text(entry.hf_id(), usize::from(widths[0]))),
+            Cell::from(leaderboard_text(
+                entry.engine_name(),
+                usize::from(widths[1]),
+            )),
+            Cell::from(leaderboard_text(
+                entry.quantization(),
+                usize::from(widths[2]),
+            )),
+            out.style(Style::default().fg(tc.good)),
+            total,
+            timing,
+            vram,
+            context,
+            user,
+        ])
+        .style(style)
+    });
+
+    let table = Table::new(rows, widths.map(Constraint::Length))
+        .column_spacing(1)
+        .header(header);
 
     frame.render_widget(Paragraph::new(summary), summary_area);
     if let Some((notice_area, lines, _)) = leaderboard_notice(app, area) {
