@@ -1088,10 +1088,11 @@ impl ModelFit {
         // CpuOffload with a known GPU bandwidth is the GPU+DDR split
         // (`gpu_ddr_offload_roofline`, issue #1085). MoE offload stays on the
         // GPU roofline and still records DDR. Both read the bandwidth through
-        // resolve_gpu_bandwidth so the reported basis can't drift from the
-        // number the estimate actually used.
+        // speed_bandwidth so the reported basis can't drift from the number
+        // the estimate actually used.
         let estimate_basis = {
-            let gpu_bw = resolve_gpu_bandwidth(system, &config);
+            let gpu_bw =
+                speed_bandwidth(model, &best_quant_str, system, run_mode, runtime, &config);
             let dense_ddr_offload =
                 run_mode == RunMode::CpuOffload && !model.is_moe && gpu_bw.is_some();
             let method = if run_mode == RunMode::CpuOnly {
@@ -2190,6 +2191,65 @@ pub(crate) fn estimate_tps(
     runtime: InferenceRuntime,
     config: &CalcConfig,
 ) -> f64 {
+    let bandwidth = speed_bandwidth(model, quant, system, run_mode, runtime, config);
+    estimate_tps_with_bandwidth(model, quant, system, run_mode, runtime, config, bandwidth)
+}
+
+/// GPU bandwidth `estimate_tps` uses for this model, or `None` when it falls
+/// back to the per-backend constant.
+///
+/// This is [`resolve_gpu_bandwidth`], except for an Apple Silicon GPU driven
+/// through Vulkan, i.e. Mesa's driver on Asahi Linux (#1267). The Apple
+/// entries in the bandwidth table describe llama.cpp on Metal. Its Vulkan
+/// backend on Asahi is close to that on the base M1 but far below it on the
+/// larger chips (llama 7B Q4_0 decode, Metal in Discussion #4167 against
+/// Asahi runs in Discussion #10879: M1 14.2 vs 12.4 tok/s, M2 Pro 37.9 vs
+/// 21.0, M2 Ultra 88.6-94.3 vs 34.3). So the GPU gets the Vulkan constant,
+/// like any GPU without a calibrated figure, unless the chip's bandwidth
+/// roofline is lower. A bandwidth set in the config is used as given.
+fn speed_bandwidth(
+    model: &LlmModel,
+    quant: &str,
+    system: &SystemSpecs,
+    run_mode: RunMode,
+    runtime: InferenceRuntime,
+    config: &CalcConfig,
+) -> Option<f64> {
+    let bandwidth = resolve_gpu_bandwidth(system, config)?;
+    let from_table = config
+        .gpu_bandwidth_gbps_override
+        .filter(|b| *b > 0.0)
+        .is_none();
+    if from_table && system.is_apple_gpu_on_vulkan() {
+        let roofline = estimate_tps_with_bandwidth(
+            model,
+            quant,
+            system,
+            run_mode,
+            runtime,
+            config,
+            Some(bandwidth),
+        );
+        let constant =
+            estimate_tps_with_bandwidth(model, quant, system, run_mode, runtime, config, None);
+        if constant < roofline {
+            return None;
+        }
+    }
+    Some(bandwidth)
+}
+
+/// [`estimate_tps`] with the GPU bandwidth already resolved by
+/// [`speed_bandwidth`].
+fn estimate_tps_with_bandwidth(
+    model: &LlmModel,
+    quant: &str,
+    system: &SystemSpecs,
+    run_mode: RunMode,
+    runtime: InferenceRuntime,
+    config: &CalcConfig,
+    bandwidth: Option<f64>,
+) -> f64 {
     // MoE models execute only active experts per token, so speed estimates should
     // use active parameters when known; fit/memory paths still use full model size.
     let params = model
@@ -2221,8 +2281,6 @@ pub(crate) fn estimate_tps(
     //  - RTX 4090 (1008 GB/s): Qwen3.5-27B Q4 → ~40 tok/s measured
     //  - T4 (320 GB/s): 7B F16 → ~16 tok/s (ggerganov benchmark)
     //  - Apple M1 Max (400 GB/s): 7B Q4_0 → ~61 tok/s (ggerganov benchmark)
-    let bandwidth = resolve_gpu_bandwidth(system, config);
-
     if run_mode != RunMode::CpuOnly
         && let Some(bw) = bandwidth
     {

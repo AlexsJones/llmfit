@@ -434,6 +434,11 @@ pub struct MeasuredTps {
 
 /// Find the embedded-cache hardware preset matching the detected GPU.
 pub fn cached_preset_for_specs(specs: &SystemSpecs) -> Option<&'static HardwarePreset> {
+    // The Apple presets were measured on macOS (Metal). Under Asahi Linux,
+    // Mesa names the GPU after the same chip, but runs it through Vulkan.
+    if specs.is_apple_gpu_on_vulkan() {
+        return None;
+    }
     let gpu = specs.gpu_name.as_deref()?.to_lowercase();
     HardwarePreset::all().iter().find(|p| {
         p.hardware_name
