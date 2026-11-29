@@ -46,8 +46,8 @@ pub struct GpuInfo {
     /// be applied after grouping. Empty when not every card reported it.
     #[serde(skip)]
     pub free_vram_per_card_gb: Vec<f64>,
-    /// PCIe link of each of the `count` cards, from NVIDIA or AMD sysfs. Empty when
-    /// it was not detected.
+    /// PCIe link of each of the `count` cards, from `nvidia-smi` or from sysfs
+    /// (AMD, discrete Intel). Empty when it was not detected.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pcie_links: Vec<PcieLink>,
 }
@@ -56,7 +56,7 @@ pub struct GpuInfo {
 /// Each field is `None` when the driver does not report it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct PcieLink {
-    /// The card's `nvidia-smi` index, for `nvidia-smi -i`; absent for AMD sysfs.
+    /// The card's `nvidia-smi` index, for `nvidia-smi -i`; absent for sysfs readings.
     pub index: Option<u32>,
     pub generation: Option<u8>,
     pub width: Option<u8>,
@@ -1165,18 +1165,22 @@ impl SystemSpecs {
     }
 
     /// The PCIe lane widths of a GPU's slot, from sysfs. Cards that carry their
-    /// own PCIe switch (Navi 31 behind AMD's "Navi 10 XL" ports, for one) report
-    /// the switch's internal link in the GPU's own `current_link_width` and
-    /// `max_link_width`, so the link is read from the device right below the
-    /// root port on the GPU's path: the card's upstream switch port when it has
-    /// one, the GPU itself when it doesn't. A switch between the root port and
-    /// the card, such as a board-level one, is read instead of the card. Falls
-    /// back to the GPU's own files when that device can't be resolved or its
-    /// widths can't be read.
-    fn sysfs_pcie_link(gpu_dir: &std::path::Path) -> Option<PcieLink> {
+    /// own PCIe switch (Navi 31 behind AMD's "Navi 10 XL" ports, Intel Arc)
+    /// report the switch's internal link in the GPU's own `current_link_width`
+    /// and `max_link_width`, so the link is read from the device right below
+    /// the root port on the GPU's path: the card's upstream switch port when it
+    /// has one, the GPU itself when it doesn't. A switch between the root port
+    /// and the card, such as a board-level one, is read instead of the card.
+    /// `None` when that device can't be resolved or its widths can't be read.
+    fn sysfs_slot_pcie_link(gpu_dir: &std::path::Path) -> Option<PcieLink> {
         Self::sysfs_device_below_root_port(gpu_dir)
             .and_then(|dir| Self::read_sysfs_pcie_widths(&dir))
-            .or_else(|| Self::read_sysfs_pcie_widths(gpu_dir))
+    }
+
+    /// [`Self::sysfs_slot_pcie_link`], falling back to the GPU's own files when
+    /// it has nothing, which is what the AMD scanner read before.
+    fn sysfs_pcie_link(gpu_dir: &std::path::Path) -> Option<PcieLink> {
+        Self::sysfs_slot_pcie_link(gpu_dir).or_else(|| Self::read_sysfs_pcie_widths(gpu_dir))
     }
 
     /// The device right below the root port on the canonical sysfs path of
@@ -1934,6 +1938,7 @@ impl SystemSpecs {
                 text,
                 total_ram_gb,
                 Self::intel_dgpu_vram_gb_from_sysfs,
+                Self::intel_dgpu_pcie_link_from_sysfs,
             );
         }
 
@@ -1973,13 +1978,15 @@ impl SystemSpecs {
 
     /// Classify Intel display controllers from `lspci -nnD` output.
     /// Separated from [`Self::detect_intel_gpus`] so real lspci captures can
-    /// be used as regression fixtures; `dgpu_vram_gb` maps a discrete card's
-    /// PCI address to its dedicated VRAM (sysfs in production, a fixture in
-    /// tests).
+    /// be used as regression fixtures; `dgpu_vram_gb` and `dgpu_pcie_link` map
+    /// a discrete card's PCI address to its dedicated VRAM and its PCIe link
+    /// (sysfs in production, a fixture in tests). Integrated GPUs get no link:
+    /// they sit on the CPU die.
     fn parse_intel_gpus_from_lspci(
         text: &str,
         total_ram_gb: f64,
         dgpu_vram_gb: impl Fn(&str) -> Option<f64>,
+        dgpu_pcie_link: impl Fn(&str) -> Option<PcieLink>,
     ) -> Vec<GpuInfo> {
         let mut gpus = Vec::new();
         for line in text.lines() {
@@ -2018,7 +2025,7 @@ impl SystemSpecs {
                     unified_memory: false,
                     free_vram_gb: None,
                     free_vram_per_card_gb: Vec::new(),
-                    pcie_links: Vec::new(),
+                    pcie_links: dgpu_pcie_link(addr).into_iter().collect(),
                 });
             }
         }
@@ -2031,6 +2038,15 @@ impl SystemSpecs {
         Self::intel_dgpu_vram_gb_from_pci_dir(
             &std::path::Path::new("/sys/bus/pci/devices").join(pci_addr),
         )
+    }
+
+    /// PCIe link of a discrete Intel GPU, from sysfs by PCI address (as printed
+    /// by `lspci -nnD`), through [`Self::sysfs_slot_pcie_link`]: on Arc that is
+    /// the card's upstream port. There is no fallback to the GPU's own files:
+    /// an Arc GPU reports Gen1 x1 there, so a path that can't be resolved gives
+    /// no link rather than a wrong one.
+    fn intel_dgpu_pcie_link_from_sysfs(pci_addr: &str) -> Option<PcieLink> {
+        Self::sysfs_slot_pcie_link(&std::path::Path::new("/sys/bus/pci/devices").join(pci_addr))
     }
 
     /// Read a discrete Intel GPU's dedicated VRAM from its sysfs PCI device
@@ -4793,11 +4809,10 @@ mod tests {
     #[cfg(unix)]
     type PcieTreePath<'a> = [(&'a str, Option<(&'a str, &'a str)>)];
 
-    /// Lay out one AMD card the way sysfs does: `devices/<path...>` with each
-    /// device's `(current_link_width, max_link_width)`, the GPU last, and
-    /// `drm/<card>/device` as a symlink to the GPU.
+    /// Lay out `devices/<path...>` the way sysfs does, with each device's
+    /// `(current_link_width, max_link_width)`, and return the last device.
     #[cfg(unix)]
-    fn pcie_tree_card(root: &std::path::Path, card: &str, path: &PcieTreePath<'_>) {
+    fn pcie_tree_devices(root: &std::path::Path, path: &PcieTreePath<'_>) -> std::path::PathBuf {
         let mut dir = root.join("devices");
         for (name, widths) in path {
             dir = dir.join(name);
@@ -4807,6 +4822,14 @@ mod tests {
                 std::fs::write(dir.join("max_link_width"), max).unwrap();
             }
         }
+        dir
+    }
+
+    /// Lay out one AMD card the way sysfs does: the devices of `path`, the GPU
+    /// last, and `drm/<card>/device` as a symlink to the GPU.
+    #[cfg(unix)]
+    fn pcie_tree_card(root: &std::path::Path, card: &str, path: &PcieTreePath<'_>) {
+        let dir = pcie_tree_devices(root, path);
         std::fs::write(dir.join("vendor"), "0x1002").unwrap();
         std::fs::write(dir.join("mem_info_vram_total"), "25753026560").unwrap();
         let card_dir = root.join("drm").join(card);
@@ -4970,6 +4993,135 @@ mod tests {
         for (case, widths) in observed {
             assert_eq!(widths, vec![(Some(8), Some(16))], "{case}");
         }
+    }
+
+    // An Arc card is root port, then the card's upstream port, a downstream
+    // port and the GPU. The GPU and the downstream port report Gen1 x1; only
+    // the upstream port shows the slot link (Intel support article
+    // 000094587). `lspci -nnD` addresses resolve through
+    // `bus/pci/devices/<addr>` symlinks, as in sysfs. The integrated GPU gets
+    // no link, and neither does a card whose address can't be resolved.
+    #[cfg(unix)]
+    #[test]
+    fn intel_arc_reads_slot_link_above_on_card_switch() {
+        let root = pcie_tree_root("intel-pcie-arc");
+        let x1 = Some(("1", "1"));
+        for (bus, root_port, slot, base) in [
+            ("pci0000:00", "0000:00:01.0", "16", 0x01),
+            ("pci0000:00", "0000:00:1c.4", "4", 0x05),
+        ] {
+            let upstream = format!("0000:{base:02x}:00.0");
+            let downstream = format!("0000:{:02x}:01.0", base + 1);
+            let gpu = format!("0000:{:02x}:00.0", base + 2);
+            let dir = pcie_tree_devices(
+                &root,
+                &[
+                    (bus, None),
+                    (root_port, Some((slot, slot))),
+                    (upstream.as_str(), Some((slot, "16"))),
+                    (downstream.as_str(), x1),
+                    (gpu.as_str(), x1),
+                ],
+            );
+            let link = root.join("bus/pci/devices").join(&gpu);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&dir, link).unwrap();
+        }
+        // A card whose address doesn't resolve into a PCI tree: its own x1
+        // files must not be taken as the slot link.
+        let unresolved = root.join("bus/pci/devices/0000:0b:00.0");
+        std::fs::create_dir_all(&unresolved).unwrap();
+        std::fs::write(unresolved.join("current_link_width"), "1").unwrap();
+        std::fs::write(unresolved.join("max_link_width"), "1").unwrap();
+
+        let text = "\
+0000:00:02.0 VGA compatible controller [0300]: Intel Corporation Alder Lake-P GT2 [Iris Xe Graphics] [8086:46a6] (rev 0c)
+0000:03:00.0 VGA compatible controller [0300]: Intel Corporation DG2 [Arc A770] [8086:56a0] (rev 08)
+0000:07:00.0 VGA compatible controller [0300]: Intel Corporation DG2 [Arc A750] [8086:56a1] (rev 08)
+0000:0b:00.0 VGA compatible controller [0300]: Intel Corporation Battlemage G21 [Arc B580] [8086:e20b]";
+        let devices = root.join("bus/pci/devices");
+        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(
+            text,
+            64.0,
+            |_| Some(16.0),
+            |addr| SystemSpecs::sysfs_slot_pcie_link(&devices.join(addr)),
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let links: Vec<_> = gpus
+            .iter()
+            .map(|gpu| {
+                let widths: Vec<_> = gpu
+                    .pcie_links
+                    .iter()
+                    .map(|l| (l.width, l.max_width))
+                    .collect();
+                (gpu.name.as_str(), widths)
+            })
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                (
+                    "Intel Alder Lake-P GT2 [Iris Xe Graphics] (integrated)",
+                    vec![]
+                ),
+                ("Intel Arc A770", vec![(Some(16), Some(16))]),
+                ("Intel Arc A750", vec![(Some(4), Some(16))]),
+                ("Intel Arc B580", vec![]),
+            ]
+        );
+
+        let specs = SystemSpecs {
+            gpus,
+            ..make_specs_no_gpu()
+        };
+        assert_eq!(
+            specs.narrowed_pcie_warnings(),
+            vec![
+                "Intel Arc A750 runs at PCIe x4; the card supports x16. \
+                 Expected in laptops, eGPU enclosures and slots wired for fewer lanes."
+            ]
+        );
+    }
+
+    // The link lookup gets the discrete card's address, not the iGPU's, and
+    // a card it has nothing for keeps an empty link list.
+    #[test]
+    fn intel_pcie_link_lookup_is_per_discrete_card() {
+        let text = "\
+0000:00:02.0 VGA compatible controller [0300]: Intel Corporation Alder Lake-P GT2 [Iris Xe Graphics] [8086:46a6] (rev 0c)
+0000:03:00.0 VGA compatible controller [0300]: Intel Corporation Battlemage G21 [Arc Pro B70] [8086:e211]
+0000:04:00.0 VGA compatible controller [0300]: Intel Corporation Battlemage G21 [Arc Pro B70] [8086:e211]";
+        let asked = std::cell::RefCell::new(Vec::new());
+        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(
+            text,
+            64.0,
+            |_| Some(24.0),
+            |addr| {
+                asked.borrow_mut().push(addr.to_string());
+                (addr == "0000:03:00.0").then_some(PcieLink {
+                    index: None,
+                    generation: None,
+                    width: Some(8),
+                    max_generation: None,
+                    max_width: Some(16),
+                })
+            },
+        );
+
+        assert_eq!(*asked.borrow(), vec!["0000:03:00.0", "0000:04:00.0"]);
+        assert_eq!(gpus.len(), 3, "{gpus:?}");
+        assert!(gpus[0].pcie_links.is_empty(), "iGPU has no link");
+        assert_eq!(
+            gpus[1]
+                .pcie_links
+                .iter()
+                .map(|l| (l.width, l.max_width))
+                .collect::<Vec<_>>(),
+            vec![(Some(8), Some(16))]
+        );
+        assert!(gpus[2].pcie_links.is_empty());
     }
 
     #[test]
@@ -7244,7 +7396,7 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
     #[test]
     fn test_parse_intel_igpu_from_lspci_lunar_lake() {
         let text = "0000:00:02.0 VGA compatible controller [0300]: Intel Corporation Core Ultra 200V Series Processors Arc Graphics 130V/140V GPU [8086:64a0] (rev 04)";
-        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(text, 32.0, |_| None);
+        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(text, 32.0, |_| None, |_| None);
         assert_eq!(gpus.len(), 1, "{gpus:?}");
         assert_eq!(gpus[0].name, "Intel Arc Graphics 130V/140V (integrated)");
         assert!(gpus[0].unified_memory);
@@ -7258,17 +7410,22 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
     #[test]
     fn test_parse_intel_dgpu_from_lspci() {
         let a770 = "0000:03:00.0 VGA compatible controller [0300]: Intel Corporation DG2 [Arc A770] [8086:56a0] (rev 08)";
-        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(a770, 32.0, |_| None);
+        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(a770, 32.0, |_| None, |_| None);
         assert_eq!(gpus.len(), 1, "{gpus:?}");
         assert_eq!(gpus[0].name, "Intel Arc A770");
         assert!(!gpus[0].unified_memory);
         assert_eq!(gpus[0].vram_gb, None);
 
         let b70 = "0000:03:00.0 VGA compatible controller [0300]: Intel Corporation Battlemage G21 [Arc Pro B70] [8086:e211]";
-        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(b70, 32.0, |addr| {
-            assert_eq!(addr, "0000:03:00.0");
-            Some(24.0)
-        });
+        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(
+            b70,
+            32.0,
+            |addr| {
+                assert_eq!(addr, "0000:03:00.0");
+                Some(24.0)
+            },
+            |_| None,
+        );
         assert_eq!(gpus.len(), 1, "{gpus:?}");
         assert_eq!(gpus[0].name, "Intel Arc Pro B70");
         assert!(!gpus[0].unified_memory);
@@ -7282,7 +7439,7 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
         let text = "\
 0000:03:00.0 VGA compatible controller [0300]: Intel Corporation Battlemage G21 [Arc Pro B70] [8086:e211]
 0000:04:00.0 VGA compatible controller [0300]: Intel Corporation Battlemage G21 [Arc Pro B70] [8086:e211]";
-        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(text, 32.0, |_| Some(24.0));
+        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(text, 32.0, |_| Some(24.0), |_| None);
         assert_eq!(gpus.len(), 2, "{gpus:?}");
         for gpu in &gpus {
             assert_eq!(gpu.name, "Intel Arc Pro B70");
@@ -7296,7 +7453,7 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
         let text = "\
 0000:00:02.0 VGA compatible controller [0300]: Intel Corporation Alder Lake-P GT2 [Iris Xe Graphics] [8086:46a6] (rev 0c)
 0000:03:00.0 VGA compatible controller [0300]: Intel Corporation DG2 [Arc A770] [8086:56a0] (rev 08)";
-        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(text, 64.0, |_| Some(16.0));
+        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(text, 64.0, |_| Some(16.0), |_| None);
         assert_eq!(gpus.len(), 2, "{gpus:?}");
         assert!(gpus[0].unified_memory && gpus[0].name.contains("(integrated)"));
         assert_eq!(gpus[0].vram_gb, Some(64.0), "iGPU shares the RAM pool");
@@ -7314,7 +7471,12 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
     #[test]
     fn test_parse_intel_lspci_skips_legacy_uhd_igpu() {
         let text = "0000:00:02.0 VGA compatible controller [0300]: Intel Corporation CoffeeLake-S GT2 [UHD Graphics 630] [8086:3e92]";
-        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(text, 46.879_173_278_808_594, |_| None);
+        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(
+            text,
+            46.879_173_278_808_594,
+            |_| None,
+            |_| None,
+        );
         assert!(gpus.is_empty(), "{gpus:?}");
 
         for text in [
@@ -7323,7 +7485,7 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
             "00:02.0 VGA compatible controller [0300]: Intel Corporation 3rd Gen Core processor Graphics Controller [8086:0166]",
             "00:02.0 VGA compatible controller [0300]: Intel Corporation Xeon E3-1200 v3/4th Gen Core Processor Integrated Graphics Controller [8086:0412]",
         ] {
-            let gpus = SystemSpecs::parse_intel_gpus_from_lspci(text, 7.63, |_| None);
+            let gpus = SystemSpecs::parse_intel_gpus_from_lspci(text, 7.63, |_| None, |_| None);
             assert!(gpus.is_empty(), "{text}: {gpus:?}");
         }
 
@@ -7332,7 +7494,7 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
         let text = "\
 0000:00:02.0 VGA compatible controller [0300]: Intel Corporation Raptor Lake-S UHD Graphics [8086:a780] (rev 04)
 0000:03:00.0 VGA compatible controller [0300]: Intel Corporation DG2 [Arc A770] [8086:56a0] (rev 08)";
-        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(text, 64.0, |_| Some(16.0));
+        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(text, 64.0, |_| Some(16.0), |_| None);
         assert_eq!(gpus.len(), 1, "{gpus:?}");
         assert_eq!(gpus[0].name, "Intel Arc A770");
     }
