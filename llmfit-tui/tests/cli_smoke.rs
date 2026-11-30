@@ -1092,3 +1092,95 @@ fn cluster_init_manual_fallback_keeps_custom_ray_port() {
     let json: Value = serde_json::from_slice(&output).expect("command did not emit valid JSON");
     assert_eq!(json["cluster"]["ray_port"], 18265);
 }
+
+#[test]
+fn fit_json_codes_flag_switches_to_machine_codes() {
+    let base = [
+        "--no-dashboard",
+        "--json",
+        "--memory",
+        "8G",
+        "--ram",
+        "16G",
+        "--cpu-cores",
+        "4",
+        "fit",
+        "--limit",
+        "1",
+    ];
+    let display = run_json_command(&base);
+    let mut with_codes = base.to_vec();
+    with_codes.push("--codes");
+    let codes = run_json_command(&with_codes);
+
+    let display = &models_array(&display)[0];
+    let codes = &models_array(&codes)[0];
+    assert_eq!(display["name"], codes["name"]);
+
+    // Default: display strings stay on the legacy keys (#803 deprecation window).
+    assert_eq!(display["fit_level"], display["fit_label"]);
+    assert_eq!(display["runtime"], display["runtime_label"]);
+
+    // --codes: machine codes, display text under the *_label keys.
+    let fit_code = codes["fit_level"].as_str().expect("fit_level");
+    assert!(
+        ["perfect", "good", "marginal", "too_tight"].contains(&fit_code),
+        "unexpected fit_level code {fit_code}"
+    );
+    assert_eq!(codes["fit_label"], display["fit_level"]);
+    assert_eq!(codes["run_mode_label"], display["run_mode"]);
+    assert_eq!(codes["runtime_label"], display["runtime"]);
+    assert_eq!(codes["capabilities"], codes["capability_ids"]);
+}
+
+#[test]
+fn codes_flag_covers_every_command_that_prints_the_fit_envelope() {
+    let hw = [
+        "--no-dashboard",
+        "--memory",
+        "8G",
+        "--ram",
+        "16G",
+        "--cpu-cores",
+        "4",
+    ];
+    let fit = run_json_command(&[&hw[..], &["--json", "fit", "-n", "1"]].concat());
+    let name = models_array(&fit)[0]["name"]
+        .as_str()
+        .expect("name")
+        .to_string();
+    for args in [
+        // flag before the subcommand, and the bare default path
+        vec!["--codes", "--json", "fit", "-n", "1"],
+        vec!["--json", "--codes", "-n", "1"],
+        // recommend prints JSON without --json
+        vec!["recommend", "--limit", "1", "--codes"],
+        vec!["recommend", "--limit", "1", "--output-llamacpp", "--codes"],
+        vec!["--json", "info", name.as_str(), "--codes"],
+    ] {
+        let json = run_json_command(&[&hw[..], &args[..]].concat());
+        let model = &models_array(&json)[0];
+        assert_eq!(
+            model["fit_level"].as_str().map(str::to_lowercase),
+            model["fit_level"].as_str().map(String::from),
+            "{args:?}"
+        );
+        assert_ne!(model["fit_level"], model["fit_label"], "{args:?}");
+    }
+}
+
+#[test]
+fn codes_flag_is_refused_where_it_would_do_nothing() {
+    for args in [
+        vec!["--no-dashboard", "fit", "--codes"],
+        vec!["--no-dashboard", "--json", "system", "--codes"],
+        vec!["--no-dashboard", "recommend", "--csv", "--codes"],
+    ] {
+        let out = Command::cargo_bin("llmfit")
+            .expect("llmfit binary")
+            .args(&args)
+            .output()
+            .expect("run llmfit");
+        assert_eq!(out.status.code(), Some(2), "{args:?} must be refused");
+    }
+}

@@ -158,6 +158,10 @@ GGUF weights, and launch inference — all from a single binary.
 GLOBAL FLAGS:
   --json             Output structured JSON on every subcommand (for tool/agent
                      integration). Always exits 0 on success, 1 on error.
+  --codes            With --json on fit, recommend or info: print machine
+                     codes (good, gpu, mlx) for fit_level, run_mode, runtime
+                     and capabilities. The display strings are deprecated;
+                     codes become the default in the next major release.
   --memory <SIZE>    Override GPU VRAM (e.g. \"32G\", \"32000M\", \"1.5T\").
   --memory-percent <PERCENT>
                      Use this percentage of detected GPU VRAM (e.g. 90, 87.5).
@@ -213,9 +217,18 @@ struct Cli {
     #[arg(long)]
     cli: bool,
 
-    /// Output results as JSON (for tool integration)
+    /// Output results as JSON (for tool integration). On fit, recommend and
+    /// info, the display strings in fit_level, run_mode, runtime and
+    /// capabilities are deprecated: see --codes.
     #[arg(long, global = true)]
     json: bool,
+
+    /// With JSON output from fit, recommend or info, print machine codes for
+    /// fit_level, run_mode, runtime and capabilities, as the REST API and MCP
+    /// do. The display text stays under fit_label, run_mode_label and
+    /// runtime_label. Codes become the default in the next major release.
+    #[arg(long, global = true)]
+    codes: bool,
 
     /// Output results as CSV (for spreadsheet / data analysis)
     #[arg(long, global = true)]
@@ -483,7 +496,11 @@ AGENT USAGE:
   parameter_count, fit_level, run_mode, score, score_components,
   estimated_tps, disk_size_gb, memory_required_gb,
   memory_available_gb, utilization_pct, best_quant, use_case,
-  runtime }] }")]
+  runtime }] }
+
+  fit_level, run_mode, runtime and capabilities carry display strings
+  (deprecated). Add --codes for the machine codes; the next major release
+  makes them the default.")]
     Fit {
         /// Include backend-incompatible models, marked as non-runnable
         #[arg(long)]
@@ -563,7 +580,11 @@ AGENT USAGE:
 
   JSON output fields: { system: {...}, models: [{ <single model with full
   fit analysis: name, fit_level, run_mode, score, score_components,
-  estimated_tps, memory_required_gb, utilization_pct, ... > }] }")]
+  estimated_tps, memory_required_gb, utilization_pct, ... > }] }
+
+  fit_level, run_mode, runtime and capabilities carry display strings
+  (deprecated). Add --codes for the machine codes; the next major release
+  makes them the default.")]
     Info {
         /// Model name or partial name to look up
         model: String,
@@ -771,7 +792,11 @@ AGENT USAGE:
   { quality, speed, fit, context }, estimated_tps, disk_size_gb,
   memory_required_gb, memory_available_gb, utilization_pct, best_quant,
   effective_context_length, use_case, license, runtime, capabilities,
-  llamacpp_command (when --output-llamacpp) }] }")]
+  llamacpp_command (when --output-llamacpp) }] }
+
+  fit_level, run_mode, runtime and capabilities carry display strings
+  (deprecated). Add --codes for the machine codes; the next major release
+  makes them the default.")]
     Recommend {
         /// Limit number of recommendations
         #[arg(short = 'n', long, default_value = "5")]
@@ -2054,6 +2079,7 @@ fn run_fit(
     limit: Option<usize>,
     sort: SortColumn,
     json: bool,
+    codes: bool,
     csv: bool,
     overrides: &HardwareOverrides,
     context_limit: Option<u32>,
@@ -2131,7 +2157,7 @@ fn run_fit(
     if csv {
         display::display_csv_fits(&fits);
     } else if json {
-        display::display_json_fits(&specs, &fits);
+        display::display_json_fits(&specs, &fits, codes);
     } else {
         if hidden > 0 && !show_incompatible {
             eprintln!(
@@ -2531,6 +2557,7 @@ fn run_recommend(
     capability: Option<String>,
     license: Option<String>,
     json: bool,
+    codes: bool,
     csv: bool,
     output_llamacpp: bool,
     overrides: &HardwareOverrides,
@@ -2698,9 +2725,9 @@ fn run_recommend(
         display::display_csv_fits(&fits);
     } else if json {
         if output_llamacpp {
-            display::display_json_fits_with_llamacpp(&specs, &fits);
+            display::display_json_fits_with_llamacpp(&specs, &fits, codes);
         } else {
-            display::display_json_fits(&specs, &fits);
+            display::display_json_fits(&specs, &fits, codes);
         }
     } else {
         if !fits.is_empty() {
@@ -4208,6 +4235,26 @@ fn sizing_conflict(cli: &Cli) -> Option<(&'static str, &'static str)> {
     None
 }
 
+/// `--codes` only changes the fit envelope that `fit`, `recommend` and `info`
+/// print as JSON. Anywhere else it would do nothing, so it is an error there.
+fn codes_misuse(cli: &Cli) -> Option<&'static str> {
+    if !cli.codes {
+        return None;
+    }
+    let json = match &cli.command {
+        None | Some(Commands::Fit { .. }) | Some(Commands::Info { .. }) => cli.json,
+        Some(Commands::Recommend { json, .. }) => *json,
+        Some(_) => return Some("--codes applies only to fit, recommend and info"),
+    };
+    if cli.csv {
+        return Some("--codes cannot be used with --csv");
+    }
+    if !json {
+        return Some("--codes requires --json");
+    }
+    None
+}
+
 fn main() {
     let cli = Cli::parse();
     if let Some((a, b)) = sizing_conflict(&cli) {
@@ -4216,6 +4263,11 @@ fn main() {
                 clap::error::ErrorKind::ArgumentConflict,
                 format!("the argument '{a}' cannot be used with '{b}'"),
             )
+            .exit();
+    }
+    if let Some(message) = codes_misuse(&cli) {
+        <Cli as clap::CommandFactory>::command()
+            .error(clap::error::ErrorKind::ArgumentConflict, message)
             .exit();
     }
     if !cli.tui && cli.command.as_ref().is_some_and(is_readonly_subcommand) {
@@ -4376,6 +4428,7 @@ fn main() {
                     limit,
                     sort.into(),
                     cli.json,
+                    cli.codes,
                     cli.csv,
                     &overrides,
                     context_limit,
@@ -4447,7 +4500,7 @@ fn main() {
                 );
                 fit.set_measured_tps(measured);
                 if cli.json {
-                    display::display_json_fits(&specs, &[fit]);
+                    display::display_json_fits(&specs, &[fit], cli.codes);
                 } else {
                     display::display_model_detail(&fit);
                 }
@@ -4548,6 +4601,7 @@ fn main() {
                     capability,
                     license,
                     json,
+                    cli.codes,
                     cli.csv,
                     output_llamacpp,
                     &overrides,
@@ -4718,6 +4772,7 @@ fn main() {
             cli.limit,
             cli.sort.into(),
             cli.json,
+            cli.codes,
             cli.csv,
             &overrides,
             context_limit,
