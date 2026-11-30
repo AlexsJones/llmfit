@@ -143,7 +143,7 @@ Each model in the `models` array includes:
 ### Run modes explained
 
 - **GPU**: Full GPU inference. Fastest. Model weights loaded entirely into VRAM.
-- **TP**: Tensor parallel. Weights split across every GPU of a cluster.
+- **TP**: Tensor parallel. Weights split across several GPUs of a cluster, not always all of them.
 - **MoE**: Mixture of Experts. Active experts in VRAM, inactive experts in system RAM.
 - **CPU+GPU**: Some layers on GPU, rest in system RAM. Slower than pure GPU.
 - **CPU**: All inference on CPU using system RAM. Slowest but works without GPU.
