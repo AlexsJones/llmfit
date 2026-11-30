@@ -1095,15 +1095,13 @@ fn cluster_init_manual_fallback_keeps_custom_ray_port() {
 
 #[test]
 fn fit_json_codes_flag_switches_to_machine_codes() {
+    // Two separate runs: a fixed profile pins bandwidth too, so both rank the
+    // same model first.
     let base = [
         "--no-dashboard",
         "--json",
-        "--memory",
-        "8G",
-        "--ram",
-        "16G",
-        "--cpu-cores",
-        "4",
+        "--profile",
+        "nvidia-rtx-4090",
         "fit",
         "--limit",
         "1",

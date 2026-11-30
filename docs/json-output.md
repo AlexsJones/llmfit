@@ -235,8 +235,9 @@ REST API and MCP tools use the machine codes instead, and keep the display
 text under `fit_label`, `run_mode_label`, and `runtime_label`.
 
 Add `--codes` to `fit`, `recommend`, or `info` with JSON output to get the
-machine codes on this document too. With `--codes`, the model object is the
-REST/MCP one: `capabilities` carries the codes, the same as `capability_ids`.
+machine codes on this document too. With `--codes`, the shared keys use the
+REST/MCP vocabulary, and `capabilities` carries the codes, the same as
+`capability_ids`. The CLI-only keys (`runnable`, `llamacpp_command`) stay.
 `--codes` with any other command, or without JSON output, is a usage error
 (exit 2).
 
