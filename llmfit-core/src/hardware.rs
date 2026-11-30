@@ -2294,6 +2294,21 @@ impl SystemSpecs {
             *grouped.entry(name).or_insert(0) += 1;
         }
 
+        // Mesa's Dozen driver wraps D3D12 adapters as "Microsoft Direct3D12 (<name>)".
+        // When the native driver also lists <name>, the wrapper is the same GPU twice.
+        let dozen_duplicates: Vec<String> = grouped
+            .keys()
+            .filter(|name| {
+                name.strip_prefix("Microsoft Direct3D12 (")
+                    .and_then(|inner| inner.strip_suffix(')'))
+                    .is_some_and(|inner| grouped.contains_key(inner))
+            })
+            .cloned()
+            .collect();
+        for name in dozen_duplicates {
+            grouped.remove(&name);
+        }
+
         grouped
             .into_iter()
             .map(|(name, count)| GpuInfo {
@@ -5420,8 +5435,9 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
 
     #[test]
     fn test_parse_vulkan_gpus_filters_basic_render_driver_from_summary() {
-        // Windows ARM report in #301: the Direct3D12 Adreno wrapper is hardware,
-        // but Microsoft Basic Render Driver is a CPU renderer.
+        // Windows ARM report in #301: Microsoft Basic Render Driver is a CPU
+        // renderer, and the Direct3D12 Adreno entry is Mesa's Dozen wrapper
+        // around the native Adreno listed in GPU0.
         let text = "\
 GPU0:
     deviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
@@ -5440,11 +5456,25 @@ GPU2:
             .collect();
         assert_eq!(
             names_and_counts,
-            vec![
-                ("Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU)", 1),
-                ("Qualcomm(R) Adreno(TM) X1-85 GPU", 1),
-            ]
+            vec![("Qualcomm(R) Adreno(TM) X1-85 GPU", 1)]
         );
+    }
+
+    #[test]
+    fn test_parse_vulkan_gpus_keeps_dozen_only_gpu() {
+        // With no native driver, the Dozen wrapper is the only entry for the GPU.
+        let text = "\
+GPU0:
+    deviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+    deviceName = Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU)
+";
+        let gpus = SystemSpecs::parse_vulkan_gpus(text);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(
+            gpus[0].name,
+            "Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU)"
+        );
+        assert_eq!(gpus[0].count, 1);
     }
 
     #[test]
