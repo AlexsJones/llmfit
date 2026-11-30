@@ -173,7 +173,7 @@ Notes:
 …
 ```
 
-With `--json`, every cluster fit carries `tp_size` and `pp_size` (the split it uses; `pp_size` is `1` for a single-stage layout and `null` outside cluster mode), and a refused one carries a `layout_refusal` you can script against instead of parsing the note. `reason` is `attention_heads_not_divisible` or `kv_heads_not_divisible`, and `requires` is `unmodelled`. A refused layout has no speed: the `fit` table and `info` show `-` instead of a tok/s figure, no measured tok/s is attached, and in JSON `estimated_tps` stays a number, `0.0`, with `measured_tps` set to `null`:
+With `--json`, every cluster fit carries `tp_size` and `pp_size` (the split it uses; `pp_size` is `1` for a single-stage layout and `null` outside cluster mode), and a refused one carries a `layout_refusal` you can script against instead of parsing the note. `reason` is `attention_heads_not_divisible` or `kv_heads_not_divisible`, and `requires` is `unmodelled`. Earlier releases emitted `pipeline_parallel` for `layout_refusal.requires`. A refused layout has no speed: the `fit` table and `info` show `-` instead of a tok/s figure, no measured tok/s is attached, and in JSON `estimated_tps` stays a number, `0.0`, with `measured_tps` set to `null`:
 
 ```
 $ llmfit --cluster --json info Qwen/Qwen3-Coder-480B-A35B-Instruct | jq '.models[0] | {name, fit_level, tp_size, pp_size, layout_refusal}'
