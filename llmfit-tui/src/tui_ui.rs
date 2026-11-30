@@ -4148,7 +4148,7 @@ fn draw_help_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         ("  a", "Cycle availability filter"),
         ("  T", "Cycle tensor-parallel filter"),
         ("  P", "Provider filter"),
-        ("  *", "Provider: row is in via a GGUF publisher"),
+        ("  *", "Provider via a GGUF publisher"),
         ("  U", "Use case filter"),
         ("  C", "Capability filter"),
         ("  L", "License filter"),
