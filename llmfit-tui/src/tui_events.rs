@@ -63,20 +63,47 @@ fn handle_pending_events(app: &mut App) -> std::io::Result<bool> {
     app.tick_bench_offer();
     app.tick_bench_fetch();
 
-    if !event::poll(Duration::from_millis(50))? {
-        return Ok(false);
-    }
+    let first = match app.deferred_event.take() {
+        Some(event) => event,
+        None if event::poll(Duration::from_millis(50))? => event::read()?,
+        None => return Ok(false),
+    };
+    let (width, height) = crossterm::terminal::size()?;
+    drain_events(app, first, Rect::new(0, 0, width, height), || {
+        Ok(if event::poll(Duration::ZERO)? {
+            Some(event::read()?)
+        } else {
+            None
+        })
+    })
+}
+
+/// Handle `first`, then every wheel or motion event already queued behind it.
+/// Inertial scrolling emits dozens of wheel events per flick; one per frame
+/// keeps the list scrolling long after the user stops. A key or click that
+/// ends the burst is deferred to the next call, after the frame is drawn, so
+/// it acts on the scroll position the user saw.
+fn drain_events(
+    app: &mut App,
+    first: Event,
+    terminal_area: Rect,
+    mut next: impl FnMut() -> std::io::Result<Option<Event>>,
+) -> std::io::Result<bool> {
+    let mut event = first;
     let mut handled = false;
     loop {
-        let event = event::read()?;
         let burst = is_burst_event(&event);
-        handled |= handle_event(app, event)?;
-        // Wheel and motion events come in bursts (inertial scrolling emits
-        // dozens per flick). Apply all the queued ones before the next frame,
-        // or the list keeps scrolling long after the user stops. Stop after
-        // any other event, so a key or click acts on the screen the user saw.
-        if !burst || app.should_quit || !event::poll(Duration::ZERO)? {
+        handled |= handle_event(app, event, terminal_area);
+        if !burst || app.should_quit {
             break;
+        }
+        match next()? {
+            Some(queued) if is_burst_event(&queued) => event = queued,
+            Some(queued) => {
+                app.deferred_event = Some(queued);
+                break;
+            }
+            None => break,
         }
     }
     Ok(handled)
@@ -97,25 +124,22 @@ fn is_burst_event(event: &Event) -> bool {
     )
 }
 
-fn handle_event(app: &mut App, event: Event) -> std::io::Result<bool> {
+fn handle_event(app: &mut App, event: Event, terminal_area: Rect) -> bool {
     let key = match event {
         Event::Key(key) => key,
-        Event::Mouse(mouse) => {
-            let (width, height) = crossterm::terminal::size()?;
-            return Ok(handle_mouse(app, mouse, Rect::new(0, 0, width, height)));
-        }
+        Event::Mouse(mouse) => return handle_mouse(app, mouse, terminal_area),
         Event::Resize(_, _) => {
             app.last_model_click = None;
-            return Ok(true);
+            return true;
         }
-        _ => return Ok(false),
+        _ => return false,
     };
     // Only handle Press events (ignore Release on some platforms)
     if key.kind != KeyEventKind::Press {
-        return Ok(false);
+        return false;
     }
     handle_key(app, key);
-    Ok(true)
+    true
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) {
@@ -1779,6 +1803,37 @@ mod tests {
         ] {
             assert!(!is_burst_event(&event), "{event:?}");
         }
+    }
+
+    #[test]
+    fn click_queued_behind_a_wheel_burst_waits_for_the_next_frame() {
+        let area = Rect::new(0, 0, 160, 24);
+        let table = crate::tui_ui::main_layout(area)[2];
+        let mut app = normal_mode_app();
+        app.filtered_fits = (0..app.all_fits.len().min(100)).collect();
+        app.selected_row = 0;
+        update_model_viewport(&mut app, area);
+
+        let wheel = Event::Mouse(mouse(MouseEventKind::ScrollDown, table.x + 4, table.y + 2));
+        let click = Event::Mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            table.x + 4,
+            table.y + 2,
+        ));
+        let mut queue = vec![wheel.clone(), click.clone()].into_iter();
+        assert!(drain_events(&mut app, wheel, area, || Ok(queue.next())).unwrap());
+
+        // Both wheel events are applied, the click is kept for later.
+        assert_eq!(app.table_state.offset(), 6);
+        assert_eq!(app.selected_row, 0);
+        assert_eq!(app.deferred_event, Some(click));
+        assert_eq!(queue.next(), None);
+
+        // After the frame, the click selects the row drawn under the pointer.
+        update_model_viewport(&mut app, area);
+        let deferred = app.deferred_event.take().unwrap();
+        assert!(drain_events(&mut app, deferred, area, || Ok(None)).unwrap());
+        assert_eq!(app.selected_row, 6);
     }
 
     #[test]
