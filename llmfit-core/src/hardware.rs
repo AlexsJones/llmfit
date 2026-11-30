@@ -2282,7 +2282,7 @@ impl SystemSpecs {
     /// `pool_gb`, the whole of system RAM as on macOS. Metal does not exist
     /// on Linux; Mesa's Vulkan driver is the GPU route there. When
     /// `vulkaninfo` already listed the GPU (Mesa names it after the chip,
-    /// e.g. "Apple M1 Max (G13C C1)"), that entry is updated; otherwise one
+    /// e.g. "Apple M1 Max (G13C C0)"), that entry is updated; otherwise one
     /// is added.
     fn apply_asahi_unified_gpu(gpus: &mut Vec<GpuInfo>, pool_gb: f64) {
         let listed = gpus
@@ -6173,14 +6173,14 @@ GPU[0]          : GFX Version:          gfx1151
     fn asahi_marks_the_mesa_vulkan_device_unified() {
         let summary = "\
 GPU0:
-deviceName         = Apple M1 Max (G13C C1)
+deviceName         = Apple M1 Max (G13C C0)
 ";
         let mut gpus = SystemSpecs::parse_vulkan_gpus(summary);
         assert!(!gpus[0].unified_memory);
 
         SystemSpecs::apply_asahi_unified_gpu(&mut gpus, 62.66);
         assert_eq!(gpus.len(), 1);
-        assert_eq!(gpus[0].name, "Apple M1 Max (G13C C1)");
+        assert_eq!(gpus[0].name, "Apple M1 Max (G13C C0)");
         assert_eq!(gpus[0].backend, GpuBackend::Vulkan);
         assert!(gpus[0].unified_memory);
         assert_eq!(gpus[0].vram_gb, Some(62.66));
@@ -6256,7 +6256,7 @@ deviceName         = Apple M1 Max (G13C C1)
         use crate::fit::ModelFit;
 
         let drm_only = asahi_specs(None);
-        let mesa = asahi_specs(Some("Apple M1 Max (G13C C1)"));
+        let mesa = asahi_specs(Some("Apple M1 Max (G13C C0)"));
         let macos = macos_metal_specs("Apple M1 Max");
         assert!(mesa.is_apple_gpu_on_vulkan());
         assert!(!drm_only.is_apple_gpu_on_vulkan());
@@ -6316,7 +6316,7 @@ deviceName         = Apple M1 Max (G13C C1)
     }
 
     // The embedded measured runs for the Apple presets come from macOS.
-    // Mesa's "Apple M1 Max (G13C C1)" contains the preset's "M1 Max", but
+    // Mesa's "Apple M1 Max (G13C C0)" contains the preset's "M1 Max", but
     // those Metal figures must not be attached to the Asahi GPU.
     #[test]
     fn asahi_gpu_does_not_match_the_macos_measured_presets() {
@@ -6324,7 +6324,7 @@ deviceName         = Apple M1 Max (G13C C1)
         let preset = crate::benchmarks::cached_preset_for_specs(&macos).expect("M1 Max preset");
         assert_eq!(preset.hardware_name, Some("M1 Max"));
 
-        let mesa = asahi_specs(Some("Apple M1 Max (G13C C1)"));
+        let mesa = asahi_specs(Some("Apple M1 Max (G13C C0)"));
         assert!(crate::benchmarks::cached_preset_for_specs(&mesa).is_none());
     }
 
