@@ -63,27 +63,83 @@ fn handle_pending_events(app: &mut App) -> std::io::Result<bool> {
     app.tick_bench_offer();
     app.tick_bench_fetch();
 
-    if event::poll(Duration::from_millis(50))? {
-        let key = match event::read()? {
-            Event::Key(key) => key,
-            Event::Mouse(mouse) => {
-                let (width, height) = crossterm::terminal::size()?;
-                return Ok(handle_mouse(app, mouse, Rect::new(0, 0, width, height)));
-            }
-            Event::Resize(_, _) => {
-                app.last_model_click = None;
-                return Ok(true);
-            }
-            _ => return Ok(false),
-        };
-        // Only handle Press events (ignore Release on some platforms)
-        if key.kind != KeyEventKind::Press {
-            return Ok(false);
+    let first = match app.deferred_event.take() {
+        Some(event) => event,
+        None if event::poll(Duration::from_millis(50))? => event::read()?,
+        None => return Ok(false),
+    };
+    let (width, height) = crossterm::terminal::size()?;
+    drain_events(app, first, Rect::new(0, 0, width, height), || {
+        Ok(if event::poll(Duration::ZERO)? {
+            Some(event::read()?)
+        } else {
+            None
+        })
+    })
+}
+
+/// Handle `first`, then every wheel or motion event already queued behind it.
+/// Inertial scrolling emits dozens of wheel events per flick; one per frame
+/// keeps the list scrolling long after the user stops. A key or click that
+/// ends the burst is deferred to the next call, after the frame is drawn, so
+/// it acts on the scroll position the user saw.
+fn drain_events(
+    app: &mut App,
+    first: Event,
+    terminal_area: Rect,
+    mut next: impl FnMut() -> std::io::Result<Option<Event>>,
+) -> std::io::Result<bool> {
+    let mut event = first;
+    let mut handled = false;
+    loop {
+        let burst = is_burst_event(&event);
+        handled |= handle_event(app, event, terminal_area);
+        if !burst || app.should_quit {
+            break;
         }
-        handle_key(app, key);
-        return Ok(true);
+        match next()? {
+            Some(queued) if is_burst_event(&queued) => event = queued,
+            Some(queued) => {
+                app.deferred_event = Some(queued);
+                break;
+            }
+            None => break,
+        }
     }
-    Ok(false)
+    Ok(handled)
+}
+
+/// Wheel and pointer-motion events: safe to apply several between two frames.
+fn is_burst_event(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight
+                | MouseEventKind::Moved,
+            ..
+        })
+    )
+}
+
+fn handle_event(app: &mut App, event: Event, terminal_area: Rect) -> bool {
+    let key = match event {
+        Event::Key(key) => key,
+        Event::Mouse(mouse) => return handle_mouse(app, mouse, terminal_area),
+        Event::Resize(_, _) => {
+            app.last_model_click = None;
+            return true;
+        }
+        _ => return false,
+    };
+    // Only handle Press events (ignore Release on some platforms)
+    if key.kind != KeyEventKind::Press {
+        return false;
+    }
+    handle_key(app, key);
+    true
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) {
@@ -1726,6 +1782,90 @@ mod tests {
         app.input_mode = InputMode::Normal;
         app.show_plan = false;
         app
+    }
+
+    #[test]
+    fn only_wheel_and_motion_events_are_drained_between_frames() {
+        for kind in [
+            MouseEventKind::ScrollUp,
+            MouseEventKind::ScrollDown,
+            MouseEventKind::ScrollLeft,
+            MouseEventKind::ScrollRight,
+            MouseEventKind::Moved,
+        ] {
+            assert!(is_burst_event(&Event::Mouse(mouse(kind, 1, 1))), "{kind:?}");
+        }
+        for event in [
+            Event::Mouse(mouse(MouseEventKind::Down(MouseButton::Left), 1, 1)),
+            Event::Mouse(mouse(MouseEventKind::Up(MouseButton::Left), 1, 1)),
+            Event::Mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 1, 1)),
+            Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            Event::Resize(80, 24),
+        ] {
+            assert!(!is_burst_event(&event), "{event:?}");
+        }
+    }
+
+    #[test]
+    fn click_queued_behind_a_wheel_burst_waits_for_the_next_frame() {
+        let area = Rect::new(0, 0, 160, 24);
+        let table = crate::tui_ui::main_layout(area)[2];
+        let mut app = normal_mode_app();
+        app.filtered_fits = (0..app.all_fits.len().min(100)).collect();
+        app.selected_row = 0;
+        update_model_viewport(&mut app, area);
+
+        let wheel = Event::Mouse(mouse(MouseEventKind::ScrollDown, table.x + 4, table.y + 2));
+        let click = Event::Mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            table.x + 4,
+            table.y + 2,
+        ));
+        let mut queue = vec![wheel.clone(), click.clone()].into_iter();
+        assert!(drain_events(&mut app, wheel, area, || Ok(queue.next())).unwrap());
+
+        // Both wheel events are applied, the click is kept for later.
+        assert_eq!(app.table_state.offset(), 6);
+        assert_eq!(app.selected_row, 0);
+        assert_eq!(app.deferred_event, Some(click));
+        assert_eq!(queue.next(), None);
+
+        // After the frame, the click selects the row drawn under the pointer.
+        update_model_viewport(&mut app, area);
+        let deferred = app.deferred_event.take().unwrap();
+        assert!(drain_events(&mut app, deferred, area, || Ok(None)).unwrap());
+        assert_eq!(app.selected_row, 6);
+    }
+
+    #[test]
+    fn wheel_burst_without_frames_scrolls_as_far_as_one_per_frame() {
+        let area = Rect::new(0, 0, 160, 24);
+        let table = crate::tui_ui::main_layout(area)[2];
+        let wheel = mouse(MouseEventKind::ScrollDown, table.x + 4, table.y + 2);
+        let fresh = || {
+            let mut app = normal_mode_app();
+            app.filtered_fits = (0..app.all_fits.len().min(100)).collect();
+            app.selected_row = 0;
+            update_model_viewport(&mut app, area);
+            app
+        };
+
+        // One event per frame: the viewport is refreshed between events.
+        let mut per_frame = fresh();
+        for _ in 0..5 {
+            assert!(handle_mouse(&mut per_frame, wheel, area));
+            update_model_viewport(&mut per_frame, area);
+        }
+        // Drained burst: five events, then a single refresh.
+        let mut drained = fresh();
+        for _ in 0..5 {
+            assert!(handle_mouse(&mut drained, wheel, area));
+        }
+        update_model_viewport(&mut drained, area);
+
+        assert!(per_frame.table_state.offset() > 0);
+        assert_eq!(drained.table_state.offset(), per_frame.table_state.offset());
+        assert_eq!(drained.selected_row, per_frame.selected_row);
     }
 
     #[test]

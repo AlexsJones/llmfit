@@ -1026,6 +1026,9 @@ pub struct App {
     pub table_state: TableState,
     pub table_follow_selection: bool,
     pub last_model_click: Option<(std::time::Instant, usize, u16)>,
+    /// A key or click read while draining a wheel burst. It waits for the
+    /// next frame, so it acts on the screen the user saw.
+    pub deferred_event: Option<crossterm::event::Event>,
     // TUI-only sort columns
     pub header_sort_column: Option<usize>,
 
@@ -1612,6 +1615,7 @@ impl App {
             table_state: TableState::default(),
             table_follow_selection: true,
             last_model_click: None,
+            deferred_event: None,
             header_sort_column: match saved.sort_column.as_deref() {
                 Some("Inst") => Some(1),
                 Some("Model") => Some(2),
