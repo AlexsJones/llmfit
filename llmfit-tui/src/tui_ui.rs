@@ -905,9 +905,42 @@ fn provider_cell(provider: &str, matched_gguf: Option<&str>, width: usize) -> St
     match matched_gguf {
         None => provider.to_string(),
         Some(_) => format!(
-            "{}*",
+            "{}{GGUF_MARKER}",
             truncate_with_ellipsis(provider, width.saturating_sub(1))
         ),
+    }
+}
+
+/// Marks a row, and its source in the detail pane, that is in the list only
+/// because one of its GGUF publishers is selected (issue #569). One symbol in
+/// both places, so the list and the pane read as the same thing.
+const GGUF_MARKER: char = '*';
+
+/// Bottom title of the model table while a marked row is on screen: the list
+/// view gives no other hint of what the marker means.
+fn gguf_marker_legend() -> String {
+    format!(" {GGUF_MARKER} in list via a GGUF publisher \u{b7} Enter: details ")
+}
+
+/// A GGUF source line in the detail pane, marked like the list row.
+fn gguf_source_label(provider: &str, is_match: bool) -> String {
+    let marker = if is_match { GGUF_MARKER } else { ' ' };
+    format!("{marker} \u{1f4e6} {provider:<12}")
+}
+
+/// Detail pane "Best Quant" text. When the row is in the list through a GGUF
+/// publisher but the fit is estimated for MLX, the quant is an MLX precision,
+/// not a file that publisher ships. Say so instead of letting it read as one.
+fn best_quant_text(
+    best_quant: &str,
+    runtime: llmfit_core::fit::InferenceRuntime,
+    matched_gguf: Option<&str>,
+) -> String {
+    match matched_gguf {
+        Some(publisher) if runtime == llmfit_core::fit::InferenceRuntime::Mlx => {
+            format!(" {best_quant} (MLX estimate; {publisher} publishes GGUF for llama.cpp)")
+        }
+        _ => format!(" {best_quant} (for this hardware)"),
     }
 }
 
@@ -1068,6 +1101,7 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
         usize::from(area.height.saturating_sub(3)),
         app.table_follow_selection,
     );
+    let mut gguf_marked_on_screen = false;
     let rows: Vec<Row> = app.filtered_fits[viewport.clone()]
         .iter()
         .enumerate()
@@ -1186,6 +1220,7 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
             // selected rather than its own provider — say so (issue #569).
             let matched_gguf =
                 matched_gguf_provider(&fit.model, &app.providers, &app.selected_providers);
+            gguf_marked_on_screen |= matched_gguf.is_some();
 
             Row::new(vec![
                 Cell::from(marker).style(Style::default().fg(color)),
@@ -1238,15 +1273,21 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
         app.all_fits.len()
     );
 
+    let mut table_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(tc.border))
+        .title(count_text)
+        .title_style(Style::default().fg(tc.fg));
+    if gguf_marked_on_screen {
+        table_block = table_block.title_bottom(Line::styled(
+            gguf_marker_legend(),
+            Style::default().fg(tc.muted),
+        ));
+    }
+
     let table = Table::new(rows, MODEL_TABLE_WIDTHS)
         .header(header)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(tc.border))
-                .title(count_text)
-                .title_style(Style::default().fg(tc.fg)),
-        )
+        .block(table_block)
         .row_highlight_style(
             Style::default()
                 .bg(tc.highlight_bg)
@@ -2057,7 +2098,11 @@ fn detail_metadata_lines<'a>(app: &'a App, fit: &'a ModelFit, tc: &ThemeColors) 
         Line::from(vec![
             Span::styled("  Best Quant:  ", Style::default().fg(tc.muted)),
             Span::styled(
-                format!(" {} (for this hardware)", fit.best_quant),
+                best_quant_text(
+                    &fit.best_quant,
+                    fit.runtime,
+                    matched_gguf_provider(&fit.model, &app.providers, &app.selected_providers),
+                ),
                 Style::default().fg(tc.good),
             ),
         ]),
@@ -2571,12 +2616,7 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                 &app.providers,
                 &app.selected_providers,
             );
-            // "▸" replaces a leading space, so the column stays aligned.
-            let provider_str = if is_match {
-                format!("▸ 📦 {:<12}", src.provider)
-            } else {
-                format!("  📦 {:<12}", src.provider)
-            };
+            let provider_str = gguf_source_label(&src.provider, is_match);
             let provider_style = if is_match {
                 Style::default().fg(tc.accent).bold()
             } else {
@@ -4108,6 +4148,7 @@ fn draw_help_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         ("  a", "Cycle availability filter"),
         ("  T", "Cycle tensor-parallel filter"),
         ("  P", "Provider filter"),
+        ("  *", "Provider via a GGUF publisher"),
         ("  U", "Use case filter"),
         ("  C", "Capability filter"),
         ("  L", "License filter"),
@@ -6328,6 +6369,37 @@ mod tests {
         assert_eq!(
             provider_cell("optimum-intel-internal-testing", None, PROVIDER_COL_WIDTH),
             "optimum-intel-internal-testing"
+        );
+    }
+
+    #[test]
+    fn gguf_marker_is_the_same_in_list_pane_and_legend() {
+        let cell = provider_cell("Alibaba", Some("unsloth"), PROVIDER_COL_WIDTH);
+        let pane = gguf_source_label("unsloth", true);
+        assert!(cell.ends_with(GGUF_MARKER));
+        assert!(pane.starts_with(GGUF_MARKER));
+        assert!(gguf_marker_legend().trim_start().starts_with(GGUF_MARKER));
+        // An unmatched source keeps the column aligned with a space.
+        let plain = gguf_source_label("unsloth", false);
+        assert!(plain.starts_with(' '));
+        assert_eq!(plain.width(), pane.width());
+    }
+
+    #[test]
+    fn best_quant_text_flags_an_mlx_estimate_on_a_gguf_matched_row() {
+        use llmfit_core::fit::InferenceRuntime;
+        assert_eq!(
+            best_quant_text("mlx-8bit", InferenceRuntime::Mlx, Some("unsloth")),
+            " mlx-8bit (MLX estimate; unsloth publishes GGUF for llama.cpp)"
+        );
+        // No GGUF match, or a llama.cpp fit: unchanged text.
+        assert_eq!(
+            best_quant_text("mlx-8bit", InferenceRuntime::Mlx, None),
+            " mlx-8bit (for this hardware)"
+        );
+        assert_eq!(
+            best_quant_text("Q4_K_M", InferenceRuntime::LlamaCpp, Some("unsloth")),
+            " Q4_K_M (for this hardware)"
         );
     }
 
