@@ -246,14 +246,16 @@ Unlike the Community Leaderboard (which shows crowd-sourced data from other user
 | Key | Action |
 |-----|--------|
 | `I` | Open inference bench (auto-detects provider and runs benchmarks) |
-| `I` (again) | Rerun benchmarks from within the bench view |
-| `c` | Run only the models that have no result yet |
+| `I` (again) | Rerun the included models from within the bench view (skipped models keep their results) |
+| `c` | Run only the included models that have no result yet |
+| `Space` | Skip the selected model in runs, or include it again |
+| `o` | When a search or filter narrows the main list, include only the installed models it shows and skip the others (the key bar shows how many) |
 | `j` / `k` or arrows | Navigate model results |
 | `Enter` | Open detail view for selected model |
 | `r` | Switch to routing matrix view |
 | `q` / `Esc` | Close bench view (during a run, `q` again stops it; finished models are kept) |
 
-Results are cached to `~/.config/llmfit/bench-cache.json` after each model and loaded instantly on subsequent opens. Installing or removing models keeps the results of the models still installed. When some models have no result yet (a run was stopped, llmfit quit before it finished, or models were installed since), reopening the view shows the results so far and `c` runs the rest. A model re-pulled under the same name keeps its old numbers until `I` re-runs everything.
+Results are cached to `~/.config/llmfit/bench-cache.json` after each model and loaded instantly on subsequent opens. Installing or removing models keeps the results of the models still installed. When some models have no result yet (a run was stopped, llmfit quit before it finished, or models were installed since), reopening the view shows the results so far and `c` runs the rest. A model re-pulled under the same name keeps its old numbers until `I` re-runs it. The models you skip are saved in the same cache; a skipped model keeps the result it has, and one that is uninstalled leaves the list.
 
 #### CLI usage
 

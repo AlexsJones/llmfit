@@ -3402,6 +3402,29 @@ fn draw_download_provider_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) 
     frame.render_widget(paragraph, popup_area);
 }
 
+/// Key bar of the bench results when no run is in progress: Space names what
+/// it does to the selected model, and `o` how many models it would include
+/// (left out when it would change nothing).
+fn bench_selection_keys(app: &App) -> String {
+    let space = match app.bench_model_status.get(app.bench_selected_row) {
+        Some(m) if app.bench_skipped.contains(&m.name) => "  Space:include",
+        Some(_) => "  Space:skip",
+        None => "",
+    };
+    let pending = if app.bench_has_pending() {
+        "  c:run pending"
+    } else {
+        ""
+    };
+    let listed = match app.bench_listed_models() {
+        Some(models) if !models.is_empty() && models != app.bench_included_models() => {
+            format!("  o:only the {} listed", models.len())
+        }
+        _ => String::new(),
+    };
+    format!(" j/k:select{space}  Enter:detail  r:routing{pending}{listed}  I:rerun  q:back")
+}
+
 pub(crate) fn status_keys_and_mode(app: &App) -> (String, String) {
     match app.input_mode {
         InputMode::Normal => {
@@ -3416,11 +3439,10 @@ pub(crate) fn status_keys_and_mode(app: &App) -> (String, String) {
                     BenchViewMode::Results => {
                         if app.bench_show_detail {
                             " j/k:scroll  Enter/q:close detail  r:routing".to_string()
-                        } else if !app.bench_running && app.bench_has_pending() {
-                            " j/k:select  Enter:detail  r:routing  c:run pending  I:rerun  q:back"
-                                .to_string()
-                        } else {
+                        } else if app.bench_running {
                             " j/k:select  Enter:detail  r:routing  I:rerun  q:back".to_string()
+                        } else {
+                            bench_selection_keys(app)
                         }
                     }
                     BenchViewMode::Routing => " r:results  q:back".to_string(),
@@ -5740,8 +5762,11 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                             .map(|v| bench_score_color(v, tc))
                             .unwrap_or(tc.muted);
 
+                        let skipped = app.bench_skipped.contains(&ms.name);
                         let current = if ms.state == crate::tui_app::BenchModelState::Running {
                             ms.current_role.clone()
+                        } else if skipped {
+                            "skipped".into()
                         } else if ms.state == crate::tui_app::BenchModelState::Complete {
                             "done".into()
                         } else {
@@ -5755,12 +5780,14 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                         };
 
                         let status_icon = match ms.state {
+                            _ if skipped => "-".to_string(),
                             crate::tui_app::BenchModelState::Pending => "⏳".to_string(),
                             crate::tui_app::BenchModelState::Running => spinner_char.to_string(),
                             crate::tui_app::BenchModelState::Complete => "✓".to_string(),
                             crate::tui_app::BenchModelState::Error => "✗".to_string(),
                         };
                         let status_color = match ms.state {
+                            _ if skipped => tc.muted,
                             crate::tui_app::BenchModelState::Complete => tc.good,
                             crate::tui_app::BenchModelState::Running => tc.accent,
                             crate::tui_app::BenchModelState::Error => tc.error,
