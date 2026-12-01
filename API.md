@@ -444,6 +444,7 @@ Add to your MCP client config (e.g. `claude_desktop_config.json`):
 | `plan_hardware` | Hardware requirements for a model | `model`, `context?`, `quant?`, `target_tps?` |
 | `get_runtimes` | Installed inference runtimes | None |
 | `get_installed_models` | Models in local runtimes | None |
+| `estimate_concurrency` | Sessions that fit per context length, or the largest context for a user count | `model`, `quant?`, `kv_quant?`, `context?`, `users?` |
 
 `plan_hardware` and `POST /api/v1/plan` return the shared plan estimate,
 including `disk_size_gb`: estimated weight storage in decimal GB at the
