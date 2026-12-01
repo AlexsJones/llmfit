@@ -1479,6 +1479,9 @@ impl App {
             "MoE".to_string(),
             "CPU+GPU".to_string(),
             "CPU".to_string(),
+            "TP".to_string(),
+            "PP".to_string(),
+            "TP+PP".to_string(),
         ];
         let mut selected_run_modes = vec![true; model_run_modes.len()];
 
@@ -5553,6 +5556,7 @@ mod tests {
                 gpus: Vec::new(),
                 cluster_mode: false,
                 cluster_node_count: 0,
+                cluster_node_gpu_counts: Vec::new(),
             },
             None,
             None,
@@ -5578,6 +5582,7 @@ mod tests {
             gpus: Vec::new(),
             cluster_mode: false,
             cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
         }
     }
 
@@ -5706,6 +5711,7 @@ mod tests {
             estimate_basis: Default::default(),
             measured_tps: None,
             tp_size: None,
+            pp_size: None,
             layout_refusal: None,
             tp_layout_invalid: false,
             estimate_confidence: llmfit_core::EstimateConfidence::Estimated,
@@ -6111,6 +6117,59 @@ mod tests {
         }
         for selected in &mut app.selected_capabilities {
             *selected = true;
+        }
+    }
+
+    #[test]
+    fn cluster_run_modes_are_available_in_filter() {
+        let app = test_app();
+        for label in ["GPU", "MoE", "CPU+GPU", "CPU", "TP", "PP", "TP+PP"] {
+            assert!(
+                app.run_modes.iter().any(|mode| mode == label),
+                "missing run-mode filter: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn cluster_run_mode_filter_matches_each_layout_independently() {
+        let mut app = test_app();
+        clear_persisted_filters(&mut app);
+        let mut gpu = test_fit("gpu", FitLevel::Good, 90.0);
+        gpu.run_mode = RunMode::Gpu;
+        let mut tp = test_fit("tp", FitLevel::Good, 80.0);
+        tp.run_mode = RunMode::TensorParallel;
+        tp.tp_size = Some(2);
+        tp.pp_size = Some(1);
+        let mut pp = tp.clone();
+        pp.model.name = "pp".to_string();
+        pp.tp_size = Some(1);
+        pp.pp_size = Some(3);
+        let mut combined = pp.clone();
+        combined.model.name = "combined".to_string();
+        combined.tp_size = Some(2);
+        app.all_fits = vec![gpu, tp, pp, combined];
+        app.providers = vec!["Test".to_string()];
+        app.selected_providers = vec![true];
+        app.apply_filters();
+        assert_eq!(app.filtered_fits.len(), 4);
+
+        for (label, expected) in [
+            ("GPU", "gpu"),
+            ("TP", "tp"),
+            ("PP", "pp"),
+            ("TP+PP", "combined"),
+        ] {
+            for (mode, selected) in app.run_modes.iter().zip(&mut app.selected_run_modes) {
+                *selected = mode == label;
+            }
+            app.apply_filters();
+            let actual: Vec<&str> = app
+                .filtered_fits
+                .iter()
+                .map(|&index| app.all_fits[index].model.name.as_str())
+                .collect();
+            assert_eq!(actual, [expected], "filter {label}");
         }
     }
 
