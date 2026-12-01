@@ -235,8 +235,8 @@ impl SystemSpecs {
 
         // Only Apple Silicon reports unified memory *and* runs Metal, so the
         // GPU-available query is meaningful only there. Other unified-memory
-        // paths (AMD APUs, NVIDIA Grace) fall through to `None` because the
-        // query is macOS-only.
+        // paths (AMD APUs, NVIDIA Grace, Windows integrated GPUs) fall through
+        // to `None` because the query is macOS-only.
         let gpu_available_gb = if unified_memory {
             detect_gpu_available_gb()
         } else {
@@ -288,7 +288,9 @@ impl SystemSpecs {
         }
 
         // Windows WMI (catches GPUs not found by vendor-specific tools)
-        for wmi_gpu in Self::detect_gpu_windows_info(&gpus, total_ram_gb) {
+        let (wmi_gpus, windows_commit_limit_percent) = Self::detect_gpu_windows_info();
+        let windows_adapters: Vec<String> = wmi_gpus.iter().map(|gpu| gpu.name.clone()).collect();
+        for wmi_gpu in wmi_gpus {
             // Skip if we already found a GPU with the same name from a vendor tool
             let dominated = gpus.iter().any(|existing| {
                 let existing_lower = existing.name.to_lowercase();
@@ -394,8 +396,15 @@ impl SystemSpecs {
         // an iGPU is detected via Vulkan or APU detection alongside a dGPU.
         // Keep macOS Metal iGPUs visible because Activity Monitor and
         // llama.cpp's Metal device list can expose both built-in GPUs.
+        // A Windows integrated GPU left on its own is then given its shared
+        // pool (issue #1304).
         if !cfg!(target_os = "macos") {
-            gpus = Self::prefer_discrete_gpus(gpus);
+            gpus = Self::finish_detected_gpus(
+                gpus,
+                &windows_adapters,
+                total_ram_gb,
+                windows_commit_limit_percent,
+            );
         }
 
         // Sort by VRAM descending so the best GPU is primary
@@ -1469,12 +1478,12 @@ impl SystemSpecs {
     /// Returns all discrete GPUs found (AMD, NVIDIA, Intel, etc.).
     /// When both discrete and integrated GPUs are present, the integrated
     /// GPUs are filtered out so the discrete GPU is selected as primary.
-    /// An integrated GPU that is the machine's only GPU is reported as
-    /// unified memory (see `apply_windows_shared_gpu_pool`). `vendor_gpus`
-    /// are the GPUs the vendor tools already found.
-    fn detect_gpu_windows_info(vendor_gpus: &[GpuInfo], total_ram_gb: f64) -> Vec<GpuInfo> {
+    /// Also returns `SystemPartitionCommitLimitPercentage` from the registry
+    /// probe, which sizes an integrated GPU's shared pool (see
+    /// `apply_windows_shared_gpu_pool`).
+    fn detect_gpu_windows_info() -> (Vec<GpuInfo>, Option<u32>) {
         if !cfg!(target_os = "windows") {
-            return Vec::new();
+            return (Vec::new(), None);
         }
 
         // Use PowerShell to query WMI — more reliable than wmic (deprecated)
@@ -1491,44 +1500,54 @@ impl SystemSpecs {
             let text = String::from_utf8_lossy(&output.stdout);
             let gpus = Self::parse_windows_gpu_list(&text);
             if !gpus.is_empty() {
-                return Self::finish_windows_gpus(
-                    gpus,
-                    &detect_windows_registry_probe(),
-                    vendor_gpus,
-                    total_ram_gb,
+                let registry = detect_windows_registry_probe();
+                return (
+                    Self::finish_windows_gpus(gpus, &registry.vram),
+                    registry.commit_limit_percent,
                 );
             }
         }
 
         // Fallback to wmic for older Windows
         let gpus = Self::detect_gpu_windows_wmic_list();
-        Self::finish_windows_gpus(
-            gpus,
-            &detect_windows_registry_probe(),
-            vendor_gpus,
-            total_ram_gb,
+        let registry = detect_windows_registry_probe();
+        (
+            Self::finish_windows_gpus(gpus, &registry.vram),
+            registry.commit_limit_percent,
         )
     }
 
-    /// Pure second half of Windows GPU detection, shared by the PowerShell and
-    /// wmic paths: correct each adapter's VRAM from the registry, drop
-    /// integrated GPUs that sit beside a discrete card, then size the shared
-    /// pool of an integrated GPU left on its own. Split from
-    /// `detect_gpu_windows_info` so the order of the three steps can be
-    /// regression-tested from `llmfit doctor` output without shelling out.
-    fn finish_windows_gpus(
+    /// Pure second half of the Windows adapter probe, shared by the
+    /// PowerShell and wmic paths: correct each adapter's VRAM from the
+    /// registry, then drop integrated GPUs that sit beside a discrete card.
+    /// It leaves an integrated GPU's memory as reported; the shared pool is
+    /// sized later, in `finish_detected_gpus`.
+    fn finish_windows_gpus(gpus: Vec<GpuInfo>, registry_vram: &[(String, u64)]) -> Vec<GpuInfo> {
+        let gpus = Self::apply_registry_vram(gpus, registry_vram);
+        Self::prefer_discrete_gpus(gpus)
+    }
+
+    /// Pure last filter of `detect_all_gpus`: drop integrated GPUs that sit
+    /// beside a discrete card, then size the shared pool of a Windows
+    /// integrated GPU left on its own (issue #1304).
+    ///
+    /// Both run once every probe has reported. `prefer_discrete_gpus` reads
+    /// a generic "Radeon Graphics" adapter with 8 GB or more as a discrete
+    /// card (issue #638). Pooled before the last probe, such an adapter
+    /// would be kept, and ranked first, beside a discrete card that only a
+    /// later probe found.
+    fn finish_detected_gpus(
         gpus: Vec<GpuInfo>,
-        registry: &WindowsRegistryProbe,
-        vendor_gpus: &[GpuInfo],
+        windows_adapters: &[String],
         total_ram_gb: f64,
+        commit_limit_percent: Option<u32>,
     ) -> Vec<GpuInfo> {
-        let gpus = Self::apply_registry_vram(gpus, &registry.vram);
         let gpus = Self::prefer_discrete_gpus(gpus);
         Self::apply_windows_shared_gpu_pool(
             gpus,
-            vendor_gpus,
+            windows_adapters,
             total_ram_gb,
-            registry.commit_limit_percent,
+            commit_limit_percent,
         )
     }
 
@@ -1547,26 +1566,28 @@ impl SystemSpecs {
     /// AMD APU's BIOS carveout can exceed the shared cap, and the machine
     /// must not report less GPU memory than it did before.
     ///
-    /// This applies only when the integrated GPU is the one GPU found: a
-    /// single adapter here, integrated by name, and nothing from the vendor
-    /// tools. Beside a discrete card nothing changes, so that card keeps its
-    /// own VRAM, stays primary, and gets no shared pool added to it (issue
-    /// #1096). Two integrated adapters are also left alone, because each
-    /// would be given the one pool.
+    /// This applies only when the integrated GPU is the one GPU found: the
+    /// single entry left after every probe, integrated by name, and one of
+    /// `windows_adapters`, the adapters the Windows probe listed. Beside a
+    /// discrete card nothing changes, so that card keeps its own VRAM, stays
+    /// primary, and gets no shared pool added to it (issue #1096). Two
+    /// integrated adapters are also left alone, because each would be given
+    /// the one pool. Off Windows `windows_adapters` is empty.
     ///
-    /// On Ryzen AI MAX the override in `detect_all_gpus` runs after this and
-    /// sets the full RAM figure, as it did before, so the chip is sized once.
+    /// On Ryzen AI MAX the override in `detect_all_gpus` has already set the
+    /// full RAM figure. That is never below the pool, so it is kept.
     fn apply_windows_shared_gpu_pool(
         mut gpus: Vec<GpuInfo>,
-        vendor_gpus: &[GpuInfo],
+        windows_adapters: &[String],
         total_ram_gb: f64,
         commit_limit_percent: Option<u32>,
     ) -> Vec<GpuInfo> {
-        if total_ram_gb <= 0.0 || !vendor_gpus.is_empty() {
+        if total_ram_gb <= 0.0 {
             return gpus;
         }
         if let [gpu] = gpus.as_mut_slice()
             && Self::is_integrated_gpu_name(&gpu.name)
+            && windows_adapters.contains(&gpu.name)
         {
             let pool_gb = windows_shared_gpu_pool_gb(total_ram_gb, commit_limit_percent);
             gpu.unified_memory = true;
@@ -8491,13 +8512,18 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
 
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-    /// Run fixed `llmfit doctor` text through the same steps, in the same
-    /// order, as `detect_gpu_windows_info`. `vendor_gpus` stands for what
-    /// `nvidia-smi` found before the Windows probes ran.
-    fn windows_gpus_from_doctor_text(
+    /// Run fixed `llmfit doctor` text through the steps of `detect_all_gpus`
+    /// that a Windows machine reaches, in the same order. The adapter list
+    /// goes through `finish_windows_gpus`, is added to `vendor_gpus` (what
+    /// `nvidia-smi` found first), passed through the Ryzen AI MAX override,
+    /// merged with the `vulkaninfo` devices, and finished by
+    /// `finish_detected_gpus`.
+    fn windows_gpus_from_probes(
         wmi: &str,
         registry: &str,
         vendor_gpus: &[super::GpuInfo],
+        vulkaninfo: &str,
+        cpu_name: &str,
         total_ram_gb: f64,
     ) -> Vec<super::GpuInfo> {
         let probe = super::parse_windows_registry_probe_output(&std::process::Output {
@@ -8505,12 +8531,45 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
             stdout: registry.as_bytes().to_vec(),
             stderr: Vec::new(),
         });
-        SystemSpecs::finish_windows_gpus(
-            SystemSpecs::parse_windows_gpu_list(wmi),
-            &probe,
-            vendor_gpus,
+        let wmi_gpus =
+            SystemSpecs::finish_windows_gpus(SystemSpecs::parse_windows_gpu_list(wmi), &probe.vram);
+        let windows_adapters: Vec<String> = wmi_gpus.iter().map(|gpu| gpu.name.clone()).collect();
+
+        let mut gpus = vendor_gpus.to_vec();
+        for wmi_gpu in wmi_gpus {
+            let wmi_lower = wmi_gpu.name.to_lowercase();
+            let dominated = gpus.iter().any(|existing| {
+                let existing_lower = existing.name.to_lowercase();
+                existing_lower.contains(&wmi_lower) || wmi_lower.contains(&existing_lower)
+            });
+            if !dominated {
+                gpus.push(wmi_gpu);
+            }
+        }
+        SystemSpecs::apply_amd_unified_apu_override(&mut gpus, cpu_name, total_ram_gb);
+        let gpus = SystemSpecs::merge_gpu_sources(gpus, SystemSpecs::parse_vulkan_gpus(vulkaninfo));
+        let mut gpus = SystemSpecs::finish_detected_gpus(
+            gpus,
+            &windows_adapters,
             total_ram_gb,
-        )
+            probe.commit_limit_percent,
+        );
+        gpus.sort_by(|a, b| {
+            let (a, b) = (a.vram_gb.unwrap_or(0.0), b.vram_gb.unwrap_or(0.0));
+            b.partial_cmp(&a).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        gpus
+    }
+
+    /// `windows_gpus_from_probes` for a machine with no `vulkaninfo` and a
+    /// CPU the Ryzen AI MAX override does not act on.
+    fn windows_gpus_from_doctor_text(
+        wmi: &str,
+        registry: &str,
+        vendor_gpus: &[super::GpuInfo],
+        total_ram_gb: f64,
+    ) -> Vec<super::GpuInfo> {
+        windows_gpus_from_probes(wmi, registry, vendor_gpus, "", "", total_ram_gb)
     }
 
     fn nvidia_smi_gpu(name: &str, vram_gb: f64) -> super::GpuInfo {
@@ -8530,15 +8589,20 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
     // hold the same 2 GiB legacy value and the limit is set to 57. The pool
     // must come out at the 17.98 GiB DXGI reports as SharedSystemMemory
     // (19,308,055,019 bytes), and the registry's 2 GiB must not replace it.
+    // `vulkaninfo --summary` lists the same chip twice there; it must stay
+    // one GPU.
     #[test]
     fn test_windows_intel_igpu_is_unified_with_commit_limit_pool() {
         let total_ram_gb = 33_873_780_736.0 / GIB;
-        let gpus = windows_gpus_from_doctor_text(
+        let gpus = windows_gpus_from_probes(
             "Parsec Virtual Display Adapter|\n\
              Intel(R) Arc(TM) 140V GPU (16GB)|2147479552\n",
             "Intel(R) Arc(TM) 140V GPU (16GB)|2147479552\n\
              SystemPartitionCommitLimitPercentage=57\n",
             &[],
+            "GPU0:\n\tdeviceName         = Intel(R) Arc(TM) 140V GPU (16GB)\n\
+             GPU1:\n\tdeviceName         = Intel(R) Arc(TM) 140V GPU (16GB)\n",
+            "Intel(R) Core(TM) Ultra 7 258V",
             total_ram_gb,
         );
 
@@ -8635,14 +8699,11 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
     // not act on this CPU, so nothing sizes the chip a second time.
     #[test]
     fn test_windows_amd_igpu_is_unified_and_sized_once() {
-        let mut gpus = windows_gpus_from_doctor_text(
+        let gpus = windows_gpus_from_probes(
             "AMD Radeon 780M Graphics|4293918720\n",
             "AMD Radeon 780M Graphics|17179869184\n",
             &[],
-            64.0,
-        );
-        SystemSpecs::apply_amd_unified_apu_override(
-            &mut gpus,
+            "",
             "AMD Ryzen 9 7940HS w/ Radeon 780M Graphics",
             64.0,
         );
@@ -8670,22 +8731,18 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
         assert_gb(gpus[0].vram_gb, 24.0);
     }
 
-    // On Ryzen AI MAX the existing override still decides the pool: it
-    // replaces the shared pool with the full RAM figure rather than adding
-    // to it or leaving a second entry behind.
+    // On Ryzen AI MAX the existing override still decides the pool. It runs
+    // first and gives the chip the full RAM figure. That is never below the
+    // Windows cap, so the shared-pool step keeps it, and no second entry is
+    // left behind.
     #[test]
     fn test_windows_ryzen_ai_max_pool_still_comes_from_the_apu_override() {
-        let mut gpus = windows_gpus_from_doctor_text(
+        let gpus = windows_gpus_from_probes(
             "AMD Radeon(TM) 8060S Graphics|4293918720\n",
-            "AMD Radeon(TM) 8060S Graphics|4293918720\n",
+            "AMD Radeon(TM) 8060S Graphics|4293918720\n\
+             SystemPartitionCommitLimitPercentage=50\n",
             &[],
-            128.0,
-        );
-        assert!(gpus[0].unified_memory, "{gpus:?}");
-        assert_gb(gpus[0].vram_gb, 64.0);
-
-        SystemSpecs::apply_amd_unified_apu_override(
-            &mut gpus,
+            "",
             "AMD Ryzen AI MAX+ 395 w/ Radeon 8060S",
             128.0,
         );
@@ -8711,34 +8768,38 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
         );
         assert_eq!(discrete_only[0].vram_gb, Some(8585740288.0 / GIB));
 
+        // When nvidia-smi finds the card first, its figure is the one kept.
         let nvidia_smi = [nvidia_smi_gpu("NVIDIA GeForce RTX 5070 Laptop GPU", 7.96)];
         let none: &[super::GpuInfo] = &[];
         for wmi in [
             "NVIDIA GeForce RTX 5070 Laptop GPU|4293918720\nIntel(R) Graphics|2147479552\n",
             "Intel(R) Graphics|2147479552\nNVIDIA GeForce RTX 5070 Laptop GPU|4293918720\n",
         ] {
-            for vendor_gpus in [none, &nvidia_smi[..]] {
+            for (vendor_gpus, vram_gb) in [
+                (none, discrete_only[0].vram_gb),
+                (&nvidia_smi[..], Some(7.96)),
+            ] {
                 let gpus = windows_gpus_from_doctor_text(wmi, registry, vendor_gpus, 32.0);
                 assert_eq!(gpus.len(), 1, "{gpus:?}");
                 assert_eq!(gpus[0].name, "NVIDIA GeForce RTX 5070 Laptop GPU");
                 assert!(!gpus[0].unified_memory, "{gpus:?}");
-                assert_eq!(gpus[0].vram_gb, discrete_only[0].vram_gb);
+                assert_eq!(gpus[0].vram_gb, vram_gb);
             }
         }
 
         // The discrete card can be missing from the Windows list and still
-        // be found by nvidia-smi. The iGPU is then the only adapter here. It
-        // must stay as reported, with no pool, until the later discrete-GPU
-        // filter in `detect_all_gpus` drops it.
-        let igpu = windows_gpus_from_doctor_text(
+        // be found by nvidia-smi. The iGPU is then the only Windows adapter,
+        // but not the only GPU: it is dropped, and no pool is added.
+        let gpus = windows_gpus_from_doctor_text(
             "Intel(R) Graphics|2147479552\n",
             registry,
             &nvidia_smi,
             32.0,
         );
-        assert_eq!(igpu.len(), 1, "{igpu:?}");
-        assert!(!igpu[0].unified_memory, "{igpu:?}");
-        assert_eq!(igpu[0].vram_gb, Some(2147479552.0 / GIB));
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        assert_eq!(gpus[0].name, "NVIDIA GeForce RTX 5070 Laptop GPU");
+        assert!(!gpus[0].unified_memory, "{gpus:?}");
+        assert_eq!(gpus[0].vram_gb, Some(7.96));
     }
 
     // A generic "Radeon Graphics" adapter is integrated by name, but once it
@@ -8771,22 +8832,85 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
         assert_eq!(pair[0].vram_gb, Some(16.0));
         assert_eq!(pair[1].vram_gb, Some(12.0));
 
-        // The discrete card is known only from nvidia-smi: the iGPU keeps
-        // its 0.5 GB, so the later filter still drops it. With a 32 GB pool
-        // it would have passed that filter as a second discrete card.
-        let nvidia_smi = nvidia_smi_gpu("NVIDIA RTX A6000", 48.0);
-        let mut all = windows_gpus_from_doctor_text(
+        // The discrete card is known only from nvidia-smi: the iGPU is
+        // dropped at its 0.5 GB. With a 32 GB pool it would have passed the
+        // filter as a second discrete card.
+        let kept = windows_gpus_from_doctor_text(
             "AMD Radeon(TM) Graphics|536870912\n",
             "AMD Radeon(TM) Graphics|536870912\n",
-            std::slice::from_ref(&nvidia_smi),
+            &[nvidia_smi_gpu("NVIDIA RTX A6000", 48.0)],
             64.0,
         );
-        assert!(!all[0].unified_memory, "{all:?}");
-        assert_eq!(all[0].vram_gb, Some(0.5));
-        all.push(nvidia_smi);
-        let kept = SystemSpecs::prefer_discrete_gpus(all);
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert_eq!(kept[0].name, "NVIDIA RTX A6000");
+        assert!(!kept[0].unified_memory, "{kept:?}");
+    }
+
+    // The discrete card can also be known only from `vulkaninfo`, which
+    // runs after the Windows probes: `parse_windows_gpu_list` skips an
+    // adapter row whose `AdapterRAM` is not a number. The generic Radeon
+    // must be filtered at the memory it reported, as it is without this
+    // change, and never pooled first.
+    #[test]
+    fn test_windows_igpu_gets_no_pool_beside_a_vulkan_only_discrete_card() {
+        let vulkaninfo = "GPU0:\n\tdeviceName = AMD Radeon(TM) Graphics\n\
+                          GPU1:\n\tdeviceName = AMD Radeon RX 7600 XT\n";
+        let wmi = "AMD Radeon(TM) Graphics|536870912\n\
+                   AMD Radeon RX 7600 XT|\n";
+
+        // A small carveout: the iGPU is dropped for the discrete card.
+        let gpus = windows_gpus_from_probes(
+            wmi,
+            "AMD Radeon(TM) Graphics|536870912\n",
+            &[],
+            vulkaninfo,
+            "AMD Ryzen 7 7700X 8-Core Processor",
+            64.0,
+        );
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        assert_eq!(gpus[0].name, "AMD Radeon RX 7600 XT");
+        assert!(!gpus[0].unified_memory, "{gpus:?}");
+        assert_eq!(gpus[0].vram_gb, None);
+
+        // A 16 GB carveout: both are kept as before, and neither is pooled.
+        let gpus = windows_gpus_from_probes(
+            wmi,
+            "AMD Radeon(TM) Graphics|17179869184\n",
+            &[],
+            vulkaninfo,
+            "AMD Ryzen 7 7700X 8-Core Processor",
+            64.0,
+        );
+        assert_eq!(gpus.len(), 2, "{gpus:?}");
+        assert!(gpus.iter().all(|g| !g.unified_memory), "{gpus:?}");
+        assert_eq!(gpus[0].name, "AMD Radeon(TM) Graphics");
+        assert_eq!(gpus[0].vram_gb, Some(16.0));
+        assert_eq!(gpus[1].vram_gb, None);
+    }
+
+    // The pool is for an adapter the Windows probe listed. A lone integrated
+    // GPU that only `vulkaninfo` reports, or one found on another OS, where
+    // the Windows probe returns nothing, stays exactly as it was.
+    #[test]
+    fn test_windows_shared_pool_needs_an_adapter_the_windows_probe_listed() {
+        let vulkan_only = windows_gpus_from_probes(
+            "",
+            "SystemPartitionCommitLimitPercentage=57\n",
+            &[],
+            "GPU0:\n\tdeviceName = Intel(R) Arc(TM) 140V GPU (16GB)\n",
+            "Intel(R) Core(TM) Ultra 7 258V",
+            32.0,
+        );
+        assert_eq!(vulkan_only.len(), 1, "{vulkan_only:?}");
+        assert!(!vulkan_only[0].unified_memory, "{vulkan_only:?}");
+        assert_eq!(vulkan_only[0].vram_gb, None);
+
+        let mut linux_igpu = nvidia_smi_gpu("AMD Radeon Graphics", 0.5);
+        linux_igpu.backend = super::GpuBackend::Vulkan;
+        let gpus = SystemSpecs::finish_detected_gpus(vec![linux_igpu.clone()], &[], 64.0, None);
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        assert!(!gpus[0].unified_memory, "{gpus:?}");
+        assert_eq!(gpus[0].vram_gb, linux_igpu.vram_gb);
     }
 
     // Two adapters that are both integrated by name (Iris Xe beside Iris Xe
@@ -8804,7 +8928,11 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
             16.0,
         );
         assert_eq!(after.len(), 2, "{after:?}");
-        for (before, after) in before.iter().zip(&after) {
+        for before in &before {
+            let after = after
+                .iter()
+                .find(|gpu| gpu.name == before.name)
+                .expect("adapter should still be listed");
             assert!(!after.unified_memory, "{after:?}");
             assert_eq!(after.vram_gb, before.vram_gb);
         }
