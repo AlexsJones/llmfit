@@ -381,6 +381,13 @@ impl SystemSpecs {
         // keep priority because they provide better names and VRAM values.
         gpus = Self::merge_gpu_sources(gpus, Self::detect_vulkan_gpu_info());
 
+        // Apple Silicon under Asahi Linux (issue #1267). The GPU is not on PCI
+        // and has no vendor tool, so it is found by its DRM driver.
+        if cfg!(target_os = "linux") && Self::has_asahi_gpu(std::path::Path::new("/sys/class/drm"))
+        {
+            Self::apply_asahi_unified_gpu(&mut gpus, total_ram_gb);
+        }
+
         // When both discrete and integrated GPUs are present, drop the
         // integrated GPUs so the discrete GPU becomes primary. This applies
         // globally, not just to the Windows WMI path, to handle cases where
@@ -2151,6 +2158,18 @@ impl SystemSpecs {
         Self::parse_apple_gpu_from_system_profiler(&text, total_ram_gb)
     }
 
+    /// Whether the primary GPU is an Apple Silicon GPU, named after its
+    /// chip, that runs through Vulkan: Mesa's driver on Asahi Linux (#1267).
+    /// llmfit's Apple bandwidth figures and measured presets come from macOS,
+    /// where llama.cpp and MLX run on Metal, so they don't describe it.
+    pub(crate) fn is_apple_gpu_on_vulkan(&self) -> bool {
+        self.backend == GpuBackend::Vulkan
+            && self
+                .gpu_name
+                .as_deref()
+                .is_some_and(Self::is_apple_silicon_gpu_name)
+    }
+
     fn is_apple_silicon_gpu_name(name: &str) -> bool {
         let lower = name.trim().trim_end_matches(':').to_ascii_lowercase();
         lower == "apple gpu"
@@ -2255,6 +2274,54 @@ impl SystemSpecs {
                 })
             })
             .collect()
+    }
+
+    /// Whether a sysfs-like DRM root has a `cardN` bound to `asahi`, the
+    /// Apple Silicon GPU driver on Asahi Linux. `apple-drm`, the display
+    /// controller's driver, is not a GPU and is not matched. The caller owns
+    /// the Linux check so the fixture tests run on every platform.
+    fn has_asahi_gpu(drm_root: &std::path::Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(drm_root) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // Only look at cardN entries, not cardN-DP-1 etc.
+            if !name.starts_with("card") || name.contains('-') {
+                return false;
+            }
+            std::fs::read_to_string(entry.path().join("device").join("uevent"))
+                .is_ok_and(|uevent| uevent.lines().any(|line| line.trim() == "DRIVER=asahi"))
+        })
+    }
+
+    /// Mark the Asahi GPU as a unified-memory Vulkan device whose pool is
+    /// `pool_gb`, the whole of system RAM as on macOS. Metal does not exist
+    /// on Linux; Mesa's Vulkan driver is the GPU route there. When
+    /// `vulkaninfo` already listed the GPU (Mesa names it after the chip,
+    /// e.g. "Apple M1 Max (G13C C0)"), that entry is updated; otherwise one
+    /// is added.
+    fn apply_asahi_unified_gpu(gpus: &mut Vec<GpuInfo>, pool_gb: f64) {
+        let listed = gpus
+            .iter_mut()
+            .find(|g| g.backend == GpuBackend::Vulkan && Self::is_apple_silicon_gpu_name(&g.name));
+        match listed {
+            Some(gpu) => {
+                gpu.unified_memory = true;
+                gpu.vram_gb = Some(pool_gb);
+            }
+            None => gpus.push(GpuInfo {
+                name: "Apple Silicon GPU (Asahi)".to_string(),
+                vram_gb: Some(pool_gb),
+                backend: GpuBackend::Vulkan,
+                count: 1,
+                unified_memory: true,
+                free_vram_gb: None,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: Vec::new(),
+            }),
+        }
     }
 
     fn has_command(command: &str) -> bool {
@@ -2760,11 +2827,14 @@ impl SystemSpecs {
     /// If no GPU was detected, this creates a synthetic GPU entry.
     pub fn with_gpu_memory_override(mut self, vram_gb: f64) -> Self {
         if self.gpus.is_empty() {
-            // No GPU was detected; create a synthetic one.
-            let backend = if cfg!(target_arch = "aarch64")
-                || self.cpu_name.to_lowercase().contains("apple")
-            {
+            // No GPU was detected; create a synthetic one. Metal exists only
+            // on macOS: an ARM Linux box such as Asahi gets Vulkan instead.
+            let apple_silicon =
+                cfg!(target_arch = "aarch64") || self.cpu_name.to_lowercase().contains("apple");
+            let backend = if apple_silicon && cfg!(target_os = "macos") {
                 GpuBackend::Metal
+            } else if cfg!(target_arch = "aarch64") {
+                GpuBackend::Vulkan
             } else {
                 GpuBackend::Cuda
             };
@@ -5766,6 +5836,28 @@ GPU id = 1 (Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU))
         assert_eq!(specs.gpu_available_gb, None);
     }
 
+    // `--memory` on an Apple Silicon box running Asahi Linux (#1267) used to
+    // label the synthetic GPU Metal, since that path keyed on aarch64 or an
+    // "Apple" CPU name. Metal exists only on macOS.
+    #[test]
+    fn test_gpu_override_synthetic_gpu_is_metal_only_on_macos() {
+        let mut specs = make_specs_no_gpu();
+        specs.cpu_name = "Apple M1 Max".to_string();
+        let specs = specs.with_gpu_memory_override(49.0);
+        let is_metal = specs.backend == GpuBackend::Metal;
+        assert_eq!(is_metal, cfg!(target_os = "macos"));
+        assert_eq!(specs.gpus[0].backend, specs.backend);
+
+        // An Intel Mac keeps the CUDA fallback it had before.
+        let mut intel = make_specs_no_gpu();
+        intel.cpu_name = "Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz".to_string();
+        let is_metal = intel.with_gpu_memory_override(8.0).backend == GpuBackend::Metal;
+        assert_eq!(
+            is_metal,
+            cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        );
+    }
+
     fn assert_gb(actual: Option<f64>, expected: f64) {
         let actual = actual.expect("expected a capacity");
         assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}");
@@ -6080,6 +6172,210 @@ GPU[0]          : GFX Version:          gfx1151
             32.0,
         );
         assert!(gpus.is_empty());
+    }
+
+    // -- Apple Silicon under Asahi Linux (#1267) -----------------------------
+
+    // The `asahi` fixture is the DRM layout from the #1267 doctor report:
+    // card1 bound to `asahi` (the GPU), card2 to `apple-drm` (the display
+    // controller). Nothing else reports this GPU, so it is detected here as
+    // a unified-memory Vulkan device sized to system RAM.
+    #[test]
+    fn asahi_drm_fixture_yields_unified_vulkan_gpu() {
+        assert!(SystemSpecs::has_asahi_gpu(&sysfs_fixture("asahi")));
+
+        let mut gpus = Vec::new();
+        SystemSpecs::apply_asahi_unified_gpu(&mut gpus, 62.66);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "Apple Silicon GPU (Asahi)");
+        assert_eq!(gpus[0].backend, GpuBackend::Vulkan);
+        assert!(gpus[0].unified_memory);
+        assert_eq!(gpus[0].vram_gb, Some(62.66));
+        assert_eq!(gpus[0].count, 1);
+
+        // It is the only GPU on these machines, so the discrete-GPU filter
+        // must keep it.
+        assert_eq!(SystemSpecs::prefer_discrete_gpus(gpus).len(), 1);
+    }
+
+    // Other DRM drivers are not the Asahi GPU: a discrete amdgpu card, the
+    // firmware framebuffer of a box with no GPU driver, and `apple-drm` on
+    // its own (display controller only), plus a missing DRM root.
+    #[test]
+    fn asahi_drm_scan_ignores_other_drivers() {
+        for fixture in [
+            "amdgpu-discrete",
+            "simpledrm",
+            "apple-drm-only",
+            "does-not-exist",
+        ] {
+            assert!(
+                !SystemSpecs::has_asahi_gpu(&sysfs_fixture(fixture)),
+                "{fixture}"
+            );
+        }
+    }
+
+    // With `vulkaninfo` installed, Mesa's Asahi driver already lists the GPU
+    // under the chip's name. That entry is marked unified rather than a
+    // second GPU being added.
+    #[test]
+    fn asahi_marks_the_mesa_vulkan_device_unified() {
+        let summary = "\
+GPU0:
+deviceName         = Apple M1 Max (G13C C0)
+";
+        let mut gpus = SystemSpecs::parse_vulkan_gpus(summary);
+        assert!(!gpus[0].unified_memory);
+
+        SystemSpecs::apply_asahi_unified_gpu(&mut gpus, 62.66);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "Apple M1 Max (G13C C0)");
+        assert_eq!(gpus[0].backend, GpuBackend::Vulkan);
+        assert!(gpus[0].unified_memory);
+        assert_eq!(gpus[0].vram_gb, Some(62.66));
+        assert_eq!(SystemSpecs::prefer_discrete_gpus(gpus).len(), 1);
+    }
+
+    /// `SystemSpecs` for the #1267 M1 Max (62.66 GB, 10 cores) as `detect`
+    /// assembles it from `gpus`, the first being primary.
+    fn asahi_m1_max_specs(gpus: Vec<GpuInfo>) -> SystemSpecs {
+        let primary = gpus.first().cloned();
+        SystemSpecs {
+            total_ram_gb: 62.66,
+            available_ram_gb: 53.24,
+            total_cpu_cores: 10,
+            cpu_name: "Icestorm-M1-Max".to_string(),
+            has_gpu: primary.is_some(),
+            gpu_vram_gb: primary.as_ref().and_then(|g| g.vram_gb),
+            total_gpu_vram_gb: primary.as_ref().and_then(|g| g.vram_gb),
+            gpu_available_gb: None,
+            gpu_name: primary.as_ref().map(|g| g.name.clone()),
+            gpu_count: gpus.iter().map(|g| g.count).sum(),
+            unified_memory: primary.as_ref().is_some_and(|g| g.unified_memory),
+            backend: primary.map_or(GpuBackend::CpuArm, |g| g.backend),
+            gpus,
+            cluster_mode: false,
+            cluster_node_count: 0,
+        }
+    }
+
+    /// The same machine on macOS: Metal, named after the chip.
+    fn macos_metal_specs(chip: &str) -> SystemSpecs {
+        asahi_m1_max_specs(vec![GpuInfo {
+            name: chip.to_string(),
+            vram_gb: Some(62.66),
+            backend: GpuBackend::Metal,
+            count: 1,
+            unified_memory: true,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
+        }])
+    }
+
+    /// Asahi specs with the GPU as `vulkaninfo` names it, or from the DRM
+    /// scan alone when `mesa_name` is `None`.
+    fn asahi_specs(mesa_name: Option<&str>) -> SystemSpecs {
+        assert!(SystemSpecs::has_asahi_gpu(&sysfs_fixture("asahi")));
+        let mut gpus = match mesa_name {
+            Some(name) => {
+                SystemSpecs::parse_vulkan_gpus(&format!("GPU0:\ndeviceName         = {name}\n"))
+            }
+            None => Vec::new(),
+        };
+        SystemSpecs::apply_asahi_unified_gpu(&mut gpus, 62.66);
+        asahi_m1_max_specs(gpus)
+    }
+
+    fn catalog_model(name: &str) -> crate::models::LlmModel {
+        crate::models::ModelDatabase::new()
+            .get_all_models()
+            .iter()
+            .find(|m| m.name == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} is in the catalog"))
+    }
+
+    // llama.cpp's Vulkan backend on Asahi runs well below its Metal backend
+    // on the same chip, so the Asahi estimate must not use the Apple
+    // bandwidth figure the macOS estimate uses (#1267). With or without
+    // Mesa's name, the M1 Max gets the Vulkan constant.
+    #[test]
+    fn asahi_speed_estimate_stays_below_the_macos_metal_one() {
+        use crate::fit::ModelFit;
+
+        let drm_only = asahi_specs(None);
+        let mesa = asahi_specs(Some("Apple M1 Max (G13C C0)"));
+        let macos = macos_metal_specs("Apple M1 Max");
+        assert!(mesa.is_apple_gpu_on_vulkan());
+        assert!(!drm_only.is_apple_gpu_on_vulkan());
+        assert!(!macos.is_apple_gpu_on_vulkan());
+
+        for name in [
+            "meta-llama/Llama-3.1-8B-Instruct",
+            "Qwen/Qwen3-32B",
+            "Qwen/Qwen3-30B-A3B",
+        ] {
+            let model = catalog_model(name);
+            let metal = ModelFit::analyze_with_forced_runtime(
+                &model,
+                &macos,
+                None,
+                Some(crate::fit::InferenceRuntime::LlamaCpp),
+            );
+            let drm = ModelFit::analyze(&model, &drm_only);
+            let named = ModelFit::analyze(&model, &mesa);
+            assert_eq!(metal.estimate_basis.method, "gpu_bandwidth_roofline");
+            for fit in [&drm, &named] {
+                assert_eq!(fit.runtime, crate::fit::InferenceRuntime::LlamaCpp);
+                assert_eq!(fit.best_quant, metal.best_quant, "{name}");
+                assert_eq!(fit.estimate_basis.method, "backend_constant", "{name}");
+                assert_eq!(fit.estimate_basis.gpu_bandwidth_gbps, None, "{name}");
+                assert!(
+                    fit.estimated_tps < metal.estimated_tps,
+                    "{name}: {} vs Metal {}",
+                    fit.estimated_tps,
+                    metal.estimated_tps
+                );
+            }
+            assert_eq!(drm.estimated_tps, named.estimated_tps, "{name}");
+        }
+    }
+
+    // On a base M1 the Vulkan constant would beat the chip's own Metal
+    // roofline, so the lower roofline is used instead.
+    #[test]
+    fn asahi_speed_estimate_is_capped_at_the_chip_roofline() {
+        use crate::fit::ModelFit;
+
+        let mesa = asahi_specs(Some("Apple M1 (G13G B1)"));
+        let macos = macos_metal_specs("Apple M1");
+        let model = catalog_model("meta-llama/Llama-3.1-8B-Instruct");
+        let metal = ModelFit::analyze_with_forced_runtime(
+            &model,
+            &macos,
+            None,
+            Some(crate::fit::InferenceRuntime::LlamaCpp),
+        );
+        let asahi = ModelFit::analyze(&model, &mesa);
+        assert_eq!(asahi.best_quant, metal.best_quant);
+        assert_eq!(asahi.estimate_basis.method, "gpu_bandwidth_roofline");
+        assert_eq!(asahi.estimate_basis.gpu_bandwidth_gbps, Some(68.0));
+        assert!(asahi.estimated_tps <= metal.estimated_tps);
+    }
+
+    // The embedded measured runs for the Apple presets come from macOS.
+    // Mesa's "Apple M1 Max (G13C C0)" contains the preset's "M1 Max", but
+    // those Metal figures must not be attached to the Asahi GPU.
+    #[test]
+    fn asahi_gpu_does_not_match_the_macos_measured_presets() {
+        let macos = macos_metal_specs("Apple M1 Max");
+        let preset = crate::benchmarks::cached_preset_for_specs(&macos).expect("M1 Max preset");
+        assert_eq!(preset.hardware_name, Some("M1 Max"));
+
+        let mesa = asahi_specs(Some("Apple M1 Max (G13C C0)"));
+        assert!(crate::benchmarks::cached_preset_for_specs(&mesa).is_none());
     }
 
     // The lspci line from the #964 dump must classify as integrated, since
