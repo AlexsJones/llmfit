@@ -6257,6 +6257,7 @@ deviceName         = Apple M1 Max (G13C C0)
             gpus,
             cluster_mode: false,
             cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
         }
     }
 
