@@ -317,7 +317,9 @@ pub(crate) fn max_context_for_kv(
     let mut lo = 0u32;
     let mut hi = max_ctx;
     while lo < hi {
-        let mid = lo + (hi - lo + 1) / 2;
+        // `hi - lo + 1` overflows when a custom entry uses `u32::MAX`, which
+        // the catalog schema allows. `div_ceil` is the same upper midpoint.
+        let mid = lo + (hi - lo).div_ceil(2);
         if kv_cost(mid) <= leftover_gb {
             lo = mid;
         } else {
@@ -5168,6 +5170,26 @@ mod tests {
             got > linear + linear / 5,
             "sliding-window context {got} should beat the linear extrapolation {linear}"
         );
+    }
+
+    #[test]
+    fn usable_context_search_handles_max_context_length() {
+        // Schema allows `u32::MAX`. The first midpoint used to compute
+        // `u32::MAX + 1`, which panics in debug and stalls in release.
+        let mut model = test_model("1105.6B", 679.6, Some(622.9));
+        model.name = "Amazon-FMR/Ergo".to_string();
+        model.architecture = Some("ergo".to_string());
+        model.num_hidden_layers = Some(64);
+        model.num_attention_heads = Some(64);
+        model.num_key_value_heads = Some(8);
+        model.head_dim = Some(128);
+        model.context_length = u32::MAX;
+
+        let leftover = 1.0;
+        let got = max_context_for_kv(&model, leftover, 1.0, 1.0);
+        assert!(got < u32::MAX);
+        assert!(model.kv_cache_gb(got, KvQuant::Fp16) <= leftover + 1e-6);
+        assert!(model.kv_cache_gb(got + 1, KvQuant::Fp16) > leftover);
     }
 
     #[test]
