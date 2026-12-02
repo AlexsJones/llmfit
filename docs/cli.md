@@ -436,6 +436,18 @@ llmfit recommend --json  # Top 5 recommendations (JSON is default for recommend)
 llmfit plan "Qwen/Qwen2.5-Coder-0.5B-Instruct" --context 8192 --json
 ```
 
+`fit`, `recommend`, and `info` print `fit_level`, `run_mode`, `runtime`, and
+`capabilities` as display strings (`Good`, `GPU`). The REST API and MCP use
+machine codes (`good`, `gpu`) on those keys. Add `--codes` to get the codes
+from the CLI too; the display text stays under `fit_label`, `run_mode_label`,
+and `runtime_label`. The display strings are deprecated: the next major
+release prints the codes by default. See
+[JSON output contract](json-output.md#cli-display-strings).
+
+```sh
+llmfit --json fit -n 10 --codes
+```
+
 `plan` JSON includes stable fields for:
 - request (`context`, `quantization`, `target_tps`)
 - `disk_size_gb`: estimated weight storage in decimal GB at the planned quantization

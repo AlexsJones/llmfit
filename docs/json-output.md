@@ -11,8 +11,9 @@ This describes the CLI documents printed by the current source
 `llmfit-tui/src/display.rs`, and the `bench` printers in
 `llmfit-tui/src/main.rs`). It is not the REST or MCP document. `llmfit serve`
 and the MCP tools emit machine codes for `fit_level`, `run_mode`, `runtime`,
-and `capabilities`. The CLI overlays display strings on those four keys.
-See [CLI display strings](#cli-display-strings).
+and `capabilities`. By default the CLI overlays display strings on those four
+keys. `--codes` turns the overlays off. See
+[CLI display strings](#cli-display-strings).
 
 `fit --json` and `info --json` reuse the same `system` object and the same
 model object as `recommend`. Their filters and envelopes differ; only the
@@ -229,13 +230,23 @@ model with no GPU is `CPU` and uses `min_ram_gb`.
 
 ### CLI display strings
 
-On this CLI document the following keys are display text. The REST API and
-MCP tools use the machine codes instead, and keep the display text under
-`fit_label`, `run_mode_label`, `runtime_label`, and capability labels. The
-CLI copies are load-bearing for existing scripts and stay as they are until
-an explicit deprecation.
+On this CLI document the following keys are display text by default. The
+REST API and MCP tools use the machine codes instead, and keep the display
+text under `fit_label`, `run_mode_label`, and `runtime_label`.
 
-| Key | CLI value | Machine code (not printed on this CLI key) |
+Add `--codes` to `fit`, `recommend`, or `info` with JSON output to get the
+machine codes on this document too. With `--codes`, the shared keys use the
+REST/MCP vocabulary, and `capabilities` carries the codes, the same as
+`capability_ids`. The CLI-only keys (`runnable`, `llamacpp_command`) stay.
+`--codes` with any other command, or without JSON output, is a usage error
+(exit 2).
+
+**Deprecation:** the display strings on these keys are deprecated. The next
+major release prints the machine codes by default. Read the display text
+from the `*_label` keys, or pass `--codes` now. See
+[#803](https://github.com/AlexsJones/llmfit/issues/803).
+
+| Key | CLI value | Machine code (printed on this key with `--codes`) |
 | --- | --- | --- |
 | `fit_level`, `fit_label` | `Perfect`, `Good`, `Marginal`, `Too Tight` | `perfect`, `good`, `marginal`, `too_tight` |
 | `run_mode`, `run_mode_label` | `GPU`, `TP`, `MoE`, `CPU+GPU`, `CPU` | `gpu`, `tensor_parallel`, `moe_offload`, `cpu_offload`, `cpu_only` |

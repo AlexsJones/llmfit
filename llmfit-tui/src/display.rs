@@ -559,10 +559,11 @@ pub fn display_json_system(specs: &SystemSpecs) {
 }
 
 /// Serialize system specs + model fits to JSON and print to stdout.
-pub fn display_json_fits(specs: &SystemSpecs, fits: &[ModelFit]) {
+/// `codes` selects the machine-code vocabulary (`--codes`), see `fit_to_json`.
+pub fn display_json_fits(specs: &SystemSpecs, fits: &[ModelFit], codes: bool) {
     let models: Vec<serde_json::Value> = fits
         .iter()
-        .map(|fit| fit_to_json_for_specs(fit, specs))
+        .map(|fit| fit_to_json_for_specs(fit, specs, codes))
         .collect();
     let output = serde_json::json!({
         "system": system_json(specs),
@@ -589,13 +590,13 @@ pub fn display_json_error(kind: &str, message: &str) {
 }
 
 /// Serialize system specs + model fits to JSON with llama.cpp commands and print to stdout.
-pub fn display_json_fits_with_llamacpp(specs: &SystemSpecs, fits: &[ModelFit]) {
+pub fn display_json_fits_with_llamacpp(specs: &SystemSpecs, fits: &[ModelFit], codes: bool) {
     use llmfit_core::fit::InferenceRuntime;
 
     let models: Vec<serde_json::Value> = fits
         .iter()
         .map(|fit| {
-            let mut json = fit_to_json_for_specs(fit, specs);
+            let mut json = fit_to_json_for_specs(fit, specs, codes);
 
             // Add suggested llama.cpp command for llama.cpp-compatible models
             if fit.runtime == InferenceRuntime::LlamaCpp
@@ -912,11 +913,16 @@ fn display_best_quant(fit: &ModelFit) -> &str {
 
 /// CLI `fit --json` envelope: the shared serializer plus this frontend's legacy
 /// overlays. The overlaid keys carry human-readable strings the API/MCP side
-/// expresses as machine codes (with the human string under a `*_label` key);
-/// the CLI's overloaded values are load-bearing for existing scripts, so they
-/// stay put here until a future PR deprecates them (see #759).
-fn fit_to_json(fit: &ModelFit) -> serde_json::Value {
+/// expresses as machine codes (with the human string under a `*_label` key).
+/// Existing scripts depend on these strings, so they stay the default during
+/// the deprecation window of #803. With `codes` (`--codes`), the overlays are
+/// skipped and the envelope is the REST/MCP one. Codes become the default in
+/// the next major release.
+fn fit_to_json(fit: &ModelFit, codes: bool) -> serde_json::Value {
     let mut value = crate::serve_shared::fit_to_json(fit);
+    if codes {
+        return value;
+    }
     let obj = value
         .as_object_mut()
         .expect("fit_to_json returns an object");
@@ -943,8 +949,8 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
-fn fit_to_json_for_specs(fit: &ModelFit, specs: &SystemSpecs) -> serde_json::Value {
-    let mut value = fit_to_json(fit);
+fn fit_to_json_for_specs(fit: &ModelFit, specs: &SystemSpecs, codes: bool) -> serde_json::Value {
+    let mut value = fit_to_json(fit, codes);
     value["runnable"] = serde_json::json!(
         llmfit_core::fit::backend_compatible(&fit.model, specs)
             && fit.fit_level != FitLevel::TooTight
@@ -1238,9 +1244,12 @@ mod tests {
             cluster_node_gpu_counts: Vec::new(),
         };
         let mut fit = mock_fit(RunMode::CpuOnly, UseCase::General, "general");
-        assert_eq!(fit_to_json_for_specs(&fit, &specs)["runnable"], true);
+        assert_eq!(fit_to_json_for_specs(&fit, &specs, false)["runnable"], true);
         fit.model.name = "mlx-community/test-7B".to_string();
-        assert_eq!(fit_to_json_for_specs(&fit, &specs)["runnable"], false);
+        assert_eq!(
+            fit_to_json_for_specs(&fit, &specs, false)["runnable"],
+            false
+        );
     }
     use llmfit_core::fit::{FitLevel, InferenceRuntime, ScoreComponents};
     use llmfit_core::models::{Capability, GgufSource, ModelFormat, UseCase};
@@ -1254,7 +1263,7 @@ mod tests {
         fit.tp_layout_invalid = true;
         assert_eq!(tps_cell(&fit), "-");
         // JSON keeps the number.
-        assert_eq!(fit_to_json(&fit)["estimated_tps"], 0.0);
+        assert_eq!(fit_to_json(&fit, false)["estimated_tps"], 0.0);
 
         // `diff`: no speed and no delta against or from a refused layout.
         let mut ok = mock_fit(RunMode::TensorParallel, UseCase::Chat, "chat");
@@ -1342,7 +1351,7 @@ mod tests {
         let mut fit = mock_fit(RunMode::Gpu, UseCase::Chat, "chat");
         fit.model.capabilities = vec![Capability::ToolUse];
 
-        let cli = fit_to_json(&fit);
+        let cli = fit_to_json(&fit, false);
         let shared = crate::serve_shared::fit_to_json(&fit);
 
         // The CLI overlay preserves the human-readable values existing
@@ -1361,6 +1370,21 @@ mod tests {
         assert_eq!(shared["runtime"], "llamacpp");
         assert_eq!(shared["runtime_label"], "llama.cpp");
         assert_eq!(shared["capability_ids"], serde_json::json!(["tool_use"]));
+    }
+
+    #[test]
+    fn cli_json_with_codes_matches_the_shared_envelope() {
+        let mut fit = mock_fit(RunMode::Gpu, UseCase::Chat, "chat");
+        fit.model.capabilities = vec![Capability::ToolUse];
+
+        // `--codes` drops every CLI overlay: the envelope is the REST/MCP one.
+        let cli = fit_to_json(&fit, true);
+        assert_eq!(cli, crate::serve_shared::fit_to_json(&fit));
+        assert_eq!(cli["fit_level"], "good");
+        assert_eq!(cli["fit_label"], "Good");
+        assert_eq!(cli["run_mode"], "gpu");
+        assert_eq!(cli["runtime"], "llamacpp");
+        assert_eq!(cli["capabilities"], serde_json::json!(["tool_use"]));
     }
 
     #[test]
@@ -1445,7 +1469,7 @@ mod tests {
     fn fit_json_includes_effective_context_length() {
         let fit = mock_fit(RunMode::Gpu, UseCase::Chat, "chat");
 
-        let json = fit_to_json(&fit);
+        let json = fit_to_json(&fit, false);
 
         assert_eq!(json["context_length"], 131_072);
         assert_eq!(json["effective_context_length"], 8_192);
@@ -1461,7 +1485,7 @@ mod tests {
         fit.prefill_tps = Some(500.0);
         fit.ttft_ms = Some(16.0);
 
-        let json = fit_to_json(&fit);
+        let json = fit_to_json(&fit, false);
 
         assert_eq!(json["estimate_confidence"], "calibrated");
         assert_eq!(json["estimate_confidence_label"], "calibrated");
