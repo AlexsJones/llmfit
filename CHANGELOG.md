@@ -1,5 +1,36 @@
 # Changelog
 
+## [1.1.22](https://github.com/AlexsJones/llmfit/compare/v1.1.21...v1.1.22) (2026-12-02)
+
+
+### Features
+
+* **cli:** add --codes and deprecate display strings in fit JSON ([#1299](https://github.com/AlexsJones/llmfit/issues/1299)) ([93ed83f](https://github.com/AlexsJones/llmfit/commit/93ed83f082c3946833e7f52453c3ad381cfe1429))
+* **cluster:** pipeline parallelism across nodes (TP within a node, PP across) ([#1241](https://github.com/AlexsJones/llmfit/issues/1241)) ([5f071ff](https://github.com/AlexsJones/llmfit/commit/5f071ff855c5e49198b0e1974b4376e60e6012c5))
+* **hardware:** detect the PCIe link of discrete Intel GPUs ([#1292](https://github.com/AlexsJones/llmfit/issues/1292)) ([f80afe2](https://github.com/AlexsJones/llmfit/commit/f80afe2b7cc9de25ae3f2d775055da6e13b6daba)), closes [#1090](https://github.com/AlexsJones/llmfit/issues/1090)
+* **mcp:** add estimate_concurrency tool ([#1309](https://github.com/AlexsJones/llmfit/issues/1309)) ([6e5ef81](https://github.com/AlexsJones/llmfit/commit/6e5ef816a896efed7854e154bf343394d08b3806))
+* **tui:** keep inference bench results when installed models change ([#1288](https://github.com/AlexsJones/llmfit/issues/1288)) ([56ee743](https://github.com/AlexsJones/llmfit/commit/56ee74319e8d5f3666a086a12b5d7cb92dfee9f2))
+* **tui:** resumable inference bench run ([#1282](https://github.com/AlexsJones/llmfit/issues/1282)) ([ec7ccde](https://github.com/AlexsJones/llmfit/commit/ec7ccde050f5b1ca23e15a99057ebb7ebb6ce223))
+
+
+### Bug Fixes
+
+* **claim:** size the memory floor from the fit estimate, KV cache included ([#1269](https://github.com/AlexsJones/llmfit/issues/1269)) ([e472447](https://github.com/AlexsJones/llmfit/commit/e472447c24040cfed37ce14ff3f9b3e717b60a07))
+* **cluster:** keep the Ray Dashboard port when init falls back to manual entry ([#1286](https://github.com/AlexsJones/llmfit/issues/1286)) ([57048e7](https://github.com/AlexsJones/llmfit/commit/57048e7f888082da0e6b24cbbf4013feebfcef1a))
+* drop duplicate Dozen D3D12 entry when the native Vulkan GPU is listed ([#1305](https://github.com/AlexsJones/llmfit/issues/1305)) ([4f9aae8](https://github.com/AlexsJones/llmfit/commit/4f9aae8ebaf8952b86f4aca05bb42195fafef97f))
+* **fit:** size CPU-only MoE models at the quant they are rated at ([#1289](https://github.com/AlexsJones/llmfit/issues/1289)) ([7681389](https://github.com/AlexsJones/llmfit/commit/76813892f17b706905c27f7cd4379864213d9697))
+* **hardware:** detect the Apple Silicon GPU under Asahi Linux ([#1298](https://github.com/AlexsJones/llmfit/issues/1298)) ([680bb12](https://github.com/AlexsJones/llmfit/commit/680bb124bbaf6dc10c8ed3a9dc727b4ca7811380))
+* **hardware:** read the AMD PCIe link below the root port ([#1291](https://github.com/AlexsJones/llmfit/issues/1291)) ([b498c9d](https://github.com/AlexsJones/llmfit/commit/b498c9d471c80affd88acfd92aae9cf7220915dc)), closes [#1090](https://github.com/AlexsJones/llmfit/issues/1090)
+* **models:** include ggml block scales in q8_0/q4_0 KV cache sizes ([#1270](https://github.com/AlexsJones/llmfit/issues/1270)) ([0b2792f](https://github.com/AlexsJones/llmfit/commit/0b2792f7ce79c1f1e63d1be3b6af772fb3939805))
+* **quality:** match --roles names case-insensitively in quality runs ([#1278](https://github.com/AlexsJones/llmfit/issues/1278)) ([1b0d35e](https://github.com/AlexsJones/llmfit/commit/1b0d35e7a6d7c6c744cb69fd0c16d26fc53c40dd))
+* **tui:** explain the GGUF provider marker and its MLX quant ([#1300](https://github.com/AlexsJones/llmfit/issues/1300)) ([7bc5401](https://github.com/AlexsJones/llmfit/commit/7bc5401de39071e3d83e0b2987244abc4bed73e8))
+* **tui:** show download feedback when no runtime is available ([#1310](https://github.com/AlexsJones/llmfit/issues/1310)) ([baf130a](https://github.com/AlexsJones/llmfit/commit/baf130a72aa1f31a71fec619afdb51a1c4633630))
+
+
+### Performance Improvements
+
+* **tui:** apply queued wheel events before redrawing ([#1303](https://github.com/AlexsJones/llmfit/issues/1303)) ([ccd6df0](https://github.com/AlexsJones/llmfit/commit/ccd6df006c46145edbc99cc935a1796e8f8eaa36))
+
 ## [1.1.21](https://github.com/AlexsJones/llmfit/compare/v1.1.20...v1.1.21) (2026-11-23)
 
 
