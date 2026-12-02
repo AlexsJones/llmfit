@@ -1,5 +1,6 @@
 use llmfit_core::fit::{FitLevel, InferenceRuntime, ModelFit, RunMode};
 use llmfit_core::hardware::SystemSpecs;
+use llmfit_core::storage::{ScratchPolicy, StorageRequest, StorageSelection, parse_storage_size};
 
 pub fn system_json(specs: &SystemSpecs) -> serde_json::Value {
     let gpus_json: Vec<serde_json::Value> = specs
@@ -207,6 +208,62 @@ pub(crate) fn generate_llamabench_command(fit: &ModelFit) -> Option<String> {
         "llama-bench -m <path-to-{}-gguf> -ngl {} -p 512 -n 128",
         fit.best_quant, ngl
     ))
+}
+
+/// The storage request of `GET /api/v1/storage` and the MCP `estimate_storage`
+/// tool: same defaults and validation as `llmfit storage`.
+pub fn storage_request(
+    keep: Option<usize>,
+    selection: Option<&str>,
+    os_reserve: Option<&str>,
+    scratch: Option<&str>,
+    headroom: Option<u8>,
+    perfect: Option<bool>,
+) -> Result<StorageRequest, String> {
+    let defaults = StorageRequest::default();
+    let selection = match selection.map(str::trim) {
+        None | Some("") => defaults.selection,
+        Some(s) if s.eq_ignore_ascii_case("score") => StorageSelection::Score,
+        Some(s) if s.eq_ignore_ascii_case("largest") => StorageSelection::Largest,
+        Some(other) => {
+            return Err(format!(
+                "invalid selection '{other}': expected score or largest"
+            ));
+        }
+    };
+    let os_reserve_gb = match os_reserve {
+        Some(size) => parse_storage_size(size)?,
+        None => defaults.os_reserve_gb,
+    };
+    let scratch = match scratch.map(str::trim) {
+        None => defaults.scratch,
+        Some(s) if s.eq_ignore_ascii_case("auto") => ScratchPolicy::Auto,
+        Some(size) => ScratchPolicy::Fixed(parse_storage_size(size)?),
+    };
+    Ok(StorageRequest {
+        keep: keep.unwrap_or(defaults.keep),
+        selection,
+        os_reserve_gb,
+        scratch,
+        headroom_percent: headroom.unwrap_or(defaults.headroom_percent),
+        perfect: perfect.unwrap_or(defaults.perfect),
+    })
+}
+
+/// The `llmfit storage --search` scope: name, provider or parameter count
+/// (`ModelDatabase::find_model`), without the use-case matching the models
+/// endpoint's search adds, so every surface sizes the same library.
+pub fn retain_catalog_search(fits: &mut Vec<ModelFit>, search: &str) {
+    let search_lower = search.to_lowercase();
+    let terms: Vec<&str> = search_lower.split_whitespace().collect();
+    fits.retain(|f| {
+        let name = f.model.name.to_lowercase();
+        let provider = f.model.provider.to_lowercase();
+        let size = f.model.parameter_count.to_lowercase();
+        terms
+            .iter()
+            .all(|t| name.contains(t) || provider.contains(t) || size.contains(t))
+    });
 }
 
 pub fn round1(v: f64) -> f64 {
