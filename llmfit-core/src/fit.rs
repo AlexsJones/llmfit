@@ -274,6 +274,59 @@ pub(crate) fn tensor_parallel_layout(model: &LlmModel, tp: u32) -> TpLayout {
     TpLayout::Valid
 }
 
+/// Largest context whose KV cache fits in `leftover_gb`.
+///
+/// A linear cache keeps the historical per-token floor from a 4,096-token
+/// window (issue #621). A cache that stops growing for some layers, such as
+/// Ergo's 512-token sliding window, is solved from `kv_cache_gb` itself:
+/// extending the 4,096-token average would keep charging those layers after
+/// their window is full and understate the context that fits.
+pub(crate) fn max_context_for_kv(
+    model: &LlmModel,
+    leftover_gb: f64,
+    kv_copies: f64,
+    kv_fraction: f64,
+) -> u32 {
+    let max_ctx = model.context_length;
+    if leftover_gb <= 0.0 {
+        return 0;
+    }
+    let scale = kv_copies * kv_fraction;
+    if scale <= 0.0 {
+        return max_ctx;
+    }
+    let kv_cost = |ctx: u32| model.kv_cache_gb(ctx, KvQuant::Fp16) * scale;
+    if kv_cost(max_ctx) <= leftover_gb {
+        return max_ctx;
+    }
+
+    const REF_CTX: u32 = 4096;
+    let kv_at = |ctx: u32| model.kv_cache_gb(ctx, KvQuant::Fp16);
+    let slope_low = (kv_at(REF_CTX) - kv_at(0)).max(0.0) / f64::from(REF_CTX);
+    let high = REF_CTX.saturating_mul(2);
+    let slope_high = (kv_at(high) - kv_at(REF_CTX)).max(0.0) / f64::from(REF_CTX);
+    let linear = (slope_high - slope_low).abs() <= slope_low * 1e-9 + 1e-15;
+    if linear {
+        let per_token = slope_low * scale;
+        if per_token <= 0.0 {
+            return max_ctx;
+        }
+        return ((leftover_gb / per_token) as u32).min(max_ctx);
+    }
+
+    let mut lo = 0u32;
+    let mut hi = max_ctx;
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        if kv_cost(mid) <= leftover_gb {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
 /// Extra KV cache (GB) the cluster holds when a TP split replicates KV heads.
 ///
 /// vLLM gives each rank `max(kv_heads / tp, 1)` KV heads. With at least as
@@ -1472,18 +1525,14 @@ impl ModelFit {
 
         // Usable context: how many tokens of KV cache the pool can actually
         // hold once weights and runtime overhead are resident, within the
-        // budget the verdict accepts (see `quant_budget`). The KV formula
-        // is linear in ctx, so derive a per-token cost from a fixed reference
-        // window. Suggested by @MrMarble in issue #621.
+        // budget the verdict accepts (see `quant_budget`). Suggested by
+        // @MrMarble in issue #621.
+        //
+        // Under MoE offload the pool is VRAM and holds only the active
+        // experts; the inactive ones are in system RAM. Under pipeline
+        // parallelism the pool is the busiest stage's GPUs and each stage
+        // limits the context separately; the smallest limit wins.
         let usable_context = {
-            const REF_CTX: u32 = 4096;
-            // Under MoE offload the pool is VRAM and holds only the active
-            // experts; the inactive ones are in system RAM.
-            // Under pipeline parallelism the pool is the busiest stage's
-            // GPUs and holds only that stage's layers and KV share.
-            // Each stage that must hold the context: `(fixed GB, share of
-            // the KV cache)`. Under pipeline parallelism every stage limits
-            // the context separately, and the smallest limit wins.
             let stages: Vec<(f64, f64)> = match (&pipeline_stage, run_mode) {
                 (Some(stage), _) => stage.stage_costs.clone(),
                 (None, RunMode::MoeOffload) => vec![(
@@ -1494,24 +1543,11 @@ impl ModelFit {
                 )],
                 _ => vec![(model.estimate_memory_gb(&best_quant_str, 0), 1.0)],
             };
-            // Use the cache slope rather than amortising any future fixed-size
-            // recurrent-state component across the reference window.
-            let kv_at_zero = model.kv_cache_gb(0, KvQuant::Fp16);
-            // A cluster split that replicates KV heads stores every token
-            // `kv_copies` times.
-            let per_token_gb = (model.kv_cache_gb(REF_CTX, KvQuant::Fp16) - kv_at_zero).max(0.0)
-                / f64::from(REF_CTX)
-                * kv_copies;
             stages
                 .iter()
                 .map(|&(fixed_mem, kv_fraction)| {
                     let leftover = (quant_budget(mem_available) - fixed_mem).max(0.0);
-                    let stage_per_token = per_token_gb * kv_fraction;
-                    if stage_per_token > 0.0 {
-                        ((leftover / stage_per_token) as u32).min(model.context_length)
-                    } else {
-                        model.context_length
-                    }
+                    max_context_for_kv(model, leftover, kv_copies, kv_fraction)
                 })
                 .min()
                 .unwrap_or(model.context_length)
@@ -5104,6 +5140,33 @@ mod tests {
         assert_ne!(
             score_fit(at_usable, fit.memory_available_gb, fit.run_mode),
             FitLevel::TooTight
+        );
+    }
+
+    #[test]
+    fn usable_context_does_not_amortize_ergos_sliding_window() {
+        // 16 global layers at 1M tokens are 64 GiB. Charging the 4,096-token
+        // average as if the 48 sliding layers kept growing stops ~37% early.
+        let mut model = test_model("1105.6B", 679.6, Some(622.9));
+        model.name = "Amazon-FMR/Ergo".to_string();
+        model.architecture = Some("ergo".to_string());
+        model.num_hidden_layers = Some(64);
+        model.num_attention_heads = Some(64);
+        model.num_key_value_heads = Some(8);
+        model.head_dim = Some(128);
+        model.context_length = 1_048_576;
+
+        let leftover = 64.0;
+        let got = max_context_for_kv(&model, leftover, 1.0, 1.0);
+        assert!(model.kv_cache_gb(got, KvQuant::Fp16) <= leftover + 1e-6);
+        assert!(model.kv_cache_gb(got + 1, KvQuant::Fp16) > leftover);
+
+        const REF: u32 = 4096;
+        let slope = model.kv_cache_gb(REF, KvQuant::Fp16) / f64::from(REF);
+        let linear = (leftover / slope) as u32;
+        assert!(
+            got > linear + linear / 5,
+            "sliding-window context {got} should beat the linear extrapolation {linear}"
         );
     }
 
