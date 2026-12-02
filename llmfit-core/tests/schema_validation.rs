@@ -173,11 +173,16 @@ fn hf_models_include_amazon_ergo() {
         );
         assert!(model.is_prequantized(), "{name} is a published checkpoint");
         assert!(model.supports_tp(4) && model.supports_tp(8));
-        let layout = model
-            .effective_attention_layout()
-            .expect("hybrid attention");
-        assert_eq!(layout.full, 16);
-        assert_eq!(layout.linear, 48);
+        // Sliding-window layers are attention with a 512-token cache, not
+        // recurrent state. 16 global layers at 1M tokens are 64 GiB; the 48
+        // local layers add 96 MiB.
+        assert!(model.effective_attention_layout().is_none());
+        assert_eq!(model.recurrent_state_estimate_gb(), 0.0);
+        let kv = model.kv_cache_gb(1_048_576, llmfit_core::models::KvQuant::Fp16);
+        assert!(
+            (kv - (64.0 + 96.0 / 1024.0)).abs() < 1e-6,
+            "{name} kv cache {kv}"
+        );
         assert!(
             model
                 .capabilities

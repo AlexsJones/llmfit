@@ -849,12 +849,12 @@ def safetensors_param_count(safetensors: dict | None) -> int | None:
     """
     st = safetensors or {}
     params = st.get("parameters") if isinstance(st.get("parameters"), dict) else {}
-    total = st.get("total")
-    if not isinstance(total, int) or isinstance(total, bool) or total <= 0:
-        vals = [v for v in params.values() if isinstance(v, int) and not isinstance(v, bool)]
-        total = max(vals) if vals else None
-    if not isinstance(total, int):
-        return None
+    counts = [
+        v for v in params.values()
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0
+    ]
+    # One U8 block scale per 32 FP8 weights. Those elements are not parameters.
+    scale_elems = 0
     for weight_key in ("F8_E4M3", "F8_E5M2"):
         weights = params.get(weight_key)
         scales = params.get("U8")
@@ -863,10 +863,20 @@ def safetensors_param_count(safetensors: dict | None) -> int | None:
             and isinstance(scales, int) and not isinstance(scales, bool)
             and scales > 0
             and weights == scales * 32
-            and total >= scales
         ):
-            return total - scales
-    return total
+            scale_elems = scales
+            break
+    reported = st.get("total")
+    has_total = isinstance(reported, int) and not isinstance(reported, bool) and reported > 0
+    if has_total:
+        return reported - scale_elems if reported >= scale_elems else reported
+    if not counts:
+        return None
+    # No aggregate total. Sum the dtype counts, then drop scales once. The
+    # largest dtype alone is only the FP8 weights and would miss BF16 and FP32.
+    if scale_elems:
+        return sum(counts) - scale_elems
+    return max(counts)
 
 
 

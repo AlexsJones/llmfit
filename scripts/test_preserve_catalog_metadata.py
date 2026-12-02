@@ -1203,6 +1203,10 @@ def test_ergo_checkpoint_metadata():
         "total": 1_139_373_801_216,
     }
     assert shm.safetensors_param_count(mxfp8) == 1_105_550_933_760
+    # No aggregate total: sum the dtype counts and drop the scales once.
+    # max(dtype) minus scales would be 1,048,508,891,136.
+    missing_total = {"parameters": mxfp8["parameters"]}
+    assert shm.safetensors_param_count(missing_total) == 1_105_550_933_760
     # MXFP4's U8 figure is the packed expert count, not a 1/32 scale.
     mxfp4 = {
         "parameters": {"F32": 2_283_306_752, "BF16": 20_935_868_416, "U8": 1_082_331_758_592},

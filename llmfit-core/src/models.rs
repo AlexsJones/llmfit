@@ -1175,19 +1175,25 @@ impl LlmModel {
             || self.is_published_precision_safetensors()
     }
 
-    /// True for an MXFP8 or BF16 safetensors checkpoint the catalog records as
-    /// `gguf` (there is no schema format for those precisions) and that vLLM
-    /// serves as published. Same guards as [`Self::is_native_fp4_safetensors`]:
-    /// a GGUF conversion or MLX build keeps its own path. A `Q4_K_M` entry
-    /// whose name merely contains `mxfp8` is not this — that is how older
-    /// MXFP8 siblings are filed, and they stay on the quant ladder.
+    /// True for Ergo's MXFP8 or BF16 safetensors checkpoint, which the catalog
+    /// records as `gguf` because the schema has no format for those
+    /// precisions. vLLM serves that file as published. A BF16 GGUF of any
+    /// other model keeps llama.cpp: `BF16` is a normal weight dtype, and the
+    /// name not containing `gguf` is not evidence that the file is safetensors.
     pub fn is_published_precision_safetensors(&self) -> bool {
         let published = matches!(self.quantization.as_str(), "MXFP8" | "BF16");
+        let name = self.name.to_lowercase();
+        let ergo = self
+            .architecture
+            .as_deref()
+            .is_some_and(|arch| arch.eq_ignore_ascii_case("ergo"))
+            || name.contains("amazon-fmr/ergo");
         self.format == ModelFormat::Gguf
             && published
+            && ergo
             && self.gguf_sources.is_empty()
-            && !self.name.to_lowercase().contains("gguf")
-            && !self.name.to_lowercase().contains("mlx")
+            && !name.contains("gguf")
+            && !name.contains("mlx")
     }
 
     /// True for a native NVFP4/MXFP4 repo the catalog records as `gguf`
@@ -1559,6 +1565,25 @@ impl LlmModel {
         let params = self.params_b();
         let layout = self.effective_attention_layout();
 
+        // Ergo mixes 16 global layers with 48 sliding-window layers (window
+        // 512). Those local layers are attention, not recurrent state: their
+        // cache is the window, on top of the global layers' full context.
+        if let Some((full_layers, sliding_layers, window)) = self.ergo_sliding_attention()
+            && let Some(head_dim) = self.head_dim
+        {
+            let n_kv_heads = self
+                .num_key_value_heads
+                .or(self.num_attention_heads)
+                .unwrap_or(8);
+            let bpe = kv.bytes_per_element();
+            let layer_bytes = |tokens: f64| -> f64 {
+                2.0 * f64::from(n_kv_heads) * f64::from(head_dim) * tokens * bpe
+            };
+            let full = layer_bytes(f64::from(ctx)) * f64::from(full_layers);
+            let slide = layer_bytes(f64::from(ctx.min(window))) * f64::from(sliding_layers);
+            return (full + slide) / 1_073_741_824.0;
+        }
+
         // MLA caches one compressed latent per token and layer, not K and V per head.
         if let (Some(n_layers), Some(width)) = (self.num_hidden_layers, self.mla_kv_width()) {
             let full_layers = layout.map(|l| l.full).unwrap_or(n_layers);
@@ -1589,6 +1614,22 @@ impl LlmModel {
         let attention_fraction = layout.map(|l| l.compressible_fraction()).unwrap_or(1.0);
         let scale = attention_fraction * kv.bytes_per_element() / 2.0;
         baseline_fp16 * scale
+    }
+
+    /// Ergo's split: every 4th layer attends to the whole context, and the
+    /// rest attend to the last 512 tokens (`global_attention_every_n_layers`
+    /// and `local_attention_window` in config.json).
+    ///
+    /// Returns `(global_layers, sliding_layers, window_tokens)`.
+    fn ergo_sliding_attention(&self) -> Option<(u32, u32, u32)> {
+        let arch = self.architecture.as_deref().unwrap_or("").to_lowercase();
+        let name = self.name.to_lowercase();
+        if arch != "ergo" && !name.contains("amazon-fmr/ergo") {
+            return None;
+        }
+        let layers = self.num_hidden_layers?;
+        let full = layers / 4;
+        Some((full, layers.saturating_sub(full), 512))
     }
 
     /// Per-token, per-layer KV cache width for Multi-head Latent Attention
@@ -2496,17 +2537,6 @@ pub fn infer_attention_layout_from_name(name: &str) -> Option<AttentionLayout> {
         return Some(AttentionLayout {
             full: 10,
             linear: 30,
-        });
-    }
-
-    // Amazon Ergo: every 4th layer is global attention (no position
-    // embeddings); the other 48 of 64 layers are a 512-token sliding window.
-    // Only the 16 global layers grow with the 1M context. 16/48 is the
-    // 64-layer template and scales with `num_hidden_layers`.
-    if lower.contains("amazon-fmr/ergo") {
-        return Some(AttentionLayout {
-            full: 16,
-            linear: 48,
         });
     }
 
@@ -5362,18 +5392,31 @@ mod tests {
         // Name alone does not lock an older MXFP8 sibling off the quant ladder.
         let mut named = kv_test_model("MiniMaxAI/MiniMax-M3-MXFP8");
         assert!(!named.is_prequantized());
-
         named.quantization = "MXFP8".to_string();
-        assert!(named.is_published_precision_safetensors());
-        assert!(named.is_prequantized());
+        assert!(
+            !named.is_prequantized(),
+            "MXFP8 on a non-Ergo repo stays on the quant ladder"
+        );
 
-        let mut gguf = named.clone();
+        let mut ergo = kv_test_model("Amazon-FMR/Ergo-mxfp8");
+        ergo.quantization = "MXFP8".to_string();
+        ergo.architecture = Some("ergo".to_string());
+        assert!(ergo.is_prequantized());
+
+        let mut gguf = ergo.clone();
         gguf.name = "someone/Ergo-MXFP8-GGUF".to_string();
+        gguf.architecture = None;
         assert!(!gguf.is_prequantized());
 
-        let mut bf16 = kv_test_model("Amazon-FMR/Ergo-bf16");
-        bf16.quantization = "BF16".to_string();
-        assert!(bf16.is_prequantized());
+        // A custom BF16 GGUF keeps llama.cpp, CPU, and Metal.
+        let mut custom_bf16 = kv_test_model("someone/custom-model");
+        custom_bf16.quantization = "BF16".to_string();
+        assert!(!custom_bf16.is_prequantized());
+
+        let mut ergo_bf16 = kv_test_model("Amazon-FMR/Ergo-bf16");
+        ergo_bf16.quantization = "BF16".to_string();
+        ergo_bf16.architecture = Some("ergo".to_string());
+        assert!(ergo_bf16.is_prequantized());
 
         // F16 stays a normal weight dtype; thousands of catalog entries use it.
         let mut f16 = kv_test_model("org/model");
@@ -5382,13 +5425,27 @@ mod tests {
     }
 
     #[test]
-    fn test_ergo_attention_layout_is_global_every_fourth_layer() {
-        let layout = infer_attention_layout_from_name("Amazon-FMR/Ergo").unwrap();
-        assert_eq!(layout.full, 16);
-        assert_eq!(layout.linear, 48);
-        let mxfp8 = infer_attention_layout_from_name("Amazon-FMR/Ergo-mxfp8").unwrap();
-        assert_eq!(mxfp8, layout);
-        assert!(infer_attention_layout_from_name("someone/not-ergo").is_none());
+    fn test_ergo_sliding_window_cache_is_not_recurrent_state() {
+        let mut model = kv_test_model("Amazon-FMR/Ergo");
+        model.architecture = Some("ergo".to_string());
+        model.num_hidden_layers = Some(64);
+        model.num_key_value_heads = Some(8);
+        model.head_dim = Some(128);
+        model.hidden_size = Some(8192);
+        // Not a linear-attention hybrid, so no Qwen-style recurrent charge.
+        assert!(model.effective_attention_layout().is_none());
+        assert_eq!(model.recurrent_state_estimate_gb(), 0.0);
+
+        // 48 sliding layers at a 512-token window, fp16:
+        // 2 * 8 * 128 * 512 * 2 * 48 = 96 MiB, independent of a longer prompt.
+        let sliding_gib = 96.0 / 1024.0;
+        // 16 global layers at 1,048,576 tokens: 64 GiB.
+        let long = model.kv_cache_gb(1_048_576, KvQuant::Fp16);
+        assert!((long - (64.0 + sliding_gib)).abs() < 1e-6, "{long}");
+        // Below the window, every layer uses the real context. One global
+        // layer at 1M tokens is 4 GiB, so 64 layers at 256 tokens are 0.0625 GiB.
+        let short = model.kv_cache_gb(256, KvQuant::Fp16);
+        assert!((short - 0.0625).abs() < 1e-9, "{short}");
     }
 
     #[test]
