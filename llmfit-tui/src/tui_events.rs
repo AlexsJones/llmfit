@@ -203,6 +203,10 @@ fn handle_mouse_at(app: &mut App, mouse: MouseEvent, terminal_area: Rect, now: I
         }
         return false;
     }
+    if click && let Some(key) = selection_hint_at(app, layout[3], position) {
+        handle_key(app, key);
+        return true;
+    }
     if app.bench_confirm_quit {
         return false;
     }
@@ -475,6 +479,17 @@ fn wheel_key(kind: MouseEventKind) -> Option<KeyEvent> {
         _ => return None,
     };
     Some(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+/// The bench selection key (Space, `c` or `o`) drawn at `position` on the
+/// footer row above the key bar, if any.
+pub(crate) fn selection_hint_at(app: &App, footer: Rect, position: Position) -> Option<KeyEvent> {
+    let area = crate::tui_ui::status_selection_area(app, footer)?;
+    if !area.contains(position) {
+        return None;
+    }
+    let text = crate::tui_ui::bench_selection_keys(app)?;
+    key_hint_at(&text, usize::from(position.x - area.x))
 }
 
 /// Hit-test only recognized key hints, measured in terminal cells, not bytes

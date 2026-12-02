@@ -3402,27 +3402,51 @@ fn draw_download_provider_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) 
     frame.render_widget(paragraph, popup_area);
 }
 
-/// Key bar of the bench results when no run is in progress: Space names what
-/// it does to the selected model, and `o` how many models it would include
-/// (left out when it would change nothing).
-fn bench_selection_keys(app: &App) -> String {
-    let space = match app.bench_model_status.get(app.bench_selected_row) {
-        Some(m) if app.bench_skipped.contains(&m.name) => "  Space:include",
-        Some(_) => "  Space:skip",
-        None => "",
-    };
-    let pending = if app.bench_has_pending() {
-        "  c:run pending"
-    } else {
-        ""
-    };
-    let listed = match app.bench_listed_models() {
-        Some(models) if !models.is_empty() && models != app.bench_included_models() => {
-            format!("  o:only the {} listed", models.len())
-        }
-        _ => String::new(),
-    };
-    format!(" j/k:select{space}  Enter:detail  r:routing{pending}{listed}  I:rerun  q:back")
+/// Keys that choose what the bench runs, shown on the footer row above the
+/// key bar (free in the bench view) so that `o` and its count stay visible on
+/// an 80-column terminal. Space names what it does to the selected model, and
+/// `o` how many models it would include (left out when it would change
+/// nothing). `None` outside the results table, during a run, or when no key
+/// applies.
+pub(crate) fn bench_selection_keys(app: &App) -> Option<String> {
+    if app.input_mode != InputMode::Normal
+        || app.bench_confirm_quit
+        || !app.show_bench
+        || app.bench_view_mode != BenchViewMode::Results
+        || app.bench_show_detail
+        || app.bench_running
+    {
+        return None;
+    }
+    let mut keys = Vec::new();
+    match app.bench_model_status.get(app.bench_selected_row) {
+        Some(m) if app.bench_skipped.contains(&m.name) => keys.push("Space:include".to_string()),
+        Some(_) => keys.push("Space:skip".to_string()),
+        None => {}
+    }
+    if app.bench_has_pending() {
+        keys.push("c:run pending".to_string());
+    }
+    if let Some(models) = app.bench_listed_models()
+        && !models.is_empty()
+        && models != app.bench_included_models()
+    {
+        keys.push(format!("o:only the {} listed", models.len()));
+    }
+    (!keys.is_empty()).then(|| format!(" {}", keys.join("  ")))
+}
+
+/// Where the selection keys are drawn: the footer's first row, after a margin
+/// as wide as the mode badge so they line up with the key bar below.
+pub(crate) fn status_selection_area(app: &App, area: Rect) -> Option<Rect> {
+    bench_selection_keys(app)?;
+    let row = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas::<2>(area)[0];
+    let skip = status_badge_width(app).min(row.width);
+    Some(Rect::new(row.x + skip, row.y, row.width - skip, row.height))
+}
+
+fn status_badge_width(app: &App) -> u16 {
+    UnicodeWidthStr::width(status_keys_and_mode(app).1.as_str()) as u16 + 2
 }
 
 pub(crate) fn status_keys_and_mode(app: &App) -> (String, String) {
@@ -3439,10 +3463,10 @@ pub(crate) fn status_keys_and_mode(app: &App) -> (String, String) {
                     BenchViewMode::Results => {
                         if app.bench_show_detail {
                             " j/k:scroll  Enter/q:close detail  r:routing".to_string()
-                        } else if app.bench_running {
-                            " j/k:select  Enter:detail  r:routing  I:rerun  q:back".to_string()
                         } else {
-                            bench_selection_keys(app)
+                            // Space, `c` and `o` are on the row above
+                            // (`bench_selection_keys`).
+                            " j/k:select  Enter:detail  r:routing  I:rerun  q:back".to_string()
                         }
                     }
                     BenchViewMode::Routing => " r:results  q:back".to_string(),
@@ -3666,8 +3690,7 @@ pub(crate) fn status_progress_area(app: &App, area: Rect) -> Option<Rect> {
 
 pub(crate) fn status_key_area(app: &App, area: Rect) -> Rect {
     let keys = status_footer_areas(app, area)[0];
-    let prefix = UnicodeWidthStr::width(status_keys_and_mode(app).1.as_str()) as u16 + 2;
-    let skip = prefix.min(keys.width);
+    let skip = status_badge_width(app).min(keys.width);
     Rect::new(keys.x + skip, keys.y, keys.width - skip, keys.height)
 }
 
@@ -3701,6 +3724,11 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                 Style::default().fg(tc.muted),
             ))
         }
+    } else if let Some(keys) = bench_selection_keys(app) {
+        Line::from(vec![
+            Span::raw(" ".repeat(usize::from(status_badge_width(app)))),
+            Span::styled(keys, Style::default().fg(tc.muted)),
+        ])
     } else {
         Line::from("")
     };

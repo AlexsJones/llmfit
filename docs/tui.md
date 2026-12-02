@@ -249,7 +249,7 @@ Unlike the Community Leaderboard (which shows crowd-sourced data from other user
 | `I` (again) | Rerun the included models from within the bench view (skipped models keep their results) |
 | `c` | Run only the included models that have no result yet |
 | `Space` | Skip the selected model in runs, or include it again |
-| `o` | When a search or filter narrows the main list, include only the installed models it shows and skip the others (the key bar shows how many) |
+| `o` | When a search or filter narrows the main list, include only the installed models it shows and skip the others (the line above the key bar shows how many) |
 | `j` / `k` or arrows | Navigate model results |
 | `Enter` | Open detail view for selected model |
 | `r` | Switch to routing matrix view |

@@ -504,6 +504,14 @@ fn bench_target_matches(target_model: &str, hf_name: &str) -> bool {
     llmfit_core::providers::tag_matches_model(target_model, hf_name)
 }
 
+/// Does a main-list row show this installed Ollama tag? Matched like the
+/// Installed column, parameter count included, so a row for the 671B
+/// DeepSeek-R1 doesn't take in an installed `deepseek-r1:14b`.
+fn listed_row_matches_tag(model: &LlmModel, tag: &str) -> bool {
+    let tag = HashSet::from([tag.to_lowercase()]);
+    llmfit_core::providers::is_model_installed_sized(&model.name, model.known_params_b(), &tag)
+}
+
 /// Body of the bench-offer worker thread: find the selected model on a running
 /// provider, benchmark it, and optionally share the result as a PR. All
 /// user-visible output goes through `tx` — never stdout/stderr (the TUI owns
@@ -5288,18 +5296,22 @@ impl App {
         if !self.main_list_is_narrowed() {
             return None;
         }
-        let listed: Vec<&str> = self
+        let listed: Vec<&LlmModel> = self
             .filtered_fits
             .iter()
             .filter_map(|&i| self.all_fits.get(i))
             .filter(|fit| fit.installed)
-            .map(|fit| fit.model.name.as_str())
+            .map(|fit| &fit.model)
             .collect();
         Some(
             self.bench_model_status
                 .iter()
                 .map(|m| m.name.clone())
-                .filter(|tag| listed.iter().any(|name| bench_target_matches(tag, name)))
+                .filter(|tag| {
+                    listed
+                        .iter()
+                        .any(|model| listed_row_matches_tag(model, tag))
+                })
                 .collect(),
         )
     }
@@ -7360,29 +7372,126 @@ mod tests {
     }
 
     #[test]
-    fn the_key_bar_names_space_and_how_many_models_o_would_include() {
+    fn o_leaves_out_an_installed_size_the_list_does_not_show() {
+        // `deepseek-r1` is both the 671B model's tag and the family prefix of
+        // the 14B distill; the Installed column tells them apart by size.
+        let mut app = bench_rows_app(&["deepseek-r1:14b", "deepseek-r1:671b"], &[]);
+        clear_persisted_filters(&mut app);
+        let mut r1 = test_fit("deepseek-ai/DeepSeek-R1", FitLevel::Good, 90.0);
+        r1.model.parameters_raw = Some(684_500_000_000);
+        r1.installed = true;
+        let mut distill = test_fit(
+            "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
+            FitLevel::Good,
+            80.0,
+        );
+        distill.model.parameters_raw = Some(14_800_000_000);
+        distill.installed = true;
+        app.all_fits = vec![r1, distill];
+        app.search_query = "deepseek".to_string();
+
+        app.filtered_fits = vec![0];
+        assert_eq!(
+            app.bench_listed_models(),
+            Some(vec!["deepseek-r1:671b".to_string()])
+        );
+        app.filtered_fits = vec![1];
+        assert_eq!(
+            app.bench_listed_models(),
+            Some(vec!["deepseek-r1:14b".to_string()])
+        );
+    }
+
+    #[test]
+    fn the_row_above_the_key_bar_names_space_and_how_many_models_o_would_include() {
         let mut app = bench_app_with_list();
         app.show_bench = true;
-        let (keys, _) = crate::tui_ui::status_keys_and_mode(&app);
+        let keys = crate::tui_ui::bench_selection_keys(&app).expect("selection keys");
         assert!(keys.contains("Space:skip"), "{keys}");
         assert!(keys.contains("c:run pending"), "{keys}");
         assert!(!keys.contains("o:"), "{keys}");
+        let (bar, _) = crate::tui_ui::status_keys_and_mode(&app);
+        assert_eq!(bar, " j/k:select  Enter:detail  r:routing  I:rerun  q:back");
 
         app.search_query = "llama".to_string();
         app.filtered_fits = vec![0];
         app.bench_skipped.insert("llama3.1:8b".to_string());
-        let (keys, _) = crate::tui_ui::status_keys_and_mode(&app);
+        let keys = crate::tui_ui::bench_selection_keys(&app).expect("selection keys");
         assert!(keys.contains("Space:include"), "{keys}");
         assert!(keys.contains("o:only the 1 listed"), "{keys}");
 
         // Once only the listed model is included, `o` would change nothing.
         app.bench_skipped = BTreeSet::from(["qwen2.5:7b".to_string()]);
-        let (keys, _) = crate::tui_ui::status_keys_and_mode(&app);
+        let keys = crate::tui_ui::bench_selection_keys(&app).expect("selection keys");
         assert!(!keys.contains("o:"), "{keys}");
 
+        // Not during a run, nor outside the results table.
         app.bench_running = true;
-        let (keys, _) = crate::tui_ui::status_keys_and_mode(&app);
-        assert!(!keys.contains("Space:"), "{keys}");
-        assert!(!keys.contains("o:"), "{keys}");
+        assert_eq!(crate::tui_ui::bench_selection_keys(&app), None);
+        app.bench_running = false;
+        app.bench_show_detail = true;
+        assert_eq!(crate::tui_ui::bench_selection_keys(&app), None);
+        app.bench_show_detail = false;
+        app.bench_view_mode = BenchViewMode::Routing;
+        assert_eq!(crate::tui_ui::bench_selection_keys(&app), None);
+        app.bench_view_mode = BenchViewMode::Results;
+        app.bench_confirm_quit = true;
+        assert_eq!(crate::tui_ui::bench_selection_keys(&app), None);
+    }
+
+    #[test]
+    fn the_selection_keys_show_in_full_at_80_columns_and_can_be_clicked() {
+        use crossterm::event::KeyCode;
+        use ratatui::{
+            Terminal,
+            backend::TestBackend,
+            layout::{Position, Rect},
+        };
+        let mut app = bench_app_with_list();
+        app.show_bench = true;
+        app.search_query = "llama".to_string();
+        app.filtered_fits = vec![0];
+        // The longest line: Space:include, c:run pending and o together.
+        app.bench_selected_row = 0;
+        app.bench_skipped.insert("llama3.1:8b".to_string());
+
+        let area = Rect::new(0, 0, 80, 24);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+        terminal
+            .draw(|f| crate::tui_ui::draw(f, &mut app))
+            .expect("frame");
+        let buffer = terminal.backend().buffer().clone();
+        let find = |label: &str| -> Option<Position> {
+            let cells = label.chars().count() as u16;
+            (0..area.height).find_map(|y| {
+                (0..=area.width - cells).find_map(|x| {
+                    let text: String = (x..x + cells).map(|x| buffer[(x, y)].symbol()).collect();
+                    (text == label).then_some(Position::new(x, y))
+                })
+            })
+        };
+        for label in [
+            "Space:include",
+            "c:run pending",
+            "o:only the 1 listed",
+            "Enter:detail",
+            "I:rerun",
+            "q:back",
+        ] {
+            assert!(
+                find(label).is_some(),
+                "{label} is not visible at 80 columns"
+            );
+        }
+
+        let footer = crate::tui_ui::main_layout(area)[3];
+        let hint = |label: &str| {
+            crate::tui_events::selection_hint_at(&app, footer, find(label).expect(label))
+                .map(|key| key.code)
+        };
+        assert_eq!(hint("o:only the 1 listed"), Some(KeyCode::Char('o')));
+        assert_eq!(hint("Space:include"), Some(KeyCode::Char(' ')));
+        assert_eq!(hint("c:run pending"), Some(KeyCode::Char('c')));
+        assert_eq!(hint("I:rerun"), None);
     }
 }
