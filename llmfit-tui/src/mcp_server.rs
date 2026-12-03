@@ -85,6 +85,12 @@ pub struct EstimateStorageParams {
     pub search: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct GetModelInfoParams {
+    /// Model name, or a part of it that matches only one model
+    pub model: String,
+}
+
 // --- Tool output types ---
 
 #[derive(Serialize)]
@@ -376,6 +382,25 @@ impl LlmfitMcpServer {
         let result = serde_json::json!({
             "system": serve_shared::system_json(&self.specs),
             "storage": estimate,
+        });
+        Ok(serde_json::to_string_pretty(&result).unwrap_or_default())
+    }
+
+    /// Get one model's details and how it fits this hardware
+    #[tool(
+        name = "get_model_info",
+        description = "Get one model's details and how it fits this hardware (memory, best quant, run mode, speed, score), by name or a part of it that matches only one model"
+    )]
+    async fn get_model_info(
+        &self,
+        params: Parameters<GetModelInfoParams>,
+    ) -> Result<String, String> {
+        let mut fits = self.analyze_all();
+        let idx = crate::find_fit_index_by_selector(&fits, &params.0.model)
+            .map_err(|e| serde_json::json!({ "error": e }).to_string())?;
+        let result = serde_json::json!({
+            "system": serve_shared::system_json(&self.specs),
+            "models": [serve_shared::fit_to_json(&fits.swap_remove(idx))],
         });
         Ok(serde_json::to_string_pretty(&result).unwrap_or_default())
     }
@@ -929,6 +954,38 @@ mod tests {
             let fields =
                 format!("{} {} {}", m["name"], m["provider"], m["parameter_count"]).to_lowercase();
             assert!(fields.contains("qwen") && fields.contains("7b"), "{fields}");
+        }
+    }
+
+    #[test]
+    fn get_model_info_returns_the_ranked_fit_and_reports_tool_errors() {
+        let server = server_with(unified_specs(), None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let info = |model: &str| {
+            runtime.block_on(server.get_model_info(Parameters(GetModelInfoParams {
+                model: model.to_string(),
+            })))
+        };
+
+        let expected = server
+            .analyze_all()
+            .into_iter()
+            .find(|f| f.model.name == "openai/gpt-oss-120b")
+            .expect("fixture model");
+        let json: Value =
+            serde_json::from_str(&info("OpenAI/GPT-OSS-120B").expect("info")).expect("info JSON");
+        assert_eq!(
+            json["models"],
+            serde_json::json!([serve_shared::fit_to_json(&expected)])
+        );
+        assert_eq!(json["system"], serve_shared::system_json(&server.specs));
+
+        for result in [info("no/such-model"), info("qwen"), info(" ")] {
+            let call = result.into_call_tool_result().expect("tool result");
+            assert!(matches!(call, CallToolResponse::Complete(r) if r.is_error == Some(true)));
         }
     }
 }
