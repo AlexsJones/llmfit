@@ -1892,8 +1892,23 @@ struct OnnxModelEntry {
     onnx_files: std::collections::BTreeMap<String, u64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CatalogModel {
+    #[serde(flatten)]
+    pub model: LlmModel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_tag: Option<String>,
+}
+
+impl CatalogModel {
+    pub(crate) fn canonical_slug(&self) -> String {
+        canonical_slug(&self.model.name)
+    }
+}
+
 pub struct ModelDatabase {
     models: Vec<LlmModel>,
+    pipeline_tags: std::collections::HashMap<String, String>,
 }
 
 impl Default for ModelDatabase {
@@ -2062,10 +2077,10 @@ fn merge_duplicate_entry(existing: &mut HfModelEntry, entry: HfModelEntry) {
     }
 }
 
-/// Map a JSON catalog entry to an [`LlmModel`], inferring capabilities while
+/// Map a JSON catalog entry to a [`CatalogModel`], inferring capabilities while
 /// leaving attention-layout heuristics to `effective_attention_layout` so
 /// they can be validated against architecture metadata.
-fn entry_to_model(e: HfModelEntry) -> LlmModel {
+fn catalog_model_from_entry(e: HfModelEntry) -> CatalogModel {
     let mut model = LlmModel {
         name: e.name,
         provider: e.provider,
@@ -2114,7 +2129,10 @@ fn entry_to_model(e: HfModelEntry) -> LlmModel {
     }) {
         model.capabilities.retain(|c| *c != Capability::ToolUse);
     }
-    model
+    CatalogModel {
+        model,
+        pipeline_tag: e.pipeline_tag,
+    }
 }
 
 fn parse_parameter_count_raw(parameter_count: &str) -> Option<u64> {
@@ -2259,15 +2277,15 @@ impl OnnxModelEntry {
     }
 }
 
-/// Parse the compile-time embedded JSON into a flat `Vec<LlmModel>`.
-fn load_embedded() -> Vec<LlmModel> {
+/// Parse the compile-time embedded JSON into a flat `Vec<CatalogModel>`.
+fn load_embedded() -> Vec<CatalogModel> {
     let entries: Vec<HfModelEntry> =
         serde_json::from_str(HF_MODELS_JSON).expect("Failed to parse embedded hf_models.json");
     // Deduplicate before mapping: ensures downstream code never sees two rows
     // for the same model slug with conflicting metadata.
-    let mut models: Vec<LlmModel> = dedupe_hf_entries(entries)
+    let mut models: Vec<CatalogModel> = dedupe_hf_entries(entries)
         .into_iter()
-        .map(entry_to_model)
+        .map(catalog_model_from_entry)
         .collect();
 
     let onnx_entries: Vec<OnnxModelEntry> =
@@ -2280,8 +2298,11 @@ fn load_embedded() -> Vec<LlmModel> {
         .iter()
         .map(|model| model.name.as_str())
         .collect();
-    models.retain(|model| !onnx_names.contains(model.name.as_str()));
-    models.extend(onnx_models);
+    models.retain(|entry| !onnx_names.contains(entry.model.name.as_str()));
+    models.extend(onnx_models.into_iter().map(|model| CatalogModel {
+        model,
+        pipeline_tag: None,
+    }));
     models
 }
 
@@ -2395,7 +2416,7 @@ pub fn custom_models_file() -> Option<std::path::PathBuf> {
 /// the embedded catalog (`hf_models.json`). Returns an error string for a
 /// present-but-invalid file so callers can warn instead of silently dropping
 /// hand-written entries; a missing file is `Ok(vec![])`.
-fn load_custom_models_from(path: &std::path::Path) -> Result<Vec<LlmModel>, String> {
+fn load_custom_models_from(path: &std::path::Path) -> Result<Vec<CatalogModel>, String> {
     if !path.exists() {
         return Ok(vec![]);
     }
@@ -2405,17 +2426,22 @@ fn load_custom_models_from(path: &std::path::Path) -> Result<Vec<LlmModel>, Stri
         .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?;
     Ok(dedupe_hf_entries(entries)
         .into_iter()
-        .map(entry_to_model)
+        .map(catalog_model_from_entry)
         .collect())
+}
+
+fn overlay_custom_models(models: &mut Vec<CatalogModel>, custom: Vec<CatalogModel>) {
+    let custom_keys: std::collections::HashSet<String> =
+        custom.iter().map(CatalogModel::canonical_slug).collect();
+    models.retain(|m| !custom_keys.contains(&m.canonical_slug()));
+    models.extend(custom);
 }
 
 impl ModelDatabase {
     /// Load only the compile-time embedded model list (no cache).
     /// Used internally by the updater to determine which models are already known.
     pub fn embedded() -> Self {
-        let mut models = load_embedded();
-        apply_published_moe_active(&mut models);
-        ModelDatabase { models }
+        Self::from_catalog(load_embedded())
     }
 
     /// Load the embedded model list **and** merge user custom models and any
@@ -2433,12 +2459,7 @@ impl ModelDatabase {
         // new slugs are appended.
         if let Some(path) = custom_models_file() {
             match load_custom_models_from(&path) {
-                Ok(custom) if !custom.is_empty() => {
-                    let custom_keys: std::collections::HashSet<String> =
-                        custom.iter().map(|m| canonical_slug(&m.name)).collect();
-                    models.retain(|m| !custom_keys.contains(&canonical_slug(&m.name)));
-                    models.extend(custom);
-                }
+                Ok(custom) if !custom.is_empty() => overlay_custom_models(&mut models, custom),
                 Ok(_) => {}
                 Err(e) => eprintln!("Warning: skipping custom models: {e}"),
             }
@@ -2449,20 +2470,49 @@ impl ModelDatabase {
         // e.g. `meta-llama/Llama-3.1-8B` and `meta-llama/llama-3.1-8b` are
         // treated as the same model.
         let existing_keys: std::collections::HashSet<String> =
-            models.iter().map(|m| canonical_slug(&m.name)).collect();
+            models.iter().map(CatalogModel::canonical_slug).collect();
 
-        for cached in crate::update::load_cache() {
-            if !existing_keys.contains(&canonical_slug(&cached.name)) {
+        for cached in crate::update::load_catalog_cache() {
+            if !existing_keys.contains(&cached.canonical_slug()) {
                 models.push(cached);
             }
         }
 
+        Self::from_catalog(models)
+    }
+
+    fn from_catalog(entries: Vec<CatalogModel>) -> Self {
+        let mut pipeline_tags = std::collections::HashMap::new();
+        let mut models: Vec<_> = entries
+            .into_iter()
+            .map(|entry| {
+                if let Some(tag) = entry
+                    .pipeline_tag
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|tag| !tag.is_empty() && *tag != "unknown")
+                {
+                    pipeline_tags.insert(entry.model.name.clone(), tag.to_owned());
+                }
+                entry.model
+            })
+            .collect();
         // Last, so it also covers the custom overlay and the update cache —
         // both carry the same derived `active_parameters` the embedded
         // catalog does.
         apply_published_moe_active(&mut models);
 
-        ModelDatabase { models }
+        ModelDatabase {
+            models,
+            pipeline_tags,
+        }
+    }
+
+    /// Primary pipeline recorded for an exact catalog name (`LlmModel::name`).
+    /// Returns `None` for an unknown name or unspecified task. Tags are open-ended
+    /// and do not guarantee that a particular runtime supports the task.
+    pub fn pipeline_tag(&self, name: &str) -> Option<&str> {
+        self.pipeline_tags.get(name).map(String::as_str)
     }
 
     pub fn get_all_models(&self) -> &Vec<LlmModel> {
@@ -2759,6 +2809,45 @@ mod tests {
     }
 
     #[test]
+    fn embedded_pipeline_tags_distinguish_specialists() {
+        let db = ModelDatabase::embedded();
+        for (name, tag) in [
+            ("LiquidAI/LFM2-350M-ENJP-MT", "translation"),
+            ("nomic-ai/nomic-embed-text-v1.5", "sentence-similarity"),
+            (
+                "openai/whisper-large-v3-turbo",
+                "automatic-speech-recognition",
+            ),
+            ("hexgrad/Kokoro-82M", "text-to-speech"),
+            ("zai-org/GLM-OCR", "image-to-text"),
+        ] {
+            assert_eq!(db.pipeline_tag(name), Some(tag), "{name}");
+        }
+        assert_eq!(
+            db.pipeline_tag("onnx-community/Phi-3-mini-4k-instruct"),
+            None
+        );
+        assert_eq!(db.pipeline_tag("not-in-catalog"), None);
+    }
+
+    #[test]
+    fn catalog_pipeline_tags_are_optional_and_open_ended() {
+        for (tag, expected) in [
+            (None, None),
+            (Some("  "), None),
+            (Some("unknown"), None),
+            (Some("future-pipeline"), Some("future-pipeline")),
+        ] {
+            let mut rows: Vec<HfModelEntry> = serde_json::from_str(CUSTOM_ENTRY_JSON).unwrap();
+            rows[0].pipeline_tag = tag.map(str::to_owned);
+            let db = ModelDatabase::from_catalog(
+                rows.into_iter().map(catalog_model_from_entry).collect(),
+            );
+            assert_eq!(db.pipeline_tag("acme/CustomNet-7B"), expected);
+        }
+    }
+
+    #[test]
     fn test_load_custom_models_missing_file_is_empty() {
         let path = std::path::Path::new("/nonexistent/llmfit-custom-models.json");
         assert_eq!(load_custom_models_from(path).unwrap().len(), 0);
@@ -2771,7 +2860,7 @@ mod tests {
         std::fs::remove_file(&path).ok();
 
         assert_eq!(models.len(), 1);
-        let m = &models[0];
+        let m = &models[0].model;
         assert_eq!(m.name, "acme/CustomNet-7B");
         assert_eq!(m.context_length, 32768);
         assert_eq!(m.quantization, "Q4_K_M");
@@ -2789,25 +2878,24 @@ mod tests {
 
     #[test]
     fn test_custom_overlay_replaces_embedded_entry_by_slug() {
-        // Simulate the overlay step in ModelDatabase::new() against the real
+        // Exercise the overlay step in ModelDatabase::new() against the real
         // embedded catalog: a custom entry whose slug matches an embedded
         // model must replace it rather than duplicate it.
         let mut models = load_embedded();
         let original_len = models.len();
-        let victim = models[0].name.clone();
+        let victim = "LiquidAI/LFM2-350M-ENJP-MT";
 
-        let json = CUSTOM_ENTRY_JSON.replace("acme/CustomNet-7B", &victim);
+        let json = CUSTOM_ENTRY_JSON.replace("acme/CustomNet-7B", victim);
         let path = write_temp_json("override.json", &json);
         let custom = load_custom_models_from(&path).unwrap();
         std::fs::remove_file(&path).ok();
 
-        let custom_keys: std::collections::HashSet<String> =
-            custom.iter().map(|m| canonical_slug(&m.name)).collect();
-        models.retain(|m| !custom_keys.contains(&canonical_slug(&m.name)));
-        models.extend(custom);
+        overlay_custom_models(&mut models, custom);
 
         assert_eq!(models.len(), original_len, "override must not duplicate");
-        let replaced = models.iter().find(|m| m.name == victim).unwrap();
+        let db = ModelDatabase::from_catalog(models);
+        assert_eq!(db.pipeline_tag(victim), None);
+        let replaced = db.models.iter().find(|m| m.name == victim).unwrap();
         assert_eq!(replaced.use_case, "Testing");
     }
 
@@ -3759,6 +3847,8 @@ mod tests {
                 entry("Qwen/Qwen2.5-7B-Instruct", "Alibaba", 5_732_337, "qwen2"),
                 entry("unsloth/Qwen2.5-7B-Instruct", "unsloth", 151_643, "qwen2"),
             ];
+            entries[0].pipeline_tag = Some("feature-extraction".into());
+            entries[1].pipeline_tag = Some("text-generation".into());
             if reversed {
                 entries.reverse();
             }
@@ -3767,6 +3857,7 @@ mod tests {
             let m = &deduped[0];
             assert_eq!(m.name, "Qwen/Qwen2.5-7B-Instruct", "reversed={reversed}");
             assert_eq!(m.provider, "Alibaba");
+            assert_eq!(m.pipeline_tag.as_deref(), Some("text-generation"));
             assert_eq!(m.architecture.as_deref(), Some("qwen2"));
             assert_eq!(m.hf_downloads, 5_732_337);
         }
@@ -3947,6 +4038,7 @@ mod tests {
 
         // Every space-separated term must match one of name, provider or size
         let small = ModelDatabase {
+            pipeline_tags: Default::default(),
             models: vec![
                 sanitization_test_model("acme/Zork-Llama", "8B", Some(8_000_000_000), 6.0),
                 sanitization_test_model("acme/Zork-Llama", "1B", Some(1_000_000_000), 1.0),
@@ -5052,7 +5144,7 @@ mod tests {
 
     #[test]
     fn test_embedded_qwen35_27b_long_context_kv_regression() {
-        let models = load_embedded();
+        let models = ModelDatabase::embedded().models;
         let model = models
             .iter()
             .find(|model| model.name == "Qwen/Qwen3.5-27B")
@@ -5072,7 +5164,7 @@ mod tests {
 
     #[test]
     fn test_embedded_mla_models_cache_only_the_latent() {
-        let models = load_embedded();
+        let models = ModelDatabase::embedded().models;
         let find = |name: &str| {
             models
                 .iter()
@@ -5099,7 +5191,7 @@ mod tests {
 
     #[test]
     fn test_mamba_name_does_not_erase_llama_architecture_kv() {
-        let models = load_embedded();
+        let models = ModelDatabase::embedded().models;
         let model = models
             .iter()
             .find(|model| model.name == "CobraMamba/mamba-gpt-3b-v4")
@@ -5112,7 +5204,7 @@ mod tests {
 
     #[test]
     fn test_mamba_name_does_not_erase_hybrid_attention_head_kv() {
-        let models = load_embedded();
+        let models = ModelDatabase::embedded().models;
         let model = models
             .iter()
             .find(|model| model.name == "QwerkyAI/Qwerky-Optimized-Llama3.2-Mamba-0.2-3B-Instruct")

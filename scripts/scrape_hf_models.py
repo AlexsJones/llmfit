@@ -1310,7 +1310,7 @@ def extract_provider(repo_id: str) -> str:
     return mapping.get(org, org)
 
 
-# Keep in sync with entry_to_model() in llmfit-core/src/models.rs.
+# Keep in sync with catalog_model_from_entry() in llmfit-core/src/models.rs.
 _NON_CHAT_PIPELINES = {
     "feature-extraction",
     "sentence-similarity",
