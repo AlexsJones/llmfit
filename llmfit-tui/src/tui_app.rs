@@ -9,7 +9,7 @@ use llmfit_core::providers::{
 };
 use llmfit_core::quality;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::{cmp, thread};
@@ -502,6 +502,14 @@ pub enum BenchOfferState {
 /// stem into the Ollama candidate heuristics would match whole families.
 fn bench_target_matches(target_model: &str, hf_name: &str) -> bool {
     llmfit_core::providers::tag_matches_model(target_model, hf_name)
+}
+
+/// Does a main-list row show this installed Ollama tag? Matched like the
+/// Installed column, parameter count included, so a row for the 671B
+/// DeepSeek-R1 doesn't take in an installed `deepseek-r1:14b`.
+fn listed_row_matches_tag(model: &LlmModel, tag: &str) -> bool {
+    let tag = HashSet::from([tag.to_lowercase()]);
+    llmfit_core::providers::is_model_installed_sized(&model.name, model.known_params_b(), &tag)
 }
 
 /// Body of the bench-offer worker thread: find the selected model on a running
@@ -1211,6 +1219,9 @@ pub struct App {
     // Live inference-bench view (llmfit bench — distinct from community benchmarks above)
     pub show_bench: bool,
     pub bench_model_status: Vec<BenchModelStatus>,
+    /// Installed models left out of bench runs: Space in the bench view, or
+    /// `o` to keep only the ones the main list shows. Saved in the cache.
+    pub bench_skipped: BTreeSet<String>,
     pub bench_results: Vec<quality::ModelQualityResult>,
     pub bench_routing: Vec<quality::RoutingRecommendation>,
     pub bench_runner_ups: Vec<quality::RoutingRecommendation>,
@@ -1770,6 +1781,7 @@ impl App {
             // Live inference-bench view
             show_bench: false,
             bench_model_status: Vec::new(),
+            bench_skipped: BTreeSet::new(),
             bench_results: Vec::new(),
             bench_routing: Vec::new(),
             bench_runner_ups: Vec::new(),
@@ -5129,9 +5141,9 @@ impl App {
 
     // ── Live inference-bench view ─────────────────────────────────────────
 
-    /// Open the live bench view. Loads the cache if available and resumes a
-    /// run that was stopped or interrupted; with no usable cache, starts a
-    /// fresh run against all installed Ollama models.
+    /// Open the live bench view. Loads the cache if available and shows its
+    /// results; with no usable cache, starts a fresh run against the included
+    /// Ollama models.
     pub fn open_bench(&mut self) {
         self.show_bench = true;
         self.live_bench_scroll = 0;
@@ -5154,15 +5166,14 @@ impl App {
             BenchCacheLoad::Complete => {}
             BenchCacheLoad::Partial(pending) => {
                 self.bench_progress = format!(
-                    "{} of {} models have no result (c to run them, I to re-run all)",
+                    "{} of {} models have no result{} (c to run them, {})",
                     pending.len(),
-                    self.bench_model_status.len()
+                    self.bench_included_models().len(),
+                    self.bench_skipped_note(),
+                    self.bench_rerun_hint()
                 );
             }
-            BenchCacheLoad::Unusable => {
-                let models = self.installed_bench_models();
-                self.start_bench(models, false);
-            }
+            BenchCacheLoad::Unusable => self.rerun_bench(),
         }
     }
 
@@ -5174,34 +5185,182 @@ impl App {
         }
         let pending = self.bench_pending_models();
         if pending.is_empty() {
-            self.bench_progress = "Every model has a result (I to re-run)".to_string();
+            self.bench_progress = if self.bench_included_models().is_empty() {
+                "Every model is skipped (Space to include one)".to_string()
+            } else if self.bench_skipped.is_empty() {
+                "Every model has a result (I to re-run)".to_string()
+            } else {
+                "Every included model has a result (I to re-run)".to_string()
+            };
         } else {
             self.start_bench(pending, true);
         }
     }
 
-    /// Some model in the bench view has no result yet.
+    /// Some included model in the bench view has no result yet.
     pub(crate) fn bench_has_pending(&self) -> bool {
         self.bench_model_status
             .iter()
-            .any(|m| m.state != BenchModelState::Complete)
+            .any(|m| m.state != BenchModelState::Complete && !self.bench_skipped.contains(&m.name))
     }
 
-    /// Models in the bench view that have no result yet.
+    /// Included models in the bench view that have no result yet.
     pub(crate) fn bench_pending_models(&self) -> Vec<String> {
         self.bench_model_status
             .iter()
-            .filter(|m| m.state != BenchModelState::Complete)
+            .filter(|m| {
+                m.state != BenchModelState::Complete && !self.bench_skipped.contains(&m.name)
+            })
             .map(|m| m.name.clone())
             .collect()
     }
 
-    /// Force a full re-run of every installed model (`I` in the bench view).
+    /// Installed models that bench runs include (not skipped).
+    pub(crate) fn bench_included_models(&self) -> Vec<String> {
+        self.installed_bench_models()
+            .into_iter()
+            .filter(|m| !self.bench_skipped.contains(m))
+            .collect()
+    }
+
+    /// ", N skipped" for the status messages, empty when nothing is skipped.
+    fn bench_skipped_note(&self) -> String {
+        match self.bench_skipped.len() {
+            0 => String::new(),
+            n => format!(", {n} skipped"),
+        }
+    }
+
+    /// What `I` does, for the status messages: it leaves skipped models out.
+    fn bench_rerun_hint(&self) -> &'static str {
+        if self.bench_skipped.is_empty() {
+            "I to re-run all"
+        } else {
+            "I to re-run all included"
+        }
+    }
+
+    /// Re-run every included model (`I` in the bench view). Skipped models
+    /// keep the result they have.
     pub fn rerun_bench(&mut self) {
         if !self.bench_running && self.ollama_available {
-            let models = self.installed_bench_models();
-            self.start_bench(models, false);
+            let models = self.bench_included_models();
+            if models.is_empty() {
+                self.bench_progress = "Every model is skipped (Space to include one)".to_string();
+            } else {
+                self.start_bench(models, false);
+            }
         }
+    }
+
+    /// Space in the bench view: leave the selected model out of runs, or
+    /// include it again.
+    pub fn toggle_bench_skip(&mut self) {
+        if self.toggle_selected_bench_skip() {
+            self.save_bench_cache();
+        }
+    }
+
+    /// Toggle the selected model in the skip list; false when nothing changed
+    /// (no model, or a run in progress).
+    fn toggle_selected_bench_skip(&mut self) -> bool {
+        if self.bench_running {
+            self.bench_progress = "Stop the run to change which models are benched".to_string();
+            return false;
+        }
+        let Some(name) = self
+            .bench_model_status
+            .get(self.bench_selected_row)
+            .map(|m| m.name.clone())
+        else {
+            return false;
+        };
+        let action = if self.bench_skipped.remove(&name) {
+            "included"
+        } else {
+            self.bench_skipped.insert(name.clone());
+            "skipped"
+        };
+        self.bench_progress = format!(
+            "{name} {action}: {} of {} models included",
+            self.bench_included_models().len(),
+            self.bench_model_status.len()
+        );
+        true
+    }
+
+    /// Installed models the main list shows when a search or a filter
+    /// narrows it, matched with the installed-column heuristics; `None` when
+    /// the list shows every model.
+    pub(crate) fn bench_listed_models(&self) -> Option<Vec<String>> {
+        if !self.main_list_is_narrowed() {
+            return None;
+        }
+        let listed: Vec<&LlmModel> = self
+            .filtered_fits
+            .iter()
+            .filter_map(|&i| self.all_fits.get(i))
+            .filter(|fit| fit.installed)
+            .map(|fit| &fit.model)
+            .collect();
+        Some(
+            self.bench_model_status
+                .iter()
+                .map(|m| m.name.clone())
+                .filter(|tag| {
+                    listed
+                        .iter()
+                        .any(|model| listed_row_matches_tag(model, tag))
+                })
+                .collect(),
+        )
+    }
+
+    /// A search or a filter narrows the main list. Comparing row counts would
+    /// not do: MLX-only models are hidden outside Apple Silicon without any
+    /// filter.
+    fn main_list_is_narrowed(&self) -> bool {
+        self.has_advanced_filters_active()
+            || self.fit_filter != FitFilter::All
+            || self.availability_filter != AvailabilityFilter::All
+            || self.tp_filter != TpFilter::All
+    }
+
+    /// `o` in the bench view: include only the installed models the main
+    /// list shows and skip the others, replacing the Space choices.
+    pub fn bench_only_listed_models(&mut self) {
+        if self.include_only_listed_models() {
+            self.save_bench_cache();
+        }
+    }
+
+    /// Replace the skip list from the main list; false when nothing changed.
+    fn include_only_listed_models(&mut self) -> bool {
+        if self.bench_running {
+            self.bench_progress = "Stop the run to change which models are benched".to_string();
+            return false;
+        }
+        let Some(listed) = self.bench_listed_models() else {
+            self.bench_progress =
+                "The main list shows every model: o needs a search or a filter".to_string();
+            return false;
+        };
+        if listed.is_empty() {
+            self.bench_progress = "The main list shows no installed Ollama model".to_string();
+            return false;
+        }
+        self.bench_skipped = self
+            .bench_model_status
+            .iter()
+            .map(|m| m.name.clone())
+            .filter(|name| !listed.contains(name))
+            .collect();
+        self.bench_progress = format!(
+            "{} of {} models included, the ones the list shows (Space to change, c to run those without a result)",
+            listed.len(),
+            self.bench_model_status.len()
+        );
+        true
     }
 
     pub fn close_bench(&mut self) {
@@ -5295,6 +5454,7 @@ impl App {
             "results": self.bench_results,
             "routing": self.bench_routing,
             "runner_ups": self.bench_runner_ups,
+            "skipped": self.bench_skipped,
         });
         let tmp = path.with_extension("json.tmp");
         if std::fs::write(
@@ -5347,10 +5507,16 @@ impl App {
         {
             self.bench_runner_ups = r;
         }
+        // A cache written before models could be skipped includes them all.
+        self.bench_skipped = cache
+            .get("skipped")
+            .and_then(|s| serde_json::from_value::<BTreeSet<String>>(s.clone()).ok())
+            .unwrap_or_default();
 
         if models_changed {
             let installed: HashSet<String> = self.installed_bench_models().into_iter().collect();
             self.bench_results.retain(|r| installed.contains(&r.model));
+            self.bench_skipped.retain(|m| installed.contains(m));
             self.bench_routing.clear();
             self.bench_runner_ups.clear();
         }
@@ -5370,14 +5536,12 @@ impl App {
         self.bench_model_status = self.bench_status_rows(roles_total);
         self.bench_running = false;
 
-        let pending: Vec<String> = self
-            .bench_model_status
-            .iter()
-            .filter(|m| m.state != BenchModelState::Complete)
-            .map(|m| m.name.clone())
-            .collect();
+        let pending = self.bench_pending_models();
         if pending.is_empty() {
-            self.bench_progress = "Loaded from cache (I to re-run)".to_string();
+            self.bench_progress = format!(
+                "Loaded from cache{} (I to re-run)",
+                self.bench_skipped_note()
+            );
             BenchCacheLoad::Complete
         } else {
             BenchCacheLoad::Partial(pending)
@@ -5394,11 +5558,13 @@ impl App {
 
     /// Bench `models`. With `resume`, results already loaded from the cache
     /// are kept and only `models` (the ones without a result) are run.
+    /// Without it, every result is cleared first except those of installed
+    /// models that are skipped.
     fn start_bench(&mut self, models: Vec<String>, resume: bool) {
         self.bench_running = true;
         self.bench_confirm_quit = false;
         if !resume {
-            self.bench_results.clear();
+            self.keep_only_skipped_results(&models);
         }
         self.bench_routing.clear();
         self.bench_runner_ups.clear();
@@ -5417,10 +5583,16 @@ impl App {
             format!(
                 "Resuming: {} of {} models left...",
                 models.len(),
+                self.bench_included_models().len()
+            )
+        } else if self.bench_skipped.is_empty() {
+            "Starting benchmarks...".to_string()
+        } else {
+            format!(
+                "Starting benchmarks on {} of {} models...",
+                models.len(),
                 self.bench_model_status.len()
             )
-        } else {
-            "Starting benchmarks...".to_string()
         };
 
         // Compute total tests across the models to run
@@ -5445,6 +5617,18 @@ impl App {
                 },
             );
         });
+    }
+
+    /// Before a full run of `models`: keep the results of installed models
+    /// that are skipped (and not in `models`), drop the rest, as a full run
+    /// did before models could be skipped.
+    fn keep_only_skipped_results(&mut self, models: &[String]) {
+        let keep: HashSet<String> = self
+            .installed_bench_models()
+            .into_iter()
+            .filter(|m| self.bench_skipped.contains(m) && !models.contains(m))
+            .collect();
+        self.bench_results.retain(|r| keep.contains(&r.model));
     }
 
     pub fn tick_bench(&mut self) {
@@ -5515,10 +5699,17 @@ impl App {
                         }
                         self.bench_routing = quality::compute_routing(&self.bench_results);
                         self.bench_runner_ups = quality::compute_runner_ups(&self.bench_results);
+                        let included = self.bench_included_models();
+                        let done = included
+                            .iter()
+                            .filter(|m| self.bench_results.iter().any(|r| &r.model == *m))
+                            .count();
                         self.bench_progress = format!(
-                            "Stopped: {}/{} models done (c to run the rest, I to re-run all)",
-                            self.bench_results.len(),
-                            self.bench_model_status.len()
+                            "Stopped: {}/{} models done{} (c to run the rest, {})",
+                            done,
+                            included.len(),
+                            self.bench_skipped_note(),
+                            self.bench_rerun_hint()
                         );
                     }
                     BenchMsg::AllDone => {
@@ -6944,5 +7135,363 @@ mod tests {
 
         assert_eq!(loaded, BenchCacheLoad::Complete);
         assert!(!tmp_left);
+    }
+
+    fn bench_rows_app(models: &[&str], with_results: &[&str]) -> App {
+        let mut app = app_with_ollama_models(models);
+        app.bench_results = with_results.iter().map(|m| bench_result(m)).collect();
+        app.bench_model_status = app.bench_status_rows(1);
+        app
+    }
+
+    #[test]
+    fn space_skips_the_selected_model_and_c_leaves_it_out() {
+        let mut app = bench_rows_app(&["a", "b", "c"], &["a"]);
+        app.bench_selected_row = 1;
+
+        assert!(app.toggle_selected_bench_skip());
+        assert_eq!(app.bench_skipped, BTreeSet::from(["b".to_string()]));
+        assert_eq!(app.bench_pending_models(), vec!["c"]);
+        assert_eq!(app.bench_included_models(), vec!["a", "c"]);
+        assert_eq!(app.bench_progress, "b skipped: 2 of 3 models included");
+
+        assert!(app.toggle_selected_bench_skip());
+        assert!(app.bench_skipped.is_empty());
+        assert_eq!(app.bench_pending_models(), vec!["b", "c"]);
+        assert_eq!(app.bench_progress, "b included: 3 of 3 models included");
+    }
+
+    #[test]
+    fn the_selection_does_not_change_during_a_run() {
+        let mut app = bench_rows_app(&["a", "b"], &[]);
+        app.bench_running = true;
+        app.bench_selected_row = 1;
+
+        assert!(!app.toggle_selected_bench_skip());
+        assert!(!app.include_only_listed_models());
+        assert!(app.bench_skipped.is_empty());
+        assert!(app.bench_progress.starts_with("Stop the run"));
+    }
+
+    #[test]
+    fn rerun_runs_the_included_models_and_skipped_ones_keep_their_result() {
+        let mut app = bench_rows_app(&["a", "b", "c"], &["a", "b"]);
+        app.bench_skipped.insert("b".to_string());
+        // A result left in memory for a model that is no longer installed,
+        // and a skip entry for it, as when the cache could not be read.
+        app.bench_results.push(bench_result("gone"));
+        app.bench_skipped.insert("gone".to_string());
+
+        let included = app.bench_included_models();
+        assert_eq!(included, vec!["a", "c"]);
+        app.keep_only_skipped_results(&included);
+        assert_eq!(result_models(&app), vec!["b"]);
+    }
+
+    #[test]
+    fn status_messages_say_that_i_leaves_skipped_models_out() {
+        let mut app = bench_rows_app(&["a", "b", "c"], &["a"]);
+        app.show_or_start_bench(BenchCacheLoad::Partial(vec!["b".into(), "c".into()]));
+        assert!(
+            app.bench_progress
+                .ends_with("(c to run them, I to re-run all)")
+        );
+
+        app.bench_skipped.insert("c".to_string());
+        app.bench_model_status[1].state = BenchModelState::Running;
+        app.bench_running = true;
+        app.bench_cancel = Some(Arc::new(AtomicBool::new(true)));
+        let (tx, rx) = mpsc::channel();
+        app.bench_rx = Some(rx);
+        tx.send(BenchMsg::Stopped).unwrap();
+        app.tick_bench();
+        assert_eq!(
+            app.bench_progress,
+            "Stopped: 1/2 models done, 1 skipped (c to run the rest, I to re-run all included)"
+        );
+    }
+
+    #[test]
+    fn with_every_model_skipped_nothing_runs() {
+        let mut app = bench_rows_app(&["a", "b"], &[]);
+        app.bench_skipped = BTreeSet::from(["a".to_string(), "b".to_string()]);
+
+        assert!(!app.bench_has_pending());
+        app.run_pending_bench();
+        assert_eq!(
+            app.bench_progress,
+            "Every model is skipped (Space to include one)"
+        );
+        app.rerun_bench();
+        assert!(!app.bench_running);
+        assert!(app.bench_rx.is_none());
+        assert_eq!(
+            app.bench_progress,
+            "Every model is skipped (Space to include one)"
+        );
+    }
+
+    #[test]
+    fn run_pending_with_every_included_result_names_the_included_models() {
+        let mut app = bench_rows_app(&["a", "b"], &["a"]);
+        app.bench_skipped.insert("b".to_string());
+
+        app.run_pending_bench();
+        assert!(!app.bench_running);
+        assert_eq!(
+            app.bench_progress,
+            "Every included model has a result (I to re-run)"
+        );
+    }
+
+    #[test]
+    fn skipped_models_round_trip_through_the_cache() {
+        let path = bench_cache_test_path("skipped");
+        let mut writer = app_with_ollama_models(&["a", "b", "c"]);
+        writer.bench_results = vec![bench_result("a")];
+        writer.bench_skipped.insert("b".to_string());
+        writer.write_bench_cache(&path);
+
+        let mut reader = app_with_ollama_models(&["a", "b", "c"]);
+        let loaded = reader.read_bench_cache(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(reader.bench_skipped, BTreeSet::from(["b".to_string()]));
+        assert_eq!(loaded, BenchCacheLoad::Partial(vec!["c".to_string()]));
+        reader.show_or_start_bench(loaded);
+        assert_eq!(
+            reader.bench_progress,
+            "1 of 2 models have no result, 1 skipped (c to run them, I to re-run all included)"
+        );
+    }
+
+    #[test]
+    fn a_cache_written_before_skipping_includes_every_model() {
+        let path = bench_cache_test_path("no-skipped-field");
+        let mut writer = app_with_ollama_models(&["a", "b"]);
+        writer.bench_results = vec![bench_result("a"), bench_result("b")];
+        writer.write_bench_cache(&path);
+        let mut cache: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        cache.as_object_mut().unwrap().remove("skipped");
+        std::fs::write(&path, cache.to_string()).unwrap();
+
+        let mut reader = app_with_ollama_models(&["a", "b"]);
+        reader.bench_skipped.insert("a".to_string());
+        let loaded = reader.read_bench_cache(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(loaded, BenchCacheLoad::Complete);
+        assert!(reader.bench_skipped.is_empty());
+        assert_eq!(reader.bench_progress, "Loaded from cache (I to re-run)");
+    }
+
+    #[test]
+    fn an_uninstalled_skipped_model_leaves_the_skip_list() {
+        let path = bench_cache_test_path("skipped-uninstalled");
+        let mut writer = app_with_ollama_models(&["a", "b"]);
+        writer.bench_results = vec![bench_result("a")];
+        writer.bench_skipped.insert("b".to_string());
+        writer.write_bench_cache(&path);
+
+        let mut reader = app_with_ollama_models(&["a"]);
+        let loaded = reader.read_bench_cache(&path);
+        let rewritten: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(loaded, BenchCacheLoad::Complete);
+        assert!(reader.bench_skipped.is_empty());
+        assert_eq!(rewritten["skipped"], serde_json::json!([]));
+    }
+
+    /// Two installed Ollama models; the catalog has the llama row (installed)
+    /// and an unrelated one. No search or filter is set.
+    fn bench_app_with_list() -> App {
+        let mut app = bench_rows_app(&["llama3.1:8b", "qwen2.5:7b"], &[]);
+        clear_persisted_filters(&mut app);
+        let mut llama = test_fit("test/llama-3.1-8b", FitLevel::Good, 90.0);
+        llama.installed = true;
+        let other = test_fit("test/other-model", FitLevel::Good, 80.0);
+        app.all_fits = vec![llama, other];
+        app.filtered_fits = vec![0, 1];
+        app
+    }
+
+    #[test]
+    fn o_needs_a_search_or_a_filter() {
+        let mut app = bench_app_with_list();
+        // Fewer rows than the catalog without any filter, as when MLX-only
+        // models are hidden outside Apple Silicon.
+        app.filtered_fits = vec![0];
+
+        assert_eq!(app.bench_listed_models(), None);
+        assert!(!app.include_only_listed_models());
+        assert!(app.bench_skipped.is_empty());
+        assert!(app.bench_progress.contains("o needs a search or a filter"));
+    }
+
+    #[test]
+    fn o_includes_only_the_installed_models_the_list_shows() {
+        let mut app = bench_app_with_list();
+        app.search_query = "llama".to_string();
+        app.filtered_fits = vec![0];
+        // A Space choice that `o` replaces.
+        app.bench_skipped.insert("llama3.1:8b".to_string());
+
+        assert_eq!(
+            app.bench_listed_models(),
+            Some(vec!["llama3.1:8b".to_string()])
+        );
+        assert!(app.include_only_listed_models());
+        assert_eq!(
+            app.bench_skipped,
+            BTreeSet::from(["qwen2.5:7b".to_string()])
+        );
+        assert_eq!(app.bench_included_models(), vec!["llama3.1:8b"]);
+        assert!(
+            app.bench_progress
+                .starts_with("1 of 2 models included, the ones the list shows")
+        );
+    }
+
+    #[test]
+    fn o_ignores_rows_that_are_not_installed() {
+        let mut app = bench_app_with_list();
+        app.all_fits[0].installed = false;
+        app.fit_filter = FitFilter::Good;
+        app.filtered_fits = vec![0];
+
+        assert_eq!(app.bench_listed_models(), Some(Vec::new()));
+        assert!(!app.include_only_listed_models());
+        assert!(app.bench_skipped.is_empty());
+        assert_eq!(
+            app.bench_progress,
+            "The main list shows no installed Ollama model"
+        );
+    }
+
+    #[test]
+    fn o_leaves_out_an_installed_size_the_list_does_not_show() {
+        // `deepseek-r1` is both the 671B model's tag and the family prefix of
+        // the 14B distill; the Installed column tells them apart by size.
+        let mut app = bench_rows_app(&["deepseek-r1:14b", "deepseek-r1:671b"], &[]);
+        clear_persisted_filters(&mut app);
+        let mut r1 = test_fit("deepseek-ai/DeepSeek-R1", FitLevel::Good, 90.0);
+        r1.model.parameters_raw = Some(684_500_000_000);
+        r1.installed = true;
+        let mut distill = test_fit(
+            "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
+            FitLevel::Good,
+            80.0,
+        );
+        distill.model.parameters_raw = Some(14_800_000_000);
+        distill.installed = true;
+        app.all_fits = vec![r1, distill];
+        app.search_query = "deepseek".to_string();
+
+        app.filtered_fits = vec![0];
+        assert_eq!(
+            app.bench_listed_models(),
+            Some(vec!["deepseek-r1:671b".to_string()])
+        );
+        app.filtered_fits = vec![1];
+        assert_eq!(
+            app.bench_listed_models(),
+            Some(vec!["deepseek-r1:14b".to_string()])
+        );
+    }
+
+    #[test]
+    fn the_row_above_the_key_bar_names_space_and_how_many_models_o_would_include() {
+        let mut app = bench_app_with_list();
+        app.show_bench = true;
+        let keys = crate::tui_ui::bench_selection_keys(&app).expect("selection keys");
+        assert!(keys.contains("Space:skip"), "{keys}");
+        assert!(keys.contains("c:run pending"), "{keys}");
+        assert!(!keys.contains("o:"), "{keys}");
+        let (bar, _) = crate::tui_ui::status_keys_and_mode(&app);
+        assert_eq!(bar, " j/k:select  Enter:detail  r:routing  I:rerun  q:back");
+
+        app.search_query = "llama".to_string();
+        app.filtered_fits = vec![0];
+        app.bench_skipped.insert("llama3.1:8b".to_string());
+        let keys = crate::tui_ui::bench_selection_keys(&app).expect("selection keys");
+        assert!(keys.contains("Space:include"), "{keys}");
+        assert!(keys.contains("o:only the 1 listed"), "{keys}");
+
+        // Once only the listed model is included, `o` would change nothing.
+        app.bench_skipped = BTreeSet::from(["qwen2.5:7b".to_string()]);
+        let keys = crate::tui_ui::bench_selection_keys(&app).expect("selection keys");
+        assert!(!keys.contains("o:"), "{keys}");
+
+        // Not during a run, nor outside the results table.
+        app.bench_running = true;
+        assert_eq!(crate::tui_ui::bench_selection_keys(&app), None);
+        app.bench_running = false;
+        app.bench_show_detail = true;
+        assert_eq!(crate::tui_ui::bench_selection_keys(&app), None);
+        app.bench_show_detail = false;
+        app.bench_view_mode = BenchViewMode::Routing;
+        assert_eq!(crate::tui_ui::bench_selection_keys(&app), None);
+        app.bench_view_mode = BenchViewMode::Results;
+        app.bench_confirm_quit = true;
+        assert_eq!(crate::tui_ui::bench_selection_keys(&app), None);
+    }
+
+    #[test]
+    fn the_selection_keys_show_in_full_at_80_columns_and_can_be_clicked() {
+        use crossterm::event::KeyCode;
+        use ratatui::{
+            Terminal,
+            backend::TestBackend,
+            layout::{Position, Rect},
+        };
+        let mut app = bench_app_with_list();
+        app.show_bench = true;
+        app.search_query = "llama".to_string();
+        app.filtered_fits = vec![0];
+        // The longest line: Space:include, c:run pending and o together.
+        app.bench_selected_row = 0;
+        app.bench_skipped.insert("llama3.1:8b".to_string());
+
+        let area = Rect::new(0, 0, 80, 24);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+        terminal
+            .draw(|f| crate::tui_ui::draw(f, &mut app))
+            .expect("frame");
+        let buffer = terminal.backend().buffer().clone();
+        let find = |label: &str| -> Option<Position> {
+            let cells = label.chars().count() as u16;
+            (0..area.height).find_map(|y| {
+                (0..=area.width - cells).find_map(|x| {
+                    let text: String = (x..x + cells).map(|x| buffer[(x, y)].symbol()).collect();
+                    (text == label).then_some(Position::new(x, y))
+                })
+            })
+        };
+        for label in [
+            "Space:include",
+            "c:run pending",
+            "o:only the 1 listed",
+            "Enter:detail",
+            "I:rerun",
+            "q:back",
+        ] {
+            assert!(
+                find(label).is_some(),
+                "{label} is not visible at 80 columns"
+            );
+        }
+
+        let footer = crate::tui_ui::main_layout(area)[3];
+        let hint = |label: &str| {
+            crate::tui_events::selection_hint_at(&app, footer, find(label).expect(label))
+                .map(|key| key.code)
+        };
+        assert_eq!(hint("o:only the 1 listed"), Some(KeyCode::Char('o')));
+        assert_eq!(hint("Space:include"), Some(KeyCode::Char(' ')));
+        assert_eq!(hint("c:run pending"), Some(KeyCode::Char('c')));
+        assert_eq!(hint("I:rerun"), None);
     }
 }

@@ -203,6 +203,10 @@ fn handle_mouse_at(app: &mut App, mouse: MouseEvent, terminal_area: Rect, now: I
         }
         return false;
     }
+    if click && let Some(key) = selection_hint_at(app, layout[3], position) {
+        handle_key(app, key);
+        return true;
+    }
     if app.bench_confirm_quit {
         return false;
     }
@@ -475,6 +479,17 @@ fn wheel_key(kind: MouseEventKind) -> Option<KeyEvent> {
         _ => return None,
     };
     Some(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+/// The bench selection key (Space, `c` or `o`) drawn at `position` on the
+/// footer row above the key bar, if any.
+pub(crate) fn selection_hint_at(app: &App, footer: Rect, position: Position) -> Option<KeyEvent> {
+    let area = crate::tui_ui::status_selection_area(app, footer)?;
+    if !area.contains(position) {
+        return None;
+    }
+    let text = crate::tui_ui::bench_selection_keys(app)?;
+    key_hint_at(&text, usize::from(position.x - area.x))
 }
 
 /// Hit-test only recognized key hints, measured in terminal cells, not bytes
@@ -1051,6 +1066,22 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
         }
         KeyCode::Char('c') if app.show_bench => {
             app.run_pending_bench();
+        }
+        // Choosing what gets benched works from the results table only, the
+        // view whose key bar names these keys.
+        KeyCode::Char(' ')
+            if app.show_bench
+                && !app.bench_show_detail
+                && app.bench_view_mode == crate::tui_app::BenchViewMode::Results =>
+        {
+            app.toggle_bench_skip();
+        }
+        KeyCode::Char('o')
+            if app.show_bench
+                && !app.bench_show_detail
+                && app.bench_view_mode == crate::tui_app::BenchViewMode::Results =>
+        {
+            app.bench_only_listed_models();
         }
         KeyCode::Enter if app.show_bench => {
             if app.bench_show_detail {
@@ -1748,6 +1779,38 @@ mod tests {
 
     fn plain(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn space_and_o_only_act_on_the_bench_results_table() {
+        let mut app = plan_mode_app();
+        app.input_mode = InputMode::Normal;
+        app.show_plan = false;
+        app.show_bench = true;
+        app.bench_model_status = vec![crate::tui_app::BenchModelStatus {
+            name: "a".to_string(),
+            state: crate::tui_app::BenchModelState::Pending,
+            roles_done: 0,
+            roles_total: 1,
+            current_role: String::new(),
+            last_quality: 0.0,
+            last_speed: 0.0,
+        }];
+
+        app.bench_show_detail = true;
+        handle_key(&mut app, plain(' '));
+        handle_key(&mut app, plain('o'));
+        app.bench_show_detail = false;
+        app.bench_view_mode = crate::tui_app::BenchViewMode::Routing;
+        handle_key(&mut app, plain(' '));
+        handle_key(&mut app, plain('o'));
+        assert!(app.bench_skipped.is_empty());
+        assert!(app.bench_progress.is_empty());
+
+        // From the results table `o` answers (no search or filter here).
+        app.bench_view_mode = crate::tui_app::BenchViewMode::Results;
+        handle_key(&mut app, plain('o'));
+        assert!(app.bench_progress.contains("o needs a search or a filter"));
     }
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
