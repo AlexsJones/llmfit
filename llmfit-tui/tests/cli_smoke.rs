@@ -1168,9 +1168,51 @@ fn codes_flag_covers_every_command_that_prints_the_fit_envelope() {
 }
 
 #[test]
+fn concurrency_json_codes_flag_matches_the_fit_envelope() {
+    let model = "meta-llama/Llama-3.1-8B-Instruct";
+    let base = [
+        "--no-dashboard",
+        "--profile",
+        "nvidia-rtx-4090",
+        "--json",
+        "concurrency",
+        model,
+        "--context",
+        "8192",
+    ];
+    let display = run_json_command(&base);
+    let codes = run_json_command(&[&base[..], &["--codes"]].concat());
+
+    // Default: Rust variant names stay during the deprecation window (#1302).
+    assert_eq!(display["fit_level"], "Good");
+    assert_eq!(display["run_mode"], "Gpu");
+    assert!(display.get("fit_label").is_none());
+    assert!(display.get("run_mode_label").is_none());
+
+    // --codes: the same codes and labels as the fit envelope of `info`.
+    let info = run_json_command(&[
+        "--no-dashboard",
+        "--profile",
+        "nvidia-rtx-4090",
+        "--json",
+        "info",
+        model,
+        "--codes",
+    ]);
+    let info = &models_array(&info)[0];
+    for key in ["fit_level", "fit_label", "run_mode", "run_mode_label"] {
+        assert_eq!(codes[key], info[key], "{key}");
+    }
+    assert_eq!(codes["fit_level"], "good");
+    assert_eq!(codes["run_mode"], "gpu");
+    assert_eq!(codes["estimate"], display["estimate"]);
+}
+
+#[test]
 fn codes_flag_is_refused_where_it_would_do_nothing() {
     for args in [
         vec!["--no-dashboard", "fit", "--codes"],
+        vec!["--no-dashboard", "concurrency", "some-model", "--codes"],
         vec!["--no-dashboard", "--json", "system", "--codes"],
         vec!["--no-dashboard", "recommend", "--csv", "--codes"],
     ] {
