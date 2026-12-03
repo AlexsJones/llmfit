@@ -67,6 +67,24 @@ pub struct EstimateConcurrencyParams {
     pub users: Option<u32>,
 }
 
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct EstimateStorageParams {
+    /// Number of distinct runnable models to keep (default: 3)
+    pub keep: Option<usize>,
+    /// Which models to keep: score (highest-ranked, default) or largest
+    pub selection: Option<String>,
+    /// Space for OS, apps and other files, e.g. 100G or 1TiB (default: 100G)
+    pub os_reserve: Option<String>,
+    /// Extra download space: auto (the largest selected model, default) or a size; 0 disables it
+    pub scratch: Option<String>,
+    /// Percentage of the suggested SSD capacity to keep free, 0-99 (default: 15)
+    pub headroom: Option<u8>,
+    /// Select only Perfect fits (default: Perfect, Good and Marginal)
+    pub perfect: Option<bool>,
+    /// Only models whose name, provider or parameter size match every word
+    pub search: Option<String>,
+}
+
 // --- Tool output types ---
 
 #[derive(Serialize)]
@@ -323,6 +341,41 @@ impl LlmfitMcpServer {
             "target_users": params.users,
             "max_context_for_target": params.users.and_then(|u| estimate.max_context_for(u)),
             "estimate": estimate,
+        });
+        Ok(serde_json::to_string_pretty(&result).unwrap_or_default())
+    }
+
+    /// Estimate the disk needed to keep a library of runnable models
+    #[tool(
+        name = "estimate_storage",
+        description = "Estimate the SSD size needed to keep a library of models that run on this hardware, at their selected quants"
+    )]
+    async fn estimate_storage(
+        &self,
+        params: Parameters<EstimateStorageParams>,
+    ) -> Result<String, String> {
+        let params = params.0;
+        let error = |message: String| serde_json::json!({ "error": message }).to_string();
+        let request = serve_shared::storage_request(
+            params.keep,
+            params.selection.as_deref(),
+            params.os_reserve.as_deref(),
+            params.scratch.as_deref(),
+            params.headroom,
+            params.perfect,
+        )
+        .map_err(error)?;
+        let mut fits = self.analyze_all();
+        match params.search.as_deref().map(str::trim) {
+            Some("") => return Err(error("search must not be empty".to_string())),
+            Some(search) => serve_shared::retain_catalog_search(&mut fits, search),
+            None => {}
+        }
+        let estimate = llmfit_core::storage::estimate_storage(fits, &request).map_err(error)?;
+
+        let result = serde_json::json!({
+            "system": serve_shared::system_json(&self.specs),
+            "storage": estimate,
         });
         Ok(serde_json::to_string_pretty(&result).unwrap_or_default())
     }
@@ -624,6 +677,54 @@ mod tests {
             let err = result.clone().expect_err("plan should fail");
             let json: Value = serde_json::from_str(&err).expect("error JSON");
             assert!(json["error"].is_string(), "{json}");
+            let call = result.into_call_tool_result().expect("tool result");
+            assert!(matches!(call, CallToolResponse::Complete(r) if r.is_error == Some(true)));
+        }
+    }
+
+    #[test]
+    fn estimate_storage_matches_the_storage_estimate_and_reports_tool_errors() {
+        let server = server_with(unified_specs(), None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let estimate = |keep: Option<usize>,
+                        selection: Option<&str>,
+                        os_reserve: Option<&str>,
+                        search: Option<&str>| {
+            runtime.block_on(server.estimate_storage(Parameters(EstimateStorageParams {
+                keep,
+                selection: selection.map(str::to_string),
+                os_reserve: os_reserve.map(str::to_string),
+                scratch: Some("0".to_string()),
+                headroom: Some(10),
+                perfect: None,
+                search: search.map(str::to_string),
+            })))
+        };
+
+        let output = estimate(Some(2), None, Some("50G"), None).expect("estimate");
+        let json: Value = serde_json::from_str(&output).expect("estimate JSON");
+        let request =
+            serve_shared::storage_request(Some(2), None, Some("50G"), Some("0"), Some(10), None)
+                .expect("request");
+        let expected =
+            llmfit_core::storage::estimate_storage(server.analyze_all(), &request).expect("core");
+        // Parse both sides so floats take the same JSON round trip.
+        let expected_json = serde_json::to_string(&expected).expect("core JSON");
+        let expected: Value = serde_json::from_str(&expected_json).expect("core JSON");
+        assert_eq!(json["storage"], expected);
+        assert_eq!(json["storage"]["keep_requested"], 2);
+        assert_eq!(json["storage"]["os_reserve_gb"], 50.0);
+        assert!(json["system"].is_object());
+
+        for result in [
+            estimate(Some(0), None, None, None),
+            estimate(None, Some("smallest"), None, None),
+            estimate(None, None, Some("lots"), None),
+            estimate(None, None, None, Some("  ")),
+        ] {
             let call = result.into_call_tool_result().expect("tool result");
             assert!(matches!(call, CallToolResponse::Complete(r) if r.is_error == Some(true)));
         }

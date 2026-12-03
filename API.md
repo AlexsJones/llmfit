@@ -442,6 +442,7 @@ Add to your MCP client config (e.g. `claude_desktop_config.json`):
 | `recommend_models` | Top models for this hardware | `limit?`, `use_case?`, `min_fit?`, `runtime?`, `license?`, `sort?` |
 | `search_models` | Free-text model search | `query`, `limit?` |
 | `plan_hardware` | Hardware requirements for a model | `model`, `context?`, `quant?`, `target_tps?` |
+| `estimate_storage` | SSD size for a library of runnable models, same as `GET /api/v1/storage` | `keep?`, `selection?`, `os_reserve?`, `scratch?`, `headroom?`, `perfect?`, `search?` |
 | `get_runtimes` | Installed inference runtimes | None |
 | `get_installed_models` | Models in local runtimes | None |
 | `estimate_concurrency` | Sessions that fit per context length, or the largest context for a user count | `model`, `quant?`, `kv_quant?`, `context?`, `users?` |

@@ -23,9 +23,7 @@ use llmfit_core::providers::{
     DockerModelRunnerProvider, LlamaCppProvider, LmStudioProvider, MlxProvider, ModelProvider,
     OllamaProvider, PullEvent, VllmProvider,
 };
-use llmfit_core::storage::{
-    ScratchPolicy, StorageRequest, StorageSelection, estimate_storage, parse_storage_size,
-};
+use llmfit_core::storage::{StorageRequest, estimate_storage};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -715,38 +713,16 @@ impl StorageQuery {
         }
     }
 
-    /// Same defaults and validation as `llmfit storage`.
     fn to_request(&self) -> Result<StorageRequest, ApiError> {
-        let defaults = StorageRequest::default();
-        let selection = match self.selection.as_deref().map(str::trim) {
-            None | Some("") => defaults.selection,
-            Some(s) if s.eq_ignore_ascii_case("score") => StorageSelection::Score,
-            Some(s) if s.eq_ignore_ascii_case("largest") => StorageSelection::Largest,
-            Some(other) => {
-                return Err(ApiError::bad_request(format!(
-                    "invalid selection '{other}': expected score or largest"
-                )));
-            }
-        };
-        let os_reserve_gb = match self.os_reserve.as_deref() {
-            Some(size) => parse_storage_size(size).map_err(ApiError::bad_request)?,
-            None => defaults.os_reserve_gb,
-        };
-        let scratch = match self.scratch.as_deref().map(str::trim) {
-            None => defaults.scratch,
-            Some(s) if s.eq_ignore_ascii_case("auto") => ScratchPolicy::Auto,
-            Some(size) => {
-                ScratchPolicy::Fixed(parse_storage_size(size).map_err(ApiError::bad_request)?)
-            }
-        };
-        Ok(StorageRequest {
-            keep: self.keep.unwrap_or(defaults.keep),
-            selection,
-            os_reserve_gb,
-            scratch,
-            headroom_percent: self.headroom.unwrap_or(defaults.headroom_percent),
-            perfect: self.perfect.unwrap_or(defaults.perfect),
-        })
+        serve_shared::storage_request(
+            self.keep,
+            self.selection.as_deref(),
+            self.os_reserve.as_deref(),
+            self.scratch.as_deref(),
+            self.headroom,
+            self.perfect,
+        )
+        .map_err(ApiError::bad_request)
     }
 }
 
@@ -1156,7 +1132,7 @@ async fn storage_estimate(
         let mut fits = analyze_sweep(&sweep_state, &sweep_specs, context_limit, None, &cancel)
             .ok_or_else(|| CANCELLED.to_string())?;
         if let Some(search) = search.as_deref() {
-            retain_catalog_search(&mut fits, search);
+            serve_shared::retain_catalog_search(&mut fits, search);
         }
         estimate_storage(fits, &request)
     })
@@ -1300,22 +1276,6 @@ fn retain_search(fits: &mut Vec<ModelFit>, search: &str) {
                 || use_case.contains(t)
                 || label.contains(t)
         })
-    });
-}
-
-/// The `llmfit storage --search` scope: name, provider or parameter count
-/// (`ModelDatabase::find_model`), without the use-case matching the models
-/// endpoint's search adds, so both surfaces size the same library.
-fn retain_catalog_search(fits: &mut Vec<ModelFit>, search: &str) {
-    let search_lower = search.to_lowercase();
-    let terms: Vec<&str> = search_lower.split_whitespace().collect();
-    fits.retain(|f| {
-        let name = f.model.name.to_lowercase();
-        let provider = f.model.provider.to_lowercase();
-        let size = f.model.parameter_count.to_lowercase();
-        terms
-            .iter()
-            .all(|t| name.contains(t) || provider.contains(t) || size.contains(t))
     });
 }
 
