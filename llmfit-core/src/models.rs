@@ -42,6 +42,10 @@ pub fn quant_bpp(quant: &str) -> f64 {
         // GGUFs: gpt-oss-120b 63.4 GB / 116.8B = 0.54, gpt-oss-20b 12.1 GB /
         // 20.9B = 0.58. The 120B is the one whose fit is in question.
         "MXFP4" => 0.55,
+        // MXFP8: 8-bit weights plus one scale byte per 32. Ergo's checkpoint
+        // (attention, shared expert, and embeddings left in BF16/FP32) is
+        // 1,167,159,588,888 bytes / 1,105,550,933,760 params = 1.06.
+        "MXFP8" => 1.06,
         "UD-Q2_K_XL" | "UD-Q2_K_L" | "UD-Q2_K_M" | "UD-Q2_K_S" => 0.37,
         "UD-Q3_K_XL" | "UD-Q3_K_L" | "UD-Q3_K_M" | "UD-Q3_K_S" => 0.48,
         "UD-Q4_K_XL" | "UD-Q4_K_L" | "UD-Q4_K_M" | "UD-Q4_K_S" => 0.58,
@@ -83,6 +87,7 @@ pub fn quant_speed_multiplier(quant: &str) -> f64 {
         "Q2_K" => 1.35,
         "I2_S" | "TQ2_0" | "TQ1_0" => 1.3,
         "MXFP4" => 1.15,
+        "MXFP8" => 0.8,
         "UD-Q2_K_XL" | "UD-Q2_K_L" | "UD-Q2_K_M" | "UD-Q2_K_S" => 1.35,
         "UD-Q3_K_XL" | "UD-Q3_K_L" | "UD-Q3_K_M" | "UD-Q3_K_S" => 1.25,
         "UD-Q4_K_XL" | "UD-Q4_K_L" | "UD-Q4_K_M" | "UD-Q4_K_S" => 1.15,
@@ -112,6 +117,8 @@ pub fn quant_bytes_per_param(quant: &str) -> f64 {
         "I2_S" | "TQ2_0" | "TQ1_0" => 0.40,
         // 4.25 bits/weight: 4-bit values plus one shared 8-bit scale per 32.
         "MXFP4" => 0.53,
+        // 8-bit values plus one 8-bit scale per 32 weights.
+        "MXFP8" => 1.03,
         "UD-Q2_K_XL" | "UD-Q2_K_L" | "UD-Q2_K_M" | "UD-Q2_K_S" => 0.25,
         "UD-Q3_K_XL" | "UD-Q3_K_L" | "UD-Q3_K_M" | "UD-Q3_K_S" => 0.375,
         "UD-Q4_K_XL" | "UD-Q4_K_L" | "UD-Q4_K_M" | "UD-Q4_K_S" => 0.5,
@@ -150,6 +157,7 @@ pub fn quant_is_recognized(quant: &str) -> bool {
             | "TQ2_0"
             | "TQ1_0"
             | "MXFP4"
+            | "MXFP8"
             | "UD-Q2_K_XL"
             | "UD-Q2_K_L"
             | "UD-Q2_K_M"
@@ -200,6 +208,7 @@ pub fn quant_quality_penalty(quant: &str) -> f64 {
         // The precision the model was trained and released in, so there is
         // no quantization loss to charge.
         "MXFP4" => 0.0,
+        "MXFP8" => 0.0,
         "UD-Q2_K_XL" | "UD-Q2_K_L" | "UD-Q2_K_M" | "UD-Q2_K_S" => -12.0,
         "UD-Q3_K_XL" | "UD-Q3_K_L" | "UD-Q3_K_M" | "UD-Q3_K_S" => -8.0,
         "UD-Q4_K_XL" | "UD-Q4_K_L" | "UD-Q4_K_M" | "UD-Q4_K_S" => -5.0,
@@ -578,7 +587,8 @@ impl Capability {
                 || (name.contains("mistral") && name.contains("instruct"))
                 || name.contains("hermes")
                 || (name.contains("gemma-3") && name.ends_with("-it"))
-                || (name.contains("gemma-4") && name.ends_with("-it")))
+                || (name.contains("gemma-4") && name.ends_with("-it"))
+                || name.contains("amazon-fmr/ergo"))
         {
             caps.push(Capability::ToolUse);
         }
@@ -1156,11 +1166,34 @@ impl LlmModel {
             && !self.quantization.eq_ignore_ascii_case("NVFP4")
     }
 
-    /// Returns true if this model uses a pre-quantized format (AWQ/GPTQ/
-    /// AutoRound, or a native NVFP4/MXFP4 safetensors repo) that cannot be
-    /// dynamically re-quantized.
+    /// Returns true if this model uses a fixed checkpoint (AWQ/GPTQ/
+    /// AutoRound, a native NVFP4/MXFP4 safetensors repo, or a published
+    /// MXFP8/BF16 checkpoint) that cannot be dynamically re-quantized.
     pub fn is_prequantized(&self) -> bool {
-        self.format.is_prequantized() || self.is_native_fp4_safetensors()
+        self.format.is_prequantized()
+            || self.is_native_fp4_safetensors()
+            || self.is_published_precision_safetensors()
+    }
+
+    /// True for Ergo's MXFP8 or BF16 safetensors checkpoint, which the catalog
+    /// records as `gguf` because the schema has no format for those
+    /// precisions. vLLM serves that file as published. A BF16 GGUF of any
+    /// other model keeps llama.cpp: `BF16` is a normal weight dtype, and the
+    /// name not containing `gguf` is not evidence that the file is safetensors.
+    pub fn is_published_precision_safetensors(&self) -> bool {
+        let published = matches!(self.quantization.as_str(), "MXFP8" | "BF16");
+        let name = self.name.to_lowercase();
+        let ergo = self
+            .architecture
+            .as_deref()
+            .is_some_and(|arch| arch.eq_ignore_ascii_case("ergo"))
+            || name.contains("amazon-fmr/ergo");
+        self.format == ModelFormat::Gguf
+            && published
+            && ergo
+            && self.gguf_sources.is_empty()
+            && !name.contains("gguf")
+            && !name.contains("mlx")
     }
 
     /// True for a native NVFP4/MXFP4 repo the catalog records as `gguf`
@@ -1532,6 +1565,25 @@ impl LlmModel {
         let params = self.params_b();
         let layout = self.effective_attention_layout();
 
+        // Ergo mixes 16 global layers with 48 sliding-window layers (window
+        // 512). Those local layers are attention, not recurrent state: their
+        // cache is the window, on top of the global layers' full context.
+        if let Some((full_layers, sliding_layers, window)) = self.ergo_sliding_attention()
+            && let Some(head_dim) = self.head_dim
+        {
+            let n_kv_heads = self
+                .num_key_value_heads
+                .or(self.num_attention_heads)
+                .unwrap_or(8);
+            let bpe = kv.bytes_per_element();
+            let layer_bytes = |tokens: f64| -> f64 {
+                2.0 * f64::from(n_kv_heads) * f64::from(head_dim) * tokens * bpe
+            };
+            let full = layer_bytes(f64::from(ctx)) * f64::from(full_layers);
+            let slide = layer_bytes(f64::from(ctx.min(window))) * f64::from(sliding_layers);
+            return (full + slide) / 1_073_741_824.0;
+        }
+
         // MLA caches one compressed latent per token and layer, not K and V per head.
         if let (Some(n_layers), Some(width)) = (self.num_hidden_layers, self.mla_kv_width()) {
             let full_layers = layout.map(|l| l.full).unwrap_or(n_layers);
@@ -1562,6 +1614,22 @@ impl LlmModel {
         let attention_fraction = layout.map(|l| l.compressible_fraction()).unwrap_or(1.0);
         let scale = attention_fraction * kv.bytes_per_element() / 2.0;
         baseline_fp16 * scale
+    }
+
+    /// Ergo's split: every 4th layer attends to the whole context, and the
+    /// rest attend to the last 512 tokens (`global_attention_every_n_layers`
+    /// and `local_attention_window` in config.json).
+    ///
+    /// Returns `(global_layers, sliding_layers, window_tokens)`.
+    fn ergo_sliding_attention(&self) -> Option<(u32, u32, u32)> {
+        let arch = self.architecture.as_deref().unwrap_or("").to_lowercase();
+        let name = self.name.to_lowercase();
+        if arch != "ergo" && !name.contains("amazon-fmr/ergo") {
+            return None;
+        }
+        let layers = self.num_hidden_layers?;
+        let full = layers / 4;
+        Some((full, layers.saturating_sub(full), 512))
     }
 
     /// Per-token, per-layer KV cache width for Multi-head Latent Attention
@@ -2654,6 +2722,7 @@ mod tests {
         assert!(quant_is_recognized("AWQ-8bit"));
         assert!(quant_is_recognized("GPTQ-Int4"));
         assert!(quant_is_recognized("MXFP4"));
+        assert!(quant_is_recognized("MXFP8"));
         // Wrong case must not pass: sizing matches exact labels.
         assert!(!quant_is_recognized("q8_0"));
         assert!(!quant_is_recognized("bogus_quant"));
@@ -5303,6 +5372,80 @@ mod tests {
             quant_speed_multiplier("MXFP4"),
             quant_speed_multiplier("Q4_K_M")
         );
+    }
+
+    #[test]
+    fn test_mxfp8_quant_tables() {
+        // Whole-checkpoint bytes/param from Amazon-FMR/Ergo-mxfp8, not the
+        // 0.58 fallback an unrecognised label would take.
+        assert_eq!(quant_bpp("MXFP8"), 1.06);
+        assert_eq!(quant_bytes_per_param("MXFP8"), 1.03);
+        assert_eq!(quant_quality_penalty("MXFP8"), 0.0);
+        assert_eq!(
+            quant_speed_multiplier("MXFP8"),
+            quant_speed_multiplier("Q8_0")
+        );
+    }
+
+    #[test]
+    fn test_published_precision_checkpoints_stay_fixed() {
+        // Name alone does not lock an older MXFP8 sibling off the quant ladder.
+        let mut named = kv_test_model("MiniMaxAI/MiniMax-M3-MXFP8");
+        assert!(!named.is_prequantized());
+        named.quantization = "MXFP8".to_string();
+        assert!(
+            !named.is_prequantized(),
+            "MXFP8 on a non-Ergo repo stays on the quant ladder"
+        );
+
+        let mut ergo = kv_test_model("Amazon-FMR/Ergo-mxfp8");
+        ergo.quantization = "MXFP8".to_string();
+        ergo.architecture = Some("ergo".to_string());
+        assert!(ergo.is_prequantized());
+
+        let mut gguf = ergo.clone();
+        gguf.name = "someone/Ergo-MXFP8-GGUF".to_string();
+        gguf.architecture = None;
+        assert!(!gguf.is_prequantized());
+
+        // A custom BF16 GGUF keeps llama.cpp, CPU, and Metal.
+        let mut custom_bf16 = kv_test_model("someone/custom-model");
+        custom_bf16.quantization = "BF16".to_string();
+        assert!(!custom_bf16.is_prequantized());
+
+        let mut ergo_bf16 = kv_test_model("Amazon-FMR/Ergo-bf16");
+        ergo_bf16.quantization = "BF16".to_string();
+        ergo_bf16.architecture = Some("ergo".to_string());
+        assert!(ergo_bf16.is_prequantized());
+
+        // F16 stays a normal weight dtype; thousands of catalog entries use it.
+        let mut f16 = kv_test_model("org/model");
+        f16.quantization = "F16".to_string();
+        assert!(!f16.is_prequantized());
+    }
+
+    #[test]
+    fn test_ergo_sliding_window_cache_is_not_recurrent_state() {
+        let mut model = kv_test_model("Amazon-FMR/Ergo");
+        model.architecture = Some("ergo".to_string());
+        model.num_hidden_layers = Some(64);
+        model.num_key_value_heads = Some(8);
+        model.head_dim = Some(128);
+        model.hidden_size = Some(8192);
+        // Not a linear-attention hybrid, so no Qwen-style recurrent charge.
+        assert!(model.effective_attention_layout().is_none());
+        assert_eq!(model.recurrent_state_estimate_gb(), 0.0);
+
+        // 48 sliding layers at a 512-token window, fp16:
+        // 2 * 8 * 128 * 512 * 2 * 48 = 96 MiB, independent of a longer prompt.
+        let sliding_gib = 96.0 / 1024.0;
+        // 16 global layers at 1,048,576 tokens: 64 GiB.
+        let long = model.kv_cache_gb(1_048_576, KvQuant::Fp16);
+        assert!((long - (64.0 + sliding_gib)).abs() < 1e-6, "{long}");
+        // Below the window, every layer uses the real context. One global
+        // layer at 1M tokens is 4 GiB, so 64 layers at 256 tokens are 0.0625 GiB.
+        let short = model.kv_cache_gb(256, KvQuant::Fp16);
+        assert!((short - 0.0625).abs() < 1e-9, "{short}");
     }
 
     #[test]

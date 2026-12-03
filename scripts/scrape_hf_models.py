@@ -542,6 +542,11 @@ TARGET_MODELS = [
     "XiaomiMiMo/MiMo-V2.5",
     "tencent/Hy4-preview",
     "IFM/K2-Horizon-7B",
+    # Amazon Ergo (MoE, Dec 2026). Three checkpoints of one model: the primary
+    # repo is MXFP4, not a Q4 GGUF you quantize yourself.
+    "Amazon-FMR/Ergo",
+    "Amazon-FMR/Ergo-mxfp8",
+    "Amazon-FMR/Ergo-bf16",
 ]
 
 # Bytes-per-parameter for different quantization levels
@@ -556,6 +561,12 @@ QUANT_BPP = {
     "Q4_0":   0.5,
     "Q3_K_M": 0.4375,
     "Q2_K":   0.3125,
+    # Match llmfit-core quant_bpp: MXFP4 is ~4.25 bits on the experts plus
+    # higher-precision attention; MXFP8 is 8-bit weights plus one scale byte
+    # per 32, and Ergo's unquantized tensors pull the whole-checkpoint
+    # average to 1.06.
+    "MXFP4":  0.55,
+    "MXFP8":  1.06,
     "AWQ-4bit": 0.5,
     "AWQ-8bit": 1.0,
     "GPTQ-Int4": 0.5,
@@ -580,6 +591,8 @@ MOE_CONFIGS = {
     "nemotron3_nano": {"num_experts": 128, "active_experts": 6},
     "qwen3_5_moe": {"num_experts": 256, "active_experts": 8},
     "qwen3_vl_moe": {"num_experts": 256, "active_experts": 8},
+    # Amazon Ergo: 256 routed experts, 8 active. The shared expert is separate.
+    "ergo": {"num_experts": 256, "active_experts": 8},
 }
 
 # Published active parameter counts for well-known MoE models
@@ -653,6 +666,22 @@ MOE_ACTIVE_PARAMS = {
     "stepfun-ai/Step-3.7-Flash": 11_000_000_000,
     "XiaomiMiMo/MiMo-V2.5": 15_000_000_000,  # 310B total
     "tencent/Hy4-preview": 49_000_000_000,  # 770B total
+    # Model card: 1.1T total, 55B active per token. The config-based estimate
+    # treats every layer as a full expert pool and lands near 88B.
+    "Amazon-FMR/Ergo": 55_000_000_000,
+    "Amazon-FMR/Ergo-mxfp8": 55_000_000_000,
+    "Amazon-FMR/Ergo-bf16": 55_000_000_000,
+}
+
+# Checkpoints vLLM/SGLang load as published. The default Q4_K_M label is the
+# GGUF a master would be quantized to; these repos are the weights themselves,
+# and their sizes differ by about 2x (MXFP4 626 GB, MXFP8 1.17 TB, BF16 2.22 TB).
+# Kept to these ids so other MXFP8 siblings (MiniMax-M3-MXFP8) stay on the
+# Q4 estimate the catalog already ships.
+PUBLISHED_QUANT = {
+    "Amazon-FMR/Ergo": ("gguf", "MXFP4"),
+    "Amazon-FMR/Ergo-mxfp8": ("gguf", "MXFP8"),
+    "Amazon-FMR/Ergo-bf16": ("gguf", "BF16"),
 }
 
 # Model card lists 32k context; config.json exposes max_position_embeddings=131072.
@@ -661,6 +690,14 @@ CONTEXT_LENGTH_OVERRIDES = {
     # Model card: "natively supports a context length of 1 million tokens";
     # config.json declares max_position_embeddings=10240000.
     "MiniMaxAI/MiniMax-M1-80k": 1_000_000,
+}
+
+# HF createdAt is when the repo was uploaded, which for Ergo is before the
+# December 1, 2026 announcement on the model card.
+RELEASE_DATE_OVERRIDES = {
+    "Amazon-FMR/Ergo": "2026-12-01",
+    "Amazon-FMR/Ergo-mxfp8": "2026-12-01",
+    "Amazon-FMR/Ergo-bf16": "2026-12-01",
 }
 
 # Architecture fields for gated repos whose config.json needs an HF token
@@ -798,6 +835,50 @@ def estimate_vram(total_params: int, quant: str) -> float:
     return round(max(vram_gb, 0.5), 1)
 
 
+def published_quant(repo_id: str, model_format: str, default_quant: str) -> tuple[str, str]:
+    """Precision a checkpoint is served at, when it is not a Q4 GGUF estimate."""
+    return PUBLISHED_QUANT.get(repo_id, (model_format, default_quant))
+
+
+def safetensors_param_count(safetensors: dict | None) -> int | None:
+    """Logical parameter count from HuggingFace safetensors metadata.
+
+    ``total`` counts stored elements. An MXFP8 checkpoint stores one U8 block
+    scale per 32 FP8 weights; those scales are not parameters, and counting
+    them inflates the model (Ergo-mxfp8: 1,139.4B reported, 1,105.6B real).
+    """
+    st = safetensors or {}
+    params = st.get("parameters") if isinstance(st.get("parameters"), dict) else {}
+    counts = [
+        v for v in params.values()
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0
+    ]
+    # One U8 block scale per 32 FP8 weights. Those elements are not parameters.
+    scale_elems = 0
+    for weight_key in ("F8_E4M3", "F8_E5M2"):
+        weights = params.get(weight_key)
+        scales = params.get("U8")
+        if (
+            isinstance(weights, int) and not isinstance(weights, bool)
+            and isinstance(scales, int) and not isinstance(scales, bool)
+            and scales > 0
+            and weights == scales * 32
+        ):
+            scale_elems = scales
+            break
+    reported = st.get("total")
+    has_total = isinstance(reported, int) and not isinstance(reported, bool) and reported > 0
+    if has_total:
+        return reported - scale_elems if reported >= scale_elems else reported
+    if not counts:
+        return None
+    # No aggregate total. Sum the dtype counts, then drop scales once. The
+    # largest dtype alone is only the FP8 weights and would miss BF16 and FP32.
+    if scale_elems:
+        return sum(counts) - scale_elems
+    return max(counts)
+
+
 
 # Architecture fields filled from config.json. A failed fetch returns all-null
 # and used to overwrite good catalog values on the weekly merge. Keep the old
@@ -912,7 +993,10 @@ def extract_arch_metadata(config: dict | None) -> dict:
                 v = v[0] if v else None
             moe_intermediate_size = v
         if shared_expert_intermediate_size is None:
+            # Ergo names the shared expert `shared_intermediate_size`.
             v = src.get("shared_expert_intermediate_size")
+            if v is None:
+                v = src.get("shared_intermediate_size")
             if isinstance(v, list):
                 v = v[0] if v else None
             shared_expert_intermediate_size = v
@@ -1105,6 +1189,8 @@ def infer_use_case(repo_id: str, pipeline_tag: str | None, config: dict | None) 
         return "Advanced reasoning, chain-of-thought"
     if pipeline_tag in ("image-text-to-text", "any-to-any") or "-vl-" in rid:
         return "Multimodal, vision and text"
+    if "amazon-fmr/ergo" in rid:
+        return "Software engineering and agentic coding"
     if "instruct" in rid or "chat" in rid:
         return "Instruction following, chat"
     if "tiny" in rid or "small" in rid or "mini" in rid:
@@ -1219,6 +1305,7 @@ def extract_provider(repo_id: str) -> str:
         "liquidai": "Liquid AI",
         "nc-ai-consortium-vaetki": "NCAI",
         "nc-ai-consortium": "NCAI",
+        "amazon-fmr": "Amazon",
     }
     return mapping.get(org, org)
 
@@ -1286,6 +1373,7 @@ def infer_capabilities(repo_id: str, pipeline_tag: str | None, use_case: str) ->
         or "hermes" in rid
         or ("gemma-3" in rid and rid.endswith("-it"))
         or ("gemma-4" in rid and rid.endswith("-it"))
+        or "amazon-fmr/ergo" in rid
     ):
         caps.append("tool_use")
 
@@ -1428,13 +1516,13 @@ def native_fp4_label(repo_id: str, quant_config: dict | None) -> str | None:
     method = str(qc.get("quant_method", "")).lower()
     algo = str(qc.get("quant_algo", "")).lower()
     lowered = repo_id.lower()
-    # OpenAI's gpt-oss MXFP4 checkpoint format (quant_method "mxfp4", and
-    # gpt-oss fine-tunes that keep it): llama.cpp converts it natively and
-    # llmfit-core's `is_mxfp4_native` sizes it, so keep the Q4_K_M
-    # placeholder. An explicit NVFP4 config is never that format.
+    # OpenAI's gpt-oss MXFP4 checkpoint (quant_method "mxfp4", and fine-tunes
+    # that keep it): llama.cpp converts it natively and llmfit-core's
+    # `is_mxfp4_native` sizes it, so the Q4_K_M placeholder stays. Every other
+    # quant_method=mxfp4 repo is a vLLM safetensors checkpoint (Amazon Ergo)
+    # and is labelled MXFP4 once the method is recognised below. An explicit
+    # NVFP4 config is never the gpt-oss format.
     gpt_oss = any(tag in lowered for tag in ("gpt-oss", "gpt_oss", "gptoss"))
-    if method == "mxfp4":
-        return None
     explicit = None
     for text in (method, algo):
         if "nvfp4" in text:
@@ -1505,12 +1593,7 @@ def scrape_model(repo_id: str) -> dict | None:
         return None
 
     # Extract parameter count from safetensors metadata
-    safetensors = info.get("safetensors", {})
-    total_params = safetensors.get("total")
-    if not total_params:
-        params_by_dtype = safetensors.get("parameters", {})
-        if params_by_dtype:
-            total_params = max(params_by_dtype.values())
+    total_params = safetensors_param_count(info.get("safetensors"))
 
     if not total_params:
         print(f"  ⚠ No parameter count found for {repo_id}", file=sys.stderr)
@@ -1526,6 +1609,7 @@ def scrape_model(repo_id: str) -> dict | None:
     model_format, default_quant = detect_quant_format(repo_id, full_config)
     if pipeline_tag == "text-to-speech":
         model_format, default_quant = ("safetensors", "F16")
+    model_format, default_quant = published_quant(repo_id, model_format, default_quant)
     context_length = CONTEXT_LENGTH_OVERRIDES.get(
         repo_id,
         infer_context_length(full_config) if full_config else infer_context_length(config),
@@ -1567,7 +1651,9 @@ def scrape_model(repo_id: str) -> dict | None:
         "architecture": architecture,
         "hf_downloads": info.get("downloads", 0),
         "hf_likes": info.get("likes", 0),
-        "release_date": release_date_from_created_at(info.get("createdAt")),
+        "release_date": RELEASE_DATE_OVERRIDES.get(
+            repo_id, release_date_from_created_at(info.get("createdAt"))
+        ),
         **arch_meta,
     }
 
@@ -2534,12 +2620,7 @@ def _process_listing(
         return None
 
     # Try safetensors metadata first
-    safetensors = m.get("safetensors", {})
-    total_params = safetensors.get("total")
-    if not total_params:
-        params_by_dtype = safetensors.get("parameters", {})
-        if params_by_dtype:
-            total_params = max(params_by_dtype.values())
+    total_params = safetensors_param_count(m.get("safetensors"))
 
     param_source = "safetensors"
 
@@ -2775,6 +2856,7 @@ def _build_discovered_model(listing: dict) -> dict | None:
     model_format, default_quant = detect_quant_format(repo_id, full_config)
     if pipeline_tag == "text-to-speech":
         model_format, default_quant = ("safetensors", "F16")
+    model_format, default_quant = published_quant(repo_id, model_format, default_quant)
     context_length = CONTEXT_LENGTH_OVERRIDES.get(
         repo_id,
         infer_context_length(full_config) if full_config else infer_context_length(config),
@@ -2812,7 +2894,9 @@ def _build_discovered_model(listing: dict) -> dict | None:
         "architecture": architecture,
         "hf_downloads": listing.get("downloads", 0),
         "hf_likes": listing.get("likes", 0),
-        "release_date": release_date_from_created_at(listing.get("createdAt")),
+        "release_date": RELEASE_DATE_OVERRIDES.get(
+            repo_id, release_date_from_created_at(listing.get("createdAt"))
+        ),
         **arch_meta,
         "_discovered": True,
     }

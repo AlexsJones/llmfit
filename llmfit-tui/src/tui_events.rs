@@ -1126,17 +1126,7 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
         }
 
         // Download model via best provider (requires confirmation)
-        KeyCode::Char('d')
-            if app.ollama_available
-                || app.mlx_available
-                || app.llamacpp_available
-                || app.lmstudio_available
-                || app.vllm_available =>
-        {
-            if app.pull_active.is_none() {
-                app.start_download();
-            }
-        }
+        KeyCode::Char('d') if app.pull_active.is_none() => app.start_download(),
 
         // Refresh installed models
         KeyCode::Char('r')
@@ -2488,6 +2478,27 @@ mod tests {
             !app.show_downloads,
             "informational status is not a download control"
         );
+    }
+
+    #[test]
+    fn download_key_reports_when_no_runtime_is_available() {
+        let mut app = normal_mode_app();
+        app.ollama_available = false;
+        app.mlx_available = false;
+        app.llamacpp_available = false;
+        app.docker_mr_available = false;
+        app.lmstudio_available = false;
+        app.vllm_available = false;
+
+        handle_key(&mut app, plain('d'));
+
+        assert!(
+            app.pull_status
+                .as_deref()
+                .is_some_and(|s| s.contains("No runtime available"))
+        );
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert!(app.pull_active.is_none());
     }
 
     #[test]

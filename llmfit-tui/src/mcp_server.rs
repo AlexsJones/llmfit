@@ -2,7 +2,7 @@ use llmfit_core::fit::{
     CalcConfig, FitLevel, InferenceRuntime, ModelFit, SortColumn, rank_models_by_fit_opts_col,
 };
 use llmfit_core::hardware::{GpuBackend, SystemSpecs};
-use llmfit_core::models::{LlmModel, ModelDatabase, UseCase};
+use llmfit_core::models::{KvQuant, LlmModel, ModelDatabase, UseCase};
 use llmfit_core::plan::{PlanRequest, estimate_model_plan_with_config};
 use llmfit_core::providers::{
     DockerModelRunnerProvider, LlamaCppProvider, LmStudioProvider, MlxProvider, ModelProvider,
@@ -51,6 +51,20 @@ pub struct PlanHardwareParams {
     pub quant: Option<String>,
     /// Target tokens per second
     pub target_tps: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct EstimateConcurrencyParams {
+    /// Model name to estimate for
+    pub model: String,
+    /// Quantization level (default: the best quant that fits)
+    pub quant: Option<String>,
+    /// KV cache quantization: fp16, fp8, q8_0, q4_0, tq (default: fp16)
+    pub kv_quant: Option<String>,
+    /// Context length per session (default: a ladder of common lengths)
+    pub context: Option<u32>,
+    /// Number of concurrent users to find the largest context for
+    pub users: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -258,6 +272,77 @@ impl LlmfitMcpServer {
             }
             Err(e) => Err(serde_json::json!({ "error": e }).to_string()),
         }
+    }
+
+    /// Estimate how many concurrent sessions a model can serve on this hardware
+    #[tool(
+        name = "estimate_concurrency",
+        description = "Estimate how many concurrent sessions of a model fit on this hardware at each context length, or the largest context for a number of users"
+    )]
+    async fn estimate_concurrency(
+        &self,
+        params: Parameters<EstimateConcurrencyParams>,
+    ) -> Result<String, String> {
+        let params = params.0;
+        let error = |message: String| serde_json::json!({ "error": message }).to_string();
+        if let Some(q) = params.quant.as_deref()
+            && !llmfit_core::models::quant_is_recognized(q)
+        {
+            return Err(error(format!(
+                "unrecognized quant '{q}': expected a known label such as Q4_K_M, Q6_K, Q8_0, or mlx-4bit"
+            )));
+        }
+        if params.context == Some(0) || params.users == Some(0) {
+            return Err(error(
+                "context and users must be positive integers".to_string(),
+            ));
+        }
+        let kv = match params.kv_quant.as_deref() {
+            Some(s) => KvQuant::parse(s).ok_or_else(|| {
+                error(format!(
+                    "Unsupported kv_quant '{s}'. Valid: fp16, fp8, q8_0, q4_0, tq"
+                ))
+            })?,
+            None => KvQuant::Fp16,
+        };
+        let Some(model) = self
+            .models
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(&params.model))
+        else {
+            return Err(error(format!("model '{}' not found", params.model)));
+        };
+
+        let fit = llmfit_core::analysis::analyze_with_optional_config(
+            model,
+            &self.specs,
+            self.context_limit,
+            self.calc_config.as_ref(),
+        );
+        let quant = params.quant.unwrap_or_else(|| fit.best_quant.clone());
+        let contexts: Vec<u32> = match params.context {
+            Some(c) => vec![c],
+            None => llmfit_core::concurrency::DEFAULT_CONTEXT_LADDER.to_vec(),
+        };
+        let estimate = llmfit_core::concurrency::estimate_concurrency(
+            &fit.model,
+            fit.memory_available_gb,
+            &quant,
+            kv,
+            &contexts,
+            fit.run_mode,
+            self.context_limit,
+        );
+
+        let result = serde_json::json!({
+            "model": fit.model.name,
+            "run_mode": serve_shared::run_mode_code(fit.run_mode),
+            "fit_level": serve_shared::fit_level_code(fit.fit_level),
+            "target_users": params.users,
+            "max_context_for_target": params.users.and_then(|u| estimate.max_context_for(u)),
+            "estimate": estimate,
+        });
+        Ok(serde_json::to_string_pretty(&result).unwrap_or_default())
     }
 
     /// Estimate the disk needed to keep a library of runnable models
@@ -777,6 +862,53 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].runtime, "ramalama");
         assert_eq!(models[0].name, "model-x");
+    }
+
+    #[test]
+    fn estimate_concurrency_reports_the_ladder_and_tool_errors() {
+        let server = server_with(unified_specs(), None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let estimate = |model: &str, kv_quant: Option<&str>, context: Option<u32>| {
+            runtime.block_on(
+                server.estimate_concurrency(Parameters(EstimateConcurrencyParams {
+                    model: model.to_string(),
+                    quant: None,
+                    kv_quant: kv_quant.map(str::to_string),
+                    context,
+                    users: Some(4),
+                })),
+            )
+        };
+
+        let output = estimate("openai/gpt-oss-120b", None, None).expect("estimate");
+        let json: Value = serde_json::from_str(&output).expect("estimate JSON");
+        assert_eq!(json["model"], "openai/gpt-oss-120b");
+        assert_eq!(json["target_users"], 4);
+        assert!(json["run_mode"].is_string());
+        let ladder = json["estimate"]["ladder"].as_array().expect("ladder");
+        assert_eq!(
+            ladder.len(),
+            llmfit_core::concurrency::DEFAULT_CONTEXT_LADDER.len()
+        );
+        let best_for_four = ladder
+            .iter()
+            .filter(|s| s["max_sessions"].as_u64().unwrap() >= 4)
+            .filter_map(|s| s["effective_context"].as_u64())
+            .max()
+            .expect("a context that fits 4 users");
+        assert_eq!(json["max_context_for_target"], best_for_four);
+
+        for result in [
+            estimate("no/such-model", None, None),
+            estimate("openai/gpt-oss-120b", Some("int3"), None),
+            estimate("openai/gpt-oss-120b", None, Some(0)),
+        ] {
+            let call = result.into_call_tool_result().expect("tool result");
+            assert!(matches!(call, CallToolResponse::Complete(r) if r.is_error == Some(true)));
+        }
     }
 
     #[test]

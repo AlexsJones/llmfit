@@ -16,6 +16,7 @@ const SUPPORTED_QUANTS: &[&str] = &[
     "Q3_K_M",
     "Q2_K",
     "MXFP4",
+    "MXFP8",
     "mlx-8bit",
     "mlx-4bit",
     "AWQ-4bit",
