@@ -9,10 +9,10 @@
 //! previously fetched models without needing to rebuild the binary.
 
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use crate::models::{Capability, LlmModel, ModelFormat};
+use crate::models::{Capability, CatalogModel, LlmModel, ModelFormat};
 
 const HF_API: &str = "https://huggingface.co/api/models";
 
@@ -38,7 +38,7 @@ const PRIMARY_UPDATE_PIPELINE: &str = "text-generation";
 /// made `is_accepted_pipeline()` reject every entry and cache nothing.
 ///
 /// `license` is deliberately absent: it is not an expandable property (the
-/// API rejects it), and `map_to_llm_model()` already recovers it from the
+/// API rejects it), and `catalog_model_from_hf()` already recovers it from the
 /// `license:` prefix in `tags`.
 const HF_LIST_EXPAND: &[&str] = &[
     "pipeline_tag",
@@ -60,9 +60,9 @@ fn pipeline_query_limit(limit: usize, pipeline: &str) -> usize {
 // ── Cache helpers ─────────────────────────────────────────────────────────────
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct CacheEnvelope {
+struct CacheEnvelope<T> {
     version: u32,
-    models: Vec<LlmModel>,
+    models: T,
 }
 
 /// Returns the llmfit data directory.
@@ -81,6 +81,13 @@ pub fn cache_file() -> Option<PathBuf> {
 /// Returns an empty vec if the cache is missing, corrupt, or was written by
 /// a different schema version (triggering a silent re-fetch on next update).
 pub fn load_cache() -> Vec<LlmModel> {
+    load_catalog_cache()
+        .into_iter()
+        .map(|entry| entry.model)
+        .collect()
+}
+
+pub(crate) fn load_catalog_cache() -> Vec<CatalogModel> {
     let path = match cache_file() {
         Some(p) if p.exists() => p,
         _ => return vec![],
@@ -88,7 +95,7 @@ pub fn load_cache() -> Vec<LlmModel> {
     let Ok(content) = std::fs::read_to_string(&path) else {
         return vec![];
     };
-    match serde_json::from_str::<CacheEnvelope>(&content) {
+    match serde_json::from_str::<CacheEnvelope<Vec<CatalogModel>>>(&content) {
         Ok(env) if env.version == CACHE_VERSION => env.models,
         // Version mismatch or old unversioned format — discard stale cache.
         _ => vec![],
@@ -96,14 +103,30 @@ pub fn load_cache() -> Vec<LlmModel> {
 }
 
 /// Persist a model list to the cache file, creating the directory if needed.
+/// Retains recorded pipeline tags for models with the same exact name.
 pub fn save_cache(models: &[LlmModel]) -> Result<(), String> {
+    let tags: HashMap<_, _> = load_catalog_cache()
+        .into_iter()
+        .filter_map(|entry| Some((entry.model.name, entry.pipeline_tag?)))
+        .collect();
+    let entries: Vec<_> = models
+        .iter()
+        .map(|model| CatalogModel {
+            pipeline_tag: tags.get(&model.name).cloned(),
+            model: model.clone(),
+        })
+        .collect();
+    write_cache(&entries)
+}
+
+fn write_cache(models: &[CatalogModel]) -> Result<(), String> {
     let path = cache_file().ok_or_else(|| "Cannot determine cache directory".to_string())?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create cache dir: {e}"))?;
     }
     let envelope = CacheEnvelope {
         version: CACHE_VERSION,
-        models: models.to_vec(),
+        models,
     };
     let json =
         serde_json::to_string_pretty(&envelope).map_err(|e| format!("Serialize error: {e}"))?;
@@ -673,14 +696,14 @@ fn is_accepted_pipeline(hf: &HfApiModel) -> bool {
             .any(|t| ACCEPTED_PIPELINES.contains(&t.as_str()))
 }
 
-/// Convert a raw HF API entry into an `LlmModel`.
-/// Returns `None` for models that cannot be characterised as text-generation.
+/// Convert a raw HF API entry into a `CatalogModel`.
+/// Returns `None` for models outside the accepted pipelines.
 ///
-/// When `token` is provided, also fetches `config.json` to populate the
-/// architecture metadata used by the precise KV cache formula
-/// (`num_hidden_layers`, `num_attention_heads`, `num_key_value_heads`,
-/// `head_dim`). The fetch is best-effort and silently degrades to `None`.
-fn map_to_llm_model(hf: HfApiModel, token: Option<&str>) -> Option<LlmModel> {
+/// Also fetches `config.json` to populate the architecture metadata used by
+/// the precise KV cache formula (`num_hidden_layers`, `num_attention_heads`,
+/// `num_key_value_heads`, `head_dim`). The fetch is best-effort and silently
+/// degrades to `None`.
+fn catalog_model_from_hf(hf: HfApiModel, token: Option<&str>) -> Option<CatalogModel> {
     if !is_accepted_pipeline(&hf) {
         return None;
     }
@@ -815,7 +838,7 @@ fn map_to_llm_model(hf: HfApiModel, token: Option<&str>) -> Option<LlmModel> {
         params_raw,
     );
 
-    Some(LlmModel {
+    let model = LlmModel {
         name: hf.id.clone(),
         provider,
         parameter_count: param_str,
@@ -854,6 +877,10 @@ fn map_to_llm_model(hf: HfApiModel, token: Option<&str>) -> Option<LlmModel> {
         vocab_size,
         shared_expert_intermediate_size,
         architecture,
+    };
+    Some(CatalogModel {
+        model,
+        pipeline_tag: hf.pipeline_tag,
     })
 }
 
@@ -903,11 +930,8 @@ pub fn update_model_cache(
         .collect();
 
     // Load the existing cache so we can append to it.
-    let mut cached = load_cache();
-    let already_cached: HashSet<String> = cached
-        .iter()
-        .map(|m| crate::models::canonical_slug(&m.name))
-        .collect();
+    let mut cached = load_catalog_cache();
+    let already_cached: HashSet<String> = cached.iter().map(CatalogModel::canonical_slug).collect();
 
     let token = opts.token.as_deref();
     let mut all_hf: Vec<HfApiModel> = Vec::new();
@@ -979,7 +1003,7 @@ pub fn update_model_cache(
         if embedded_names.contains(&id_slug) || already_cached.contains(&id_slug) {
             continue;
         }
-        if let Some(model) = map_to_llm_model(hf, token) {
+        if let Some(model) = catalog_model_from_hf(hf, token) {
             cached.push(model);
             new_count += 1;
         }
@@ -990,7 +1014,7 @@ pub fn update_model_cache(
         "Saving {} cached models ({} new)...",
         total, new_count
     ));
-    save_cache(&cached)?;
+    write_cache(&cached)?;
 
     Ok((new_count, total))
 }
@@ -998,6 +1022,81 @@ pub fn update_model_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn public_cache_round_trip_preserves_pipeline_tags() {
+        const CHILD_DIR: &str = "LLMFIT_TEST_CACHE_ROUND_TRIP_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            assert_eq!(cache_dir().unwrap(), PathBuf::from(dir).join("llmfit"));
+            let mut models = load_cache();
+            assert_eq!(models.len(), 1);
+            let mut other = models[0].clone();
+            other.name = "another-publisher/fixture-model".into();
+            other.use_case = "Testing".into();
+            models.push(other);
+            save_cache(&models).unwrap();
+            let db = crate::ModelDatabase::new();
+            assert_eq!(
+                db.pipeline_tag("fixture/fixture-model"),
+                Some("translation")
+            );
+            assert_eq!(db.pipeline_tag("another-publisher/fixture-model"), None);
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("llmfit-cache-round-trip-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let cache = dir.join("llmfit");
+        std::fs::create_dir(&cache).unwrap();
+        let fixture = serde_json::json!({
+            "version": CACHE_VERSION,
+            "models": [{
+                "name": "fixture/fixture-model", "provider": "fixture", "parameter_count": "1B",
+                "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "quantization": "F16",
+                "context_length": 1024, "use_case": "General purpose", "pipeline_tag": "translation"
+            }]
+        });
+        std::fs::write(cache.join("hf_models_cache.json"), fixture.to_string()).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "update::tests::public_cache_round_trip_preserves_pipeline_tags",
+            ])
+            .env(CHILD_DIR, &dir)
+            .env("XDG_DATA_HOME", &dir)
+            .env_remove("LLMFIT_CUSTOM_MODELS")
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn pipeline_tag_round_trips_without_invalidating_older_caches() {
+        let legacy = serde_json::json!({
+            "version": CACHE_VERSION,
+            "models": [{
+                "name": "example/model", "provider": "example", "parameter_count": "1B",
+                "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "quantization": "F16",
+                "context_length": 1024, "use_case": "General purpose"
+            }]
+        });
+        let mut cache: CacheEnvelope<Vec<CatalogModel>> = serde_json::from_value(legacy).unwrap();
+        assert!(cache.models[0].pipeline_tag.is_none());
+        cache.models[0].pipeline_tag = Some("translation".into());
+        let json = serde_json::to_value(cache).unwrap();
+        assert_eq!(json["models"][0]["pipeline_tag"], "translation");
+        let old_reader: CacheEnvelope<Vec<LlmModel>> =
+            serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(old_reader.models[0].name, "example/model");
+        let reloaded: CacheEnvelope<Vec<CatalogModel>> = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            reloaded.models[0].pipeline_tag.as_deref(),
+            Some("translation")
+        );
+    }
 
     #[test]
     fn test_parse_param_str_billions() {
