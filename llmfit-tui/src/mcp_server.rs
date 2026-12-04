@@ -78,6 +78,7 @@ pub struct LlmfitMcpServer {
     /// server describes the machine it runs on (issue #969).
     calc_config: Option<CalcConfig>,
     node_name: String,
+    #[allow(dead_code)]
     tool_router: ToolRouter<Self>,
 }
 

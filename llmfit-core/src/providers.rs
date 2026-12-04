@@ -3526,6 +3526,7 @@ fn parse_ramalama_store(json: &[u8]) -> Option<(HashSet<String>, usize)> {
     Some((set, count))
 }
 
+#[cfg(test)]
 fn resolve_ramalama_detection(
     server_models: Option<(HashSet<String>, usize)>,
     store_models: Option<(HashSet<String>, usize)>,

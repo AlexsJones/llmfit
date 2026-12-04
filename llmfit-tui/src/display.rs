@@ -57,7 +57,7 @@ pub fn display_all_models(models: &[LlmModel], sort: SortColumn) {
             });
         }
         SortColumn::Ctx => {
-            models.sort_by(|a, b| b.context_length.cmp(&a.context_length));
+            models.sort_by_key(|m| std::cmp::Reverse(m.context_length));
         }
         SortColumn::MemPct => {
             models.sort_by(|a, b| {
@@ -496,17 +496,6 @@ pub fn display_search_results(models: &[&LlmModel], query: &str) {
 // ────────────────────────────────────────────────────────────────────
 // JSON output for machine consumption (OpenClaw skills, scripts, etc.)
 // ────────────────────────────────────────────────────────────────────
-
-/// Serialize system specs to JSON and print to stdout.
-pub fn display_json_system(specs: &SystemSpecs) {
-    let output = serde_json::json!({
-        "system": system_json(specs),
-    });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&output).expect("JSON serialization failed")
-    );
-}
 
 /// Serialize system specs + model fits to JSON and print to stdout.
 pub fn display_json_fits(specs: &SystemSpecs, fits: &[ModelFit]) {

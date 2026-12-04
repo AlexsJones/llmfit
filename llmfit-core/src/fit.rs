@@ -496,9 +496,7 @@ impl ModelFit {
         // pre-quantized models default to vLLM, falling back to auto-detect.
         let runtime = if let Some(forced) = force_runtime {
             forced
-        } else if system.cluster_mode {
-            InferenceRuntime::Vllm
-        } else if model.is_prequantized() {
+        } else if system.cluster_mode || model.is_prequantized() {
             InferenceRuntime::Vllm
         } else if system.backend == GpuBackend::Metal && system.unified_memory {
             InferenceRuntime::Mlx
@@ -1301,11 +1299,11 @@ pub fn rank_models_by_fit_opts_col_dir(
 /// original per-backend constant `K`.
 ///
 /// References:
-///  - kipply, "Transformer Inference Arithmetic" (2022)
-///  - ggerganov, llama.cpp Apple Silicon benchmarks (Discussion #4167)
-///  - Google, "Efficiently Scaling Transformer Inference" (arXiv:2211.05102)
-///  - ggerganov, llama.cpp NVIDIA T4 benchmarks (Discussion #4225)
-
+///   - kipply, "Transformer Inference Arithmetic" (2022)
+///   - ggerganov, llama.cpp Apple Silicon benchmarks (Discussion #4167)
+///   - Google, "Efficiently Scaling Transformer Inference" (arXiv:2211.05102)
+///   - ggerganov, llama.cpp NVIDIA T4 benchmarks (Discussion #4225)
+///
 /// VRAM utilization threshold above which MoE cache-pressure penalty applies.
 /// Below this, inactive experts don't significantly compete for L2 cache.
 const VRAM_PRESSURE_UTIL_THRESHOLD: f64 = 0.60;

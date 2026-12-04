@@ -2226,6 +2226,7 @@ impl SystemSpecs {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     fn parse_cpu_name_from_cpuinfo(text: &str) -> Option<String> {
         for key in ["model name", "hardware", "processor", "cpu model", "model"] {
             for line in text.lines() {
@@ -2531,13 +2532,6 @@ fn detect_running_in_wsl() -> bool {
         })
 }
 
-/// Check if the CPU name indicates an AMD APU with unified memory architecture.
-/// These APUs share the full system RAM between CPU and GPU (like Apple Silicon).
-/// Currently covers:
-///  - Ryzen AI MAX / MAX+ (Strix Halo): up to 128 GB unified.
-///  - Ryzen AI 9 / 7 / 5 (Strix Point, Krackan Point): configurable shared
-///    memory, users can allocate most of system RAM to GPU via BIOS.
-/// All Ryzen AI APUs have integrated Radeon GPUs that share system memory.
 /// Placeholder GPU-name tokens that mean detection failed to read a real
 /// marketing name (rocm-smi prints "N/A" when it can't load libdrm). These
 /// must never be used as an actual GPU identity.
@@ -2559,6 +2553,14 @@ fn is_generic_amd_gpu_name(name: &str) -> bool {
     )
 }
 
+/// Check if the CPU name indicates an AMD APU with unified memory architecture.
+/// These APUs share the full system RAM between CPU and GPU (like Apple Silicon).
+/// Currently covers:
+///  - Ryzen AI MAX / MAX+ (Strix Halo): up to 128 GB unified.
+///  - Ryzen AI 9 / 7 / 5 (Strix Point, Krackan Point): configurable shared
+///    memory, users can allocate most of system RAM to GPU via BIOS.
+///
+/// All Ryzen AI APUs have integrated Radeon GPUs that share system memory.
 fn is_amd_unified_memory_apu(cpu_name: &str) -> bool {
     let lower = cpu_name.to_lowercase();
     // Only "Ryzen AI MAX" / "Ryzen AI MAX+" APUs have a large unified memory
@@ -2568,10 +2570,7 @@ fn is_amd_unified_memory_apu(cpu_name: &str) -> bool {
     // Examples that match:
     //   "AMD Ryzen AI MAX+ 395 w/ Radeon 8060S"
     //   "AMD Ryzen AI MAX 390"
-    if lower.contains("ryzen ai max") {
-        return true;
-    }
-    false
+    lower.contains("ryzen ai max")
 }
 
 /// True for any AMD APU whose iGPU shares system RAM — the population that can

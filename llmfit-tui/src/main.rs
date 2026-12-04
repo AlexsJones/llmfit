@@ -1342,8 +1342,8 @@ fn run_hardware(action: HardwareAction, json: bool) -> Result<(), String> {
 
             println!("\n=== Hardware profiles ===");
             println!(
-                "{:<26} {:>9} {:>8} {:>11} {:>13}  {}",
-                "NAME", "RAM", "UNIFIED", "GPU BW", "FP16 TFLOP/S", "SOURCE"
+                "{:<26} {:>9} {:>8} {:>11} {:>13}  SOURCE",
+                "NAME", "RAM", "UNIFIED", "GPU BW", "FP16 TFLOP/S"
             );
             for loaded in &catalog.profiles {
                 let hw = &loaded.profile.hardware;
@@ -1580,6 +1580,7 @@ fn run_hardware(action: HardwareAction, json: bool) -> Result<(), String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_fit(
     perfect: bool,
     tool_use: bool,
@@ -1731,6 +1732,7 @@ fn selector_error_kind(message: &str) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_diff(
     model_a: Option<String>,
     model_b: Option<String>,
@@ -1936,6 +1938,7 @@ fn draw_boot_screen(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_recommend(
     limit: usize,
     use_case: Option<String>,
@@ -3205,7 +3208,7 @@ fn display_quality_result(result: &quality::ModelQualityResult) {
             "  {:20} {:>5.1}    {:>10}  {:>7.1}",
             truncate_str(&rs.role, 20),
             rs.quality,
-            &speed_str,
+            speed_str,
             rs.composite,
         );
     }

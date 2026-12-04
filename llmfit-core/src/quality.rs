@@ -146,7 +146,7 @@ pub fn evaluate_response(text: &str, rules: &[ScoringRule]) -> f64 {
             score += rule.weight;
         }
     }
-    (score.max(0).min(10)) as f64
+    score.clamp(0, 10) as f64
 }
 
 /// Extract a code block from a markdown-fenced response.

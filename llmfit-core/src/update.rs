@@ -296,9 +296,7 @@ fn normalize_language(value: &str) -> Option<String> {
     }
 
     let mut parts = lang.split('-');
-    let Some(primary) = parts.next() else {
-        return None;
-    };
+    let primary = parts.next()?;
     if !primary.chars().all(|c| c.is_ascii_alphabetic()) {
         return None;
     }
@@ -412,9 +410,11 @@ struct HfConfig {
     shared_expert_intermediate_size: Option<u32>,
     #[serde(default)]
     n_shared_experts: Option<u32>,
-    // Expert count naming variants
+    // Expert count naming variants (deserialized for schema parity; not read yet)
+    #[allow(dead_code)]
     #[serde(default)]
     n_routed_experts: Option<u32>,
+    #[allow(dead_code)]
     #[serde(default)]
     num_local_experts: Option<u32>,
     // Nested config (Qwen3.5 vision+text models store LLM params under text_config)
