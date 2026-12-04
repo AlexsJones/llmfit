@@ -363,6 +363,32 @@ pub(crate) fn bench_summary_rows(roles: usize) -> usize {
     5 + roles
 }
 
+/// Two JSON values are the same but for the last digits of their numbers.
+/// A number written to the cache and read back can come out a hair off, so
+/// a result is compared to its saved copy with this, not with `==`. Scores
+/// and timings of another run differ by far more.
+fn json_same_but_for_rounding(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => match (x.as_f64(), y.as_f64()) {
+            (Some(x), Some(y)) => (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0),
+            _ => x == y,
+        },
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y)
+                    .all(|(x, y)| json_same_but_for_rounding(x, y))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(key, x)| y.get(key).is_some_and(|y| json_same_but_for_rounding(x, y)))
+        }
+        _ => a == b,
+    }
+}
+
 /// Bench `models` one after another, reporting progress on `tx`. Every
 /// finished test is sent with its whole response.
 ///
@@ -5671,7 +5697,9 @@ impl App {
     /// Whole responses belong to the result they came with. Before `loaded`
     /// replaces the results in memory, drop the responses of every model
     /// whose result is not the same in both: another llmfit rewrote the
-    /// cache, and its scores are not those of the answers kept here.
+    /// cache, and its scores are not those of the answers kept here. The
+    /// result in memory may itself have been read from the cache, so the
+    /// two are compared but for the rounding of their numbers.
     fn keep_responses_of_unchanged_results(&mut self, loaded: &[quality::ModelQualityResult]) {
         let current = &self.bench_results;
         self.bench_responses.retain(|model, _| {
@@ -5679,7 +5707,10 @@ impl App {
             let theirs = loaded.iter().find(|r| &r.model == model);
             match (ours, theirs) {
                 (Some(ours), Some(theirs)) => {
-                    serde_json::to_value(ours).ok() == serde_json::to_value(theirs).ok()
+                    match (serde_json::to_value(ours), serde_json::to_value(theirs)) {
+                        (Ok(ours), Ok(theirs)) => json_same_but_for_rounding(&ours, &theirs),
+                        _ => false,
+                    }
                 }
                 _ => false,
             }
@@ -8033,5 +8064,90 @@ mod tests {
         );
         // "c" lost its result, and its answers with it.
         assert!(!app.bench_responses.contains_key("c"));
+    }
+
+    #[test]
+    fn reopening_keeps_responses_when_saved_numbers_come_back_rounded() {
+        let path = bench_cache_test_path("rounded");
+        let answer = long_response();
+        // Timings as a run gives them: not round, and of the kind that can
+        // come back from the cache a last digit off.
+        let numbers = [
+            1.4598592875526901,
+            3.4644730582369934,
+            10.146605827737277,
+            11.148937269885531,
+            11.483048418822799,
+            12.485383870302835,
+        ];
+        let mut result = bench_result("a");
+        result.overall_speed = numbers[0];
+        result.test_results = numbers
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let mut t = test_result("coding", &format!("t{i}"), &answer);
+                t.tok_per_sec = *n;
+                t.wall_time_sec = n / 7.0;
+                t.ttft_ms = Some(n * 3.0);
+                t
+            })
+            .collect();
+        let mut app = app_with_ollama_models(&["a"]);
+        app.bench_results = vec![result];
+        app.bench_responses
+            .insert("a".to_string(), vec![answer.clone(); numbers.len()]);
+        app.write_bench_cache(&path);
+        let preview = app.bench_results[0].test_results[0]
+            .response_preview
+            .clone();
+
+        // Reopening the view reloads the cache, as often as the view is
+        // reopened: the responses stay with their results every time.
+        for _ in 0..3 {
+            assert_eq!(app.read_bench_cache(&path), BenchCacheLoad::Complete);
+            for i in 0..numbers.len() {
+                assert_eq!(
+                    app.bench_full_response("a", i, &preview),
+                    Some(answer.as_str()),
+                    "test {i}"
+                );
+            }
+        }
+        // The cache is written again from what was read, and read again.
+        app.write_bench_cache(&path);
+        assert_eq!(app.read_bench_cache(&path), BenchCacheLoad::Complete);
+        assert!(app.bench_full_response("a", 0, &preview).is_some());
+
+        // A timing that really changed is another run.
+        let mut other = app_with_ollama_models(&["a"]);
+        other.bench_results = app.bench_results.clone();
+        other.bench_results[0].test_results[2].wall_time_sec += 0.001;
+        other.write_bench_cache(&path);
+        let _ = app.read_bench_cache(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(app.bench_full_response("a", 0, &preview), None);
+    }
+
+    #[test]
+    fn json_comparison_allows_rounding_and_nothing_else() {
+        use serde_json::json;
+        let a = json!({"n": 1.4598592875526901, "list": [1, 2.5, "x"], "none": null});
+        let rounded = json!({"n": 1.45985928755269, "list": [1, 2.5, "x"], "none": null});
+        assert!(json_same_but_for_rounding(&a, &rounded));
+        assert!(json_same_but_for_rounding(&json!(0.0), &json!(0.0)));
+
+        for other in [
+            json!({"n": 1.4598593, "list": [1, 2.5, "x"], "none": null}),
+            json!({"n": 1.4598592875526901, "list": [1, 2.5], "none": null}),
+            json!({"n": 1.4598592875526901, "list": [1, 2.5, "y"], "none": null}),
+            json!({"n": 1.4598592875526901, "list": [1, 2.5, "x"]}),
+            json!({"n": 1.4598592875526901, "list": [1, 2.5, "x"], "none": 0}),
+            json!({"n": 1.4598592875526901, "list": [1, 2.5, "x"], "nope": null}),
+            json!({"n": "1.4598592875526901", "list": [1, 2.5, "x"], "none": null}),
+        ] {
+            assert!(!json_same_but_for_rounding(&a, &other), "{other}");
+            assert!(!json_same_but_for_rounding(&other, &a), "{other}");
+        }
     }
 }
