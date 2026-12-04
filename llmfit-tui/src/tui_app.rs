@@ -3101,12 +3101,11 @@ impl App {
     /// Try to find cached benchmark data matching the user's detected hardware.
     fn find_cached_for_specs(&self) -> Option<llmfit_core::benchmarks::LeaderboardResponse> {
         let gpu_name = self.specs.gpu_name.as_deref().unwrap_or("");
-        let lower = gpu_name.to_lowercase();
 
         // Try each preset and see if the GPU name matches
         for preset in llmfit_core::benchmarks::HardwarePreset::all() {
             if let Some(hw_name) = preset.hardware_name
-                && lower.contains(&hw_name.to_lowercase())
+                && llmfit_core::benchmarks::gpu_matches_hardware_name(gpu_name, hw_name)
                 && let Some(cached) =
                     llmfit_core::benchmarks::cached_leaderboard_for_preset(preset.label)
                 && !cached.rows.is_empty()
@@ -5779,6 +5778,21 @@ mod tests {
             cluster_node_count: 0,
             cluster_node_gpu_counts: Vec::new(),
         }
+    }
+
+    fn cached_rows_for_gpu(gpu: &str) -> Option<usize> {
+        let mut specs = unified_specs();
+        specs.gpu_name = Some(gpu.to_string());
+        let app = App::with_specs_context_and_config(specs, None, None);
+        app.find_cached_for_specs().map(|c| c.rows.len())
+    }
+
+    #[test]
+    fn cached_bench_lookup_matches_gpu_names_on_token_boundaries() {
+        assert!(cached_rows_for_gpu("Tesla T4").is_some_and(|n| n > 0));
+        assert!(cached_rows_for_gpu("NVIDIA GeForce RTX 4090 (x2)").is_some_and(|n| n > 0));
+        assert_eq!(cached_rows_for_gpu("NVIDIA T400 4GB"), None);
+        assert_eq!(cached_rows_for_gpu("NVIDIA T4G"), None);
     }
 
     /// The TUI builds its own sweep, so the sanitization gate has to hold here
