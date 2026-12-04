@@ -5644,7 +5644,9 @@ fn bench_wrap_rows(line: &str, width: usize) -> Vec<(usize, usize)> {
     let mut last_space: Option<(usize, usize)> = None;
     for (i, c) in line.char_indices() {
         let w = bench_cell_width(c);
-        if used + w > width && i > start {
+        // Checked again after a break at a space: what is left of the row
+        // fitted without this character, not necessarily with it.
+        while used + w > width && i > start {
             match last_space {
                 Some((after, used_after)) if after > start => {
                     rows.push((start, after));
@@ -6847,5 +6849,42 @@ mod tests {
         assert_eq!(wrapped("日本語日本語", 6), vec!["日本語", "日本語"]);
         // A zero width never loops: every row takes at least a character.
         assert_eq!(wrapped("ab", 0), vec!["a", "b"]);
+    }
+
+    /// Cells a row takes, as the pane draws it.
+    fn cells(row: &str) -> usize {
+        row.chars().map(bench_cell_width).sum()
+    }
+
+    #[test]
+    fn bench_wrap_fits_the_row_left_after_a_break_at_a_space() {
+        // The row breaks at its only space when the wide character comes,
+        // and what is left is still too wide with it: it has to break again.
+        let line = format!(" {}日x", "a".repeat(66));
+        let rows = wrapped(&line, 67);
+        assert_eq!(rows.concat(), line);
+        assert_eq!(
+            rows,
+            vec![" ".to_string(), "a".repeat(66), "日x".to_string()]
+        );
+        for row in &rows {
+            assert!(cells(row) <= 67, "{row:?}");
+        }
+
+        // The same with a tab, and no row over the width for a mix of
+        // spaces, tabs and wide characters at several widths.
+        let line = format!("x {}\ty", "b".repeat(8));
+        for row in wrapped(&line, 10) {
+            assert!(cells(row) <= 10, "{row:?}");
+        }
+        let mixed = "ab 日本語\tcd  efgh 語語語語 ij\t\tk lmnopqrstu v";
+        for width in 2..=20 {
+            let rows = wrapped(mixed, width);
+            assert_eq!(rows.concat(), mixed);
+            for row in rows {
+                // A single character wider than the row is the only excess.
+                assert!(cells(row) <= width.max(4), "{width} {row:?}");
+            }
+        }
     }
 }

@@ -5528,6 +5528,7 @@ impl App {
             && let Ok(r) =
                 serde_json::from_value::<Vec<quality::ModelQualityResult>>(results.clone())
         {
+            self.keep_responses_of_unchanged_results(&r);
             self.bench_results = r;
         }
         if let Some(routing) = cache.get("routing")
@@ -5667,10 +5668,28 @@ impl App {
         self.bench_responses.retain(|m, _| keep.contains(m));
     }
 
+    /// Whole responses belong to the result they came with. Before `loaded`
+    /// replaces the results in memory, drop the responses of every model
+    /// whose result is not the same in both: another llmfit rewrote the
+    /// cache, and its scores are not those of the answers kept here.
+    fn keep_responses_of_unchanged_results(&mut self, loaded: &[quality::ModelQualityResult]) {
+        let current = &self.bench_results;
+        self.bench_responses.retain(|model, _| {
+            let ours = current.iter().find(|r| &r.model == model);
+            let theirs = loaded.iter().find(|r| &r.model == model);
+            match (ours, theirs) {
+                (Some(ours), Some(theirs)) => {
+                    serde_json::to_value(ours).ok() == serde_json::to_value(theirs).ok()
+                }
+                _ => false,
+            }
+        });
+    }
+
     /// The whole response of test `index` of `model`, when that test ran in
     /// this session. `None` when only the saved preview is left: results
     /// loaded from the cache, or a response that does not start with
-    /// `preview` (the cache was rewritten by another llmfit).
+    /// `preview`.
     pub(crate) fn bench_full_response(
         &self,
         model: &str,
@@ -7963,5 +7982,56 @@ mod tests {
         tx.send(BenchMsg::Stopped).unwrap();
         app.tick_bench();
         assert_eq!(app.live_bench_scroll, 40);
+    }
+
+    #[test]
+    fn a_cache_rewritten_elsewhere_drops_the_responses_of_changed_results() {
+        let path = bench_cache_test_path("rewritten");
+        let answer = long_response();
+        // Another llmfit benched "a" again: same opening, so the same
+        // preview, but other scores. "b" is as this session left it, and
+        // "c" has no result there.
+        let ours = |model: &str| {
+            let mut r = bench_result(model);
+            r.test_results = vec![test_result("coding", "one", &answer)];
+            r
+        };
+        let mut theirs = ours("a");
+        theirs.test_results[0].quality = 2.0;
+        theirs.test_results[0].wall_time_sec = 0.9;
+        assert_eq!(
+            theirs.test_results[0].response_preview,
+            ours("a").test_results[0].response_preview
+        );
+        let mut other = app_with_ollama_models(&["a", "b", "c"]);
+        other.bench_results = vec![theirs, ours("b")];
+        other.write_bench_cache(&path);
+
+        let mut app = app_with_ollama_models(&["a", "b", "c"]);
+        app.bench_results = vec![ours("a"), ours("b"), ours("c")];
+        for m in ["a", "b", "c"] {
+            app.bench_responses
+                .insert(m.to_string(), vec![answer.clone()]);
+        }
+        let preview = app.bench_results[0].test_results[0]
+            .response_preview
+            .clone();
+
+        assert_eq!(
+            app.read_bench_cache(&path),
+            BenchCacheLoad::Partial(vec!["c".to_string()])
+        );
+        let _ = std::fs::remove_file(&path);
+
+        // The new scores of "a" show with their preview, not with the
+        // answer of the run they replaced.
+        assert_eq!(app.bench_results[0].test_results[0].quality, 2.0);
+        assert_eq!(app.bench_full_response("a", 0, &preview), None);
+        assert_eq!(
+            app.bench_full_response("b", 0, &preview),
+            Some(answer.as_str())
+        );
+        // "c" lost its result, and its answers with it.
+        assert!(!app.bench_responses.contains_key("c"));
     }
 }
