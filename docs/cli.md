@@ -448,6 +448,10 @@ release prints the codes by default. See
 llmfit --json fit -n 10 --codes
 ```
 
+`concurrency --json` prints `fit_level` and `run_mode` as Rust variant names
+(`TooTight`, `Gpu`), a third vocabulary. These are deprecated too. Add
+`--codes` to get the same codes and `*_label` keys as `fit`.
+
 `plan` JSON includes stable fields for:
 - request (`context`, `quantization`, `target_tps`)
 - `disk_size_gb`: estimated weight storage in decimal GB at the planned quantization

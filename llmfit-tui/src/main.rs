@@ -158,10 +158,11 @@ GGUF weights, and launch inference — all from a single binary.
 GLOBAL FLAGS:
   --json             Output structured JSON on every subcommand (for tool/agent
                      integration). Always exits 0 on success, 1 on error.
-  --codes            With --json on fit, recommend or info: print machine
-                     codes (good, gpu, mlx) for fit_level, run_mode, runtime
-                     and capabilities. The display strings are deprecated;
-                     codes become the default in the next major release.
+  --codes            With --json on fit, recommend, info or concurrency: print
+                     machine codes (good, gpu, mlx) for fit_level, run_mode,
+                     runtime and capabilities. The display strings are
+                     deprecated; codes become the default in the next major
+                     release.
   --memory <SIZE>    Override GPU VRAM (e.g. \"32G\", \"32000M\", \"1.5T\").
   --memory-percent <PERCENT>
                      Use this percentage of detected GPU VRAM (e.g. 90, 87.5).
@@ -217,16 +218,17 @@ struct Cli {
     #[arg(long)]
     cli: bool,
 
-    /// Output results as JSON (for tool integration). On fit, recommend and
-    /// info, the display strings in fit_level, run_mode, runtime and
-    /// capabilities are deprecated: see --codes.
+    /// Output results as JSON (for tool integration). On fit, recommend,
+    /// info and concurrency, the display strings in fit_level, run_mode,
+    /// runtime and capabilities are deprecated: see --codes.
     #[arg(long, global = true)]
     json: bool,
 
-    /// With JSON output from fit, recommend or info, print machine codes for
-    /// fit_level, run_mode, runtime and capabilities, as the REST API and MCP
-    /// do. The display text stays under fit_label, run_mode_label and
-    /// runtime_label. Codes become the default in the next major release.
+    /// With JSON output from fit, recommend, info or concurrency, print
+    /// machine codes for fit_level, run_mode, runtime and capabilities, as the
+    /// REST API and MCP do. The display text stays under fit_label,
+    /// run_mode_label and runtime_label. Codes become the default in the next
+    /// major release.
     #[arg(long, global = true)]
     codes: bool,
 
@@ -647,6 +649,12 @@ session adds one KV cache at the chosen context, so:
   sessions(ctx) = floor((pool - weights_resident) / kv_cache(ctx))
 The KV term is GQA- and layout-aware. This is a memory-capacity ceiling
 (sessions resident), not a throughput figure under concurrent load.
+
+JSON OUTPUT (--json):
+  fit_level and run_mode carry Rust variant names (TooTight, Gpu), which are
+  deprecated. Add --codes for the machine codes (too_tight, gpu), with the
+  display text under fit_label and run_mode_label; the next major release
+  makes them the default.
 
 PRECONDITIONS:
   Requires hardware detection. Use --memory / --profile to model other hardware.
@@ -3356,6 +3364,7 @@ fn run_concurrency(
     context: Option<u32>,
     users: Option<u32>,
     json: bool,
+    codes: bool,
     overrides: &HardwareOverrides,
     context_limit: Option<u32>,
 ) -> Result<(), String> {
@@ -3404,7 +3413,7 @@ fn run_concurrency(
     );
 
     if json {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "model": fit.model.name,
             "run_mode": format!("{:?}", fit.run_mode),
             "fit_level": format!("{:?}", fit.fit_level),
@@ -3412,6 +3421,24 @@ fn run_concurrency(
             "max_context_for_target": users.and_then(|u| est.max_context_for(u)),
             "estimate": est,
         });
+        // Default: Rust variant names (`TooTight`, `Gpu`), deprecated (#1302).
+        // With --codes: the fit envelope's codes and labels.
+        if codes {
+            let obj = payload.as_object_mut().expect("payload is an object");
+            obj.insert(
+                "fit_level".to_string(),
+                serde_json::json!(serve_shared::fit_level_code(fit.fit_level)),
+            );
+            obj.insert("fit_label".to_string(), serde_json::json!(fit.fit_text()));
+            obj.insert(
+                "run_mode".to_string(),
+                serde_json::json!(serve_shared::run_mode_code(fit.run_mode)),
+            );
+            obj.insert(
+                "run_mode_label".to_string(),
+                serde_json::json!(fit.run_mode_text()),
+            );
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
@@ -4235,16 +4262,20 @@ fn sizing_conflict(cli: &Cli) -> Option<(&'static str, &'static str)> {
     None
 }
 
-/// `--codes` only changes the fit envelope that `fit`, `recommend` and `info`
-/// print as JSON. Anywhere else it would do nothing, so it is an error there.
+/// `--codes` only changes the JSON that `fit`, `recommend`, `info` and
+/// `concurrency` print. Anywhere else it would do nothing, so it is an error
+/// there.
 fn codes_misuse(cli: &Cli) -> Option<&'static str> {
     if !cli.codes {
         return None;
     }
     let json = match &cli.command {
-        None | Some(Commands::Fit { .. }) | Some(Commands::Info { .. }) => cli.json,
+        None
+        | Some(Commands::Fit { .. })
+        | Some(Commands::Info { .. })
+        | Some(Commands::Concurrency { .. }) => cli.json,
         Some(Commands::Recommend { json, .. }) => *json,
-        Some(_) => return Some("--codes applies only to fit, recommend and info"),
+        Some(_) => return Some("--codes applies only to fit, recommend, info and concurrency"),
     };
     if cli.csv {
         return Some("--codes cannot be used with --csv");
@@ -4539,6 +4570,7 @@ fn main() {
                     context,
                     users,
                     cli.json,
+                    cli.codes,
                     &overrides,
                     context_limit,
                 ) {

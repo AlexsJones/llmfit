@@ -235,7 +235,7 @@ REST API and MCP tools use the machine codes instead, and keep the display
 text under `fit_label`, `run_mode_label`, and `runtime_label`.
 
 Add `--codes` to `fit`, `recommend`, or `info` with JSON output to get the
-machine codes on this document too. With `--codes`, the shared keys use the
+machine codes on this document too (and to `concurrency`, see below). With `--codes`, the shared keys use the
 REST/MCP vocabulary, and `capabilities` carries the codes, the same as
 `capability_ids`. The CLI-only keys (`runnable`, `llamacpp_command`) stay.
 `--codes` with any other command, or without JSON output, is a usage error
@@ -259,6 +259,19 @@ because of `--min-fit`. `fit --json --show-incompatible` can emit
 
 Use `capability_ids` and `estimate_confidence` when you need a stable code.
 Do not switch on `fit_level` with the API's `too_tight` spelling.
+
+#### `concurrency --json`
+
+`llmfit concurrency --json` prints `fit_level` and `run_mode` as Rust variant
+names, a third vocabulary. These values are deprecated on the same schedule.
+Add `--codes` to get the machine codes above, with the display text under
+`fit_label` and `run_mode_label`. See
+[#1302](https://github.com/AlexsJones/llmfit/issues/1302).
+
+| Key | Default value | With `--codes` |
+| --- | --- | --- |
+| `fit_level` | `Perfect`, `Good`, `Marginal`, `TooTight` | `perfect`, `good`, `marginal`, `too_tight` |
+| `run_mode` | `Gpu`, `TensorParallel`, `MoeOffload`, `CpuOffload`, `CpuOnly` | `gpu`, `tensor_parallel`, `moe_offload`, `cpu_offload`, `cpu_only` |
 
 ### Exit codes
 
