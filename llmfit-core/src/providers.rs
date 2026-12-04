@@ -194,12 +194,13 @@ impl OllamaProvider {
     }
 
     /// Single-pass startup probe to avoid duplicate `/api/tags` calls.
-    /// Returns `(available, installed_models)`.
+    /// Returns the actual installed tags separately from names inferred for
+    /// catalog matching.
     /// When the primary URL (`localhost`) fails and a fallback (`127.0.0.1`)
     /// is configured, the fallback is tried and—if successful—adopted as the
     /// provider's base URL for all subsequent requests (pull, show, …).
-    pub fn detect_with_installed(&mut self) -> (bool, HashSet<String>, usize) {
-        let set = HashSet::new();
+    pub fn detect_with_installed_snapshot(&mut self) -> (bool, OllamaInstalledSnapshot) {
+        let empty = OllamaInstalledSnapshot::default();
 
         let primary_ok = ureq::get(&self.api_url("tags"))
             .config()
@@ -212,7 +213,7 @@ impl OllamaProvider {
             Err(_) => {
                 // Primary URL failed — try the fallback if one is set.
                 let Some(ref fallback) = self.fallback_url.clone() else {
-                    return (false, set, 0);
+                    return (false, empty);
                 };
                 let fallback_url = format!("{}/api/tags", fallback.trim_end_matches('/'));
                 let Ok(r) = ureq::get(&fallback_url)
@@ -221,7 +222,7 @@ impl OllamaProvider {
                     .build()
                     .call()
                 else {
-                    return (false, set, 0);
+                    return (false, empty);
                 };
                 // Fallback worked: adopt it so that pull/show use 127.0.0.1.
                 self.base_url = fallback.clone();
@@ -231,28 +232,39 @@ impl OllamaProvider {
         };
 
         let Ok(tags): Result<TagsResponse, _> = resp.into_body().read_json() else {
-            return (true, set, 0);
+            return (true, empty);
         };
-        let (set, count) = build_installed_set(tags.models);
-        (true, set, count)
+        (true, build_installed_snapshot(tags.models))
     }
 
-    /// Like `installed_models`, but also returns the true model count.
-    /// The HashSet may have fewer entries than 2*count due to family-name deduplication,
-    /// so `len() / 2` is unreliable for counting models.
-    pub fn installed_models_counted(&self) -> (HashSet<String>, usize) {
+    /// Compatibility helper for callers that use installed names only for
+    /// catalog matching. Inferred size aliases remain available here.
+    pub fn detect_with_installed(&mut self) -> (bool, HashSet<String>, usize) {
+        let (available, snapshot) = self.detect_with_installed_snapshot();
+        (available, snapshot.matching_names, snapshot.count)
+    }
+
+    /// Read actual Ollama tags and the catalog-matching names derived from
+    /// them in one `/api/tags` request.
+    pub fn installed_snapshot(&self) -> OllamaInstalledSnapshot {
         let Ok(resp) = ureq::get(&self.api_url("tags"))
             .config()
             .timeout_global(Some(std::time::Duration::from_secs(5)))
             .build()
             .call()
         else {
-            return (HashSet::new(), 0);
+            return OllamaInstalledSnapshot::default();
         };
         let Ok(tags): Result<TagsResponse, _> = resp.into_body().read_json() else {
-            return (HashSet::new(), 0);
+            return OllamaInstalledSnapshot::default();
         };
-        build_installed_set(tags.models)
+        build_installed_snapshot(tags.models)
+    }
+
+    /// Return only real locally installed Ollama tags and their count.
+    pub fn installed_models_counted(&self) -> (HashSet<String>, usize) {
+        let snapshot = self.installed_snapshot();
+        (snapshot.tags, snapshot.count)
     }
 
     /// Best-effort check that a tag exists in Ollama's remote registry.
@@ -293,6 +305,16 @@ struct OllamaModelDetails {
     /// "8.2B" for `qwen3:latest`. Empty when the daemon omits it.
     #[serde(default)]
     parameter_size: String,
+}
+
+/// Actual Ollama tags plus the broader names used to match catalog entries.
+/// `tags` is safe to send back to Ollama; `matching_names` also contains
+/// inferred aliases and must not be treated as runnable tags.
+#[derive(Debug, Default)]
+pub struct OllamaInstalledSnapshot {
+    pub tags: HashSet<String>,
+    pub matching_names: HashSet<String>,
+    pub count: usize,
 }
 
 impl OllamaModel {
@@ -346,8 +368,9 @@ fn size_tokens_from_parameter_size(parameter_size: &str) -> Vec<String> {
 /// Only an untagged / `:latest` install, where the size genuinely is unknown,
 /// contributes a family stem — plus the sized alias its parameter count implies,
 /// so `qwen3:latest` still matches `Qwen/Qwen3-8B` specifically.
-fn build_installed_set(models: Vec<OllamaModel>) -> (HashSet<String>, usize) {
-    let mut set = HashSet::new();
+fn build_installed_snapshot(models: Vec<OllamaModel>) -> OllamaInstalledSnapshot {
+    let mut tags = HashSet::new();
+    let mut matching_names = HashSet::new();
     let mut count = 0;
     for m in models {
         if m.is_cloud() {
@@ -355,7 +378,8 @@ fn build_installed_set(models: Vec<OllamaModel>) -> (HashSet<String>, usize) {
         }
         count += 1;
         let lower = m.name.to_lowercase();
-        set.insert(lower.clone());
+        tags.insert(lower.clone());
+        matching_names.insert(lower.clone());
 
         let (family, tag) = lower
             .split_once(':')
@@ -363,12 +387,22 @@ fn build_installed_set(models: Vec<OllamaModel>) -> (HashSet<String>, usize) {
         if tag != OLLAMA_DEFAULT_TAG {
             continue;
         }
-        set.insert(family.to_string());
+        matching_names.insert(family.to_string());
         for size in size_tokens_from_parameter_size(&m.details.parameter_size) {
-            set.insert(format!("{family}:{size}"));
+            matching_names.insert(format!("{family}:{size}"));
         }
     }
-    (set, count)
+    OllamaInstalledSnapshot {
+        tags,
+        matching_names,
+        count,
+    }
+}
+
+#[cfg(test)]
+fn build_installed_set(models: Vec<OllamaModel>) -> (HashSet<String>, usize) {
+    let snapshot = build_installed_snapshot(models);
+    (snapshot.matching_names, snapshot.count)
 }
 
 #[derive(serde::Deserialize)]

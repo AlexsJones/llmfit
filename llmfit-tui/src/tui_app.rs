@@ -79,6 +79,7 @@ pub enum ProviderDetectionMsg {
         available: bool,
         binary_available: bool,
         installed: HashSet<String>,
+        installed_tags: HashSet<String>,
         installed_count: usize,
         provider: OllamaProvider,
     },
@@ -1072,6 +1073,9 @@ pub struct App {
     pub ollama_available: bool,
     pub ollama_binary_available: bool,
     pub installed: llmfit_core::analysis::InstalledIndex,
+    /// Real `/api/tags` names used to run inference benchmarks. The installed
+    /// index also contains inferred names for catalog matching.
+    ollama_bench_tags: HashSet<String>,
     ollama: OllamaProvider,
     pub mlx_available: bool,
     mlx: MlxProvider,
@@ -1324,13 +1328,14 @@ impl App {
             let tx = provider_tx.clone();
             thread::spawn(move || {
                 let mut ollama = OllamaProvider::new();
-                let (available, installed, installed_count) = ollama.detect_with_installed();
+                let (available, snapshot) = ollama.detect_with_installed_snapshot();
                 let binary_available = command_exists("ollama");
                 let _ = tx.send(ProviderDetectionMsg::Ollama {
                     available,
                     binary_available,
-                    installed,
-                    installed_count,
+                    installed: snapshot.matching_names,
+                    installed_tags: snapshot.tags,
+                    installed_count: snapshot.count,
                     provider: ollama,
                 });
             });
@@ -1663,6 +1668,7 @@ impl App {
             ollama_available,
             ollama_binary_available,
             installed,
+            ollama_bench_tags: HashSet::new(),
             ollama,
             mlx_available,
             mlx,
@@ -4916,7 +4922,10 @@ impl App {
 
     /// Re-query all providers for installed models and update all_fits.
     pub fn refresh_installed(&mut self) {
-        let (ollama, ollama_count) = self.ollama.installed_models_counted();
+        let ollama_snapshot = self.ollama.installed_snapshot();
+        let ollama = ollama_snapshot.matching_names;
+        let ollama_count = ollama_snapshot.count;
+        self.ollama_bench_tags = ollama_snapshot.tags;
         let mlx = self.mlx.installed_models();
         let (llamacpp, llamacpp_count) = self.llamacpp.installed_models_counted();
         let (docker_mr, docker_mr_count) = self.docker_mr.installed_models_counted();
@@ -5047,6 +5056,7 @@ impl App {
                             available,
                             binary_available,
                             installed,
+                            installed_tags,
                             installed_count,
                             provider,
                         } => {
@@ -5054,6 +5064,7 @@ impl App {
                             self.ollama_binary_available = binary_available;
                             self.installed.ollama = installed;
                             self.installed.ollama_count = installed_count;
+                            self.ollama_bench_tags = installed_tags;
                             self.ollama = provider;
                         }
                         ProviderDetectionMsg::Mlx {
@@ -5381,8 +5392,7 @@ impl App {
     fn installed_bench_models(&self) -> Vec<String> {
         let mut seen = std::collections::HashSet::new();
         let mut models: Vec<String> = self
-            .installed
-            .ollama
+            .ollama_bench_tags
             .iter()
             .map(|m| m.strip_suffix(":latest").unwrap_or(m).to_string())
             .filter(|m| seen.insert(m.clone()))
@@ -6435,6 +6445,8 @@ mod tests {
         app.selected_row = 0;
         if installed {
             app.installed.ollama.insert("test/llama-3.1-8b".to_string());
+            app.ollama_bench_tags
+                .insert("test/llama-3.1-8b".to_string());
         }
         app.bench_loading = true; // skip leaderboard fetch in tests
         app
@@ -6834,8 +6846,27 @@ mod tests {
     fn app_with_ollama_models(models: &[&str]) -> App {
         let mut app = test_app();
         app.installed.ollama = models.iter().map(|m| m.to_string()).collect();
+        app.ollama_bench_tags = models.iter().map(|m| m.to_string()).collect();
         app.ollama_available = true;
         app
+    }
+
+    #[test]
+    fn inference_bench_uses_only_actual_ollama_tags() {
+        let mut app = app_with_ollama_models(&["q38-iq2:latest", "q38-iq2:27b", "q38-iq2:27.3b"]);
+        app.ollama_bench_tags = HashSet::from([
+            "q38-iq2:latest".to_string(),
+            "q38-iq2".to_string(),
+            "other:3b".to_string(),
+        ]);
+
+        assert_eq!(app.installed_bench_models(), vec!["other:3b", "q38-iq2"]);
+        let rows: Vec<String> = app
+            .bench_status_rows(1)
+            .into_iter()
+            .map(|row| row.name)
+            .collect();
+        assert_eq!(rows, vec!["other:3b", "q38-iq2"]);
     }
 
     #[test]

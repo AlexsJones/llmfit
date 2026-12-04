@@ -65,7 +65,8 @@ impl InstalledIndex {
         std::thread::scope(|s| {
             let ollama = s.spawn(|| {
                 let p = OllamaProvider::new();
-                p.installed_models_counted()
+                let snapshot = p.installed_snapshot();
+                (snapshot.matching_names, snapshot.count)
             });
             let mlx = s.spawn(|| MlxProvider::new().installed_models());
             let llamacpp = s.spawn(|| {
