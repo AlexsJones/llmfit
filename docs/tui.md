@@ -251,11 +251,13 @@ Unlike the Community Leaderboard (which shows crowd-sourced data from other user
 | `Space` | Skip the selected model in runs, or include it again |
 | `o` | When a search or filter narrows the main list, include only the installed models it shows and skip the others (the line above the key bar shows how many) |
 | `j` / `k` or arrows | Navigate model results |
-| `Enter` | Open detail view for selected model |
+| `Enter` | Open detail view for selected model (during a run, the model in progress fills in test by test) |
 | `r` | Switch to routing matrix view |
 | `q` / `Esc` | Close bench view (during a run, `q` again stops it; finished models are kept) |
 
 Results are cached to `~/.config/llmfit/bench-cache.json` after each model and loaded instantly on subsequent opens. Installing or removing models keeps the results of the models still installed. When some models have no result yet (a run was stopped, llmfit quit before it finished, or models were installed since), reopening the view shows the results so far and `c` runs the rest. A model re-pulled under the same name keeps its old numbers until `I` re-runs it. The models you skip are saved in the same cache; a skipped model keeps the result it has, and one that is uninstalled leaves the list.
+
+The detail view shows what the model answered to each test. Tests run since llmfit started show the whole response; the cache only keeps the first 150 characters of each one, so results loaded from it after a restart show a `Preview:` that ends with `…` until `I` re-runs the model.
 
 #### CLI usage
 

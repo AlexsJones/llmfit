@@ -2974,4 +2974,381 @@ mod tests {
         assert!(!is_plain_provider_filter_char('e', KeyModifiers::SUPER));
         assert!(!is_plain_provider_filter_char('x', KeyModifiers::CONTROL));
     }
+
+    /// The bench view drawn in a terminal 80 columns wide, one string per
+    /// row. At 24 rows the detail pane only has a few lines, so the tests
+    /// that read a whole pane ask for more.
+    fn bench_rows_80(app: &mut App, height: u16) -> Vec<String> {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut terminal = Terminal::new(TestBackend::new(80, height)).expect("terminal");
+        terminal
+            .draw(|frame| crate::tui_ui::draw(frame, app))
+            .expect("bench frame");
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect()
+    }
+
+    fn bench_test_result(name: &str, preview: &str) -> llmfit_core::quality::QualityResult {
+        llmfit_core::quality::QualityResult {
+            test_name: name.to_string(),
+            role: "coding".to_string(),
+            quality: 8.0,
+            tok_per_sec: 40.0,
+            composite: 8.0,
+            response_preview: preview.to_string(),
+            ttft_ms: None,
+            wall_time_sec: 0.2,
+            eval_tokens: 8,
+            error: None,
+        }
+    }
+
+    fn bench_detail_app(state: crate::tui_app::BenchModelState) -> App {
+        let mut app = normal_mode_app();
+        app.show_bench = true;
+        app.bench_show_detail = true;
+        app.bench_model_status = vec![crate::tui_app::BenchModelStatus {
+            name: "tiny".to_string(),
+            state,
+            roles_done: 0,
+            roles_total: 1,
+            current_role: String::new(),
+            last_quality: 0.0,
+            last_speed: 0.0,
+        }];
+        app
+    }
+
+    /// 150 characters, then a tail that only the whole response has.
+    fn bench_long_response() -> (String, String) {
+        let preview: String = "lorem ipsum "
+            .repeat(20)
+            .chars()
+            .take(crate::tui_app::BENCH_PREVIEW_CHARS)
+            .collect();
+        let full = format!("{preview}\nsecond line\n\tindented THE-END\n\n");
+        (preview, full)
+    }
+
+    #[test]
+    fn bench_detail_fills_in_while_the_model_runs() {
+        use crate::tui_app::BenchModelState;
+        let (preview, full) = bench_long_response();
+        let mut app = bench_detail_app(BenchModelState::Running);
+        app.bench_running = true;
+
+        // Nothing finished yet: the pane says so, as before.
+        let rows = bench_rows_80(&mut app, 60).join("\n");
+        assert!(rows.contains("pending or no results yet"));
+
+        app.bench_live_model = "tiny".to_string();
+        app.bench_live_tests = vec![bench_test_result("fizzbuzz", &preview)];
+        app.bench_responses.insert("tiny".to_string(), vec![full]);
+        let rows = bench_rows_80(&mut app, 60);
+        let text = rows.join("\n");
+        assert!(!text.contains("pending or no results yet"));
+        assert!(text.contains("Running: 1 test done so far"));
+        assert!(text.contains("fizzbuzz"));
+        assert!(text.contains("Response:"));
+        assert!(!text.contains("Preview:"));
+        // The whole response, past the preview, one row per line, the tab
+        // drawn as spaces.
+        assert!(text.contains("second line"));
+        let tail = rows
+            .iter()
+            .find(|r| r.contains("THE-END"))
+            .expect("tail of the response");
+        assert!(tail.contains("    indented THE-END"));
+
+        // The tests of another model in flight don't show under this one.
+        app.bench_live_model = "other".to_string();
+        let text = bench_rows_80(&mut app, 60).join("\n");
+        assert!(text.contains("pending or no results yet"));
+    }
+
+    #[test]
+    fn bench_detail_marks_cached_previews_and_shows_whole_responses() {
+        use crate::tui_app::BenchModelState;
+        let (preview, full) = bench_long_response();
+        let mut app = bench_detail_app(BenchModelState::Complete);
+        app.bench_results = vec![llmfit_core::quality::ModelQualityResult {
+            model: "tiny".to_string(),
+            provider: "ollama".to_string(),
+            roles: Vec::new(),
+            test_results: vec![
+                bench_test_result("cut", &preview),
+                bench_test_result("short", "all of it"),
+            ],
+            overall_quality: 8.0,
+            overall_speed: 40.0,
+            overall_composite: 8.0,
+        }];
+
+        // Loaded from the cache: a cut response is marked as a preview, one
+        // shorter than the preview is whole.
+        let rows = bench_rows_80(&mut app, 60);
+        let text = rows.join("\n");
+        assert!(text.contains("Preview: lorem ipsum"));
+        assert_eq!(text.matches("Preview:").count(), 1);
+        assert_eq!(text.matches('…').count(), 1);
+        assert!(!text.contains("THE-END"));
+        assert_eq!(text.matches("Response:").count(), 1);
+        assert!(text.contains("all of it"));
+
+        // Run in this session: the whole response, no preview mark.
+        app.bench_responses
+            .insert("tiny".to_string(), vec![full, "all of it".to_string()]);
+        let text = bench_rows_80(&mut app, 60).join("\n");
+        assert!(!text.contains("Preview:"));
+        assert!(!text.contains('…'));
+        assert_eq!(text.matches("Response:").count(), 2);
+        assert!(text.contains("THE-END"));
+    }
+
+    #[test]
+    fn bench_detail_scrolls_through_a_long_response() {
+        use crate::tui_app::BenchModelState;
+        let mut app = bench_detail_app(BenchModelState::Complete);
+        let response: String = (0..60).map(|i| format!("line-{i:02}\n")).collect();
+        app.bench_results = vec![llmfit_core::quality::ModelQualityResult {
+            model: "tiny".to_string(),
+            provider: "ollama".to_string(),
+            roles: Vec::new(),
+            test_results: vec![bench_test_result(
+                "long",
+                &response
+                    .chars()
+                    .take(crate::tui_app::BENCH_PREVIEW_CHARS)
+                    .collect::<String>(),
+            )],
+            overall_quality: 8.0,
+            overall_speed: 40.0,
+            overall_composite: 8.0,
+        }];
+        app.bench_responses
+            .insert("tiny".to_string(), vec![response]);
+
+        assert!(!bench_rows_80(&mut app, 24).join("\n").contains("line-59"));
+        for _ in 0..70 {
+            handle_normal_mode(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            );
+        }
+        assert!(bench_rows_80(&mut app, 24).join("\n").contains("line-59"));
+    }
+
+    fn bench_app_with_response(response: &str) -> App {
+        let mut app = bench_detail_app(crate::tui_app::BenchModelState::Complete);
+        app.bench_results = vec![llmfit_core::quality::ModelQualityResult {
+            model: "tiny".to_string(),
+            provider: "ollama".to_string(),
+            roles: Vec::new(),
+            test_results: vec![bench_test_result(
+                "long",
+                &response
+                    .chars()
+                    .take(crate::tui_app::BENCH_PREVIEW_CHARS)
+                    .collect::<String>(),
+            )],
+            overall_quality: 8.0,
+            overall_speed: 40.0,
+            overall_composite: 8.0,
+        }];
+        app.bench_responses
+            .insert("tiny".to_string(), vec![response.to_string()]);
+        app
+    }
+
+    #[test]
+    fn bench_detail_wraps_a_long_line_under_the_rubric_border() {
+        let words: Vec<String> = (0..80).map(|i| format!("word{i:02}")).collect();
+        let mut app = bench_app_with_response(&words.join(" "));
+
+        let rows = bench_rows_80(&mut app, 60);
+        // Every row of the response keeps the rubric border and its indent,
+        // inside the frame of the view.
+        let text_rows: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| r.strip_prefix("│  │        "))
+            .collect();
+        assert!(text_rows.len() > 5, "{text_rows:?}");
+        let shown: Vec<&str> = text_rows
+            .iter()
+            .flat_map(|r| r.trim_end_matches('│').split_whitespace())
+            .collect();
+        assert_eq!(shown, words.iter().map(String::as_str).collect::<Vec<_>>());
+        for row in &rows {
+            assert!(row.ends_with('│') || !row.starts_with('│'), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn bench_detail_scrolls_one_row_per_step_through_the_response() {
+        let response: String = (0..60).map(|i| format!("line-{i:02}\n")).collect();
+        let mut app = bench_app_with_response(&response);
+        let first_line = |app: &mut App| -> Option<usize> {
+            bench_rows_80(app, 24).iter().find_map(|r| {
+                let at = r.find("line-")?;
+                r[at + 5..at + 7].parse().ok()
+            })
+        };
+
+        // Scroll until the response fills the pane, then each step moves it
+        // by one line, down and up.
+        app.live_bench_scroll = 20;
+        let top = first_line(&mut app).expect("response on screen");
+        assert!(top > 0);
+        for step in 1..=5 {
+            handle_normal_mode(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            );
+            assert_eq!(first_line(&mut app), Some(top + step));
+        }
+        handle_normal_mode(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+        );
+        assert_eq!(first_line(&mut app), Some(top + 4));
+
+        // Scrolled past the end, the pane is empty and nothing panics.
+        app.live_bench_scroll = 10_000;
+        assert_eq!(first_line(&mut app), None);
+    }
+
+    #[test]
+    fn bench_detail_scroll_shifts_the_pane_by_one_row_from_summary_to_rubric() {
+        let response: String = (0..60).map(|i| format!("line-{i:02}\n")).collect();
+        let mut app = bench_app_with_response(&response);
+        let frame = bench_rows_80(&mut app, 40);
+        let top = frame
+            .iter()
+            .position(|r| r.contains("Model: tiny"))
+            .expect("detail pane");
+        let bottom = frame
+            .iter()
+            .rposition(|r| r.starts_with('└'))
+            .expect("view border");
+        assert!(bottom - top > 8);
+
+        // The summary scrolls away first and the rubric follows it: at
+        // every step each row moves up by one, with none skipped or shown
+        // twice where the two parts meet.
+        let mut before = frame;
+        for scroll in 1..=20 {
+            app.live_bench_scroll = scroll;
+            let after = bench_rows_80(&mut app, 40);
+            assert_eq!(
+                after[top..bottom - 1],
+                before[top + 1..bottom],
+                "scroll {scroll}"
+            );
+            before = after;
+        }
+        assert!(before[top].contains("line-"));
+    }
+
+    /// A model in flight with a few finished tests, its detail pane open.
+    fn bench_running_detail_app() -> (App, Vec<llmfit_core::quality::QualityResult>) {
+        use crate::tui_app::BenchModelState;
+        let mut app = bench_detail_app(BenchModelState::Running);
+        app.bench_running = true;
+        app.bench_live_model = "tiny".to_string();
+        let tests: Vec<_> = (0..8)
+            .map(|i| bench_test_result(&format!("test-{i}"), &format!("answer-{i}")))
+            .collect();
+        app.bench_live_tests = tests.clone();
+        app.bench_responses.insert(
+            "tiny".to_string(),
+            (0..8).map(|i| format!("answer-{i}")).collect(),
+        );
+        (app, tests)
+    }
+
+    #[test]
+    fn bench_detail_counts_one_test_in_the_singular() {
+        let (mut app, _) = bench_running_detail_app();
+        assert!(
+            bench_rows_80(&mut app, 40)
+                .join("\n")
+                .contains("Running: 8 tests done so far")
+        );
+        app.bench_live_tests.truncate(1);
+        let text = bench_rows_80(&mut app, 40).join("\n");
+        assert!(text.contains("Running: 1 test done so far"));
+        assert!(!text.contains("1 tests"));
+    }
+
+    #[test]
+    fn bench_detail_keeps_its_place_when_the_model_finishes() {
+        let (mut app, tests) = bench_running_detail_app();
+        let pane_top = |app: &mut App| -> String {
+            let rows = bench_rows_80(app, 24);
+            let table = rows
+                .iter()
+                .position(|r| r.contains("tiny"))
+                .expect("model row");
+            // The pane starts after the table and the gap under it.
+            rows[table + 1..]
+                .iter()
+                .find(|r| r.contains("test-") || r.contains("answer-"))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let result = |tests: &[llmfit_core::quality::QualityResult]| {
+            llmfit_core::quality::ModelQualityResult {
+                model: "tiny".to_string(),
+                provider: "ollama".to_string(),
+                roles: (0..3)
+                    .map(|i| llmfit_core::quality::RoleScore {
+                        role: format!("role-{i}"),
+                        quality: 7.0,
+                        speed: 40.0,
+                        composite: 7.0,
+                        test_count: 1,
+                    })
+                    .collect(),
+                test_results: tests.to_vec(),
+                overall_quality: 7.0,
+                overall_speed: 40.0,
+                overall_composite: 7.0,
+            }
+        };
+
+        // Scrolled into the tests: the same row stays at the top when the
+        // result, with its longer summary, takes over from the live tests.
+        app.live_bench_scroll = 9;
+        let before = pane_top(&mut app);
+        assert!(before.contains("test-") || before.contains("answer-"));
+        app.bench_model_done(result(&tests));
+        assert_eq!(pane_top(&mut app), before);
+        assert_eq!(
+            app.live_bench_scroll,
+            9 + crate::tui_app::bench_summary_rows(3) - crate::tui_app::BENCH_LIVE_SUMMARY_ROWS
+        );
+
+        // At the top of the pane, or with the pane on another model or
+        // closed, nothing moves.
+        for (scroll, row, detail) in [(1, 0, true), (9, 1, true), (9, 0, false)] {
+            let (mut app, tests) = bench_running_detail_app();
+            app.bench_model_status
+                .push(crate::tui_app::BenchModelStatus {
+                    name: "other".to_string(),
+                    state: crate::tui_app::BenchModelState::Pending,
+                    roles_done: 0,
+                    roles_total: 1,
+                    current_role: String::new(),
+                    last_quality: 0.0,
+                    last_speed: 0.0,
+                });
+            app.live_bench_scroll = scroll;
+            app.bench_selected_row = row;
+            app.bench_show_detail = detail;
+            app.bench_model_done(result(&tests));
+            assert_eq!(app.live_bench_scroll, scroll, "{scroll} {row} {detail}");
+        }
+    }
 }
