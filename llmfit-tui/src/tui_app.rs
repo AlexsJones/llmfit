@@ -316,10 +316,12 @@ pub enum BenchViewMode {
 pub enum BenchMsg {
     Progress(String),
     ModelStarted(String),
+    /// One test finished: its result as the cache keeps it, and the whole
+    /// response, which the result only previews.
     TestDone {
         model: String,
-        role: String,
-        test_name: String,
+        result: quality::QualityResult,
+        response: String,
     },
     RoleDone {
         model: String,
@@ -346,7 +348,49 @@ enum BenchCacheLoad {
     Partial(Vec<String>),
 }
 
-/// Bench `models` one after another, reporting progress on `tx`.
+/// How many characters of a response a bench result keeps as its preview,
+/// the only part of it that is saved in the cache.
+pub(crate) const BENCH_PREVIEW_CHARS: usize = 150;
+
+/// Rows the bench detail pane shows above the tests of a model that is
+/// still running: its name and how many tests are done.
+pub(crate) const BENCH_LIVE_SUMMARY_ROWS: usize = 2;
+
+/// Rows the bench detail pane shows above the tests of a finished model:
+/// name, overall scores, a blank row, the header and rule of the role
+/// table, then one row per role.
+pub(crate) fn bench_summary_rows(roles: usize) -> usize {
+    5 + roles
+}
+
+/// Two JSON values are the same but for the last digits of their numbers.
+/// A number written to the cache and read back can come out a hair off, so
+/// a result is compared to its saved copy with this, not with `==`. Scores
+/// and timings of another run differ by far more.
+fn json_same_but_for_rounding(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => match (x.as_f64(), y.as_f64()) {
+            (Some(x), Some(y)) => (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0),
+            _ => x == y,
+        },
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y)
+                    .all(|(x, y)| json_same_but_for_rounding(x, y))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(key, x)| y.get(key).is_some_and(|y| json_same_but_for_rounding(x, y)))
+        }
+        _ => a == b,
+    }
+}
+
+/// Bench `models` one after another, reporting progress on `tx`. Every
+/// finished test is sent with its whole response.
 ///
 /// `cancel` is checked before every test. Once it is set the worker sends
 /// `BenchMsg::Stopped` and returns: the model in flight is dropped, the ones
@@ -377,13 +421,13 @@ fn run_bench_worker<G>(
                 }
                 let max_tok = test_def.max_tokens.unwrap_or(1024);
                 let temp = test_def.temperature.unwrap_or(0.3);
-                let result = match generate(model, &test_def.prompt, max_tok, temp) {
+                let (result, response) = match generate(model, &test_def.prompt, max_tok, temp) {
                     Ok(resp) => {
                         let q = quality::evaluate_response(&resp.text, &test_def.rules);
                         let sw = test_def.speed_weight.unwrap_or(1.0);
                         let sn = (resp.tok_per_sec / 3.0).min(10.0);
                         let comp = (q * 2.0 + sn * sw) / (2.0 + sw);
-                        quality::QualityResult {
+                        let result = quality::QualityResult {
                             test_name: test_def.name.clone(),
                             role: role_name.clone(),
                             quality: q,
@@ -392,27 +436,31 @@ fn run_bench_worker<G>(
                             wall_time_sec: resp.wall_time_sec,
                             ttft_ms: resp.ttft_ms,
                             composite: comp,
-                            response_preview: resp.text.chars().take(150).collect(),
+                            response_preview: resp.text.chars().take(BENCH_PREVIEW_CHARS).collect(),
                             error: None,
-                        }
+                        };
+                        (result, resp.text)
                     }
-                    Err(e) => quality::QualityResult {
-                        test_name: test_def.name.clone(),
-                        role: role_name.clone(),
-                        quality: 0.0,
-                        tok_per_sec: 0.0,
-                        eval_tokens: 0,
-                        wall_time_sec: 0.0,
-                        ttft_ms: None,
-                        composite: 0.0,
-                        response_preview: String::new(),
-                        error: Some(e),
-                    },
+                    Err(e) => (
+                        quality::QualityResult {
+                            test_name: test_def.name.clone(),
+                            role: role_name.clone(),
+                            quality: 0.0,
+                            tok_per_sec: 0.0,
+                            eval_tokens: 0,
+                            wall_time_sec: 0.0,
+                            ttft_ms: None,
+                            composite: 0.0,
+                            response_preview: String::new(),
+                            error: Some(e),
+                        },
+                        String::new(),
+                    ),
                 };
                 let _ = tx.send(BenchMsg::TestDone {
                     model: model.clone(),
-                    role: role_name.clone(),
-                    test_name: test_def.name.clone(),
+                    result: result.clone(),
+                    response,
                 });
                 role_results.push(result);
             }
@@ -1223,6 +1271,15 @@ pub struct App {
     /// `o` to keep only the ones the main list shows. Saved in the cache.
     pub bench_skipped: BTreeSet<String>,
     pub bench_results: Vec<quality::ModelQualityResult>,
+    /// The model the running bench is on, empty between models.
+    pub bench_live_model: String,
+    /// Tests that model has finished, shown in its detail pane until
+    /// `ModelDone` brings the full result.
+    pub bench_live_tests: Vec<quality::QualityResult>,
+    /// Whole responses of the tests run in this session, per model, in the
+    /// order of the model's test results. Kept in memory only: the cache
+    /// saves the preview of each result.
+    pub bench_responses: HashMap<String, Vec<String>>,
     pub bench_routing: Vec<quality::RoutingRecommendation>,
     pub bench_runner_ups: Vec<quality::RoutingRecommendation>,
     pub bench_running: bool,
@@ -1783,6 +1840,9 @@ impl App {
             bench_model_status: Vec::new(),
             bench_skipped: BTreeSet::new(),
             bench_results: Vec::new(),
+            bench_live_model: String::new(),
+            bench_live_tests: Vec::new(),
+            bench_responses: HashMap::new(),
             bench_routing: Vec::new(),
             bench_runner_ups: Vec::new(),
             bench_running: false,
@@ -5494,6 +5554,7 @@ impl App {
             && let Ok(r) =
                 serde_json::from_value::<Vec<quality::ModelQualityResult>>(results.clone())
         {
+            self.keep_responses_of_unchanged_results(&r);
             self.bench_results = r;
         }
         if let Some(routing) = cache.get("routing")
@@ -5516,6 +5577,7 @@ impl App {
         if models_changed {
             let installed: HashSet<String> = self.installed_bench_models().into_iter().collect();
             self.bench_results.retain(|r| installed.contains(&r.model));
+            self.bench_responses.retain(|m, _| installed.contains(m));
             self.bench_skipped.retain(|m| installed.contains(m));
             self.bench_routing.clear();
             self.bench_runner_ups.clear();
@@ -5629,14 +5691,92 @@ impl App {
             .filter(|m| self.bench_skipped.contains(m) && !models.contains(m))
             .collect();
         self.bench_results.retain(|r| keep.contains(&r.model));
+        self.bench_responses.retain(|m, _| keep.contains(m));
+    }
+
+    /// Whole responses belong to the result they came with. Before `loaded`
+    /// replaces the results in memory, drop the responses of every model
+    /// whose result is not the same in both: another llmfit rewrote the
+    /// cache, and its scores are not those of the answers kept here. The
+    /// result in memory may itself have been read from the cache, so the
+    /// two are compared but for the rounding of their numbers.
+    fn keep_responses_of_unchanged_results(&mut self, loaded: &[quality::ModelQualityResult]) {
+        let current = &self.bench_results;
+        self.bench_responses.retain(|model, _| {
+            let ours = current.iter().find(|r| &r.model == model);
+            let theirs = loaded.iter().find(|r| &r.model == model);
+            match (ours, theirs) {
+                (Some(ours), Some(theirs)) => {
+                    match (serde_json::to_value(ours), serde_json::to_value(theirs)) {
+                        (Ok(ours), Ok(theirs)) => json_same_but_for_rounding(&ours, &theirs),
+                        _ => false,
+                    }
+                }
+                _ => false,
+            }
+        });
+    }
+
+    /// The whole response of test `index` of `model`, when that test ran in
+    /// this session. `None` when only the saved preview is left: results
+    /// loaded from the cache, or a response that does not start with
+    /// `preview`.
+    pub(crate) fn bench_full_response(
+        &self,
+        model: &str,
+        index: usize,
+        preview: &str,
+    ) -> Option<&str> {
+        let response = self.bench_responses.get(model)?.get(index)?;
+        response
+            .chars()
+            .take(BENCH_PREVIEW_CHARS)
+            .eq(preview.chars())
+            .then_some(response.as_str())
+    }
+
+    /// The detail pane is open on `model`.
+    fn bench_detail_shows(&self, model: &str) -> bool {
+        self.show_bench
+            && self.bench_show_detail
+            && self.bench_view_mode == BenchViewMode::Results
+            && self
+                .bench_model_status
+                .get(self.bench_selected_row)
+                .is_some_and(|m| m.name == model)
+    }
+
+    /// A model finished: its result replaces the tests shown while it ran.
+    pub(crate) fn bench_model_done(&mut self, result: quality::ModelQualityResult) {
+        // The finished pane has a longer summary above the same tests. When
+        // the pane is open on this model and scrolled into them, move with
+        // them so the text being read stays where it is.
+        if self.bench_detail_shows(&result.model)
+            && self.live_bench_scroll >= BENCH_LIVE_SUMMARY_ROWS
+        {
+            self.live_bench_scroll +=
+                bench_summary_rows(result.roles.len()) - BENCH_LIVE_SUMMARY_ROWS;
+        }
+        self.bench_progress = format!("Completed: {}", result.model);
+        if let Some(ms) = self
+            .bench_model_status
+            .iter_mut()
+            .find(|m| m.name == result.model)
+        {
+            ms.state = BenchModelState::Complete;
+            ms.current_role = "done".to_string();
+        }
+        self.bench_live_model.clear();
+        self.bench_live_tests.clear();
+        self.bench_results.push(result);
     }
 
     pub fn tick_bench(&mut self) {
         if self.show_bench {
             self.tick_count = self.tick_count.wrapping_add(1);
         }
-        if let Some(rx) = &self.bench_rx {
-            while let Ok(msg) = rx.try_recv() {
+        if self.bench_rx.is_some() {
+            while let Some(msg) = self.bench_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
                 match msg {
                     BenchMsg::Progress(s) => self.bench_progress = s,
                     BenchMsg::ModelStarted(name) => {
@@ -5646,17 +5786,34 @@ impl App {
                         {
                             ms.state = BenchModelState::Running;
                         }
+                        // Its pane starts over from the first test.
+                        if self.bench_detail_shows(&name) {
+                            self.live_bench_scroll = 0;
+                        }
+                        self.bench_live_tests.clear();
+                        self.bench_responses.insert(name.clone(), Vec::new());
+                        self.bench_live_model = name;
                     }
                     BenchMsg::TestDone {
-                        model: _,
-                        role,
-                        test_name,
+                        model,
+                        result,
+                        response,
                     } => {
                         self.bench_tests_done += 1;
                         self.bench_progress = format!(
                             "{}/{} tests [{} > {}]",
-                            self.bench_tests_done, self.bench_tests_total, role, test_name
+                            self.bench_tests_done,
+                            self.bench_tests_total,
+                            result.role,
+                            result.test_name
                         );
+                        if model == self.bench_live_model {
+                            self.bench_live_tests.push(result);
+                            self.bench_responses
+                                .entry(model)
+                                .or_default()
+                                .push(response);
+                        }
                     }
                     BenchMsg::RoleDone {
                         model,
@@ -5675,21 +5832,21 @@ impl App {
                         }
                     }
                     BenchMsg::ModelDone(result) => {
-                        self.bench_progress = format!("Completed: {}", result.model);
-                        if let Some(ms) = self
-                            .bench_model_status
-                            .iter_mut()
-                            .find(|m| m.name == result.model)
-                        {
-                            ms.state = BenchModelState::Complete;
-                            ms.current_role = "done".to_string();
-                        }
-                        self.bench_results.push(result);
+                        self.bench_model_done(result);
                         self.save_bench_cache();
                     }
                     BenchMsg::Stopped => {
                         self.bench_running = false;
                         self.bench_cancel = None;
+                        // The model in flight gets no result and is run in
+                        // full later, so what it had answered goes with it.
+                        let in_flight = std::mem::take(&mut self.bench_live_model);
+                        if self.bench_detail_shows(&in_flight) {
+                            // Its pane is back to one line: show it.
+                            self.live_bench_scroll = 0;
+                        }
+                        self.bench_responses.remove(&in_flight);
+                        self.bench_live_tests.clear();
                         for ms in &mut self.bench_model_status {
                             if ms.state == BenchModelState::Running {
                                 ms.state = BenchModelState::Pending;
@@ -7493,5 +7650,504 @@ mod tests {
         assert_eq!(hint("Space:include"), Some(KeyCode::Char(' ')));
         assert_eq!(hint("c:run pending"), Some(KeyCode::Char('c')));
         assert_eq!(hint("I:rerun"), None);
+    }
+
+    /// A response longer than the preview, with a tail the preview cuts.
+    fn long_response() -> String {
+        format!("{}THE-END", "word ".repeat(60))
+    }
+
+    fn test_result(role: &str, name: &str, response: &str) -> quality::QualityResult {
+        quality::QualityResult {
+            test_name: name.to_string(),
+            role: role.to_string(),
+            quality: 8.0,
+            tok_per_sec: 40.0,
+            composite: 8.0,
+            response_preview: response.chars().take(BENCH_PREVIEW_CHARS).collect(),
+            ttft_ms: None,
+            wall_time_sec: 0.2,
+            eval_tokens: 8,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn bench_worker_sends_each_test_with_its_whole_response() {
+        let config = quality::default_quality_config();
+        let tests_per_model: usize = config.roles.values().map(|r| r.tests.len()).sum();
+        let cancel = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        let full = long_response();
+        assert!(full.chars().count() > BENCH_PREVIEW_CHARS);
+
+        run_bench_worker(&["a".to_string()], &config, &cancel, &tx, |_, _, _, _| {
+            Ok(quality::InferenceResponse {
+                text: full.clone(),
+                ..fake_response()
+            })
+        });
+
+        let msgs: Vec<BenchMsg> = rx.try_iter().collect();
+        let sent: Vec<(&quality::QualityResult, &String)> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                BenchMsg::TestDone {
+                    result, response, ..
+                } => Some((result, response)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent.len(), tests_per_model);
+        for (result, response) in &sent {
+            assert_eq!(**response, full);
+            assert_eq!(result.response_preview.chars().count(), BENCH_PREVIEW_CHARS);
+            assert!(!result.response_preview.contains("THE-END"));
+        }
+        // The model's result lists the same tests in the same order, still
+        // with the preview only.
+        let done = msgs
+            .iter()
+            .find_map(|m| match m {
+                BenchMsg::ModelDone(r) => Some(r),
+                _ => None,
+            })
+            .expect("model result");
+        let sent_names: Vec<(&str, &str)> = sent
+            .iter()
+            .map(|(r, _)| (r.role.as_str(), r.test_name.as_str()))
+            .collect();
+        let done_names: Vec<(&str, &str)> = done
+            .test_results
+            .iter()
+            .map(|r| (r.role.as_str(), r.test_name.as_str()))
+            .collect();
+        assert_eq!(sent_names, done_names);
+        assert!(
+            done.test_results
+                .iter()
+                .all(|r| !r.response_preview.contains("THE-END"))
+        );
+    }
+
+    #[test]
+    fn bench_worker_sends_a_failed_test_without_a_response() {
+        let config = quality::default_quality_config();
+        let cancel = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+
+        run_bench_worker(&["a".to_string()], &config, &cancel, &tx, |_, _, _, _| {
+            Err("boom".to_string())
+        });
+
+        let failed = rx
+            .try_iter()
+            .find_map(|m| match m {
+                BenchMsg::TestDone {
+                    result, response, ..
+                } => Some((result, response)),
+                _ => None,
+            })
+            .expect("a finished test");
+        assert_eq!(failed.0.error.as_deref(), Some("boom"));
+        assert!(failed.1.is_empty());
+    }
+
+    #[test]
+    fn finished_tests_fill_the_model_in_flight_and_keep_their_responses() {
+        let mut app = app_with_ollama_models(&["a", "b"]);
+        app.bench_model_status = app.bench_status_rows(1);
+        app.bench_running = true;
+        let (tx, rx) = mpsc::channel();
+        app.bench_rx = Some(rx);
+        let full = long_response();
+        let first = test_result("coding", "one", &full);
+        let second = test_result("coding", "two", "short answer");
+
+        tx.send(BenchMsg::ModelStarted("a".to_string())).unwrap();
+        tx.send(BenchMsg::TestDone {
+            model: "a".to_string(),
+            result: first.clone(),
+            response: full.clone(),
+        })
+        .unwrap();
+        app.tick_bench();
+
+        assert_eq!(app.bench_live_model, "a");
+        assert_eq!(app.bench_live_tests.len(), 1);
+        assert_eq!(
+            app.bench_full_response("a", 0, &first.response_preview),
+            Some(full.as_str())
+        );
+        assert_eq!(app.bench_full_response("a", 1, ""), None);
+        assert_eq!(
+            app.bench_full_response("b", 0, &first.response_preview),
+            None
+        );
+
+        tx.send(BenchMsg::TestDone {
+            model: "a".to_string(),
+            result: second.clone(),
+            response: "short answer".to_string(),
+        })
+        .unwrap();
+        app.tick_bench();
+        assert_eq!(app.bench_live_tests.len(), 2);
+
+        // The model's result takes over from the live tests, and the whole
+        // responses stay with it.
+        let mut done = bench_result("a");
+        done.test_results = vec![first.clone(), second.clone()];
+        app.bench_model_done(done);
+        assert!(app.bench_live_model.is_empty());
+        assert!(app.bench_live_tests.is_empty());
+        assert_eq!(app.bench_model_status[0].state, BenchModelState::Complete);
+        assert_eq!(app.bench_results.len(), 1);
+        assert_eq!(
+            app.bench_full_response("a", 0, &first.response_preview),
+            Some(full.as_str())
+        );
+        assert_eq!(
+            app.bench_full_response("a", 1, &second.response_preview),
+            Some("short answer")
+        );
+    }
+
+    #[test]
+    fn a_test_of_another_model_does_not_fill_the_model_in_flight() {
+        let mut app = app_with_ollama_models(&["a", "b"]);
+        app.bench_model_status = app.bench_status_rows(1);
+        let (tx, rx) = mpsc::channel();
+        app.bench_rx = Some(rx);
+        tx.send(BenchMsg::ModelStarted("b".to_string())).unwrap();
+        tx.send(BenchMsg::TestDone {
+            model: "a".to_string(),
+            result: test_result("coding", "one", "late"),
+            response: "late".to_string(),
+        })
+        .unwrap();
+
+        app.tick_bench();
+
+        assert_eq!(app.bench_live_model, "b");
+        assert!(app.bench_live_tests.is_empty());
+        assert_eq!(app.bench_full_response("a", 0, "late"), None);
+        assert_eq!(app.bench_tests_done, 1);
+    }
+
+    #[test]
+    fn starting_a_model_again_drops_the_responses_of_its_last_run() {
+        let mut app = app_with_ollama_models(&["a"]);
+        app.bench_model_status = app.bench_status_rows(1);
+        app.bench_responses
+            .insert("a".to_string(), vec!["old answer".to_string()]);
+        let (tx, rx) = mpsc::channel();
+        app.bench_rx = Some(rx);
+        tx.send(BenchMsg::ModelStarted("a".to_string())).unwrap();
+
+        app.tick_bench();
+
+        assert_eq!(app.bench_full_response("a", 0, "old answer"), None);
+    }
+
+    #[test]
+    fn stopping_drops_the_responses_of_the_model_in_flight() {
+        let mut app = app_with_ollama_models(&["a", "b"]);
+        app.bench_results = vec![bench_result("a")];
+        app.bench_responses
+            .insert("a".to_string(), vec!["kept".to_string()]);
+        app.bench_model_status = app.bench_status_rows(1);
+        app.bench_running = true;
+        let (tx, rx) = mpsc::channel();
+        app.bench_rx = Some(rx);
+        tx.send(BenchMsg::ModelStarted("b".to_string())).unwrap();
+        tx.send(BenchMsg::TestDone {
+            model: "b".to_string(),
+            result: test_result("coding", "one", "partial"),
+            response: "partial".to_string(),
+        })
+        .unwrap();
+        tx.send(BenchMsg::Stopped).unwrap();
+
+        app.tick_bench();
+
+        assert!(app.bench_live_model.is_empty());
+        assert!(app.bench_live_tests.is_empty());
+        assert_eq!(app.bench_full_response("b", 0, "partial"), None);
+        assert_eq!(app.bench_full_response("a", 0, "kept"), Some("kept"));
+    }
+
+    #[test]
+    fn a_full_run_keeps_only_the_responses_of_skipped_models() {
+        let mut app = app_with_ollama_models(&["a", "b"]);
+        app.bench_results = vec![bench_result("a"), bench_result("b")];
+        for m in ["a", "b"] {
+            app.bench_responses
+                .insert(m.to_string(), vec![format!("answer of {m}")]);
+        }
+        app.bench_skipped.insert("b".to_string());
+
+        app.keep_only_skipped_results(&["a".to_string()]);
+
+        assert_eq!(app.bench_full_response("a", 0, "answer of a"), None);
+        assert_eq!(
+            app.bench_full_response("b", 0, "answer of b"),
+            Some("answer of b")
+        );
+    }
+
+    #[test]
+    fn whole_response_is_not_used_when_it_does_not_match_the_preview() {
+        let mut app = app_with_ollama_models(&["a"]);
+        app.bench_responses
+            .insert("a".to_string(), vec![long_response()]);
+
+        assert_eq!(app.bench_full_response("a", 0, "another answer"), None);
+        let preview: String = long_response().chars().take(BENCH_PREVIEW_CHARS).collect();
+        assert!(app.bench_full_response("a", 0, &preview).is_some());
+    }
+
+    #[test]
+    fn bench_cache_keeps_the_preview_and_not_the_whole_response() {
+        let path = bench_cache_test_path("preview-only");
+        let full = long_response();
+        let mut writer = app_with_ollama_models(&["a", "b"]);
+        let mut result = bench_result("a");
+        result.test_results = vec![test_result("coding", "one", &full)];
+        writer.bench_results = vec![result, bench_result("b")];
+        writer
+            .bench_responses
+            .insert("a".to_string(), vec![full.clone()]);
+        writer
+            .bench_responses
+            .insert("b".to_string(), vec!["b answer".to_string()]);
+        writer.write_bench_cache(&path);
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("THE-END"));
+        assert!(!on_disk.contains("b answer"));
+
+        // Reopening the view in the same session reloads the cache: the
+        // responses in memory still belong to the results it holds.
+        let preview = writer.bench_results[0].test_results[0]
+            .response_preview
+            .clone();
+        assert_eq!(writer.read_bench_cache(&path), BenchCacheLoad::Complete);
+        assert_eq!(
+            writer.bench_full_response("a", 0, &preview),
+            Some(full.as_str())
+        );
+
+        // A restart has only the cache, and so only the preview.
+        let mut restarted = app_with_ollama_models(&["a", "b"]);
+        assert_eq!(restarted.read_bench_cache(&path), BenchCacheLoad::Complete);
+        assert_eq!(
+            restarted.bench_results[0].test_results[0].response_preview,
+            preview
+        );
+        assert_eq!(restarted.bench_full_response("a", 0, &preview), None);
+
+        // An uninstalled model takes its responses with it.
+        writer.installed.ollama = ["a".to_string()].into_iter().collect();
+        let _ = writer.read_bench_cache(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(!writer.bench_responses.contains_key("b"));
+        assert!(writer.bench_responses.contains_key("a"));
+    }
+
+    /// Two models, the bench view open with the detail pane on `selected`,
+    /// scrolled down.
+    fn app_with_detail_on(selected: usize) -> (App, mpsc::Sender<BenchMsg>) {
+        let mut app = app_with_ollama_models(&["a", "b"]);
+        app.bench_model_status = app.bench_status_rows(1);
+        app.show_bench = true;
+        app.bench_show_detail = true;
+        app.bench_selected_row = selected;
+        app.live_bench_scroll = 40;
+        app.bench_running = true;
+        let (tx, rx) = mpsc::channel();
+        app.bench_rx = Some(rx);
+        (app, tx)
+    }
+
+    #[test]
+    fn a_model_that_starts_shows_its_pane_from_the_top() {
+        // The pane open on the model that starts goes back to the top...
+        let (mut app, tx) = app_with_detail_on(0);
+        tx.send(BenchMsg::ModelStarted("a".to_string())).unwrap();
+        app.tick_bench();
+        assert_eq!(app.live_bench_scroll, 0);
+
+        // ...and one open on another model is left where it is, as is the
+        // scroll of a closed pane or of the routing view.
+        let (mut app, tx) = app_with_detail_on(1);
+        tx.send(BenchMsg::ModelStarted("a".to_string())).unwrap();
+        app.tick_bench();
+        assert_eq!(app.live_bench_scroll, 40);
+
+        let (mut app, tx) = app_with_detail_on(0);
+        app.bench_show_detail = false;
+        tx.send(BenchMsg::ModelStarted("a".to_string())).unwrap();
+        app.tick_bench();
+        assert_eq!(app.live_bench_scroll, 40);
+
+        let (mut app, tx) = app_with_detail_on(0);
+        app.bench_view_mode = BenchViewMode::Routing;
+        tx.send(BenchMsg::ModelStarted("a".to_string())).unwrap();
+        app.tick_bench();
+        assert_eq!(app.live_bench_scroll, 40);
+    }
+
+    #[test]
+    fn stopping_shows_the_pane_of_the_model_in_flight_from_the_top() {
+        let (mut app, tx) = app_with_detail_on(1);
+        tx.send(BenchMsg::ModelStarted("b".to_string())).unwrap();
+        app.tick_bench();
+        app.live_bench_scroll = 40;
+        tx.send(BenchMsg::Stopped).unwrap();
+        app.tick_bench();
+        assert_eq!(app.live_bench_scroll, 0);
+
+        // The pane of a finished model keeps its place.
+        let (mut app, tx) = app_with_detail_on(0);
+        tx.send(BenchMsg::ModelStarted("b".to_string())).unwrap();
+        tx.send(BenchMsg::Stopped).unwrap();
+        app.tick_bench();
+        assert_eq!(app.live_bench_scroll, 40);
+    }
+
+    #[test]
+    fn a_cache_rewritten_elsewhere_drops_the_responses_of_changed_results() {
+        let path = bench_cache_test_path("rewritten");
+        let answer = long_response();
+        // Another llmfit benched "a" again: same opening, so the same
+        // preview, but other scores. "b" is as this session left it, and
+        // "c" has no result there.
+        let ours = |model: &str| {
+            let mut r = bench_result(model);
+            r.test_results = vec![test_result("coding", "one", &answer)];
+            r
+        };
+        let mut theirs = ours("a");
+        theirs.test_results[0].quality = 2.0;
+        theirs.test_results[0].wall_time_sec = 0.9;
+        assert_eq!(
+            theirs.test_results[0].response_preview,
+            ours("a").test_results[0].response_preview
+        );
+        let mut other = app_with_ollama_models(&["a", "b", "c"]);
+        other.bench_results = vec![theirs, ours("b")];
+        other.write_bench_cache(&path);
+
+        let mut app = app_with_ollama_models(&["a", "b", "c"]);
+        app.bench_results = vec![ours("a"), ours("b"), ours("c")];
+        for m in ["a", "b", "c"] {
+            app.bench_responses
+                .insert(m.to_string(), vec![answer.clone()]);
+        }
+        let preview = app.bench_results[0].test_results[0]
+            .response_preview
+            .clone();
+
+        assert_eq!(
+            app.read_bench_cache(&path),
+            BenchCacheLoad::Partial(vec!["c".to_string()])
+        );
+        let _ = std::fs::remove_file(&path);
+
+        // The new scores of "a" show with their preview, not with the
+        // answer of the run they replaced.
+        assert_eq!(app.bench_results[0].test_results[0].quality, 2.0);
+        assert_eq!(app.bench_full_response("a", 0, &preview), None);
+        assert_eq!(
+            app.bench_full_response("b", 0, &preview),
+            Some(answer.as_str())
+        );
+        // "c" lost its result, and its answers with it.
+        assert!(!app.bench_responses.contains_key("c"));
+    }
+
+    #[test]
+    fn reopening_keeps_responses_when_saved_numbers_come_back_rounded() {
+        let path = bench_cache_test_path("rounded");
+        let answer = long_response();
+        // Timings as a run gives them: not round, and of the kind that can
+        // come back from the cache a last digit off.
+        let numbers = [
+            1.4598592875526901,
+            3.4644730582369934,
+            10.146605827737277,
+            11.148937269885531,
+            11.483048418822799,
+            12.485383870302835,
+        ];
+        let mut result = bench_result("a");
+        result.overall_speed = numbers[0];
+        result.test_results = numbers
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let mut t = test_result("coding", &format!("t{i}"), &answer);
+                t.tok_per_sec = *n;
+                t.wall_time_sec = n / 7.0;
+                t.ttft_ms = Some(n * 3.0);
+                t
+            })
+            .collect();
+        let mut app = app_with_ollama_models(&["a"]);
+        app.bench_results = vec![result];
+        app.bench_responses
+            .insert("a".to_string(), vec![answer.clone(); numbers.len()]);
+        app.write_bench_cache(&path);
+        let preview = app.bench_results[0].test_results[0]
+            .response_preview
+            .clone();
+
+        // Reopening the view reloads the cache, as often as the view is
+        // reopened: the responses stay with their results every time.
+        for _ in 0..3 {
+            assert_eq!(app.read_bench_cache(&path), BenchCacheLoad::Complete);
+            for i in 0..numbers.len() {
+                assert_eq!(
+                    app.bench_full_response("a", i, &preview),
+                    Some(answer.as_str()),
+                    "test {i}"
+                );
+            }
+        }
+        // The cache is written again from what was read, and read again.
+        app.write_bench_cache(&path);
+        assert_eq!(app.read_bench_cache(&path), BenchCacheLoad::Complete);
+        assert!(app.bench_full_response("a", 0, &preview).is_some());
+
+        // A timing that really changed is another run.
+        let mut other = app_with_ollama_models(&["a"]);
+        other.bench_results = app.bench_results.clone();
+        other.bench_results[0].test_results[2].wall_time_sec += 0.001;
+        other.write_bench_cache(&path);
+        let _ = app.read_bench_cache(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(app.bench_full_response("a", 0, &preview), None);
+    }
+
+    #[test]
+    fn json_comparison_allows_rounding_and_nothing_else() {
+        use serde_json::json;
+        let a = json!({"n": 1.4598592875526901, "list": [1, 2.5, "x"], "none": null});
+        let rounded = json!({"n": 1.45985928755269, "list": [1, 2.5, "x"], "none": null});
+        assert!(json_same_but_for_rounding(&a, &rounded));
+        assert!(json_same_but_for_rounding(&json!(0.0), &json!(0.0)));
+
+        for other in [
+            json!({"n": 1.4598593, "list": [1, 2.5, "x"], "none": null}),
+            json!({"n": 1.4598592875526901, "list": [1, 2.5], "none": null}),
+            json!({"n": 1.4598592875526901, "list": [1, 2.5, "y"], "none": null}),
+            json!({"n": 1.4598592875526901, "list": [1, 2.5, "x"]}),
+            json!({"n": 1.4598592875526901, "list": [1, 2.5, "x"], "none": 0}),
+            json!({"n": 1.4598592875526901, "list": [1, 2.5, "x"], "nope": null}),
+            json!({"n": "1.4598592875526901", "list": [1, 2.5, "x"], "none": null}),
+        ] {
+            assert!(!json_same_but_for_rounding(&a, &other), "{other}");
+            assert!(!json_same_but_for_rounding(&other, &a), "{other}");
+        }
     }
 }

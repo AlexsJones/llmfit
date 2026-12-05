@@ -5622,6 +5622,227 @@ pub(crate) fn bench_title(app: &App) -> &'static str {
     }
 }
 
+/// Terminal cells a character takes in the bench detail pane. A tab is
+/// drawn as four spaces; other control characters are dropped.
+fn bench_cell_width(c: char) -> usize {
+    if c == '\t' {
+        4
+    } else {
+        unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
+    }
+}
+
+/// Cut one line of text into rows of at most `width` cells, as byte ranges
+/// of `line`. A row ends after its last space when it has one, so words stay
+/// whole unless a single word is wider than the row.
+fn bench_wrap_rows(line: &str, width: usize) -> Vec<(usize, usize)> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    // Byte index after the row's last space, and the cells used up to it.
+    let mut last_space: Option<(usize, usize)> = None;
+    for (i, c) in line.char_indices() {
+        let w = bench_cell_width(c);
+        // Checked again after a break at a space: what is left of the row
+        // fitted without this character, not necessarily with it.
+        while used + w > width && i > start {
+            match last_space {
+                Some((after, used_after)) if after > start => {
+                    rows.push((start, after));
+                    start = after;
+                    used -= used_after;
+                }
+                _ => {
+                    rows.push((start, i));
+                    start = i;
+                    used = 0;
+                }
+            }
+            last_space = None;
+        }
+        used += w;
+        if c == ' ' {
+            last_space = Some((i + 1, used));
+        }
+    }
+    rows.push((start, line.len()));
+    rows
+}
+
+/// Collects the rows of the bench detail pane that are on screen: the
+/// first `skip` rows are counted and not built.
+struct BenchRows {
+    skip: usize,
+    take: usize,
+    seen: usize,
+    lines: Vec<Line<'static>>,
+}
+
+impl BenchRows {
+    fn push(&mut self, line: impl FnOnce() -> Line<'static>) {
+        if self.seen >= self.skip && self.lines.len() < self.take {
+            self.lines.push(line());
+        }
+        self.seen += 1;
+    }
+
+    /// `text` under `prefix`, one row per wrapped line, so that every row
+    /// keeps the prefix and takes exactly one row of the pane.
+    fn push_text(&mut self, prefix: &'static str, text: &str, width: usize, style: Style) {
+        let width = width.saturating_sub(prefix.chars().count()).max(8);
+        for text_line in text.lines() {
+            for (from, to) in bench_wrap_rows(text_line, width) {
+                self.push(|| {
+                    let shown: String = text_line[from..to]
+                        .replace('\t', "    ")
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect();
+                    Line::from(Span::styled(format!("{prefix}{shown}"), style))
+                });
+            }
+        }
+    }
+}
+
+/// The "Full Test Rubric" section of the bench detail pane: one line per
+/// test, grouped by role, each followed by what the model answered. A test
+/// run in this session shows its whole response. One loaded from the cache
+/// only has the preview the cache keeps, shown as `Preview:` with a trailing
+/// `…` so it does not read like a response that stopped mid-sentence.
+///
+/// Whole responses make this section long and the view is redrawn many
+/// times a second, so only the `take` rows after the first `skip` are built,
+/// already wrapped to `width`.
+fn bench_rubric_lines(
+    app: &App,
+    model: &str,
+    tests: &[llmfit_core::quality::QualityResult],
+    tc: &ThemeColors,
+    width: usize,
+    skip: usize,
+    take: usize,
+) -> Vec<Line<'static>> {
+    let mut rows = BenchRows {
+        skip,
+        take,
+        seen: 0,
+        lines: Vec::new(),
+    };
+    if tests.is_empty() {
+        return rows.lines;
+    }
+    let border = Style::default().fg(tc.border);
+    let muted = Style::default().fg(tc.muted);
+    let role_end = || {
+        Line::from(Span::styled(
+            "  └────────────────────────────────────────────────",
+            border,
+        ))
+    };
+    rows.push(|| Line::from(""));
+    rows.push(|| {
+        Line::from(Span::styled(
+            "  ── Full Test Rubric ──",
+            Style::default().fg(tc.title).add_modifier(Modifier::BOLD),
+        ))
+    });
+    rows.push(|| Line::from(""));
+
+    let mut current_role: &str = "";
+    for (index, t) in tests.iter().enumerate() {
+        if rows.lines.len() >= rows.take {
+            // The pane is full: nothing below it is drawn.
+            return rows.lines;
+        }
+        if t.role != current_role {
+            if !current_role.is_empty() {
+                rows.push(role_end);
+            }
+            current_role = &t.role;
+            rows.push(|| {
+                Line::from(vec![
+                    Span::styled(
+                        format!("  ┌─ {} ", t.role.to_uppercase()),
+                        Style::default().fg(tc.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("─".repeat(50), border),
+                ])
+            });
+        }
+
+        rows.push(|| {
+            let q_color = bench_score_color(t.quality, tc);
+            let status = if t.error.is_some() {
+                "ERR"
+            } else if t.quality >= 7.0 {
+                " ✓ "
+            } else if t.quality >= 4.0 {
+                " ~ "
+            } else {
+                " ✗ "
+            };
+            let status_color = if t.error.is_some() {
+                tc.error
+            } else if t.quality >= 7.0 {
+                tc.good
+            } else if t.quality >= 4.0 {
+                tc.warning
+            } else {
+                tc.error
+            };
+            Line::from(vec![
+                Span::styled(
+                    format!("  │  {:<28}", t.test_name),
+                    Style::default().fg(tc.fg),
+                ),
+                Span::styled(status, Style::default().fg(status_color)),
+                Span::styled(
+                    format!("  Q:{:>4.1}", t.quality),
+                    Style::default().fg(q_color),
+                ),
+                Span::styled(format!("  {:>6.1}t/s", t.tok_per_sec), muted),
+                Span::styled(format!("  {:>5.1}s", t.wall_time_sec), muted),
+            ])
+        });
+
+        if let Some(e) = &t.error {
+            rows.push_text(
+                "  │      ",
+                &format!("Error: {e}"),
+                width,
+                Style::default().fg(tc.error),
+            );
+            continue;
+        }
+        // A preview shorter than the limit is the whole response already.
+        let whole = app
+            .bench_full_response(model, index, &t.response_preview)
+            .or_else(|| {
+                (t.response_preview.chars().count() < crate::tui_app::BENCH_PREVIEW_CHARS)
+                    .then_some(t.response_preview.as_str())
+            });
+        match whole {
+            Some(response) if !response.trim().is_empty() => {
+                rows.push(|| Line::from(Span::styled("  │      Response:", muted)));
+                rows.push_text("  │        ", response.trim_end(), width, muted);
+            }
+            Some(_) => {}
+            None => {
+                let one_line: String = t
+                    .response_preview
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect();
+                rows.push_text("  │      ", &format!("Preview: {one_line}…"), width, muted);
+            }
+        }
+    }
+    rows.push(role_end);
+    rows.lines
+}
+
 fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
     let title = bench_title(app);
 
@@ -5942,6 +6163,9 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                 let result = app.bench_results.iter().find(|r| r.model == ms.name);
 
                 let mut detail_lines: Vec<Line> = Vec::new();
+                // The tests listed under the summary, with the model they
+                // belong to.
+                let mut rubric: Option<(&str, &[llmfit_core::quality::QualityResult])> = None;
 
                 if let Some(result) = result {
                     detail_lines.push(Line::from(vec![
@@ -6028,92 +6252,26 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                     }
 
                     // ── Full test rubric grouped by role ──
-                    if !result.test_results.is_empty() {
-                        detail_lines.push(Line::from(""));
-                        detail_lines.push(Line::from(Span::styled(
-                            "  ── Full Test Rubric ──",
-                            Style::default().fg(tc.title).add_modifier(Modifier::BOLD),
-                        )));
-                        detail_lines.push(Line::from(""));
-
-                        let mut current_role = String::new();
-                        for t in &result.test_results {
-                            if t.role != current_role {
-                                if !current_role.is_empty() {
-                                    detail_lines.push(Line::from(Span::styled(
-                                        "  └────────────────────────────────────────────────",
-                                        Style::default().fg(tc.border),
-                                    )));
-                                }
-                                current_role = t.role.clone();
-                                detail_lines.push(Line::from(vec![
-                                    Span::styled(
-                                        format!("  ┌─ {} ", t.role.to_uppercase()),
-                                        Style::default().fg(tc.accent).add_modifier(Modifier::BOLD),
-                                    ),
-                                    Span::styled("─".repeat(50), Style::default().fg(tc.border)),
-                                ]));
-                            }
-
-                            let q_color = bench_score_color(t.quality, tc);
-                            let status = if t.error.is_some() {
-                                "ERR"
-                            } else if t.quality >= 7.0 {
-                                " ✓ "
-                            } else if t.quality >= 4.0 {
-                                " ~ "
-                            } else {
-                                " ✗ "
-                            };
-                            let status_color = if t.error.is_some() {
-                                tc.error
-                            } else if t.quality >= 7.0 {
-                                tc.good
-                            } else if t.quality >= 4.0 {
-                                tc.warning
-                            } else {
-                                tc.error
-                            };
-
-                            detail_lines.push(Line::from(vec![
-                                Span::styled(
-                                    format!("  │  {:<28}", t.test_name),
-                                    Style::default().fg(tc.fg),
-                                ),
-                                Span::styled(status, Style::default().fg(status_color)),
-                                Span::styled(
-                                    format!("  Q:{:>4.1}", t.quality),
-                                    Style::default().fg(q_color),
-                                ),
-                                Span::styled(
-                                    format!("  {:>6.1}t/s", t.tok_per_sec),
-                                    Style::default().fg(tc.muted),
-                                ),
-                                Span::styled(
-                                    format!("  {:>5.1}s", t.wall_time_sec),
-                                    Style::default().fg(tc.muted),
-                                ),
-                            ]));
-
-                            if let Some(e) = &t.error {
-                                detail_lines.push(Line::from(Span::styled(
-                                    format!("  │      Error: {}", e),
-                                    Style::default().fg(tc.error),
-                                )));
-                            } else if !t.response_preview.is_empty() {
-                                detail_lines.push(Line::from(Span::styled(
-                                    format!("  │      Preview: {}…", &t.response_preview),
-                                    Style::default().fg(tc.muted),
-                                )));
-                            }
-                        }
-                        if !result.test_results.is_empty() {
-                            detail_lines.push(Line::from(Span::styled(
-                                "  └────────────────────────────────────────────────",
-                                Style::default().fg(tc.border),
-                            )));
-                        }
-                    }
+                    rubric = Some((result.model.as_str(), result.test_results.as_slice()));
+                } else if ms.name == app.bench_live_model && !app.bench_live_tests.is_empty() {
+                    // The model in flight: the tests it has finished so far.
+                    detail_lines.push(Line::from(vec![
+                        Span::styled("  Model: ", Style::default().fg(tc.muted)),
+                        Span::styled(
+                            ms.name.as_str(),
+                            Style::default().fg(tc.accent).add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                    let done = app.bench_live_tests.len();
+                    detail_lines.push(Line::from(Span::styled(
+                        format!(
+                            "  Running: {} {} done so far",
+                            done,
+                            if done == 1 { "test" } else { "tests" }
+                        ),
+                        Style::default().fg(tc.fg),
+                    )));
+                    rubric = Some((ms.name.as_str(), app.bench_live_tests.as_slice()));
                 } else {
                     detail_lines.push(Line::from(Span::styled(
                         format!("  {} — pending or no results yet.", ms.name),
@@ -6121,10 +6279,25 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                     )));
                 }
 
-                let scroll = app.live_bench_scroll as u16;
-                let paragraph = Paragraph::new(detail_lines)
-                    .scroll((scroll, 0))
-                    .wrap(Wrap { trim: false });
+                // Scrolling drops whole lines from the top. The rubric can be
+                // thousands of rows of responses, so it is built for the rows
+                // on screen only, instead of scrolling a paragraph that
+                // would wrap everything above them on every frame.
+                let scroll = app.live_bench_scroll;
+                let summary_len = detail_lines.len();
+                let mut visible: Vec<Line> = detail_lines.into_iter().skip(scroll).collect();
+                if let Some((model, tests)) = rubric {
+                    visible.extend(bench_rubric_lines(
+                        app,
+                        model,
+                        tests,
+                        tc,
+                        det_area.width as usize,
+                        scroll.saturating_sub(summary_len),
+                        det_area.height as usize,
+                    ));
+                }
+                let paragraph = Paragraph::new(visible).wrap(Wrap { trim: false });
                 frame.render_widget(paragraph, det_area);
             }
         }
@@ -6621,6 +6794,97 @@ mod tests {
                  available in an 80-column terminal",
                 label.chars().count()
             );
+        }
+    }
+
+    fn wrapped(line: &str, width: usize) -> Vec<&str> {
+        bench_wrap_rows(line, width)
+            .into_iter()
+            .map(|(from, to)| &line[from..to])
+            .collect()
+    }
+
+    #[test]
+    fn bench_wrap_keeps_words_whole_and_loses_nothing() {
+        let line = "the quick brown fox jumps over the lazy dog";
+        let rows = wrapped(line, 10);
+        assert_eq!(
+            rows,
+            vec![
+                "the quick ",
+                "brown fox ",
+                "jumps ",
+                "over the ",
+                "lazy dog"
+            ]
+        );
+        assert_eq!(rows.concat(), line);
+
+        // The space a row breaks on counts in its width.
+        for row in &rows {
+            assert!(row.chars().count() <= 10, "{row:?}");
+        }
+        assert_eq!(wrapped("", 10), vec![""]);
+        assert_eq!(wrapped("short", 10), vec!["short"]);
+        assert_eq!(wrapped("exactly-10", 10), vec!["exactly-10"]);
+    }
+
+    #[test]
+    fn bench_wrap_cuts_a_word_wider_than_the_row() {
+        let line = "x".repeat(25);
+        assert_eq!(
+            wrapped(&line, 10),
+            vec!["x".repeat(10), "x".repeat(10), "x".repeat(5)]
+        );
+        // After a long word, the next break is found from the new row.
+        let rows = wrapped("aaaaaaaaaaaa bb cc", 5);
+        assert_eq!(rows.concat(), "aaaaaaaaaaaa bb cc");
+        assert_eq!(rows, vec!["aaaaa", "aaaaa", "aa ", "bb cc"]);
+    }
+
+    #[test]
+    fn bench_wrap_counts_cells_not_characters() {
+        // A tab is drawn as four spaces, a wide character takes two cells.
+        assert_eq!(wrapped("\ta\tb", 6), vec!["\ta", "\tb"]);
+        assert_eq!(wrapped("日本語日本語", 6), vec!["日本語", "日本語"]);
+        // A zero width never loops: every row takes at least a character.
+        assert_eq!(wrapped("ab", 0), vec!["a", "b"]);
+    }
+
+    /// Cells a row takes, as the pane draws it.
+    fn cells(row: &str) -> usize {
+        row.chars().map(bench_cell_width).sum()
+    }
+
+    #[test]
+    fn bench_wrap_fits_the_row_left_after_a_break_at_a_space() {
+        // The row breaks at its only space when the wide character comes,
+        // and what is left is still too wide with it: it has to break again.
+        let line = format!(" {}日x", "a".repeat(66));
+        let rows = wrapped(&line, 67);
+        assert_eq!(rows.concat(), line);
+        assert_eq!(
+            rows,
+            vec![" ".to_string(), "a".repeat(66), "日x".to_string()]
+        );
+        for row in &rows {
+            assert!(cells(row) <= 67, "{row:?}");
+        }
+
+        // The same with a tab, and no row over the width for a mix of
+        // spaces, tabs and wide characters at several widths.
+        let line = format!("x {}\ty", "b".repeat(8));
+        for row in wrapped(&line, 10) {
+            assert!(cells(row) <= 10, "{row:?}");
+        }
+        let mixed = "ab 日本語\tcd  efgh 語語語語 ij\t\tk lmnopqrstu v";
+        for width in 2..=20 {
+            let rows = wrapped(mixed, width);
+            assert_eq!(rows.concat(), mixed);
+            for row in rows {
+                // A single character wider than the row is the only excess.
+                assert!(cells(row) <= width.max(4), "{width} {row:?}");
+            }
         }
     }
 }
