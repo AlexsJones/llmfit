@@ -5730,21 +5730,11 @@ mod tests {
         // toggles load from the real config dir and can zero out
         // filtered_fits under a developer machine. Reset them all so unit
         // tests don't depend on ~/.config/llmfit/filters.json.
-        for selected in &mut app.selected_use_cases {
-            *selected = true;
-        }
-        for selected in &mut app.selected_providers {
-            *selected = true;
-        }
-        for selected in &mut app.selected_quants {
-            *selected = true;
-        }
-        for selected in &mut app.selected_run_modes {
-            *selected = true;
-        }
-        for selected in &mut app.selected_capabilities {
-            *selected = true;
-        }
+        app.selected_use_cases.fill(true);
+        app.selected_providers.fill(true);
+        app.selected_quants.fill(true);
+        app.selected_run_modes.fill(true);
+        app.selected_capabilities.fill(true);
     }
 
     #[test]

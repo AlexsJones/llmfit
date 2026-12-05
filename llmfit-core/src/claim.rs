@@ -264,8 +264,10 @@ mod tests {
 
     #[test]
     fn render_json_propagates_resolution_errors() {
-        let mut t = ClaimTarget::default();
-        t.min_tps = 0.0;
+        let t = ClaimTarget {
+            min_tps: 0.0,
+            ..Default::default()
+        };
         assert!(render_json(&model("Q4_K_M", None), &t, "x").is_err());
     }
 

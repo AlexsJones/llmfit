@@ -340,6 +340,8 @@ fn diff_json_model_not_found_is_structured_and_fails() {
         "No model found matching 'does-not-exist-xyz'"
     );
 }
+
+#[test]
 fn llama_cpp_path_flag_makes_provider_available() {
     let dir = create_fake_llama_cpp_bin_dir("llama-cpp-path");
     let dir_str = dir.to_str().expect("temp dir path was not UTF-8");

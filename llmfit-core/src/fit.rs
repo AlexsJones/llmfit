@@ -4323,6 +4323,7 @@ mod tests {
 
     /// Helper: create a MoE model with full architecture metadata for
     /// the two-component bandwidth decomposition.
+    #[allow(clippy::too_many_arguments)]
     fn arch_moe_model(
         name: &str,
         total_params_b: f64,
@@ -4476,7 +4477,7 @@ mod tests {
             let ratio = estimated / fix.measured_tps;
 
             assert!(
-                ratio >= 0.8 && ratio <= 1.2,
+                (0.8..=1.2).contains(&ratio),
                 "{}: estimate {:.1} tok/s vs measured {:.1} tok/s (ratio={:.2}). \
                  Two-component model should give ±20% across ALL quants",
                 fix.name,

@@ -5858,7 +5858,7 @@ mod tests {
             None,
             "unsloth",
             &providers,
-            &vec![true, true, true]
+            &[true, true, true]
         ));
     }
 

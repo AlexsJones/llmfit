@@ -874,7 +874,7 @@ mod tests {
         update_model_viewport(&mut app, resized);
         let capacity = usize::from(crate::tui_ui::main_layout(resized)[2].height - 3);
         assert_eq!(app.table_state.offset(), app.selected_row + 1 - capacity);
-        let state = app.table_state.clone();
+        let state = app.table_state;
         let selected = app.selected_row;
         let tick = app.tick_count;
         let mut terminal = Terminal::new(TestBackend::new(160, 20)).expect("terminal");
