@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.1.23](https://github.com/AlexsJones/llmfit/compare/v1.1.22...v1.1.23) (2026-12-05)
+
+
+### Features
+
+* **cli:** add --codes to concurrency JSON and deprecate variant names ([#1317](https://github.com/AlexsJones/llmfit/issues/1317)) ([967114d](https://github.com/AlexsJones/llmfit/commit/967114d9afe3a0ffaefe5079147459cd6a40c426))
+* **mcp:** add estimate_storage tool ([#1311](https://github.com/AlexsJones/llmfit/issues/1311)) ([71d8283](https://github.com/AlexsJones/llmfit/commit/71d828375fcb557ff7611c14cd04cb5bad4b5f15))
+* **mcp:** add get_model_info tool ([#1320](https://github.com/AlexsJones/llmfit/issues/1320)) ([1006d11](https://github.com/AlexsJones/llmfit/commit/1006d11129dbb926dcfdc38dbaacdc634f194197))
+* **models:** expose catalog pipeline tags to Rust callers ([#1318](https://github.com/AlexsJones/llmfit/issues/1318)) ([a1c9924](https://github.com/AlexsJones/llmfit/commit/a1c99243cbd3c21d1510c3d498c26b9bc459f8e2))
+* **tui:** choose which models the inference bench runs ([#1313](https://github.com/AlexsJones/llmfit/issues/1313)) ([9eb544e](https://github.com/AlexsJones/llmfit/commit/9eb544ed8d1d056a59b082d1b860abeb57ed896e)), closes [#909](https://github.com/AlexsJones/llmfit/issues/909)
+* **tui:** show the model's responses in the inference bench detail ([#1324](https://github.com/AlexsJones/llmfit/issues/1324)) ([4b6109f](https://github.com/AlexsJones/llmfit/commit/4b6109fde51b1132526f88872eb3319f6072d662)), closes [#909](https://github.com/AlexsJones/llmfit/issues/909)
+
 ## [1.1.22](https://github.com/AlexsJones/llmfit/compare/v1.1.21...v1.1.22) (2026-12-02)
 
 
