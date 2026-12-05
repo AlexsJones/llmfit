@@ -7,7 +7,6 @@ authors = ["Alex Jones <alex@example.com>"]
 description = "Right-size LLM models to your system hardware. Interactive TUI and CLI to match models against available RAM, CPU, and GPU."
 license = "MIT"
 repository = "https://github.com/AlexsJones/llmfit"
-homepage = "https://github.com/AlexsJones/llmfit"
 readme = "../README.md"
 keywords = ["llm", "tui", "hardware", "inference", "models"]
 categories = ["command-line-utilities"]
