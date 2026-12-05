@@ -950,13 +950,18 @@ fn handle_view_mouse(
             .min(len);
         return true;
     }
-    if app.show_benchmarks && !app.bench_loading && !app.bench_entries.is_empty() {
-        if row == 0 {
+    if app.show_benchmarks
+        && !app.bench_loading
+        && !app.bench_entries.is_empty()
+        && let Some([summary_area, table_area, _]) = crate::tui_ui::leaderboard_table_areas(area)
+    {
+        if summary_area.contains(position) {
             app.open_bench_hw_picker();
             return true;
         }
-        if row >= 2 {
-            let index = app.bench_scroll + usize::from(row - 2);
+        let first_row = table_area.y + crate::tui_ui::leaderboard_header_height(area);
+        if table_area.contains(position) && mouse.row >= first_row {
+            let index = app.bench_scroll + usize::from(mouse.row - first_row);
             if index < app.bench_visible_indices().len() {
                 app.bench_cursor = index;
                 return true;
@@ -2800,52 +2805,272 @@ mod tests {
     }
 
     #[test]
+    fn mouse_leaderboard_selects_only_rendered_data_rows() {
+        let mut app = normal_mode_app();
+        app.show_benchmarks = true;
+        app.input_mode = InputMode::Benchmarks;
+        app.bench_entries = (0..30)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "id": i.to_string(),
+                    "model": {"hfId": format!("row-{i:02}")}
+                }))
+                .expect("leaderboard fixture")
+            })
+            .collect();
+
+        app.bench_entries[29].tok_s_out = Some(1234567890123456.0);
+
+        // Reuse the same state as an actual terminal crosses layout thresholds.
+        for width in [160, 121, 120, 119, 101, 100, 99, 81, 80, 79, 73, 72, 120] {
+            let area = Rect::new(0, 0, width, 24);
+            app.bench_scroll = 0;
+            app.bench_cursor = 1;
+            let first = rendered_position(&mut app, area, "row-00");
+            let footer = rendered_position(&mut app, area, "Current Ollama:");
+            let count = usize::from(footer.y - first.y);
+            for label in ["TTFT /", "Current Ollama:", "Historical records"] {
+                let pos = rendered_position(&mut app, area, label);
+                assert!(!click_at(&mut app, area, pos.x, pos.y));
+            }
+            if width < 120 {
+                let header = rendered_position(&mut app, area, "prompt eval");
+                assert!(!click_at(&mut app, area, header.x, header.y));
+            }
+            assert!(!click_at(&mut app, area, first.x - 1, first.y));
+            assert_eq!(app.bench_cursor, 1, "non-data click at width {width}");
+
+            let summary = rendered_position(&mut app, area, "Hardware:");
+            assert!(click_at(&mut app, area, summary.x, summary.y));
+            assert!(app.bench_hw_picker_open);
+            assert_eq!(app.bench_cursor, 1);
+            handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+            for index in [0, count / 2, count - 1] {
+                click_label(&mut app, area, &format!("row-{index:02}"));
+                assert_eq!(app.bench_cursor, index, "data click at width {width}");
+            }
+            app.bench_scroll = 5;
+            app.bench_cursor = 6;
+            for index in [5, 5 + count - 1] {
+                click_label(&mut app, area, &format!("row-{index:02}"));
+                assert_eq!(app.bench_cursor, index, "scrolled click at width {width}");
+            }
+        }
+
+        for (width, height) in [(71, 24), (60, 15), (40, 10), (120, 6), (72, 2)] {
+            use ratatui::{Terminal, backend::TestBackend};
+            let area = Rect::new(0, 0, width, height);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| crate::tui_ui::draw(frame, &mut app))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let screen = buffer
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(
+                !screen.contains("row-"),
+                "{width}×{height} rendered a data row"
+            );
+            if height >= 10 {
+                assert!(
+                    screen.contains("Not enough space for leaderboard"),
+                    "{width}×{height}"
+                );
+            }
+            let cursor = app.bench_cursor;
+            let table = crate::tui_ui::main_layout(area)[2];
+            let _ = click_at(&mut app, area, table.x + 1, table.y + 2);
+            assert_eq!(app.bench_cursor, cursor);
+        }
+
+        let area = Rect::new(0, 0, 120, 24);
+        app.bench_cursor = 0;
+        app.bench_scroll = 0;
+        let initial_tps_width = rendered_position(&mut app, area, "Tot/s").x
+            - rendered_position(&mut app, area, "tok/s").x;
+        handle_key(&mut app, plain('k'));
+        assert_eq!(app.bench_cursor, 0);
+        for _ in 0..35 {
+            handle_key(&mut app, plain('j'));
+        }
+        assert_eq!(app.bench_cursor, 29);
+        let scrolled_tps_width = rendered_position(&mut app, area, "Tot/s").x
+            - rendered_position(&mut app, area, "tok/s").x;
+        assert!(
+            scrolled_tps_width > initial_tps_width,
+            "visible outlier widens Output TPS"
+        );
+        rendered_position(&mut app, area, "row-29");
+        assert!(app.bench_scroll > 0);
+        handle_key(&mut app, plain('k'));
+        assert_eq!(app.bench_cursor, 28);
+
+        handle_key(&mut app, plain('/'));
+        for c in "row-1".chars() {
+            handle_key(&mut app, plain(c));
+        }
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.bench_visible_indices().len(), 10);
+        assert_eq!((app.bench_cursor, app.bench_scroll), (0, 0));
+        click_label(&mut app, area, "row-14");
+        assert_eq!(app.bench_visible_indices()[app.bench_cursor], 14);
+        let search_position = (app.bench_cursor, app.bench_scroll);
+        let narrow = Rect::new(0, 0, 71, 24);
+        let fallback = rendered_position(&mut app, narrow, "Not enough space for leaderboard");
+        assert!(!click_at(&mut app, narrow, fallback.x, fallback.y));
+        assert_eq!(app.bench_search_query, "row-1");
+        assert_eq!((app.bench_cursor, app.bench_scroll), search_position);
+        assert!(!app.bench_hw_picker_open);
+        click_label(&mut app, area, "row-16");
+        assert_eq!(app.bench_visible_indices()[app.bench_cursor], 16);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // Simulate results from a different hardware preset without a live request.
+        app.bench_hw_label = Some("Fixture GPU".to_owned());
+        app.bench_entries.drain(..29);
+        app.bench_cursor = 14;
+        rendered_position(&mut app, area, "Fixture GPU");
+        click_label(&mut app, area, "row-29");
+        assert_eq!((app.bench_cursor, app.bench_scroll), (0, 0));
+        let row = rendered_position(&mut app, area, "row-29");
+        assert!(!click_at(&mut app, area, row.x, row.y + 1));
+        assert_eq!(app.bench_cursor, 0);
+
+        app.bench_loading = true;
+        rendered_position(&mut app, area, "Loading benchmarks");
+        app.bench_loading = false;
+        app.bench_search_query = "no such record".to_owned();
+        rendered_position(&mut app, area, "0/1 match");
+        assert!(!click_at(&mut app, area, row.x, row.y));
+    }
+
+    #[test]
+    fn mouse_leaderboard_clear_search_only_hits_a_rendered_notice() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = normal_mode_app();
+        app.show_benchmarks = true;
+        app.input_mode = InputMode::Benchmarks;
+        app.bench_entries = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "test", "model": {"hfId": "test/model"}
+            }))
+            .unwrap(),
+        ];
+        let wide = Rect::new(0, 0, 100, 24);
+        let label = "Esc:clear the search";
+        let query = "no match";
+        app.bench_search_query = query.to_owned();
+        let visible = rendered_position(&mut app, wide, label);
+        let dy = visible.y - crate::tui_ui::main_layout(wide)[2].y;
+        let mut hidden_hits = Vec::new();
+        for (width, height) in [(71, 24), (60, 15), (120, 6), (72, 7)] {
+            app.bench_search_query = query.to_owned();
+            app.bench_search_active = true;
+            app.bench_cursor = 0;
+            app.bench_scroll = 0;
+            let area = Rect::new(0, 0, width, height);
+            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+            term.draw(|frame| crate::tui_ui::draw(frame, &mut app))
+                .unwrap();
+            let screen = term
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(
+                !screen.contains(label),
+                "{width}x{height} unexpectedly shows the action"
+            );
+            if height >= 15 {
+                assert!(screen.contains("Not enough space for leaderboard"));
+            }
+            // Use the offset of the real visible action in the full-size frame.
+            let y = crate::tui_ui::main_layout(area)[2].y + dy;
+            let hit = click_at(&mut app, area, visible.x, y);
+            if hit || app.bench_search_query != query || !app.bench_search_active {
+                hidden_hits.push(format!(
+                    "{width}x{height} ({}, {y}): hit={hit}, query={:?}, active={}",
+                    visible.x, app.bench_search_query, app.bench_search_active
+                ));
+            }
+            assert_eq!((app.bench_cursor, app.bench_scroll), (0, 0));
+            assert!(!app.bench_hw_picker_open);
+        }
+        app.bench_search_query = query.to_owned();
+        app.bench_search_active = true;
+        let p = rendered_position(&mut app, wide, label);
+        assert!(click_at(&mut app, wide, p.x, p.y));
+        assert!(app.bench_search_query.is_empty());
+        assert!(!app.bench_search_active);
+        assert_eq!((app.bench_cursor, app.bench_scroll), (0, 0));
+        assert!(!app.bench_hw_picker_open);
+        click_label(&mut app, wide, "test/model");
+        assert_eq!(app.bench_cursor, 0);
+        assert!(hidden_hits.is_empty(), "hidden actions: {hidden_hits:?}");
+    }
+
+    #[test]
     fn mouse_leaderboard_notices_only_activate_the_visible_action() {
-        let area = Rect::new(0, 0, 100, 30);
         let mut app = plan_mode_app();
         app.show_plan = false;
         app.show_benchmarks = true;
         app.input_mode = InputMode::Benchmarks;
         app.bench_loading = false;
         app.bench_entries.clear();
-        click_label(&mut app, area, "H:pick");
-        assert!(app.bench_hw_picker_open);
-        click_label(&mut app, area, "Esc:");
-        assert!(!app.bench_hw_picker_open);
-        app.bench_error = Some("Example error".to_string());
-        let p = rendered_position(&mut app, area, "r:retry");
-        let table = crate::tui_ui::main_layout(area)[2];
-        let (notice_area, lines, key) =
-            crate::tui_ui::leaderboard_notice(&app, table).expect("error notice");
-        assert_eq!(key, "r");
-        // Check retry hit geometry without starting a network fetch in the test
-        assert!(crate::tui_ui::paragraph_action_at(
-            lines,
-            notice_area,
-            p,
-            false
-        ));
-        let p = rendered_position(&mut app, area, "LOCALMAXXING");
-        assert!(!click_at(&mut app, area, p.x, p.y));
-        assert!(!app.bench_loading);
-        app.open_bench_hw_picker();
-        click_label(&mut app, area, "Esc:");
-        assert!(
-            !app.bench_hw_picker_open,
-            "picker must also render above error notices"
-        );
-        app.bench_error = None;
-        app.bench_loading = true;
-        app.open_bench_hw_picker();
-        click_label(&mut app, area, "Esc:");
-        assert!(
-            !app.bench_hw_picker_open,
-            "picker must remain usable while loading"
-        );
-        app.bench_loading = false;
+        for width in [60, 100] {
+            let area = Rect::new(0, 0, width, 30);
+            click_label(&mut app, area, "H:pick");
+            assert!(app.bench_hw_picker_open);
+            click_label(&mut app, area, "Esc:");
+            assert!(!app.bench_hw_picker_open);
+            app.bench_error = Some("Example error".to_string());
+            let p = rendered_position(&mut app, area, "r:retry");
+            let table = crate::tui_ui::main_layout(area)[2];
+            let (notice_area, lines, key) =
+                crate::tui_ui::leaderboard_notice(&app, table).expect("error notice");
+            assert_eq!(key, "r");
+            // Check retry hit geometry without starting a network fetch in the test
+            assert!(crate::tui_ui::paragraph_action_at(
+                lines,
+                notice_area,
+                p,
+                false
+            ));
+            let p = rendered_position(&mut app, area, "LOCALMAXXING");
+            assert!(!click_at(&mut app, area, p.x, p.y));
+            assert!(!app.bench_loading);
+            assert_eq!((app.bench_cursor, app.bench_scroll), (0, 0));
+            app.open_bench_hw_picker();
+            click_label(&mut app, area, "Esc:");
+            assert!(
+                !app.bench_hw_picker_open,
+                "picker must also render above error notices"
+            );
+            app.bench_error = None;
+            app.bench_loading = true;
+            let loading = rendered_position(&mut app, area, "Loading benchmarks");
+            assert!(!click_at(&mut app, area, loading.x, loading.y));
+            assert!(app.bench_loading);
+            assert!(!app.bench_hw_picker_open);
+            app.open_bench_hw_picker();
+            click_label(&mut app, area, "Esc:");
+            assert!(
+                !app.bench_hw_picker_open,
+                "picker must remain usable while loading"
+            );
+            app.bench_loading = false;
+        }
+        let area = Rect::new(0, 0, 100, 30);
         app.bench_entries = vec![
             serde_json::from_value(serde_json::json!({
-                "id": "test", "model": {"hf_id": "test/model"}
+                "id": "test", "model": {"hfId": "test/model"}
             }))
             .expect("leaderboard fixture"),
         ];
