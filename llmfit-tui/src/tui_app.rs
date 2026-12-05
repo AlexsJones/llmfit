@@ -79,6 +79,8 @@ pub enum ProviderDetectionMsg {
         available: bool,
         binary_available: bool,
         installed: HashSet<String>,
+        installed_tags: HashSet<String>,
+        installed_tag_matches: HashMap<String, HashSet<String>>,
         installed_count: usize,
         provider: OllamaProvider,
     },
@@ -504,12 +506,15 @@ fn bench_target_matches(target_model: &str, hf_name: &str) -> bool {
     llmfit_core::providers::tag_matches_model(target_model, hf_name)
 }
 
-/// Does a main-list row show this installed Ollama tag? Matched like the
-/// Installed column, parameter count included, so a row for the 671B
-/// DeepSeek-R1 doesn't take in an installed `deepseek-r1:14b`.
-fn listed_row_matches_tag(model: &LlmModel, tag: &str) -> bool {
-    let tag = HashSet::from([tag.to_lowercase()]);
-    llmfit_core::providers::is_model_installed_sized(&model.name, model.known_params_b(), &tag)
+/// Does a main-list row match the names inferred from one installed Ollama
+/// tag? Matched like the Installed column, parameter count included, so a row
+/// for the 671B DeepSeek-R1 doesn't take in an installed `deepseek-r1:14b`.
+fn listed_row_matches_tag(model: &LlmModel, matching_names: &HashSet<String>) -> bool {
+    llmfit_core::providers::is_model_installed_sized(
+        &model.name,
+        model.known_params_b(),
+        matching_names,
+    )
 }
 
 /// Body of the bench-offer worker thread: find the selected model on a running
@@ -1072,6 +1077,11 @@ pub struct App {
     pub ollama_available: bool,
     pub ollama_binary_available: bool,
     pub installed: llmfit_core::analysis::InstalledIndex,
+    /// Real `/api/tags` names used to run inference benchmarks. The installed
+    /// index also contains inferred names for catalog matching.
+    ollama_bench_tags: HashSet<String>,
+    /// Catalog-matchable names associated with each exact `/api/tags` name.
+    ollama_bench_matches_by_tag: HashMap<String, HashSet<String>>,
     ollama: OllamaProvider,
     pub mlx_available: bool,
     mlx: MlxProvider,
@@ -1324,13 +1334,15 @@ impl App {
             let tx = provider_tx.clone();
             thread::spawn(move || {
                 let mut ollama = OllamaProvider::new();
-                let (available, installed, installed_count) = ollama.detect_with_installed();
+                let (available, snapshot) = ollama.detect_with_installed_snapshot();
                 let binary_available = command_exists("ollama");
                 let _ = tx.send(ProviderDetectionMsg::Ollama {
                     available,
                     binary_available,
-                    installed,
-                    installed_count,
+                    installed: snapshot.matching_names,
+                    installed_tags: snapshot.tags,
+                    installed_tag_matches: snapshot.matching_names_by_tag,
+                    installed_count: snapshot.count,
                     provider: ollama,
                 });
             });
@@ -1663,6 +1675,8 @@ impl App {
             ollama_available,
             ollama_binary_available,
             installed,
+            ollama_bench_tags: HashSet::new(),
+            ollama_bench_matches_by_tag: HashMap::new(),
             ollama,
             mlx_available,
             mlx,
@@ -4916,7 +4930,11 @@ impl App {
 
     /// Re-query all providers for installed models and update all_fits.
     pub fn refresh_installed(&mut self) {
-        let (ollama, ollama_count) = self.ollama.installed_models_counted();
+        let ollama_snapshot = self.ollama.installed_snapshot();
+        let ollama = ollama_snapshot.matching_names;
+        let ollama_count = ollama_snapshot.count;
+        self.ollama_bench_tags = ollama_snapshot.tags;
+        self.ollama_bench_matches_by_tag = ollama_snapshot.matching_names_by_tag;
         let mlx = self.mlx.installed_models();
         let (llamacpp, llamacpp_count) = self.llamacpp.installed_models_counted();
         let (docker_mr, docker_mr_count) = self.docker_mr.installed_models_counted();
@@ -5047,6 +5065,8 @@ impl App {
                             available,
                             binary_available,
                             installed,
+                            installed_tags,
+                            installed_tag_matches,
                             installed_count,
                             provider,
                         } => {
@@ -5054,6 +5074,8 @@ impl App {
                             self.ollama_binary_available = binary_available;
                             self.installed.ollama = installed;
                             self.installed.ollama_count = installed_count;
+                            self.ollama_bench_tags = installed_tags;
+                            self.ollama_bench_matches_by_tag = installed_tag_matches;
                             self.ollama = provider;
                         }
                         ProviderDetectionMsg::Mlx {
@@ -5306,12 +5328,21 @@ impl App {
         Some(
             self.bench_model_status
                 .iter()
-                .map(|m| m.name.clone())
-                .filter(|tag| {
-                    listed
+                .filter(|bench_model| {
+                    self.ollama_bench_tags
                         .iter()
-                        .any(|model| listed_row_matches_tag(model, tag))
+                        .filter(|tag| {
+                            let tag = tag.as_str();
+                            tag.strip_suffix(":latest").unwrap_or(tag) == bench_model.name.as_str()
+                        })
+                        .filter_map(|tag| self.ollama_bench_matches_by_tag.get(tag))
+                        .any(|matching_names| {
+                            listed
+                                .iter()
+                                .any(|model| listed_row_matches_tag(model, matching_names))
+                        })
                 })
+                .map(|m| m.name.clone())
                 .collect(),
         )
     }
@@ -5381,8 +5412,7 @@ impl App {
     fn installed_bench_models(&self) -> Vec<String> {
         let mut seen = std::collections::HashSet::new();
         let mut models: Vec<String> = self
-            .installed
-            .ollama
+            .ollama_bench_tags
             .iter()
             .map(|m| m.strip_suffix(":latest").unwrap_or(m).to_string())
             .filter(|m| seen.insert(m.clone()))
@@ -5425,14 +5455,7 @@ impl App {
 
     /// The installed-models key a cache is valid for.
     fn bench_models_hash(&self) -> String {
-        let mut installed: Vec<String> = self
-            .installed
-            .ollama
-            .iter()
-            .map(|m| m.strip_suffix(":latest").unwrap_or(m).to_string())
-            .collect();
-        installed.sort();
-        format!("{:?}", installed)
+        format!("{:?}", self.installed_bench_models())
     }
 
     fn save_bench_cache(&self) {
@@ -6435,6 +6458,8 @@ mod tests {
         app.selected_row = 0;
         if installed {
             app.installed.ollama.insert("test/llama-3.1-8b".to_string());
+            app.ollama_bench_tags
+                .insert("test/llama-3.1-8b".to_string());
         }
         app.bench_loading = true; // skip leaderboard fetch in tests
         app
@@ -6834,8 +6859,62 @@ mod tests {
     fn app_with_ollama_models(models: &[&str]) -> App {
         let mut app = test_app();
         app.installed.ollama = models.iter().map(|m| m.to_string()).collect();
+        app.ollama_bench_tags = models.iter().map(|m| m.to_string()).collect();
+        app.ollama_bench_matches_by_tag = models
+            .iter()
+            .map(|model| {
+                let tag = model.to_lowercase();
+                (tag.clone(), HashSet::from([tag]))
+            })
+            .collect();
         app.ollama_available = true;
         app
+    }
+
+    #[test]
+    fn inference_bench_uses_only_actual_ollama_tags() {
+        let mut app = app_with_ollama_models(&["q38-iq2:latest", "q38-iq2:27b", "q38-iq2:27.3b"]);
+        app.ollama_bench_tags = HashSet::from([
+            "q38-iq2:latest".to_string(),
+            "q38-iq2".to_string(),
+            "other:3b".to_string(),
+        ]);
+
+        assert_eq!(app.installed_bench_models(), vec!["other:3b", "q38-iq2"]);
+        let rows: Vec<String> = app
+            .bench_status_rows(1)
+            .into_iter()
+            .map(|row| row.name)
+            .collect();
+        assert_eq!(rows, vec!["other:3b", "q38-iq2"]);
+    }
+
+    #[test]
+    fn bench_only_listed_models_matches_latest_install_inferred_alias() {
+        let mut app = app_with_ollama_models(&["qwen3:latest"]);
+        app.installed
+            .ollama
+            .extend(["qwen3".to_string(), "qwen3:8b".to_string()]);
+        app.ollama_bench_matches_by_tag.insert(
+            "qwen3:latest".to_string(),
+            HashSet::from([
+                "qwen3:latest".to_string(),
+                "qwen3".to_string(),
+                "qwen3:8b".to_string(),
+                "qwen3:8.2b".to_string(),
+            ]),
+        );
+        let mut fit = test_fit("Qwen/Qwen3-8B", FitLevel::Good, 90.0);
+        fit.model.parameter_count = "8B".to_string();
+        fit.installed = true;
+        app.all_fits = vec![fit];
+        app.filtered_fits = vec![0];
+        app.fit_filter = FitFilter::Good;
+        app.bench_model_status = app.bench_status_rows(1);
+
+        assert_eq!(app.bench_listed_models(), Some(vec!["qwen3".to_string()]));
+        assert!(app.include_only_listed_models());
+        assert!(app.bench_skipped.is_empty());
     }
 
     #[test]
@@ -6982,6 +7061,44 @@ mod tests {
         assert!(!reader.bench_routing.is_empty());
         assert!(reader.bench_routing.iter().all(|r| r.model != "b"));
         assert!(reader.bench_runner_ups.iter().all(|r| r.model != "b"));
+    }
+
+    #[test]
+    fn cache_drops_inferred_aliases_after_latest_tag_becomes_the_bench_set() {
+        let path = bench_cache_test_path("latest-alias-removed");
+        let mut reader = app_with_ollama_models(&["qwen3:latest"]);
+        reader
+            .installed
+            .ollama
+            .extend(["qwen3".to_string(), "qwen3:8b".to_string()]);
+
+        // This is the key written by the earlier cache format, which based
+        // its benchmark set on the catalog-matching names.
+        let mut old_models: Vec<String> = reader
+            .installed
+            .ollama
+            .iter()
+            .map(|model| model.strip_suffix(":latest").unwrap_or(model).to_string())
+            .collect();
+        old_models.sort();
+        let stale_result = bench_result("qwen3:8b");
+        let cache = serde_json::json!({
+            "models_hash": format!("{:?}", old_models),
+            "results": [stale_result],
+            "routing": quality::compute_routing(&[bench_result("qwen3:8b")]),
+            "runner_ups": quality::compute_runner_ups(&[bench_result("qwen3:8b")]),
+            "skipped": ["qwen3:8b"],
+        });
+        std::fs::write(&path, serde_json::to_string(&cache).unwrap()).unwrap();
+
+        let loaded = reader.read_bench_cache(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(loaded, BenchCacheLoad::Partial(vec!["qwen3".to_string()]));
+        assert!(result_models(&reader).is_empty());
+        assert!(reader.bench_routing.is_empty());
+        assert!(reader.bench_runner_ups.is_empty());
+        assert!(!reader.bench_skipped.contains("qwen3:8b"));
     }
 
     #[test]
