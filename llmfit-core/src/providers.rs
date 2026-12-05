@@ -314,6 +314,10 @@ struct OllamaModelDetails {
 pub struct OllamaInstalledSnapshot {
     pub tags: HashSet<String>,
     pub matching_names: HashSet<String>,
+    /// Names inferred from each actual tag, keyed by the exact `/api/tags`
+    /// name. This lets callers match a runnable tag to catalog entries without
+    /// mixing aliases from unrelated installed models.
+    pub matching_names_by_tag: HashMap<String, HashSet<String>>,
     pub count: usize,
 }
 
@@ -371,6 +375,7 @@ fn size_tokens_from_parameter_size(parameter_size: &str) -> Vec<String> {
 fn build_installed_snapshot(models: Vec<OllamaModel>) -> OllamaInstalledSnapshot {
     let mut tags = HashSet::new();
     let mut matching_names = HashSet::new();
+    let mut matching_names_by_tag = HashMap::new();
     let mut count = 0;
     for m in models {
         if m.is_cloud() {
@@ -379,22 +384,24 @@ fn build_installed_snapshot(models: Vec<OllamaModel>) -> OllamaInstalledSnapshot
         count += 1;
         let lower = m.name.to_lowercase();
         tags.insert(lower.clone());
-        matching_names.insert(lower.clone());
+        let mut tag_matching_names = HashSet::from([lower.clone()]);
 
         let (family, tag) = lower
             .split_once(':')
             .unwrap_or((lower.as_str(), OLLAMA_DEFAULT_TAG));
-        if tag != OLLAMA_DEFAULT_TAG {
-            continue;
+        if tag == OLLAMA_DEFAULT_TAG {
+            tag_matching_names.insert(family.to_string());
+            for size in size_tokens_from_parameter_size(&m.details.parameter_size) {
+                tag_matching_names.insert(format!("{family}:{size}"));
+            }
         }
-        matching_names.insert(family.to_string());
-        for size in size_tokens_from_parameter_size(&m.details.parameter_size) {
-            matching_names.insert(format!("{family}:{size}"));
-        }
+        matching_names.extend(tag_matching_names.iter().cloned());
+        matching_names_by_tag.insert(lower, tag_matching_names);
     }
     OllamaInstalledSnapshot {
         tags,
         matching_names,
+        matching_names_by_tag,
         count,
     }
 }
@@ -8409,6 +8416,18 @@ mod tests {
         assert!(installed.contains("qwen3:8b"));
         assert!(is_model_installed("Qwen/Qwen3-8B", &installed));
         assert!(!is_model_installed("Qwen/Qwen3-32B", &installed));
+    }
+
+    #[test]
+    fn latest_install_keeps_inferred_names_linked_to_its_real_tag() {
+        let snapshot = build_installed_snapshot(vec![ollama_entry_sized("qwen3:latest", "8.2B")]);
+        let names = snapshot.matching_names_by_tag.get("qwen3:latest").unwrap();
+
+        assert!(names.contains("qwen3:latest"));
+        assert!(names.contains("qwen3"));
+        assert!(names.contains("qwen3:8b"));
+        assert!(names.contains("qwen3:8.2b"));
+        assert!(!names.contains("qwen3:32b"));
     }
 
     #[test]
