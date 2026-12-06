@@ -8065,6 +8065,7 @@ mod tests {
 
         // An uninstalled model takes its responses with it.
         writer.installed.ollama = ["a".to_string()].into_iter().collect();
+        writer.ollama_bench_tags = ["a".to_string()].into_iter().collect();
         let _ = writer.read_bench_cache(&path);
         let _ = std::fs::remove_file(&path);
         assert!(!writer.bench_responses.contains_key("b"));
