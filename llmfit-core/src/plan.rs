@@ -1027,6 +1027,11 @@ mod tests {
         model.num_attention_heads = Some(24);
         model.num_key_value_heads = Some(4);
         model.head_dim = Some(256);
+        let layout = model
+            .effective_attention_layout()
+            .expect("Qwen3.8 hybrid attention layout should be inferred");
+        assert_eq!(layout.full, 16);
+        assert_eq!(layout.linear, 48);
 
         let specs = SystemSpecs {
             total_ram_gb: 64.0,
