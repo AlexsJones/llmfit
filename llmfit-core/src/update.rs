@@ -634,6 +634,16 @@ fn moe_from_config(
     (true, Some(experts), Some(active), active_params)
 }
 
+/// A config that holds only the expert counts read from a GGUF header, so
+/// they go through `moe_from_config` like the counts of a `config.json`.
+fn config_from_expert_counts(counts: crate::gguf_header::ExpertCounts) -> HfConfig {
+    HfConfig {
+        num_local_experts: Some(counts.experts),
+        num_experts_per_tok: Some(serde_json::Value::from(counts.used)),
+        ..HfConfig::default()
+    }
+}
+
 /// Resolve a `head_dim` value from a config. Prefers the explicit field,
 /// otherwise computes `hidden_size / num_attention_heads` when both are
 /// available.
@@ -866,9 +876,18 @@ fn catalog_model_from_hf(hf: HfApiModel, token: Option<&str>) -> Option<CatalogM
     };
 
     let architecture = cfg.as_ref().and_then(|c| c.model_type.clone());
+    // No config.json at all for a GGUF-only repo (a gated base model, no
+    // `base_model`, or a merge of several bases): read the expert counts from
+    // the GGUF header itself. A config that is reachable but declares no
+    // experts means a dense model, so the header is not read then.
+    let header_cfg = if cfg.is_none() && hf.gguf.is_some() {
+        crate::gguf_header::fetch_expert_counts(&hf.id, token).map(config_from_expert_counts)
+    } else {
+        None
+    };
     let (is_moe, num_experts, active_experts, active_params) = moe_from_config(
         (is_moe, num_experts, active_experts, active_params),
-        cfg.as_ref(),
+        cfg.as_ref().or(header_cfg.as_ref()),
         params_raw,
     );
 
@@ -1585,6 +1604,40 @@ mod tests {
         assert_eq!(ae, Some(1));
         // Same estimate the bundled catalog has for this model's mirrors.
         assert_eq!(ap, Some(11_882_696_167));
+    }
+
+    #[test]
+    fn test_gguf_header_counts_classify_a_repo_with_a_gated_base() {
+        // unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF: the base repo is gated,
+        // so no config.json is reachable; the GGUF header declares 16 experts
+        // and 1 used per token.
+        let header = config_from_expert_counts(crate::gguf_header::ExpertCounts {
+            experts: 16,
+            used: 1,
+        });
+        let (_, _, moe, ne, ae, ap) =
+            extract_model_params("unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF");
+        let (moe, ne, ae, ap) =
+            moe_from_config((moe, ne, ae, ap), Some(&header), Some(108_641_793_536));
+        assert!(moe);
+        assert_eq!(ne, Some(16));
+        assert_eq!(ae, Some(1));
+        // The same estimate as from the base model's own config.json.
+        assert_eq!(ap, Some(11_882_696_167));
+
+        // A name without a MoE rule is classified from the header alone.
+        let header = config_from_expert_counts(crate::gguf_header::ExpertCounts {
+            experts: 128,
+            used: 8,
+        });
+        let (moe, ne, ae, ap) = moe_from_config(
+            (false, None, None, None),
+            Some(&header),
+            Some(30_532_122_624),
+        );
+        assert!(moe);
+        assert_eq!((ne, ae), (Some(128), Some(8)));
+        assert!(ap.is_some_and(|a| a < 5_000_000_000), "active {ap:?}");
     }
 
     #[test]

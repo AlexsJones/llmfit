@@ -6,6 +6,7 @@ pub mod cluster;
 pub mod concurrency;
 pub mod doctor;
 pub mod fit;
+mod gguf_header;
 pub mod hardware;
 pub mod hwprofile;
 pub mod models;
