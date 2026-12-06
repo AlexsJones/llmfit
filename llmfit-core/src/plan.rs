@@ -656,6 +656,10 @@ pub fn estimate_model_plan_with_config(
     }
 
     let context = request.context;
+    // `plan --context` is explicit; use it for throughput calculations too,
+    // especially dense CPU offload where KV-cache growth changes layer placement.
+    let mut plan_config = config.clone();
+    plan_config.context_cap = Some(context);
     let mut run_paths = vec![
         build_path_estimate(
             model,
@@ -665,7 +669,7 @@ pub fn estimate_model_plan_with_config(
             request.target_tps,
             PlanRunPath::Gpu,
             system,
-            config,
+            &plan_config,
         ),
         build_path_estimate(
             model,
@@ -675,7 +679,7 @@ pub fn estimate_model_plan_with_config(
             request.target_tps,
             PlanRunPath::CpuOffload,
             system,
-            config,
+            &plan_config,
         ),
         build_path_estimate(
             model,
@@ -685,7 +689,7 @@ pub fn estimate_model_plan_with_config(
             request.target_tps,
             PlanRunPath::CpuOnly,
             system,
-            config,
+            &plan_config,
         ),
     ];
     if let Some(note) = non_native_quant_note {
@@ -701,7 +705,7 @@ pub fn estimate_model_plan_with_config(
         kv_quant,
         request.target_tps,
         system,
-        config,
+        &plan_config,
     );
     let kv_alternatives = compute_kv_alternatives(model, &quant, context, system);
 
@@ -1008,6 +1012,54 @@ mod tests {
         assert_eq!(normalize_quant("  q4_k_m  "), Some("Q4_K_M".to_string()));
         assert_eq!(normalize_quant(""), None);
         assert_eq!(normalize_quant("   "), None);
+    }
+
+    #[test]
+    fn plan_cpu_offload_tps_uses_the_requested_context() {
+        let mut model = test_model();
+        model.name = "Qwen/Qwen3.8-27B".to_string();
+        model.parameter_count = "27B".to_string();
+        model.parameters_raw = Some(27_000_000_000);
+        model.quantization = "Q5_K_M".to_string();
+        model.context_length = 32768;
+        model.architecture = Some("qwen3_5".to_string());
+        model.num_hidden_layers = Some(64);
+        model.num_attention_heads = Some(24);
+        model.num_key_value_heads = Some(4);
+        model.head_dim = Some(256);
+
+        let specs = SystemSpecs {
+            total_ram_gb: 64.0,
+            available_ram_gb: 62.0,
+            gpu_name: Some("AMD Radeon RX 7900 XT".to_string()),
+            gpu_vram_gb: Some(20.0),
+            total_gpu_vram_gb: Some(20.0),
+            // 20 GB board with 18.5 GB currently available to the inference process.
+            gpu_available_gb: Some(18.5),
+            backend: GpuBackend::Rocm,
+            ..test_specs()
+        };
+        let offload_tps = |context| {
+            let request = PlanRequest {
+                context,
+                quant: Some("Q5_K_M".to_string()),
+                target_tps: None,
+                kv_quant: None,
+            };
+            let plan = estimate_model_plan(&model, &request, &specs).expect("plan should build");
+            plan.run_paths
+                .iter()
+                .find(|path| path.path == PlanRunPath::CpuOffload)
+                .and_then(|path| path.estimated_tps)
+                .expect("CPU-offload TPS should be available")
+        };
+
+        let at_8k = offload_tps(8192);
+        let at_32k = offload_tps(32768);
+        assert!(
+            at_32k < at_8k * 0.8,
+            "32k context should account for CPU-spilled layers: 8k={at_8k:.1} tok/s, 32k={at_32k:.1} tok/s"
+        );
     }
 
     #[test]
