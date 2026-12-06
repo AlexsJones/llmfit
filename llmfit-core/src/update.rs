@@ -532,6 +532,24 @@ fn fetch_hf_config(repo_id: &str, token: Option<&str>) -> Option<HfConfig> {
     resp.into_body().read_json::<HfConfig>().ok()
 }
 
+/// Read the quant repository's own config first, then fall back to its single
+/// base model for GGUF-only repositories without a config of their own.
+fn resolve_hf_config<F>(hf: &HfApiModel, mut fetch: F) -> Option<HfConfig>
+where
+    F: FnMut(&str) -> Option<HfConfig>,
+{
+    if let Some(config) = fetch(&hf.id) {
+        return Some(config);
+    }
+
+    if hf.gguf.is_some() {
+        let base_model = hf.single_base_model_id()?;
+        fetch(base_model)
+    } else {
+        None
+    }
+}
+
 /// Resolve the context window from a config, checking the top level and then
 /// `text_config`. Mirrors `infer_context_length()` in
 /// `scripts/scrape_hf_models.py`: when `rope_scaling` names
@@ -788,27 +806,16 @@ fn catalog_model_from_hf(hf: HfApiModel, token: Option<&str>) -> Option<CatalogM
         .as_deref()
         .map(|s| s.get(..10).unwrap_or(s).to_string());
 
-    let license = hf.license.or_else(|| {
-        hf.tags
-            .iter()
-            .find_map(|t| t.strip_prefix("license:").map(|l| l.to_string()))
-    });
-
     // Best-effort architecture metadata. We always try to fetch even without
     // a token because most public models allow anonymous config.json access;
     // the fetch returns None on failure and the precise KV formula falls
     // back to the linear approximation in that case.
-    let cfg = fetch_hf_config(&hf.id, token).or_else(|| {
-        // GGUF-only quant repos often have no config.json of their own. Their
-        // model card can identify the base repo whose config declares the
-        // expert layout. Only follow a single base model to avoid mixing
-        // architectures from merges.
-        if hf.gguf.is_some() {
-            let base_model = hf.single_base_model_id()?;
-            fetch_hf_config(base_model, token)
-        } else {
-            None
-        }
+    let cfg = resolve_hf_config(&hf, |repo_id| fetch_hf_config(repo_id, token));
+
+    let license = hf.license.or_else(|| {
+        hf.tags
+            .iter()
+            .find_map(|t| t.strip_prefix("license:").map(|l| l.to_string()))
     });
     // Prefer GGUF-reported context length (authoritative), then the window
     // config.json declares, and only then the name-based heuristic.
@@ -1355,6 +1362,63 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(multiple.single_base_model_id(), None);
+    }
+
+    #[test]
+    fn test_hf_config_uses_own_config_then_single_base_model() {
+        fn config(model_type: &str) -> HfConfig {
+            HfConfig {
+                model_type: Some(model_type.to_string()),
+                ..HfConfig::default()
+            }
+        }
+
+        let make_hf = |base_model: Option<serde_json::Value>| {
+            let mut value = serde_json::json!({
+                "id": "quant/model",
+                "gguf": {"total": 30_000_000_000u64}
+            });
+            if let Some(base_model) = base_model {
+                value["cardData"] = serde_json::json!({"base_model": base_model});
+            }
+            serde_json::from_value::<HfApiModel>(value).unwrap()
+        };
+
+        let hf = make_hf(Some(serde_json::json!("base/model")));
+        let mut requested = Vec::new();
+        let cfg = resolve_hf_config(&hf, |repo_id| {
+            requested.push(repo_id.to_string());
+            match repo_id {
+                "quant/model" => Some(config("own")),
+                "base/model" => Some(config("base")),
+                _ => None,
+            }
+        });
+        assert_eq!(cfg.unwrap().model_type.as_deref(), Some("own"));
+        assert_eq!(requested, vec!["quant/model".to_string()]);
+
+        let mut requested = Vec::new();
+        let cfg = resolve_hf_config(&hf, |repo_id| {
+            requested.push(repo_id.to_string());
+            match repo_id {
+                "base/model" => Some(config("base")),
+                _ => None,
+            }
+        });
+        assert_eq!(cfg.unwrap().model_type.as_deref(), Some("base"));
+        assert_eq!(
+            requested,
+            vec!["quant/model".to_string(), "base/model".to_string()]
+        );
+
+        let hf = make_hf(None);
+        let mut requested = Vec::new();
+        let cfg = resolve_hf_config(&hf, |repo_id| {
+            requested.push(repo_id.to_string());
+            None
+        });
+        assert!(cfg.is_none());
+        assert_eq!(requested, vec!["quant/model".to_string()]);
     }
 
     #[test]
