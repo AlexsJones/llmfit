@@ -47,6 +47,7 @@ const HF_LIST_EXPAND: &[&str] = &[
     "createdAt",
     "safetensors",
     "gguf",
+    "cardData",
 ];
 
 fn pipeline_query_limit(limit: usize, pipeline: &str) -> usize {
@@ -166,6 +167,28 @@ struct HfApiModel {
     /// GGUF metadata (parameter count, context length) for GGUF-only repos.
     #[serde(default)]
     gguf: Option<GgufInfo>,
+    /// Model-card metadata, including the base model for quantized repos.
+    #[serde(rename = "cardData", default)]
+    card_data: Option<HfCardData>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+struct HfCardData {
+    #[serde(default)]
+    base_model: Option<serde_json::Value>,
+}
+
+impl HfApiModel {
+    fn single_base_model_id(&self) -> Option<&str> {
+        let base_model = self.card_data.as_ref()?.base_model.as_ref()?;
+        match base_model {
+            serde_json::Value::String(id) if !id.is_empty() => Some(id),
+            serde_json::Value::Array(ids) if ids.len() == 1 => {
+                ids[0].as_str().filter(|id| !id.is_empty())
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -775,7 +798,18 @@ fn catalog_model_from_hf(hf: HfApiModel, token: Option<&str>) -> Option<CatalogM
     // a token because most public models allow anonymous config.json access;
     // the fetch returns None on failure and the precise KV formula falls
     // back to the linear approximation in that case.
-    let cfg = fetch_hf_config(&hf.id, token);
+    let cfg = fetch_hf_config(&hf.id, token).or_else(|| {
+        // GGUF-only quant repos often have no config.json of their own. Their
+        // model card can identify the base repo whose config declares the
+        // expert layout. Only follow a single base model to avoid mixing
+        // architectures from merges.
+        if hf.gguf.is_some() {
+            let base_model = hf.single_base_model_id()?;
+            fetch_hf_config(base_model, token)
+        } else {
+            None
+        }
+    });
     // Prefer GGUF-reported context length (authoritative), then the window
     // config.json declares, and only then the name-based heuristic.
     let context_length = hf
@@ -1298,6 +1332,29 @@ mod tests {
             list[0].safetensors.as_ref().and_then(|s| s.total),
             Some(8_030_261_248)
         );
+    }
+
+    #[test]
+    fn test_gguf_model_reads_a_single_base_model() {
+        for base_model in [
+            serde_json::json!("Qwen/Qwen3-30B-A3B"),
+            serde_json::json!(["Qwen/Qwen3-30B-A3B"]),
+        ] {
+            let hf: HfApiModel = serde_json::from_value(serde_json::json!({
+                "id": "unsloth/Qwen3-30B-A3B-GGUF",
+                "gguf": {"total": 30_000_000_000u64},
+                "cardData": {"base_model": base_model}
+            }))
+            .unwrap();
+            assert_eq!(hf.single_base_model_id(), Some("Qwen/Qwen3-30B-A3B"));
+        }
+
+        let multiple: HfApiModel = serde_json::from_value(serde_json::json!({
+            "id": "merged/model",
+            "cardData": {"base_model": ["one/model", "two/model"]}
+        }))
+        .unwrap();
+        assert_eq!(multiple.single_base_model_id(), None);
     }
 
     #[test]
