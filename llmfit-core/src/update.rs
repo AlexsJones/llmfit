@@ -16,9 +16,11 @@ use crate::models::{Capability, CatalogModel, LlmModel, ModelFormat};
 
 const HF_API: &str = "https://huggingface.co/api/models";
 
-/// Bump this when the `LlmModel` schema changes in a breaking way.
+/// Bump this when the `LlmModel` schema changes in a breaking way, or when
+/// cached entries must be fetched again to pick up a metadata fix (5: MoE
+/// fields for GGUF-only repos, #1325; `llmfit update` skips cached names).
 /// A cache written by an older version will be discarded and re-fetched.
-const CACHE_VERSION: u32 = 4;
+const CACHE_VERSION: u32 = 5;
 
 const ACCEPTED_PIPELINES: &[&str] = &[
     "text-generation",
