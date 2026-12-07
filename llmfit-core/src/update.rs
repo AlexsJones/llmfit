@@ -788,7 +788,7 @@ fn catalog_model_from_hf(hf: HfApiModel, token: Option<&str>) -> Option<CatalogM
         .as_deref()
         .map(|s| s.get(..10).unwrap_or(s).to_string());
 
-    let license = hf.license.or_else(|| {
+    let license = hf.license.clone().or_else(|| {
         hf.tags
             .iter()
             .find_map(|t| t.strip_prefix("license:").map(|l| l.to_string()))
