@@ -737,6 +737,65 @@ fn is_accepted_pipeline(hf: &HfApiModel) -> bool {
 /// `num_key_value_heads`, `head_dim`). The fetch is best-effort and silently
 /// degrades to `None`.
 fn catalog_model_from_hf(hf: HfApiModel, token: Option<&str>) -> Option<CatalogModel> {
+    catalog_model_from_hf_with(
+        hf,
+        |repo_id| fetch_hf_config(repo_id, token),
+        |repo_id| crate::gguf_header::fetch_expert_counts(repo_id, token),
+    )
+}
+
+/// The metadata sources `catalog_model_from_hf` found for a repo.
+#[derive(Debug, Default)]
+struct ModelConfigs {
+    /// The repo's own `config.json`, else that of its single base model. It
+    /// feeds the expert counts, the architecture, the context window (after
+    /// the GGUF one) and the attention fields.
+    config: Option<HfConfig>,
+    /// Only the expert counts from a GGUF header, when no config was found.
+    header: Option<HfConfig>,
+}
+
+/// Find a repo's metadata in this order: its own `config.json`; for a GGUF
+/// repo without one, the `config.json` of its single base model; for a GGUF
+/// repo with neither, the expert counts in its GGUF header.
+///
+/// A config that is reachable but declares no experts means a dense model,
+/// so the header is not read then. The fetchers are passed in so that tests
+/// can pin this order without the network.
+fn resolve_model_configs(
+    hf: &HfApiModel,
+    mut fetch_config: impl FnMut(&str) -> Option<HfConfig>,
+    fetch_header: impl FnOnce(&str) -> Option<crate::gguf_header::ExpertCounts>,
+) -> ModelConfigs {
+    let is_gguf = hf.gguf.is_some();
+    let config = fetch_config(&hf.id).or_else(|| {
+        // GGUF-only quant repos often have no config.json of their own. Their
+        // model card can identify the base repo whose config declares the
+        // expert layout. Only follow a single base model to avoid mixing
+        // architectures from merges.
+        if is_gguf {
+            fetch_config(hf.single_base_model_id()?)
+        } else {
+            None
+        }
+    });
+    // No config.json at all for a GGUF-only repo (a gated base model, no
+    // `base_model`, or a merge of several bases): read the expert counts from
+    // the GGUF header itself.
+    let header = if config.is_none() && is_gguf {
+        fetch_header(&hf.id).map(config_from_expert_counts)
+    } else {
+        None
+    };
+    ModelConfigs { config, header }
+}
+
+/// `catalog_model_from_hf` with the network fetchers passed in.
+fn catalog_model_from_hf_with(
+    hf: HfApiModel,
+    fetch_config: impl FnMut(&str) -> Option<HfConfig>,
+    fetch_header: impl FnOnce(&str) -> Option<crate::gguf_header::ExpertCounts>,
+) -> Option<CatalogModel> {
     if !is_accepted_pipeline(&hf) {
         return None;
     }
@@ -808,18 +867,10 @@ fn catalog_model_from_hf(hf: HfApiModel, token: Option<&str>) -> Option<CatalogM
     // a token because most public models allow anonymous config.json access;
     // the fetch returns None on failure and the precise KV formula falls
     // back to the linear approximation in that case.
-    let cfg = fetch_hf_config(&hf.id, token).or_else(|| {
-        // GGUF-only quant repos often have no config.json of their own. Their
-        // model card can identify the base repo whose config declares the
-        // expert layout. Only follow a single base model to avoid mixing
-        // architectures from merges.
-        if hf.gguf.is_some() {
-            let base_model = hf.single_base_model_id()?;
-            fetch_hf_config(base_model, token)
-        } else {
-            None
-        }
-    });
+    let ModelConfigs {
+        config: cfg,
+        header: header_cfg,
+    } = resolve_model_configs(&hf, fetch_config, fetch_header);
     // Prefer GGUF-reported context length (authoritative), then the window
     // config.json declares, and only then the name-based heuristic.
     let context_length = hf
@@ -876,15 +927,6 @@ fn catalog_model_from_hf(hf: HfApiModel, token: Option<&str>) -> Option<CatalogM
     };
 
     let architecture = cfg.as_ref().and_then(|c| c.model_type.clone());
-    // No config.json at all for a GGUF-only repo (a gated base model, no
-    // `base_model`, or a merge of several bases): read the expert counts from
-    // the GGUF header itself. A config that is reachable but declares no
-    // experts means a dense model, so the header is not read then.
-    let header_cfg = if cfg.is_none() && hf.gguf.is_some() {
-        crate::gguf_header::fetch_expert_counts(&hf.id, token).map(config_from_expert_counts)
-    } else {
-        None
-    };
     let (is_moe, num_experts, active_experts, active_params) = moe_from_config(
         (is_moe, num_experts, active_experts, active_params),
         cfg.as_ref().or(header_cfg.as_ref()),
@@ -1638,6 +1680,216 @@ mod tests {
         assert!(moe);
         assert_eq!((ne, ae), (Some(128), Some(8)));
         assert!(ap.is_some_and(|a| a < 5_000_000_000), "active {ap:?}");
+    }
+
+    /// A GGUF-only repo entry as the list API returns it.
+    fn gguf_repo(id: &str, total: u64, base_model: serde_json::Value) -> HfApiModel {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "pipeline_tag": "text-generation",
+            "gguf": {"total": total, "context_length": 40960},
+            "cardData": {"base_model": base_model}
+        }))
+        .unwrap()
+    }
+
+    /// Runs `catalog_model_from_hf_with` on fake fetchers. Returns the model,
+    /// the repos whose `config.json` was asked for, in order, and the repos
+    /// whose GGUF header was read.
+    fn catalog_model_offline(
+        hf: HfApiModel,
+        configs: &[(&str, &str)],
+        header: Option<crate::gguf_header::ExpertCounts>,
+    ) -> (LlmModel, Vec<String>, Vec<String>) {
+        let mut config_requests = Vec::new();
+        let mut header_reads = Vec::new();
+        let model = catalog_model_from_hf_with(
+            hf,
+            |repo_id| {
+                config_requests.push(repo_id.to_string());
+                configs
+                    .iter()
+                    .find(|(id, _)| *id == repo_id)
+                    .map(|(_, json)| serde_json::from_str(json).unwrap())
+            },
+            |repo_id| {
+                header_reads.push(repo_id.to_string());
+                header
+            },
+        )
+        .unwrap()
+        .model;
+        (model, config_requests, header_reads)
+    }
+
+    const QWEN3_MOE_CONFIG: &str = r#"{"model_type":"qwen3_moe","num_experts":128,
+        "num_experts_per_tok":8,"num_hidden_layers":48,"num_attention_heads":32,
+        "num_key_value_heads":4,"head_dim":128,"max_position_embeddings":32768}"#;
+
+    #[test]
+    fn test_base_model_config_wins_over_the_gguf_header() {
+        let repo = "unsloth/Qwen3-30B-A3B-GGUF";
+        let base = "Qwen/Qwen3-30B-A3B";
+        // The header would say something else; it must not be read at all.
+        let header = crate::gguf_header::ExpertCounts {
+            experts: 64,
+            used: 4,
+        };
+        let (model, configs, headers) = catalog_model_offline(
+            gguf_repo(repo, 30_532_122_624, serde_json::json!(base)),
+            &[(base, QWEN3_MOE_CONFIG)],
+            Some(header),
+        );
+        assert_eq!(configs, [repo, base]);
+        assert!(headers.is_empty());
+        assert!(model.is_moe);
+        assert_eq!(
+            (model.num_experts, model.active_experts),
+            (Some(128), Some(8))
+        );
+        // The base config also feeds the architecture and attention fields.
+        assert_eq!(model.architecture.as_deref(), Some("qwen3_moe"));
+        assert_eq!(model.num_key_value_heads, Some(4));
+        assert_eq!(model.num_hidden_layers, Some(48));
+        // The GGUF context length still comes before the config's window.
+        assert_eq!(model.context_length, 40960);
+    }
+
+    #[test]
+    fn test_a_reachable_dense_config_never_reads_the_gguf_header() {
+        let header = Some(crate::gguf_header::ExpertCounts {
+            experts: 128,
+            used: 8,
+        });
+        let dense = r#"{"model_type":"qwen3","num_hidden_layers":36}"#;
+
+        // The repo's own config.json.
+        let repo = "someone/Qwen3-8B-GGUF";
+        let (model, configs, headers) = catalog_model_offline(
+            gguf_repo(repo, 8_190_735_360, serde_json::json!("Qwen/Qwen3-8B")),
+            &[(repo, dense)],
+            header,
+        );
+        assert_eq!(configs, [repo]);
+        assert!(headers.is_empty());
+        assert!(!model.is_moe);
+        assert_eq!(model.num_experts, None);
+
+        // The base model's config.json.
+        let repo = "unsloth/Qwen3-8B-GGUF";
+        let base = "Qwen/Qwen3-8B";
+        let (model, configs, headers) = catalog_model_offline(
+            gguf_repo(repo, 8_190_735_360, serde_json::json!([base])),
+            &[(base, dense)],
+            header,
+        );
+        assert_eq!(configs, [repo, base]);
+        assert!(headers.is_empty());
+        assert!(!model.is_moe);
+        assert_eq!(model.architecture.as_deref(), Some("qwen3"));
+    }
+
+    #[test]
+    fn test_a_gated_base_falls_through_to_the_gguf_header() {
+        // meta-llama/Llama-4-Scout-17B-16E-Instruct answers 401 without a
+        // token, so no config.json is reachable.
+        let repo = "unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF";
+        let base = "meta-llama/Llama-4-Scout-17B-16E-Instruct";
+        let (model, configs, headers) = catalog_model_offline(
+            gguf_repo(repo, 108_641_793_536, serde_json::json!(base)),
+            &[],
+            Some(crate::gguf_header::ExpertCounts {
+                experts: 16,
+                used: 1,
+            }),
+        );
+        assert_eq!(configs, [repo, base]);
+        assert_eq!(headers, [repo]);
+        assert!(model.is_moe);
+        assert_eq!(
+            (model.num_experts, model.active_experts),
+            (Some(16), Some(1))
+        );
+        assert_eq!(model.active_parameters, Some(11_882_696_167));
+        // The header gives only the expert counts.
+        assert_eq!(model.architecture, None);
+        assert_eq!(model.num_hidden_layers, None);
+
+        // A name without a MoE rule turns from dense into MoE.
+        let repo = "someone/Qwen3-30B-A3B-GGUF";
+        assert!(!extract_model_params(repo).2);
+        let (model, configs, headers) = catalog_model_offline(
+            gguf_repo(
+                repo,
+                30_532_122_624,
+                serde_json::json!("gated/Qwen3-30B-A3B"),
+            ),
+            &[],
+            Some(crate::gguf_header::ExpertCounts {
+                experts: 128,
+                used: 8,
+            }),
+        );
+        assert_eq!(configs, [repo, "gated/Qwen3-30B-A3B"]);
+        assert_eq!(headers, [repo]);
+        assert!(model.is_moe);
+        assert_eq!(
+            (model.num_experts, model.active_experts),
+            (Some(128), Some(8))
+        );
+    }
+
+    #[test]
+    fn test_base_model_wiring_in_catalog_model_from_hf() {
+        // The list request asks the Hub for the model card.
+        assert!(HF_LIST_EXPAND.contains(&"cardData"));
+        // Other counts than QWEN3_MOE_CONFIG, so the source shows.
+        let header = Some(crate::gguf_header::ExpertCounts {
+            experts: 64,
+            used: 4,
+        });
+
+        // Several bases (a merge): no base config is fetched.
+        let repo = "someone/merged-MoE-GGUF";
+        let (model, configs, headers) = catalog_model_offline(
+            gguf_repo(
+                repo,
+                30_532_122_624,
+                serde_json::json!(["Qwen/Qwen3-30B-A3B", "other/model"]),
+            ),
+            &[("Qwen/Qwen3-30B-A3B", QWEN3_MOE_CONFIG)],
+            header,
+        );
+        assert_eq!(configs, [repo]);
+        assert_eq!(headers, [repo]);
+        assert!(model.is_moe);
+        assert_eq!(
+            (model.num_experts, model.active_experts),
+            (Some(64), Some(4))
+        );
+        assert_eq!(model.architecture, None);
+
+        // No `base_model` in the card: straight to the header.
+        let (_, configs, headers) = catalog_model_offline(
+            gguf_repo(repo, 30_532_122_624, serde_json::Value::Null),
+            &[],
+            header,
+        );
+        assert_eq!(configs, [repo]);
+        assert_eq!(headers, [repo]);
+
+        // A repo that is not GGUF-only follows neither the base nor a header.
+        let hf: HfApiModel = serde_json::from_value(serde_json::json!({
+            "id": "someone/Qwen3-30B-A3B-finetune",
+            "pipeline_tag": "text-generation",
+            "safetensors": {"total": 30_532_122_624u64},
+            "cardData": {"base_model": "Qwen/Qwen3-30B-A3B"}
+        }))
+        .unwrap();
+        let (_, configs, headers) =
+            catalog_model_offline(hf, &[("Qwen/Qwen3-30B-A3B", QWEN3_MOE_CONFIG)], header);
+        assert_eq!(configs, ["someone/Qwen3-30B-A3B-finetune"]);
+        assert!(headers.is_empty());
     }
 
     #[test]

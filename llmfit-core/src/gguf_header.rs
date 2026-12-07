@@ -319,6 +319,11 @@ fn encode_path(path: &str) -> String {
 }
 
 /// One range read; `None` unless the server answers 206 Partial Content.
+///
+/// The `resolve` URL redirects to a CDN host. The request sets
+/// `RedirectAuthHeaders::Never`, which is also ureq's default: ureq then
+/// removes the `Authorization` header from every redirected request, so the
+/// token is not sent to the CDN. `Range` is kept on the redirect.
 fn fetch_range(url: &str, token: Option<&str>, start: u64, len: u64) -> Option<Vec<u8>> {
     if len == 0 {
         return None;
@@ -331,6 +336,7 @@ fn fetch_range(url: &str, token: Option<&str>, start: u64, len: u64) -> Option<V
     let resp = req
         .config()
         .timeout_global(Some(Duration::from_secs(10)))
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
         .build()
         .call()
         .ok()?;
@@ -742,6 +748,17 @@ mod tests {
         assert_eq!(split_part("model-00003-of-00004.gguf"), Some(3));
         assert_eq!(split_part("model-q4_k_m.gguf"), None);
         assert_eq!(encode_path("A B/c+d.gguf"), "A%20B/c%2Bd.gguf");
+    }
+
+    #[test]
+    fn redirects_drop_the_authorization_header_by_default() {
+        // `fetch_range` sets this explicitly; `update::fetch_hf_config` also
+        // sends the token to a `resolve` URL and relies on the default, so
+        // the token must not follow a redirect to the CDN host.
+        assert_eq!(
+            ureq::config::Config::default().redirect_auth_headers(),
+            ureq::config::RedirectAuthHeaders::Never
+        );
     }
 
     /// Reads real headers from HuggingFace. Run with
