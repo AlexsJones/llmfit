@@ -6,6 +6,7 @@ import datetime
 import email.message
 import http.client
 import io
+import json
 import sys
 import urllib.error
 from pathlib import Path
@@ -1240,6 +1241,88 @@ def test_ergo_checkpoint_metadata():
     assert bf16_vram > shm.estimate_vram(1_105_550_933_760, "MXFP8")
 
 
+_ERGO_MXFP4_CONFIG = {
+    "model_type": "ergo", "hidden_size": 8192, "num_hidden_layers": 64,
+    "vocab_size": 262144, "num_attention_heads": 64, "num_key_value_heads": 8,
+    "head_dim": 128, "num_experts": 256, "num_experts_per_tok": 8,
+    "moe_intermediate_size": 4096, "shared_intermediate_size": 8192,
+    "quantization_config": {"quant_method": "mxfp4"},
+}
+
+
+def test_ergo_reupload_is_capped_at_its_base_model_count():
+    base_repo = "Amazon-FMR/Ergo-bf16"
+    full_count = 1_105_550_933_760
+    metadata = {
+        "cardData": {"base_model": base_repo},
+        "config": {"model_type": "ergo"}, "pipeline_tag": "text-generation",
+        "downloads": 278, "likes": 0,
+    }
+
+    def response(payload):
+        return _FakeResponse(json.dumps(payload).encode(), None)
+
+    shm._REPO_PARAMS_CACHE.clear()
+    try:
+        with _FakeHF([
+            response({**metadata, "safetensors": {"total": full_count}}),
+            response(_ERGO_MXFP4_CONFIG),
+            response(_ERGO_MXFP4_CONFIG),
+            response({"safetensors": {"total": full_count}}),
+        ]) as hf:
+            original = shm.scrape_model("Amazon-FMR/Ergo")
+            mirror = shm._build_discovered_model({
+                **metadata, "id": "ml-resources/Ergo",
+                "_total_params": 598_207_921_920,
+            })
+        assert original["parameters_raw"] == full_count, original["parameter_count"]
+        assert mirror["parameters_raw"] == full_count, mirror["parameter_count"]
+        assert hf.requests.count(f"{shm.HF_API}/{base_repo}") == 1, hf.requests
+    finally:
+        shm._REPO_PARAMS_CACHE.clear()
+
+
+def test_param_estimate_reads_ergo_shared_intermediate_size():
+    assert estimate_params_from_arch(_ERGO_MXFP4_CONFIG) == 1_676_245_204_992
+
+
+def test_packed_count_rescue_survives_unavailable_base_metadata():
+    repo_id = "ml-resources/Ergo"
+    reported = 598_207_921_920
+    fallback = correct_packed_param_count(repo_id, reported, _ERGO_MXFP4_CONFIG)
+    base = "Amazon-FMR/Ergo-bf16"
+    url = f"{shm.HF_API}/{base}"
+    shm._REPO_PARAMS_CACHE.clear()
+    try:
+        with _FakeHF([
+            _http_error(url, 503),
+            _FakeResponse(b'{"safetensors": {"total": 1105550933760}}', None),
+            _FakeResponse(b'{"safetensors": {"total": 500000000000}}', None),
+        ]) as hf:
+            for unfit in ([base, "Amazon-FMR/Ergo"], {"id": base}, repo_id.upper()):
+                assert correct_packed_param_count(
+                    repo_id, reported, _ERGO_MXFP4_CONFIG, card_data={"base_model": unfit},
+                ) == fallback
+            assert not hf.requests
+
+            card = {"base_model": [base]}
+            assert correct_packed_param_count(
+                repo_id, reported, _ERGO_MXFP4_CONFIG, card_data=card,
+            ) == fallback
+            for _ in range(2):
+                assert correct_packed_param_count(
+                    repo_id, reported, _ERGO_MXFP4_CONFIG, card_data=card,
+                ) == 1_105_550_933_760
+            assert hf.requests == [url, url]
+
+            assert correct_packed_param_count(
+                repo_id, reported, _ERGO_MXFP4_CONFIG,
+                card_data={"base_model": "org/smaller-base"},
+            ) == reported
+    finally:
+        shm._REPO_PARAMS_CACHE.clear()
+
+
 def test_preserve_keeps_moe_fields_when_the_config_fetch_drops():
     old = {
         "num_attention_heads": 64, "num_key_value_heads": 8, "num_hidden_layers": 80,
@@ -1338,6 +1421,9 @@ if __name__ == "__main__":
         test_hf_migration_timestamp_05_is_no_date,
         test_native_fp4_repos_are_labelled_not_given_llamacpp_quants,
         test_ergo_checkpoint_metadata,
+        test_ergo_reupload_is_capped_at_its_base_model_count,
+        test_param_estimate_reads_ergo_shared_intermediate_size,
+        test_packed_count_rescue_survives_unavailable_base_metadata,
         test_preserve_keeps_moe_fields_when_the_config_fetch_drops,
         test_gated_llama_405b_gets_real_head_counts,
     ]
