@@ -2,7 +2,7 @@ use crate::fit::{
     CalcConfig, FIT_GOOD_MAX_RATIO, FIT_PERFECT_MAX_RATIO, FitLevel, RunMode, score_fit,
 };
 use crate::hardware::{GpuBackend, SystemSpecs};
-use crate::models::{KvQuant, LlmModel, quant_speed_multiplier};
+use crate::models::{KvQuant, LlmModel, is_gguf_quant_label, quant_bpp, quant_speed_multiplier};
 
 const SUPPORTED_QUANTS: &[&str] = &[
     "F32",
@@ -300,6 +300,32 @@ fn estimate_tps_with_gpu(
     base.max(0.1)
 }
 
+/// VRAM the GPU path needs, given `model_mem` (weights + KV cache + overhead).
+///
+/// llama.cpp keeps the input embedding (`token_embd`) on the CPU whatever the
+/// layer offload, so on a discrete card an untied GGUF model's vocab x hidden
+/// table never reaches VRAM (#1339). A tied model's table is also its output
+/// layer, which llama.cpp copies to the GPU, so it stays counted, as does any
+/// model whose config does not say. Unified memory is one pool, so nothing
+/// moves out of it.
+fn gpu_path_memory_gb(model: &LlmModel, quant: &str, model_mem: f64, system: &SystemSpecs) -> f64 {
+    if system.unified_memory
+        || !is_gguf_quant_label(quant)
+        || model.tie_word_embeddings != Some(false)
+    {
+        return model_mem;
+    }
+    // Same table size and cap as the edge stage in `fit::pipeline_busiest_stage`.
+    let bpp = quant_bpp(quant);
+    let input_embedding_gb = match (model.vocab_size, model.hidden_size) {
+        (Some(v), Some(h)) if v > 0 && h > 0 => {
+            (f64::from(v) * f64::from(h) / 1e9 * bpp).min(model.params_b() * bpp / 2.0)
+        }
+        _ => 0.0,
+    };
+    model_mem - input_embedding_gb
+}
+
 /// Grade a path's memory requirement against what the current machine actually has,
 /// with the same thresholds `fit` uses.
 ///
@@ -361,7 +387,8 @@ fn evaluate_current(
     let mut candidates: Vec<(FitLevel, PlanRunPath, f64)> = Vec::new();
 
     if system.has_gpu && gpu_vram > 0.0 {
-        let gpu_fit = fit_level_for(PlanRunPath::Gpu, model_mem, gpu_vram);
+        let gpu_mem = gpu_path_memory_gb(model, quant, model_mem, system);
+        let gpu_fit = fit_level_for(PlanRunPath::Gpu, gpu_mem, gpu_vram);
         let gpu_tps = estimate_tps_with_gpu(
             model,
             quant,
@@ -477,7 +504,7 @@ fn build_path_estimate(
 
     match path {
         PlanRunPath::Gpu => {
-            let min_vram = model_mem;
+            let min_vram = gpu_path_memory_gb(model, quant, model_mem, system);
             let rec_vram = model.recommended_ram_gb.max(model_mem * 1.2);
             let min_ram = (model_mem * 0.2).max(8.0);
             let rec_ram = (min_ram * 1.25).max(12.0);
@@ -951,6 +978,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -2203,6 +2231,81 @@ mod tests {
             p.upgrade_deltas.iter().map(|d| d.add_gb).collect()
         };
         assert_eq!(vram(&a), vram(&b));
+    }
+
+    // ── Input embedding stays on the CPU (#1339) ─────────────────────
+
+    // Qwen3.8-27B at Q5_K_M and 8,192 tokens runs fully on the card in #1339,
+    // which llmfit reads as 19.98 GB, but was graded TooTight. The model is
+    // untied, so llama.cpp leaves its vocab x hidden input table in RAM. A
+    // tied table is also the output layer, which goes to the GPU, so a tied or
+    // unknown model keeps it.
+    #[test]
+    fn test_plan_gpu_path_leaves_untied_input_embedding_on_cpu() {
+        let catalog = crate::models::ModelDatabase::embedded()
+            .get_all_models()
+            .iter()
+            .find(|m| m.name == "Qwen/Qwen3.8-27B")
+            .expect("catalog is missing Qwen/Qwen3.8-27B")
+            .clone();
+        let mut specs = test_specs();
+        specs.gpu_vram_gb = Some(19.98);
+        specs.total_gpu_vram_gb = Some(19.98);
+        // Too little RAM for the offload path, so `current` reflects the GPU grade.
+        specs.available_ram_gb = 16.0;
+        let req = PlanRequest {
+            context: 8192,
+            quant: Some("Q5_K_M".to_string()),
+            target_tps: None,
+            kv_quant: None,
+        };
+        let plan_for = |tie_word_embeddings| {
+            let model = LlmModel {
+                tie_word_embeddings,
+                ..catalog.clone()
+            };
+            estimate_model_plan(&model, &req, &specs).unwrap()
+        };
+
+        let untied = plan_for(Some(false));
+        assert_eq!(gpu_path_fit(&untied), FitLevel::Marginal);
+        assert_eq!(untied.current.fit_level, FitLevel::Marginal);
+        for tie in [Some(true), None] {
+            let plan = plan_for(tie);
+            assert_eq!(gpu_path_fit(&plan), FitLevel::TooTight, "{tie:?}");
+            assert_eq!(plan.current.fit_level, FitLevel::TooTight, "{tie:?}");
+        }
+
+        // Unified memory is one pool, and F16 is not read as a llama.cpp
+        // label, so neither leaves the table out.
+        let untied = LlmModel {
+            tie_word_embeddings: Some(false),
+            ..catalog.clone()
+        };
+        let mut unified = specs.clone();
+        unified.unified_memory = true;
+        assert_eq!(gpu_path_memory_gb(&untied, "Q5_K_M", 20.0, &unified), 20.0);
+        assert_eq!(gpu_path_memory_gb(&untied, "F16", 60.0, &specs), 60.0);
+        // The table is vocab x hidden at the quant's bytes per weight.
+        let table_gb = 248_320.0 * 5_120.0 / 1e9 * quant_bpp("Q5_K_M");
+        let gpu_gb = gpu_path_memory_gb(&untied, "Q5_K_M", 20.0, &specs);
+        assert!((gpu_gb - (20.0 - table_gb)).abs() < 1e-9, "{gpu_gb}");
+        // Without a vocab size there is no table to size.
+        let no_vocab = LlmModel {
+            vocab_size: None,
+            ..untied.clone()
+        };
+        assert_eq!(gpu_path_memory_gb(&no_vocab, "Q5_K_M", 20.0, &specs), 20.0);
+        // A table larger than half the weights is capped there, as in `fit.rs`.
+        let wide = LlmModel {
+            vocab_size: Some(10_000_000),
+            ..untied
+        };
+        let half_weights = wide.params_b() * quant_bpp("Q5_K_M") / 2.0;
+        assert_eq!(
+            gpu_path_memory_gb(&wide, "Q5_K_M", 20.0, &specs),
+            20.0 - half_weights
+        );
     }
 
     #[test]

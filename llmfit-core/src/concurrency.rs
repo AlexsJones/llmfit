@@ -275,6 +275,7 @@ mod tests {
             hidden_size: Some(4096),
             moe_intermediate_size: None,
             vocab_size: Some(32000),
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }

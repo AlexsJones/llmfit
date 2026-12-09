@@ -480,6 +480,10 @@ struct HfConfig {
     max_position_embeddings: Option<u64>,
     #[serde(default)]
     rope_scaling: Option<serde_json::Value>,
+    // Untyped like `rope_scaling`: a value that is not a boolean must not
+    // fail the whole config parse.
+    #[serde(default)]
+    tie_word_embeddings: Option<serde_json::Value>,
     // Nested config (Qwen3.5 vision+text models store LLM params under text_config)
     #[serde(default)]
     text_config: Option<Box<HfConfig>>,
@@ -543,6 +547,19 @@ fn resolve_context_length(cfg: &HfConfig) -> Option<u32> {
         return Some(u32::try_from(effective).unwrap_or(u32::MAX));
     }
     None
+}
+
+/// Whether the output layer reuses the input embedding. Mirrors
+/// `extract_arch_metadata()` in `scripts/scrape_hf_models.py`: a `true` at the
+/// top level or in `text_config` counts as tied, the side that keeps the
+/// table in the GPU estimate. `None` when neither level says.
+fn resolve_tie_word_embeddings(cfg: &HfConfig) -> Option<bool> {
+    let sources = [Some(cfg), cfg.text_config.as_deref()];
+    sources
+        .into_iter()
+        .flatten()
+        .filter_map(|src| src.tie_word_embeddings.as_ref()?.as_bool())
+        .reduce(|a, b| a || b)
 }
 
 /// A positive count, or the first entry of a per-modality list of counts.
@@ -875,6 +892,7 @@ fn catalog_model_from_hf(hf: HfApiModel, token: Option<&str>) -> Option<CatalogM
         hidden_size,
         moe_intermediate_size,
         vocab_size,
+        tie_word_embeddings: cfg.as_ref().and_then(resolve_tie_word_embeddings),
         shared_expert_intermediate_size,
         architecture,
     };
@@ -1483,6 +1501,31 @@ mod tests {
         assert_eq!(tc.vocab_size, Some(248320));
         assert_eq!(tc.num_hidden_layers, Some(40));
         assert_eq!(tc.num_key_value_heads, Some(2));
+    }
+
+    #[test]
+    fn test_tie_word_embeddings_reads_both_levels() {
+        // #1339: a model added by `llmfit update` needs the flag for
+        // the GPU plan to leave an untied input embedding in RAM.
+        let tie = |json: &str| {
+            resolve_tie_word_embeddings(&serde_json::from_str::<HfConfig>(json).unwrap())
+        };
+        assert_eq!(tie(r#"{"tie_word_embeddings":false}"#), Some(false));
+        assert_eq!(
+            tie(r#"{"text_config":{"tie_word_embeddings":false}}"#),
+            Some(false)
+        );
+        // A true at either level keeps the table on the GPU side of the estimate.
+        for (top, text) in [(true, false), (false, true)] {
+            let json = format!(
+                r#"{{"tie_word_embeddings":{top},"text_config":{{"tie_word_embeddings":{text}}}}}"#
+            );
+            assert_eq!(tie(&json), Some(true));
+        }
+        // A config that does not say must not read as untied, and a string
+        // is not a flag.
+        assert_eq!(tie("{}"), None);
+        assert_eq!(tie(r#"{"tie_word_embeddings":"false"}"#), None);
     }
 
     // ────────────────────────────────────────────────────────────────────

@@ -757,6 +757,10 @@ pub struct LlmModel {
     /// Vocabulary size. Used for lm_head + embedding bandwidth estimation.
     #[serde(default)]
     pub vocab_size: Option<u32>,
+    /// `tie_word_embeddings` from config.json: whether the output layer reuses
+    /// the input embedding table. `None` when the config does not say.
+    #[serde(default)]
+    pub tie_word_embeddings: Option<bool>,
     /// Shared expert FFN intermediate size (0 if no shared experts).
     /// Present in Qwen1.5-MoE, DeepSeek-V2, Qwen3.5-MoE.
     #[serde(default)]
@@ -1841,6 +1845,8 @@ struct HfModelEntry {
     #[serde(default)]
     vocab_size: Option<u32>,
     #[serde(default)]
+    tie_word_embeddings: Option<bool>,
+    #[serde(default)]
     moe_intermediate_size: Option<u32>,
     #[serde(default)]
     shared_expert_intermediate_size: Option<u32>,
@@ -2072,6 +2078,9 @@ fn merge_duplicate_entry(existing: &mut HfModelEntry, entry: HfModelEntry) {
     if existing.shared_expert_intermediate_size.is_none() {
         existing.shared_expert_intermediate_size = entry.shared_expert_intermediate_size;
     }
+    if existing.tie_word_embeddings.is_none() {
+        existing.tie_word_embeddings = entry.tie_word_embeddings;
+    }
     if existing.architecture.is_none() {
         existing.architecture = entry.architecture;
     }
@@ -2109,6 +2118,7 @@ fn catalog_model_from_entry(e: HfModelEntry) -> CatalogModel {
         hidden_size: e.hidden_size,
         moe_intermediate_size: e.moe_intermediate_size,
         vocab_size: e.vocab_size,
+        tie_word_embeddings: e.tie_word_embeddings,
         shared_expert_intermediate_size: e.shared_expert_intermediate_size,
         license: e.license,
         architecture: e.architecture,
@@ -2268,6 +2278,7 @@ impl OnnxModelEntry {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             license: self.license,
             architecture: None,
@@ -2864,6 +2875,17 @@ mod tests {
         assert_eq!(m.name, "acme/CustomNet-7B");
         assert_eq!(m.context_length, 32768);
         assert_eq!(m.quantization, "Q4_K_M");
+        assert_eq!(m.tie_word_embeddings, None);
+
+        // An untied flag in a custom model file reaches the model.
+        let untied = CUSTOM_ENTRY_JSON.replace(
+            r#""use_case""#,
+            r#""tie_word_embeddings": false, "use_case""#,
+        );
+        let path = write_temp_json("untied.json", &untied);
+        let models = load_custom_models_from(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(models[0].model.tie_word_embeddings, Some(false));
     }
 
     #[test]
@@ -2950,6 +2972,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3251,6 +3274,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3335,6 +3359,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3372,6 +3397,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3409,6 +3435,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3446,6 +3473,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3491,6 +3519,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3542,6 +3571,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3577,6 +3607,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3620,6 +3651,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3655,6 +3687,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3700,6 +3733,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3737,6 +3771,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3774,6 +3809,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3871,13 +3907,23 @@ mod tests {
         detailed.vocab_size = Some(152_064);
         detailed.moe_intermediate_size = Some(18_944);
         detailed.shared_expert_intermediate_size = Some(2048);
+        detailed.tie_word_embeddings = Some(false);
         let m = &dedupe_hf_entries(vec![detailed, sparse])[0];
         assert_eq!(m.name, "Qwen/Qwen2.5-7B-Instruct");
         assert_eq!(m.hidden_size, Some(3584));
         assert_eq!(m.vocab_size, Some(152_064));
         assert_eq!(m.moe_intermediate_size, Some(18_944));
         assert_eq!(m.shared_expert_intermediate_size, Some(2048));
+        assert_eq!(m.tie_word_embeddings, Some(false));
         assert_eq!(m.architecture.as_deref(), Some("qwen2"));
+
+        // A value the kept record already has is not overwritten.
+        let mut tied = entry("Qwen/Qwen2.5-7B-Instruct", "Alibaba", 5_732_337, "qwen2");
+        tied.tie_word_embeddings = Some(true);
+        let mut untied = entry("mobilint/Qwen2.5-7B-Instruct", "mobilint", 11_993, "qwen2");
+        untied.tie_word_embeddings = Some(false);
+        let m = &dedupe_hf_entries(vec![untied, tied])[0];
+        assert_eq!(m.tie_word_embeddings, Some(true));
     }
 
     #[test]
@@ -3916,6 +3962,7 @@ mod tests {
                 hidden_size: None,
                 vocab_size: None,
                 moe_intermediate_size: None,
+                tie_word_embeddings: None,
                 shared_expert_intermediate_size: None,
                 architecture: None,
                 license: Some("apache-2.0".to_string()),
@@ -3954,6 +4001,7 @@ mod tests {
                 hidden_size: None,
                 vocab_size: None,
                 moe_intermediate_size: None,
+                tie_word_embeddings: None,
                 shared_expert_intermediate_size: None,
                 architecture: None,
                 license: None,
@@ -4115,6 +4163,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4155,6 +4204,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4194,6 +4244,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4312,6 +4363,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4435,6 +4487,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4553,6 +4606,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4898,6 +4952,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -5688,6 +5743,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: Some("gpt_oss".to_string()),
         }];
