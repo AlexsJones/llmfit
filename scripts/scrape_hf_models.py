@@ -1782,8 +1782,9 @@ def correct_packed_param_count(repo_id: str, total_params: int,
       _HYBRID_SSM_MODEL_TYPE); an understated count falls back to the size
       the name declares instead.
     - any replacement more than 1.5x the name-declared size is capped to it.
-    - a known count for a single declared base model caps the replacement
-      without lowering the checkpoint's own reported count.
+    - a known count for a single declared base model caps the replacement,
+      unless the estimate is more than twice that count too: such a base
+      is packed or understated itself.
     A draft head keeps its own count: its name describes another model.
     """
     base = repo_id.split("/")[-1]
@@ -1814,8 +1815,9 @@ def correct_packed_param_count(repo_id: str, total_params: int,
     if declared and arch_params > declared * 1.5:
         arch_params = declared
     base_params = _base_model_param_count(repo_id, card_data)
-    if base_params and base_params < arch_params:
-        return max(total_params, base_params)
+    # A base count the estimate would rescue is packed too, not a bound.
+    if base_params and base_params < arch_params <= base_params * 2:
+        return base_params
     return arch_params
 
 

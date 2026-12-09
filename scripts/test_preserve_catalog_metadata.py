@@ -1318,7 +1318,28 @@ def test_packed_count_rescue_survives_unavailable_base_metadata():
             assert correct_packed_param_count(
                 repo_id, reported, _ERGO_MXFP4_CONFIG,
                 card_data={"base_model": "org/smaller-base"},
-            ) == reported
+            ) == fallback
+    finally:
+        shm._REPO_PARAMS_CACHE.clear()
+
+
+def test_packed_base_model_count_does_not_cap_the_rescue():
+    # A base that also stores packed weights reports the same understated
+    # count, so it says nothing about the logical size.
+    repo_id = "org/Qwen3.8-27B-AWQ-reupload"
+    reported = 7_839_289_360
+    quantized = {"text_config": _QWEN38_27B_TEXT,
+                 "quantization_config": {"quant_method": "compressed-tensors"}}
+    fallback = correct_packed_param_count(repo_id, reported, quantized)
+    shm._REPO_PARAMS_CACHE.clear()
+    try:
+        with _FakeHF([
+            _FakeResponse(b'{"safetensors": {"total": 7839289360}}', None),
+        ]):
+            assert correct_packed_param_count(
+                repo_id, reported, quantized,
+                card_data={"base_model": "TelperionAI/Qwen3.8-27B-INT4-AWQ-GPTQ"},
+            ) == fallback
     finally:
         shm._REPO_PARAMS_CACHE.clear()
 
@@ -1424,6 +1445,7 @@ if __name__ == "__main__":
         test_ergo_reupload_is_capped_at_its_base_model_count,
         test_param_estimate_reads_ergo_shared_intermediate_size,
         test_packed_count_rescue_survives_unavailable_base_metadata,
+        test_packed_base_model_count_does_not_cap_the_rescue,
         test_preserve_keeps_moe_fields_when_the_config_fetch_drops,
         test_gated_llama_405b_gets_real_head_counts,
     ]
