@@ -1308,16 +1308,28 @@ fn concurrency_instances_json_has_one_row_per_quant_and_one_pool_per_card() {
 
 #[test]
 fn concurrency_instances_text_lists_each_quant() {
+    // The rows follow the runtime `fit` picks (GGUF quants with llama.cpp,
+    // mlx-* on Apple Silicon), so take the expected labels from the JSON of
+    // the same run instead of naming them.
+    let args = [
+        "--no-dashboard",
+        "--memory",
+        "24G",
+        "concurrency",
+        "Qwen/Qwen3-8B",
+        "--instances",
+    ];
+    let json = run_json_command(&[&args[..], &["--json"]].concat());
+    let quants: Vec<String> = json["instances"]["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|r| r["quant"].as_str().expect("quant").to_string())
+        .collect();
+    assert!(!quants.is_empty());
     let out = Command::cargo_bin("llmfit")
         .expect("failed to locate llmfit test binary")
-        .args([
-            "--no-dashboard",
-            "--memory",
-            "24G",
-            "concurrency",
-            "Qwen/Qwen3-8B",
-            "--instances",
-        ])
+        .args(args)
         .assert()
         .success()
         .get_output()
@@ -1326,9 +1338,10 @@ fn concurrency_instances_text_lists_each_quant() {
     let text = String::from_utf8(out).expect("utf-8 output");
     assert!(text.contains("Separate-instance capacity - Qwen/Qwen3-8B"));
     assert!(text.contains("per instance"));
-    for quant in ["Q8_0", "Q4_K_M", "Q2_K"] {
+    for quant in &quants {
         assert!(
-            text.lines().any(|l| l.trim_start().starts_with(quant)),
+            text.lines()
+                .any(|l| l.split_whitespace().next() == Some(quant.as_str())),
             "no row for {quant}"
         );
     }

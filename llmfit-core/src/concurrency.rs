@@ -212,87 +212,126 @@ pub enum InstancePoolBasis {
 pub struct InstancePools {
     pub kind: InstancePoolKind,
     pub basis: InstancePoolBasis,
-    /// Size of each pool in GB: one entry per card for `GpuCards`, a single
-    /// entry otherwise.
+    /// Size of each pool in GB: one entry per GPU for `GpuCards` (and for a
+    /// unified-memory cluster), a single entry otherwise.
     pub pools_gb: Vec<f64>,
+    /// Whether an instance that fits no single pool may be counted against
+    /// their sum, split across GPUs. True on one machine, where `fit` splits
+    /// a model over its cards the same way; false in cluster mode, where a
+    /// split must be a tensor-parallel layout `fit` checks per model.
+    pub pooled_fallback: bool,
 }
 
-/// Pools separate instances can be placed in on `specs`.
+/// Pools separate instances of a model can be placed in on `specs`, for the
+/// runtime `fit` picked.
 ///
-/// Discrete GPUs give one pool per card, across every detected GPU model. Each
-/// card counts its free VRAM when every card reports it, and its capacity
-/// otherwise, the same all-or-nothing rule
-/// [`SystemSpecs::gpu_fit_pool_gb`] applies to the pooled figure. Unified
-/// memory gives the pool `fit` grades against; with no GPU, or none with a
-/// known size, the pool is available system RAM, as on `fit`'s CPU path.
-pub fn instance_pools(specs: &SystemSpecs) -> InstancePools {
-    let cards: Vec<_> = specs
-        .gpus
-        .iter()
-        .filter(|g| !g.unified_memory && g.vram_gb.is_some_and(|v| v > 0.0))
-        .collect();
-    if specs.has_gpu && !specs.unified_memory && !cards.is_empty() {
-        let every_card_reports_free = cards
-            .iter()
-            .all(|g| g.free_vram_per_card_gb.len() == g.count.max(1) as usize);
-        let mut pools_gb = Vec::new();
-        for g in &cards {
-            let capacity = g.vram_gb.unwrap_or(0.0);
-            if every_card_reports_free {
-                pools_gb.extend(
-                    g.free_vram_per_card_gb
-                        .iter()
-                        .map(|free| free.clamp(0.0, capacity)),
-                );
-            } else {
-                pools_gb.extend(std::iter::repeat_n(capacity, g.count.max(1) as usize));
-            }
-        }
-        let basis = if every_card_reports_free {
-            InstancePoolBasis::Free
-        } else {
-            InstancePoolBasis::Capacity
-        };
-        return InstancePools {
-            kind: InstancePoolKind::GpuCards,
-            basis,
-            pools_gb,
-        };
-    }
-    if specs.has_gpu && specs.unified_memory {
-        // `fit` grades unified memory against each GPU's `vram_gb` (the whole
-        // shared pool on one machine, each node's share on a cluster).
-        let pools_gb: Vec<f64> = specs
-            .gpus
-            .iter()
-            .filter(|g| g.unified_memory)
-            .filter_map(|g| {
-                g.vram_gb
-                    .filter(|&v| v > 0.0)
-                    .map(|v| std::iter::repeat_n(v, g.count.max(1) as usize))
-            })
-            .flatten()
-            .collect();
-        if !pools_gb.is_empty() {
-            return InstancePools {
-                kind: InstancePoolKind::UnifiedMemory,
-                basis: InstancePoolBasis::Capacity,
-                pools_gb,
-            };
-        }
-    }
-    InstancePools {
+/// Mirrors where `fit` places the model:
+/// - bitnet.cpp runs on the CPU only, so its pool is available system RAM
+///   whatever GPU is present.
+/// - Cluster mode gives one pool per GPU at its capacity (cluster nodes report
+///   no free memory) and no pooled fallback: an instance on one GPU needs no
+///   tensor-parallel layout, a split would.
+/// - On one machine with unified memory, the single pool `fit` grades
+///   against (`gpu_vram_gb`).
+/// - Discrete GPUs give one pool per card, across every detected GPU model,
+///   each at its free VRAM when every card reports it and at its capacity
+///   otherwise, the all-or-nothing rule [`SystemSpecs::gpu_fit_pool_gb`]
+///   applies to the pooled figure.
+/// - With no GPU, or none with a known size, available system RAM, as on
+///   `fit`'s CPU path.
+pub fn instance_pools(specs: &SystemSpecs, runtime: InferenceRuntime) -> InstancePools {
+    let system_ram = InstancePools {
         kind: InstancePoolKind::SystemRam,
         basis: InstancePoolBasis::Free,
         pools_gb: vec![specs.available_ram_gb.max(0.0)],
+        pooled_fallback: false,
+    };
+    if runtime == InferenceRuntime::BitNet || !specs.has_gpu {
+        return system_ram;
+    }
+    let sized: Vec<_> = specs
+        .gpus
+        .iter()
+        .filter(|g| g.vram_gb.is_some_and(|v| v > 0.0))
+        .collect();
+    let per_card = |g: &crate::hardware::GpuInfo| {
+        std::iter::repeat_n(g.vram_gb.unwrap_or(0.0), g.count.max(1) as usize)
+    };
+    let kind = if specs.unified_memory {
+        InstancePoolKind::UnifiedMemory
+    } else {
+        InstancePoolKind::GpuCards
+    };
+
+    if specs.cluster_mode {
+        if sized.is_empty() {
+            return system_ram;
+        }
+        return InstancePools {
+            kind,
+            basis: InstancePoolBasis::Capacity,
+            pools_gb: sized.iter().flat_map(|g| per_card(g)).collect(),
+            pooled_fallback: false,
+        };
+    }
+
+    if specs.unified_memory {
+        // A unified `--profile` on a multi-GPU host marks every GPU unified
+        // with the whole RAM as its size; that is still one shared pool.
+        return match specs.gpu_vram_gb.filter(|&v| v > 0.0) {
+            Some(pool) => InstancePools {
+                kind,
+                basis: InstancePoolBasis::Capacity,
+                pools_gb: vec![pool],
+                pooled_fallback: false,
+            },
+            None => system_ram,
+        };
+    }
+
+    let cards: Vec<_> = sized.into_iter().filter(|g| !g.unified_memory).collect();
+    if cards.is_empty() {
+        return system_ram;
+    }
+    let every_card_reports_free = cards
+        .iter()
+        .all(|g| g.free_vram_per_card_gb.len() == g.count.max(1) as usize);
+    let pools_gb: Vec<f64> = if every_card_reports_free {
+        cards
+            .iter()
+            .flat_map(|g| {
+                let capacity = g.vram_gb.unwrap_or(0.0);
+                g.free_vram_per_card_gb
+                    .iter()
+                    .map(move |free| free.clamp(0.0, capacity))
+            })
+            .collect()
+    } else {
+        cards.iter().flat_map(|g| per_card(g)).collect()
+    };
+    InstancePools {
+        kind,
+        basis: if every_card_reports_free {
+            InstancePoolBasis::Free
+        } else {
+            InstancePoolBasis::Capacity
+        },
+        pooled_fallback: pools_gb.len() > 1,
+        pools_gb,
     }
 }
 
-/// Quantizations `--instances` reports for `model` on `runtime`: the ladder
-/// `fit` searches, or the model's own quantization for a pre-quantized vLLM
-/// model, which cannot be re-quantized.
-pub fn instance_quants(model: &LlmModel, runtime: InferenceRuntime) -> Vec<String> {
-    if runtime == InferenceRuntime::Vllm {
+/// Quantizations `--instances` reports for `model`, picked the way `fit`
+/// picks them: the model's own quantization when it cannot be re-quantized
+/// (a pre-quantized checkpoint, or the vLLM runtime) and in cluster mode,
+/// where `fit` sizes the split at the published quantization; otherwise the
+/// ladder `fit` searches for `runtime`.
+pub fn instance_quants(
+    model: &LlmModel,
+    runtime: InferenceRuntime,
+    cluster_mode: bool,
+) -> Vec<String> {
+    if model.is_prequantized() || runtime == InferenceRuntime::Vllm || cluster_mode {
         return vec![model.quantization.clone()];
     }
     crate::fit::quant_hierarchy_for(model, runtime)
@@ -344,6 +383,8 @@ pub struct InstancesEstimate {
     pub pool_basis: InstancePoolBasis,
     /// Size of each pool in GB (one per card on discrete GPUs).
     pub pools_gb: Vec<f64>,
+    /// Whether rows may fall back to the pools' sum (see [`InstancePools`]).
+    pub pooled_fallback: bool,
     /// One row per quantization, in the order given.
     pub rows: Vec<InstanceRow>,
 }
@@ -367,7 +408,7 @@ pub fn estimate_instances(
         .iter()
         .map(|quant| {
             let per_instance_gb = model.estimate_memory_gb_with_kv(quant, effective_context, kv);
-            let packed = pack_instances(&pools.pools_gb, per_instance_gb);
+            let packed = pack_instances(&pools.pools_gb, per_instance_gb, pools.pooled_fallback);
             InstanceRow {
                 quant: quant.clone(),
                 per_instance_gb,
@@ -387,6 +428,7 @@ pub fn estimate_instances(
         pool_kind: pools.kind,
         pool_basis: pools.basis,
         pools_gb: pools.pools_gb.clone(),
+        pooled_fallback: pools.pooled_fallback,
         rows,
     }
 }
@@ -399,10 +441,11 @@ struct Packed {
 }
 
 /// Place instances of `per_instance_gb` in `pools_gb`: per pool first; if no
-/// single pool holds one and there are several, against their sum. Each pool
+/// single pool holds one and `pooled_fallback` allows it, against their sum.
+/// Each pool
 /// only takes what `fit` would accept on it ([`crate::fit::quant_budget`], 98%
 /// of the pool); `left_over_gb` is what remains of the whole pool.
-fn pack_instances(pools_gb: &[f64], per_instance_gb: f64) -> Packed {
+fn pack_instances(pools_gb: &[f64], per_instance_gb: f64, pooled_fallback: bool) -> Packed {
     let total_gb: f64 = pools_gb.iter().map(|p| p.max(0.0)).sum();
     // Clamp before the cast so a near-zero footprint cannot overflow u32.
     let fit_in = |gb: f64| -> u32 {
@@ -420,7 +463,7 @@ fn pack_instances(pools_gb: &[f64], per_instance_gb: f64) -> Packed {
     }
     let per_pool: Vec<u32> = pools_gb.iter().map(|&gb| fit_in(gb)).collect();
     let instances = per_pool.iter().fold(0u32, |acc, &n| acc.saturating_add(n));
-    if instances == 0 && pools_gb.len() > 1 {
+    if instances == 0 && pooled_fallback && pools_gb.len() > 1 {
         let pooled_instances = fit_in(total_gb);
         if pooled_instances > 0 {
             return Packed {
@@ -785,6 +828,7 @@ mod tests {
             kind: InstancePoolKind::GpuCards,
             basis: InstancePoolBasis::Capacity,
             pools_gb: cards.to_vec(),
+            pooled_fallback: cards.len() > 1,
         }
     }
 
@@ -920,11 +964,21 @@ mod tests {
             .iter()
             .map(|q| q.to_string())
             .collect();
-        assert_eq!(instance_quants(&m, InferenceRuntime::LlamaCpp), ladder);
-        // A pre-quantized vLLM model keeps its own quantization.
         assert_eq!(
-            instance_quants(&m, InferenceRuntime::Vllm),
-            vec![m.quantization.clone()]
+            instance_quants(&m, InferenceRuntime::LlamaCpp, false),
+            ladder
+        );
+        let own = vec![m.quantization.clone()];
+        // vLLM serves the model as published, and so does a cluster split.
+        assert_eq!(instance_quants(&m, InferenceRuntime::Vllm, false), own);
+        assert_eq!(instance_quants(&m, InferenceRuntime::LlamaCpp, true), own);
+        // A pre-quantized checkpoint cannot be re-quantized on any runtime.
+        let mut awq = calibrated_model(262_144);
+        awq.format = models::ModelFormat::Awq;
+        awq.quantization = "AWQ-4bit".to_string();
+        assert_eq!(
+            instance_quants(&awq, InferenceRuntime::LlamaCpp, false),
+            vec!["AWQ-4bit".to_string()]
         );
     }
 
@@ -972,34 +1026,47 @@ mod tests {
 
     #[test]
     fn pools_use_free_vram_per_card_when_every_card_reports_it() {
-        let pools = instance_pools(&test_specs(vec![test_gpu(20.0, 2, &[18.0, 4.0])], false));
+        let pools = instance_pools(
+            &test_specs(vec![test_gpu(20.0, 2, &[18.0, 4.0])], false),
+            InferenceRuntime::LlamaCpp,
+        );
         assert_eq!(pools.kind, InstancePoolKind::GpuCards);
         assert_eq!(pools.basis, InstancePoolBasis::Free);
         assert_eq!(pools.pools_gb, vec![18.0, 4.0]);
+        assert!(pools.pooled_fallback);
     }
 
     #[test]
     fn pools_cover_every_gpu_model() {
-        let pools = instance_pools(&test_specs(
-            vec![test_gpu(24.0, 1, &[20.0]), test_gpu(16.0, 2, &[15.0, 9.0])],
-            false,
-        ));
+        let pools = instance_pools(
+            &test_specs(
+                vec![test_gpu(24.0, 1, &[20.0]), test_gpu(16.0, 2, &[15.0, 9.0])],
+                false,
+            ),
+            InferenceRuntime::LlamaCpp,
+        );
         assert_eq!(pools.basis, InstancePoolBasis::Free);
         assert_eq!(pools.pools_gb, vec![20.0, 15.0, 9.0]);
     }
 
     #[test]
     fn pools_fall_back_to_capacity_unless_every_card_reports_free_vram() {
-        let none = instance_pools(&test_specs(vec![test_gpu(20.0, 4, &[])], false));
+        let none = instance_pools(
+            &test_specs(vec![test_gpu(20.0, 4, &[])], false),
+            InferenceRuntime::LlamaCpp,
+        );
         assert_eq!(none.basis, InstancePoolBasis::Capacity);
         assert_eq!(none.pools_gb, vec![20.0; 4]);
 
         // One GPU model reports, the other does not: capacity for all, as
         // `gpu_fit_pool_gb` does for the pooled figure.
-        let partial = instance_pools(&test_specs(
-            vec![test_gpu(24.0, 1, &[20.0]), test_gpu(8.0, 1, &[])],
-            false,
-        ));
+        let partial = instance_pools(
+            &test_specs(
+                vec![test_gpu(24.0, 1, &[20.0]), test_gpu(8.0, 1, &[])],
+                false,
+            ),
+            InferenceRuntime::LlamaCpp,
+        );
         assert_eq!(partial.basis, InstancePoolBasis::Capacity);
         assert_eq!(partial.pools_gb, vec![24.0, 8.0]);
     }
@@ -1008,14 +1075,17 @@ mod tests {
     fn memory_override_counts_each_card_at_the_override() {
         let specs = test_specs(vec![test_gpu(20.0, 4, &[19.0, 5.0, 0.5, 19.0])], false)
             .with_gpu_memory_override(5.0);
-        let pools = instance_pools(&specs);
+        let pools = instance_pools(&specs, InferenceRuntime::LlamaCpp);
         assert_eq!(pools.basis, InstancePoolBasis::Capacity);
         assert_eq!(pools.pools_gb, vec![5.0; 4]);
     }
 
     #[test]
     fn free_vram_is_clamped_to_card_capacity() {
-        let pools = instance_pools(&test_specs(vec![test_gpu(20.0, 1, &[25.0])], false));
+        let pools = instance_pools(
+            &test_specs(vec![test_gpu(20.0, 1, &[25.0])], false),
+            InferenceRuntime::LlamaCpp,
+        );
         assert_eq!(pools.pools_gb, vec![20.0]);
     }
 
@@ -1023,32 +1093,71 @@ mod tests {
     fn unified_memory_and_cpu_only_use_one_pool() {
         let mut apple = test_gpu(64.0, 1, &[]);
         apple.unified_memory = true;
-        let unified = instance_pools(&test_specs(vec![apple], true));
+        let unified = instance_pools(&test_specs(vec![apple], true), InferenceRuntime::Mlx);
         assert_eq!(unified.kind, InstancePoolKind::UnifiedMemory);
         assert_eq!(unified.pools_gb, vec![64.0]);
 
-        let cpu = instance_pools(&test_specs(Vec::new(), false));
+        let cpu = instance_pools(&test_specs(Vec::new(), false), InferenceRuntime::LlamaCpp);
         assert_eq!(cpu.kind, InstancePoolKind::SystemRam);
         assert_eq!(cpu.basis, InstancePoolBasis::Free);
         assert_eq!(cpu.pools_gb, vec![40.0]);
     }
 
     #[test]
-    fn unified_pool_is_each_gpus_share_like_fit() {
-        // A unified cluster: each GPU's vram_gb is its node's share, which is
-        // what `fit` grades against, not the cluster total.
-        let mut node = test_gpu(128.0, 2, &[]);
-        node.unified_memory = true;
-        let mut specs = test_specs(vec![node], true);
-        specs.total_gpu_vram_gb = Some(256.0);
-        assert_eq!(instance_pools(&specs).pools_gb, vec![128.0, 128.0]);
+    fn unified_profile_on_a_multi_gpu_host_is_one_pool() {
+        // A unified `--profile` marks every detected GPU unified with the
+        // whole RAM as its size; `fit` still grades one pool, `gpu_vram_gb`.
+        let mut gpus = test_gpu(128.0, 2, &[]);
+        gpus.unified_memory = true;
+        let pools = instance_pools(&test_specs(vec![gpus], true), InferenceRuntime::LlamaCpp);
+        assert_eq!(pools.kind, InstancePoolKind::UnifiedMemory);
+        assert_eq!(pools.pools_gb, vec![128.0]);
+        assert!(!pools.pooled_fallback);
+    }
+
+    #[test]
+    fn cluster_counts_one_instance_per_gpu_without_pooled_fallback() {
+        // Three 4 GB GPUs: 5.06 GB fits none of them. Their 11.76 GB budget
+        // would hold one if split, but in cluster mode a split is a
+        // tensor-parallel layout `fit` checks per model, so none is reported.
+        let mut specs = test_specs(vec![test_gpu(4.0, 3, &[])], false);
+        specs.cluster_mode = true;
+        let pools = instance_pools(&specs, InferenceRuntime::Vllm);
+        assert_eq!(pools.pools_gb, vec![4.0; 3]);
+        assert_eq!(pools.basis, InstancePoolBasis::Capacity);
+        assert!(!pools.pooled_fallback);
+        let m = calibrated_model(262_144);
+        let est = estimate_instances(&m, &pools, &q4(), KvQuant::Fp16, 4_096, None);
+        assert_eq!(est.rows[0].instances, 0);
+        assert!(!est.rows[0].pooled);
+        assert!(!est.pooled_fallback);
+
+        // A GPU that holds one still counts, one per GPU.
+        let mut roomy = test_specs(vec![test_gpu(12.0, 2, &[])], false);
+        roomy.cluster_mode = true;
+        let pools = instance_pools(&roomy, InferenceRuntime::Vllm);
+        let est = estimate_instances(&m, &pools, &q4(), KvQuant::Fp16, 4_096, None);
+        assert_eq!(est.rows[0].per_pool, vec![2, 2]);
+    }
+
+    #[test]
+    fn bitnet_instances_use_system_ram_even_with_a_gpu() {
+        // bitnet.cpp runs on the CPU only, as `fit` sizes it.
+        let specs = test_specs(vec![test_gpu(24.0, 2, &[20.0, 20.0])], false);
+        let pools = instance_pools(&specs, InferenceRuntime::BitNet);
+        assert_eq!(pools.kind, InstancePoolKind::SystemRam);
+        assert_eq!(pools.pools_gb, vec![40.0]);
+        assert!(!pools.pooled_fallback);
     }
 
     #[test]
     fn gpu_without_a_known_size_falls_back_to_system_ram() {
         let mut unknown = test_gpu(8.0, 1, &[]);
         unknown.vram_gb = None;
-        let pools = instance_pools(&test_specs(vec![unknown], false));
+        let pools = instance_pools(
+            &test_specs(vec![unknown], false),
+            InferenceRuntime::LlamaCpp,
+        );
         assert_eq!(pools.kind, InstancePoolKind::SystemRam);
         assert_eq!(pools.pools_gb, vec![40.0]);
     }

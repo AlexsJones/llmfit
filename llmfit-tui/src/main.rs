@@ -657,9 +657,10 @@ INSTANCES MODE (--instances):
   at --context (4k when omitted). On discrete GPUs instances pack per card,
   against each card's free VRAM when every card reports it and its capacity
   otherwise; an instance that fits no single card falls back to the pooled
-  VRAM and is flagged. Without a discrete GPU the pool is unified memory or
-  available RAM. Every pool keeps the 2% headroom fit keeps. --users does
-  not apply.
+  VRAM and is flagged. In cluster mode each instance stays on one GPU, with
+  no pooled fallback. Unified memory is one pool per machine; without a GPU,
+  and for bitnet.cpp, the pool is available RAM. Every pool keeps the 2%
+  headroom fit keeps. --users does not apply.
 
 JSON OUTPUT (--json):
   fit_level and run_mode carry Rust variant names (TooTight, Gpu), which are
@@ -3537,9 +3538,9 @@ fn run_instances(
 
     let quants = match quant {
         Some(q) => vec![q],
-        None => concurrency::instance_quants(&fit.model, fit.runtime),
+        None => concurrency::instance_quants(&fit.model, fit.runtime, specs.cluster_mode),
     };
-    let pools = concurrency::instance_pools(specs);
+    let pools = concurrency::instance_pools(specs, fit.runtime);
     let est = concurrency::estimate_instances(
         &fit.model,
         &pools,
@@ -3676,6 +3677,11 @@ fn run_instances(
     if est.rows.iter().any(|r| r.pooled) {
         println!(
             "  pooled: no single {pool_word} holds one instance, so it is split across them, as fit assumes."
+        );
+    }
+    if show_pools && !est.pooled_fallback {
+        println!(
+            "  cluster: each instance stays on one GPU; a split would need a tensor-parallel layout."
         );
     }
     println!(
