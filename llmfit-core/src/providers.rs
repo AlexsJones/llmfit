@@ -1877,11 +1877,16 @@ pub fn collect_shard_set(files: &[(String, u64)], path: &str) -> Option<Vec<(Str
 /// Convert a flat repo file listing into selection candidates. Each shard
 /// group is collapsed to a single entry whose path is the first shard and
 /// whose size is the sum of all shards. Non-shard files are passed through
-/// unchanged. Order is preserved relative to the first occurrence.
+/// unchanged. Vision projectors are excluded. Order is preserved relative to
+/// the first occurrence.
 fn build_gguf_candidates(files: &[(String, u64)]) -> Vec<(String, u64)> {
     let mut seen_groups: HashSet<String> = HashSet::new();
     let mut out: Vec<(String, u64)> = Vec::new();
     for (f, s) in files {
+        let basename = f.rsplit('/').next().unwrap_or(f);
+        if basename.to_ascii_lowercase().starts_with("mmproj") {
+            continue;
+        }
         if parse_shard_info(f).is_some() {
             // Build a stable group key from prefix + suffix.
             let Some(stem) = f.strip_suffix(".gguf") else {
@@ -6195,6 +6200,58 @@ mod tests {
         assert!(result.is_some());
         let (name, _) = result.unwrap();
         assert!(name.contains("Q8_0"), "should prefer Q8, got: {}", name);
+    }
+
+    #[test]
+    fn test_select_best_gguf_skips_higher_quant_projector() {
+        let files = vec![
+            ("vision-Q4_K_M.gguf".to_string(), 4 * 1024 * 1024 * 1024),
+            (
+                "vision/mmproj-vision-Q8_0.gguf".to_string(),
+                512 * 1024 * 1024,
+            ),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_best_gguf(&files, 8.0),
+            Some(files[0].clone())
+        );
+    }
+
+    #[test]
+    fn test_select_best_gguf_fallback_skips_larger_projector() {
+        // A small F16 language model can be smaller than its vision projector.
+        let files = vec![
+            (
+                "mmproj-assets/vision-F16.gguf".to_string(),
+                512 * 1024 * 1024,
+            ),
+            ("vision/MMProj-F16.gguf".to_string(), 1024 * 1024 * 1024),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_best_gguf(&files, 8.0),
+            Some(files[0].clone())
+        );
+    }
+
+    #[test]
+    fn test_select_best_gguf_only_projectors() {
+        for filename in ["mmproj-model-Q8_0.gguf", "vision/MMPROJ-F16.gguf"] {
+            let files = vec![(filename.to_string(), 512 * 1024 * 1024)];
+            assert!(LlamaCppProvider::select_best_gguf(&files, 8.0).is_none());
+        }
+    }
+
+    #[test]
+    fn test_select_best_ternary_gguf_skips_projectors() {
+        let files = vec![
+            ("vision/MMProj-i2_s.gguf".to_string(), 512 * 1024 * 1024),
+            ("vision-TQ1_0.gguf".to_string(), 1024 * 1024 * 1024),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_best_ternary_gguf(&files),
+            Some(files[1].clone())
+        );
+        assert!(LlamaCppProvider::select_best_ternary_gguf(&files[..1]).is_none());
     }
 
     #[test]
