@@ -140,6 +140,12 @@ pub struct SystemSpecs {
     /// hold a pipeline stage. Empty outside cluster mode.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cluster_node_gpu_counts: Vec<u32>,
+    /// The free part of a unified-memory pool when its capacity is simulated
+    /// with `--memory`: 90% of the simulated size. The real machine's free RAM
+    /// doesn't apply to a simulated GPU, so the pool is graded against this
+    /// figure instead of `available_ram_gb`. `None` for detected hardware.
+    #[serde(skip)]
+    pub simulated_pool_free_gb: Option<f64>,
 }
 
 impl SystemSpecs {
@@ -171,15 +177,18 @@ impl SystemSpecs {
     pub fn gpu_fit_pool_gb(&self) -> f64 {
         let total = self.total_gpu_vram_gb.or(self.gpu_vram_gb).unwrap_or(0.0);
         match self.gpu_available_gb {
-            _ if self.unified_memory => {
-                let reserved_free: f64 = self
-                    .gpus
-                    .iter()
-                    .filter(|gpu| gpu.unified_memory)
-                    .filter_map(|gpu| gpu.free_vram_gb)
-                    .sum();
-                total.min(self.available_ram_gb + reserved_free)
-            }
+            _ if self.unified_memory => match self.simulated_pool_free_gb {
+                Some(free) => total.min(free),
+                None => {
+                    let reserved_free: f64 = self
+                        .gpus
+                        .iter()
+                        .filter(|gpu| gpu.unified_memory)
+                        .filter_map(|gpu| gpu.free_vram_gb)
+                        .sum();
+                    total.min(self.available_ram_gb + reserved_free)
+                }
+            },
             Some(free) => free.min(total),
             None => total,
         }
@@ -276,6 +285,7 @@ impl SystemSpecs {
             cluster_mode: false,
             cluster_node_count: 0,
             cluster_node_gpu_counts: Vec::new(),
+            simulated_pool_free_gb: None,
         }
     }
 
@@ -3001,6 +3011,13 @@ impl SystemSpecs {
         // The detected GPU-available cap describes the real host, not the
         // simulated one; clear it rather than report a stale figure.
         self.gpu_available_gb = None;
+        // On a unified-memory host the simulated capacity is graded
+        // like `--ram` does: 90% of it is assumed free,
+        // regardless of how much RAM is free at the moment.
+        // The RAM figures are not changed, so the CPU paths still see them.
+        self.simulated_pool_free_gb = self
+            .unified_memory
+            .then(|| self.total_gpu_vram_gb.unwrap_or(vram_gb) * 0.9);
         self
     }
 
@@ -3026,6 +3043,7 @@ impl SystemSpecs {
         // The detected GPU-available cap describes the real host, not the
         // simulated one; clear it rather than report a stale figure.
         self.gpu_available_gb = None;
+        self.simulated_pool_free_gb = None;
         if self.unified_memory {
             let per_gpu = ram_gb / self.unified_pool_gpus();
             self.gpu_vram_gb = Some(per_gpu);
@@ -5944,6 +5962,7 @@ GPU id = 1 (Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU))
             cluster_mode: false,
             cluster_node_count: 0,
             cluster_node_gpu_counts: Vec::new(),
+            simulated_pool_free_gb: None,
         }
     }
 
@@ -5974,6 +5993,7 @@ GPU id = 1 (Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU))
             cluster_mode: false,
             cluster_node_count: 0,
             cluster_node_gpu_counts: Vec::new(),
+            simulated_pool_free_gb: None,
         }
     }
 
@@ -6374,6 +6394,37 @@ GPU[0]          : GFX Version:          gfx1151
         assert_gb(Some(specs.gpu_fit_pool_gb()), 25.0);
     }
 
+    // `--memory` describes the GPU's capacity on a unified host: the pool is
+    // graded at 90% of it, not against what the host's RAM has free right now,
+    // and the RAM figures stay as detected.
+    #[test]
+    fn test_gpu_memory_override_on_unified_memory_ignores_host_free_ram() {
+        let mut specs = make_specs_with_gpu();
+        specs.unified_memory = true;
+        specs.gpus[0].unified_memory = true;
+        specs.available_ram_gb = 8.0;
+        specs.gpu_vram_gb = Some(32.0);
+        specs.total_gpu_vram_gb = Some(32.0);
+        // Detected hardware is capped by what is free right now.
+        assert_gb(Some(specs.gpu_fit_pool_gb()), 8.0);
+
+        let simulated = specs.with_gpu_memory_override(64.0);
+        assert_gb(Some(simulated.gpu_fit_pool_gb()), 64.0 * 0.9);
+        assert_gb(Some(simulated.total_ram_gb), 32.0);
+        assert_gb(Some(simulated.available_ram_gb), 8.0);
+
+        // `--ram` redefines the whole pool, so it replaces the simulated figure.
+        let resized = simulated.with_ram_override(128.0);
+        assert_gb(Some(resized.gpu_fit_pool_gb()), 128.0 * 0.9);
+    }
+
+    #[test]
+    fn test_gpu_memory_override_on_discrete_gpu_is_not_a_simulated_pool() {
+        let specs = make_specs_with_gpu().with_gpu_memory_override(24.0);
+        assert_eq!(specs.simulated_pool_free_gb, None);
+        assert_gb(Some(specs.gpu_fit_pool_gb()), 24.0);
+    }
+
     // A reservation above the shared pool is kept as the GPU's memory, and
     // since the OS view of RAM excludes it, it counts as free on top of the
     // RAM available (a 32 GB machine, 24 GB reserved, 5 GB of RAM free).
@@ -6542,6 +6593,7 @@ deviceName         = Apple M1 Max (G13C C0)
             cluster_mode: false,
             cluster_node_count: 0,
             cluster_node_gpu_counts: Vec::new(),
+            simulated_pool_free_gb: None,
         }
     }
 
@@ -7604,6 +7656,7 @@ deviceName         = Apple M1 Max (G13C C0)
             cluster_mode: false,
             cluster_node_count: 0,
             cluster_node_gpu_counts: Vec::new(),
+            simulated_pool_free_gb: None,
         };
 
         let overridden = specs.with_ram_override(128.0);
@@ -7649,6 +7702,7 @@ deviceName         = Apple M1 Max (G13C C0)
             cluster_mode: false,
             cluster_node_count: 0,
             cluster_node_gpu_counts: Vec::new(),
+            simulated_pool_free_gb: None,
         };
 
         let profiled = specs.with_profile_capacity(128.0, true);
@@ -7688,6 +7742,7 @@ deviceName         = Apple M1 Max (G13C C0)
             cluster_mode: false,
             cluster_node_count: 0,
             cluster_node_gpu_counts: Vec::new(),
+            simulated_pool_free_gb: None,
         };
 
         let overridden = specs.with_ram_override(96.0);
@@ -7717,6 +7772,7 @@ deviceName         = Apple M1 Max (G13C C0)
             cluster_mode: false,
             cluster_node_count: 0,
             cluster_node_gpu_counts: Vec::new(),
+            simulated_pool_free_gb: None,
         };
 
         let overridden = specs.with_cpu_core_override(64);

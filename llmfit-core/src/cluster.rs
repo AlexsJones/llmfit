@@ -288,6 +288,7 @@ impl ClusterConfig {
                 .map(|n| n.gpu_count)
                 .filter(|&n| n > 0)
                 .collect(),
+            simulated_pool_free_gb: None,
         }
     }
 
