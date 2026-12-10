@@ -1874,6 +1874,14 @@ pub fn collect_shard_set(files: &[(String, u64)], path: &str) -> Option<Vec<(Str
     Some(matches.into_iter().map(|(_, f, s)| (f, s)).collect())
 }
 
+/// True if a GGUF path names a vision projector (`mmproj` anywhere in the
+/// basename, ignoring case), e.g. `mmproj-model-F16.gguf` or
+/// `llava-v1.5-7b-mmproj-Q4_0.gguf`. Projectors are not runnable models.
+fn is_mmproj_gguf(path: &str) -> bool {
+    let basename = path.rsplit('/').next().unwrap_or(path);
+    basename.to_ascii_lowercase().contains("mmproj")
+}
+
 /// Convert a flat repo file listing into selection candidates. Each shard
 /// group is collapsed to a single entry whose path is the first shard and
 /// whose size is the sum of all shards. Non-shard files are passed through
@@ -1883,8 +1891,7 @@ fn build_gguf_candidates(files: &[(String, u64)]) -> Vec<(String, u64)> {
     let mut seen_groups: HashSet<String> = HashSet::new();
     let mut out: Vec<(String, u64)> = Vec::new();
     for (f, s) in files {
-        let basename = f.rsplit('/').next().unwrap_or(f);
-        if basename.to_ascii_lowercase().starts_with("mmproj") {
+        if is_mmproj_gguf(f) {
             continue;
         }
         if parse_shard_info(f).is_some() {
@@ -2221,8 +2228,13 @@ impl ModelProvider for LlamaCppProvider {
             if let Some((filename, _)) = Self::select_best_gguf(&files, 999.0) {
                 return self.download_gguf(model_tag, &filename);
             }
-            // Fallback: just pick the first
-            let (filename, _) = &files[0];
+            // Fallback: the first file that is not a vision projector
+            let Some((filename, _)) = files.iter().find(|(f, _)| !is_mmproj_gguf(f)) else {
+                return Err(format!(
+                    "Repository '{}' only contains vision projector (mmproj) GGUF files",
+                    model_tag
+                ));
+            };
             return self.download_gguf(model_tag, filename);
         }
 
@@ -2243,7 +2255,12 @@ impl ModelProvider for LlamaCppProvider {
         if let Some((filename, _)) = Self::select_best_gguf(&files, 999.0) {
             return self.download_gguf(repo_id, &filename);
         }
-        let (filename, _) = &files[0];
+        let Some((filename, _)) = files.iter().find(|(f, _)| !is_mmproj_gguf(f)) else {
+            return Err(format!(
+                "Repository '{}' only contains vision projector (mmproj) GGUF files",
+                repo_id
+            ));
+        };
         self.download_gguf(repo_id, filename)
     }
 }
@@ -6235,10 +6252,41 @@ mod tests {
 
     #[test]
     fn test_select_best_gguf_only_projectors() {
-        for filename in ["mmproj-model-Q8_0.gguf", "vision/MMPROJ-F16.gguf"] {
+        for filename in [
+            "mmproj-model-Q8_0.gguf",
+            "vision/MMPROJ-F16.gguf",
+            "llava-v1.5-7b-mmproj-Q4_0.gguf",
+        ] {
             let files = vec![(filename.to_string(), 512 * 1024 * 1024)];
             assert!(LlamaCppProvider::select_best_gguf(&files, 8.0).is_none());
         }
+    }
+
+    #[test]
+    fn test_select_best_gguf_skips_model_first_projector_name() {
+        let files = vec![
+            (
+                "llava-v1.5-7b-mmproj-Q8_0.gguf".to_string(),
+                600 * 1024 * 1024,
+            ),
+            (
+                "llava-v1.5-7b-Q4_K_M.gguf".to_string(),
+                4 * 1024 * 1024 * 1024,
+            ),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_best_gguf(&files, 8.0),
+            Some(files[1].clone())
+        );
+    }
+
+    #[test]
+    fn test_is_mmproj_gguf() {
+        assert!(is_mmproj_gguf("mmproj-model-F16.gguf"));
+        assert!(is_mmproj_gguf("vision/MMProj-F16.gguf"));
+        assert!(is_mmproj_gguf("llava-v1.5-7b-mmproj-Q4_0.gguf"));
+        assert!(!is_mmproj_gguf("mmproj-assets/vision-F16.gguf"));
+        assert!(!is_mmproj_gguf("model-Q4_K_M.gguf"));
     }
 
     #[test]
