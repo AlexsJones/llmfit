@@ -1153,7 +1153,10 @@ def estimate_params_from_arch(config: dict | None) -> int | None:
 
     num_experts = _config_num_experts(src)
     moe_inter = _scalar(src.get("moe_intermediate_size"))
-    shared_inter = _scalar(src.get("shared_expert_intermediate_size"), 0)
+    shared_inter = src.get("shared_expert_intermediate_size")
+    if shared_inter is None:
+        shared_inter = src.get("shared_intermediate_size")
+    shared_inter = _scalar(shared_inter, 0)
     intermediate = _scalar(src.get("intermediate_size"))
 
     if num_experts and moe_inter:
@@ -1615,7 +1618,9 @@ def scrape_model(repo_id: str) -> dict | None:
         infer_context_length(full_config) if full_config else infer_context_length(config),
     )
 
-    total_params = correct_packed_param_count(repo_id, total_params, full_config)
+    total_params = correct_packed_param_count(
+        repo_id, total_params, full_config, card_data=info.get("cardData")
+    )
 
     min_ram, rec_ram = estimate_ram(total_params, default_quant)
     min_vram = estimate_vram(total_params, default_quant)
@@ -1763,7 +1768,8 @@ def _is_hybrid_ssm(config: dict | None) -> bool:
 
 
 def correct_packed_param_count(repo_id: str, total_params: int,
-                               config: dict | None) -> int:
+                               config: dict | None, *,
+                               card_data: dict | None = None) -> int:
     """Replace an understated safetensors count with a better figure.
 
     safetensors.total counts tensor elements, so int4 weights packed into
@@ -1771,11 +1777,14 @@ def correct_packed_param_count(repo_id: str, total_params: int,
     a placeholder (ornith-ai/Ornith-1.0-35B reports ~0). The architecture
     estimate rescues both when it is more than twice the reported count.
 
-    Two guards, because the estimate is not always right:
+    Guards, because the estimate is not always right:
     - hybrid SSM architectures are never estimated (see
       _HYBRID_SSM_MODEL_TYPE); an understated count falls back to the size
       the name declares instead.
     - any replacement more than 1.5x the name-declared size is capped to it.
+    - a known count for a single declared base model caps the replacement,
+      unless the estimate is more than twice that count too: such a base
+      is packed or understated itself.
     A draft head keeps its own count: its name describes another model.
     """
     base = repo_id.split("/")[-1]
@@ -1804,7 +1813,11 @@ def correct_packed_param_count(repo_id: str, total_params: int,
     if not arch_params or arch_params <= total_params * 2:
         return total_params
     if declared and arch_params > declared * 1.5:
-        return declared
+        arch_params = declared
+    base_params = _base_model_param_count(repo_id, card_data)
+    # A base count the estimate would rescue is packed too, not a bound.
+    if base_params and base_params < arch_params <= base_params * 2:
+        return base_params
     return arch_params
 
 
@@ -2001,7 +2014,7 @@ _MIRROR_PARAMS_TOLERANCE = 0.30
 _NO_REPO_HTTP_CODES = frozenset({401, 403, 404})
 
 
-def _repo_total_params(repo_id: str) -> int | None:
+def _repo_total_params(repo_id: str, *, kind: str = "gguf_probe") -> int | None:
     """Total parameter count of a repo from its safetensors metadata.
 
     Cached for the rest of the run only when HuggingFace answered: a repo
@@ -2015,7 +2028,7 @@ def _repo_total_params(repo_id: str) -> int | None:
         return _REPO_PARAMS_CACHE[repo_id]
     url = f"{HF_API}/{repo_id}"
     try:
-        with _hf_urlopen(url, timeout=10, kind="gguf_probe") as resp:
+        with _hf_urlopen(url, timeout=10, kind=kind) as resp:
             info = json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         if e.code not in _NO_REPO_HTTP_CODES:
@@ -2031,6 +2044,28 @@ def _repo_total_params(repo_id: str) -> int | None:
         total = None
     _REPO_PARAMS_CACHE[repo_id] = total
     return total
+
+
+def _base_model_param_count(repo_id: str, card_data: dict | None) -> int | None:
+    """Read the count of a single base checkpoint declared in the model card."""
+    if not isinstance(card_data, dict):
+        return None
+    base = card_data.get("base_model")
+    if isinstance(base, list) and len(base) == 1:
+        base = base[0]
+    if (
+        not isinstance(base, str)
+        or base.lower() == repo_id.lower()
+        or not re.fullmatch(r"[\w-][\w.-]*/[\w-][\w.-]*", base, flags=re.ASCII)
+    ):
+        return None
+    try:
+        count = _repo_total_params(base, kind="base_model_params")
+    except (OSError, ValueError, OverflowError, http.client.HTTPException):
+        # The lookup only refines an estimate. Transient failures are retried
+        # for the next checkpoint that declares this base.
+        return None
+    return count if count and count > 0 else None
 
 
 def check_gguf_repo_exists(
@@ -2862,7 +2897,9 @@ def _build_discovered_model(listing: dict) -> dict | None:
         infer_context_length(full_config) if full_config else infer_context_length(config),
     )
 
-    total_params = correct_packed_param_count(repo_id, total_params, full_config)
+    total_params = correct_packed_param_count(
+        repo_id, total_params, full_config, card_data=listing.get("cardData")
+    )
 
     min_ram, rec_ram = estimate_ram(total_params, default_quant)
     min_vram = estimate_vram(total_params, default_quant)
