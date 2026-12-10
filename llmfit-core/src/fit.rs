@@ -919,6 +919,20 @@ impl ModelFit {
                     ));
                     None
                 }
+                // llama.cpp and vLLM cannot load MLX weights. Pre-quantized
+                // MLX repos already default to vLLM, so forcing it changes
+                // nothing there.
+                Some(rt)
+                    if rt != InferenceRuntime::Mlx
+                        && model.is_mlx_model()
+                        && !(rt == InferenceRuntime::Vllm && model.is_prequantized()) =>
+                {
+                    notes.push(format!(
+                        "Ignoring force_runtime={}: it cannot load MLX weights",
+                        rt.label()
+                    ));
+                    None
+                }
                 other => other,
             };
             if let Some(rt) = forced {
@@ -3303,6 +3317,27 @@ mod tests {
             assert!(
                 fit.notes.iter().any(|n| n.starts_with("Ignoring force_runtime=")
                     && n.contains("cluster mode")),
+                "notes: {:?}",
+                fit.notes
+            );
+        }
+    }
+
+    #[test]
+    fn forced_runtime_that_cannot_load_mlx_weights_is_ignored() {
+        let mut model = test_model("7B", 8.0, Some(8.0));
+        model.name = "mlx-community/test-model-4bit".to_string();
+        let mut system = test_system(32.0, true, Some(32.0));
+        system.backend = GpuBackend::Metal;
+        system.unified_memory = true;
+
+        for rt in [InferenceRuntime::LlamaCpp, InferenceRuntime::Vllm] {
+            let fit = ModelFit::analyze_with_forced_runtime(&model, &system, None, Some(rt));
+            assert_eq!(fit.runtime, InferenceRuntime::Mlx);
+            assert!(
+                fit.notes
+                    .iter()
+                    .any(|n| n.starts_with("Ignoring force_runtime=") && n.contains("MLX weights")),
                 "notes: {:?}",
                 fit.notes
             );
