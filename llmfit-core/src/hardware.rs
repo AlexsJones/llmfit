@@ -161,12 +161,25 @@ impl SystemSpecs {
     /// matching the CPU paths' use of `available_ram_gb`, and against total
     /// capacity otherwise. Unified-memory GPUs share system RAM,
     /// so they grade against the smaller of total capacity and currently
-    /// available RAM. `gpu_available_gb` is not used for unified memory
+    /// available RAM plus the free memory reserved for the GPU, if any.
+    /// `gpu_available_gb` is not used for unified memory
     /// because there it is Metal's wiring cap rather than a free-memory reading.
+    ///
+    /// A BIOS carveout on an AMD APU is hidden from the OS view of RAM,
+    /// so `available_ram_gb` does not count it,
+    /// and the GPU's own free reading adds it back.
     pub fn gpu_fit_pool_gb(&self) -> f64 {
         let total = self.total_gpu_vram_gb.or(self.gpu_vram_gb).unwrap_or(0.0);
         match self.gpu_available_gb {
-            _ if self.unified_memory => total.min(self.available_ram_gb),
+            _ if self.unified_memory => {
+                let reserved_free: f64 = self
+                    .gpus
+                    .iter()
+                    .filter(|gpu| gpu.unified_memory)
+                    .filter_map(|gpu| gpu.free_vram_gb)
+                    .sum();
+                total.min(self.available_ram_gb + reserved_free)
+            }
             Some(free) => free.min(total),
             None => total,
         }
@@ -435,6 +448,12 @@ impl SystemSpecs {
             lower.contains("amd") || lower.contains("radeon")
         });
         if let Some(idx) = amd_idx {
+            // The probe's VRAM is the BIOS carveout, which the OS view of RAM
+            // (and so `available_ram_gb`) does not count. Keep it as the GPU's
+            // own free memory so the pool still includes it; when the probe
+            // gave no usage reading, assume the carveout is free.
+            let carveout = gpus[idx].vram_gb.map(|gb| gb.min(apu_pool_gb));
+            gpus[idx].free_vram_gb = gpus[idx].free_vram_gb.or(carveout);
             gpus[idx].unified_memory = true;
             gpus[idx].vram_gb = Some(apu_pool_gb);
             // When detection could only produce a generic name (e.g. rocm-smi
@@ -1593,6 +1612,16 @@ impl SystemSpecs {
             && windows_adapters.contains(&gpu.name)
         {
             let pool_gb = windows_shared_gpu_pool_gb(total_ram_gb, commit_limit_percent);
+            // A size reported above the shared pool is the BIOS carveout,
+            // which the OS view of RAM (and so `available_ram_gb`) does not
+            // count. Windows reports no usage for it, so it is assumed free.
+            // A GPU already marked unified (Ryzen AI MAX) reports the whole
+            // RAM, not a carveout, and is left alone.
+            if !gpu.unified_memory
+                && let Some(reported) = gpu.vram_gb.filter(|&reported| reported > pool_gb)
+            {
+                gpu.free_vram_gb = gpu.free_vram_gb.or(Some(reported));
+            }
             gpu.unified_memory = true;
             gpu.vram_gb = Some(
                 gpu.vram_gb
@@ -3004,6 +3033,10 @@ impl SystemSpecs {
             for gpu in &mut self.gpus {
                 if gpu.unified_memory {
                     gpu.vram_gb = Some(per_gpu);
+                    // A free reading describes the real host, not the
+                    // simulated pool, which `available_ram_gb` already models.
+                    gpu.free_vram_gb = None;
+                    gpu.free_vram_per_card_gb.clear();
                 }
             }
         }
@@ -6299,6 +6332,94 @@ GPU[0]          : GFX Version:          gfx1151
             "pool must be the installed total, not leftover RAM: {pool}"
         );
         assert_eq!(gpus[0].name, "AMD Radeon 8060S Graphics (gfx1151)");
+    }
+
+    // A BIOS carveout is outside the OS view of RAM, so `available_ram_gb`
+    // alone would cap a Strix Halo with 96 GB reserved at the ~31 GB the OS
+    // sees. The GPU's own reserved memory is added back to the pool.
+    #[test]
+    fn test_unified_pool_counts_free_gpu_reserved_memory() {
+        let mut gpus =
+            SystemSpecs::parse_rocm_smi_output(STRIX_HALO_ROCM_VRAM, Some(STRIX_HALO_ROCM_PRODUCT));
+        let pool = STRIX_HALO_LEFTOVER_RAM_GB + 96.0;
+        SystemSpecs::apply_amd_unified_apu_override(&mut gpus, STRIX_HALO_CPU, pool);
+        let mut specs = make_specs_with_gpu();
+        specs.unified_memory = true;
+        specs.gpu_vram_gb = Some(pool);
+        specs.total_gpu_vram_gb = Some(pool);
+        specs.available_ram_gb = 25.0;
+        specs.gpus = gpus;
+
+        // rocm-smi gave no usage reading, so the carveout counts as free.
+        assert_gb(Some(specs.gpu_fit_pool_gb()), 25.0 + 96.0);
+
+        // With a reading, only the free part is added.
+        specs.gpus[0].free_vram_gb = Some(90.0);
+        assert_gb(Some(specs.gpu_fit_pool_gb()), 25.0 + 90.0);
+
+        // Simulated hardware has nothing resident: 90% of the stated RAM.
+        let simulated = specs.with_ram_override(64.0);
+        assert_gb(Some(simulated.gpu_fit_pool_gb()), 64.0 * 0.9);
+    }
+
+    #[test]
+    fn test_unified_pool_without_reserved_memory_is_capped_at_available_ram() {
+        let mut specs = make_specs_with_gpu();
+        specs.unified_memory = true;
+        specs.gpu_vram_gb = Some(128.0);
+        specs.total_gpu_vram_gb = Some(128.0);
+        specs.available_ram_gb = 25.0;
+        specs.gpus[0].unified_memory = true;
+        specs.gpus[0].free_vram_gb = None;
+        assert_gb(Some(specs.gpu_fit_pool_gb()), 25.0);
+    }
+
+    // A reservation above the shared pool is kept as the GPU's memory, and
+    // since the OS view of RAM excludes it, it counts as free on top of the
+    // RAM available (a 32 GB machine, 24 GB reserved, 5 GB of RAM free).
+    #[test]
+    fn test_windows_igpu_carveout_above_the_shared_pool_counts_as_free() {
+        let name = "AMD Radeon 780M Graphics".to_string();
+        let igpu = |vram_gb: f64, unified_memory: bool| super::GpuInfo {
+            name: name.clone(),
+            vram_gb: Some(vram_gb),
+            backend: super::GpuBackend::Vulkan,
+            count: 1,
+            unified_memory,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
+        };
+        let apply = |gpu| {
+            SystemSpecs::apply_windows_shared_gpu_pool(
+                vec![gpu],
+                std::slice::from_ref(&name),
+                32.0,
+                None,
+            )
+        };
+
+        let gpus = apply(igpu(24.0, false));
+        assert!(gpus[0].unified_memory);
+        assert_gb(gpus[0].free_vram_gb, 24.0);
+        let mut specs = make_specs_with_gpu();
+        specs.unified_memory = true;
+        specs.gpu_vram_gb = gpus[0].vram_gb;
+        specs.total_gpu_vram_gb = gpus[0].vram_gb;
+        specs.available_ram_gb = 5.0;
+        specs.gpus = gpus;
+        assert_gb(Some(specs.gpu_fit_pool_gb()), 24.0);
+
+        // A smaller reported size is replaced by the shared pool, which the
+        // OS counts, so nothing is added on top of the available RAM.
+        let gpus = apply(igpu(2.0, false));
+        assert_gb(gpus[0].vram_gb, 16.0);
+        assert_eq!(gpus[0].free_vram_gb, None);
+
+        // A GPU already unified (Ryzen AI MAX) reports the whole RAM, not a
+        // carveout, so the cap by available RAM stays in force.
+        let gpus = apply(igpu(32.0, true));
+        assert_eq!(gpus[0].free_vram_gb, None);
     }
 
     #[test]
