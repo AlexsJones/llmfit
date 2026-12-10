@@ -273,6 +273,24 @@ Add `--codes` to get the machine codes above, with the display text under
 | `fit_level` | `Perfect`, `Good`, `Marginal`, `TooTight` | `perfect`, `good`, `marginal`, `too_tight` |
 | `run_mode` | `Gpu`, `TensorParallel`, `MoeOffload`, `CpuOffload`, `CpuOnly` | `gpu`, `tensor_parallel`, `moe_offload`, `cpu_offload`, `cpu_only` |
 
+#### `concurrency --instances --json`
+
+`--instances` counts separate instances, each with its own weights and KV
+cache, instead of sessions sharing one copy
+([#542](https://github.com/AlexsJones/llmfit/issues/542)). The document is
+`{"model", "mode": "instances", "instances"}`, with no `fit_level` or
+`run_mode`, so `--codes` is refused with `--instances`. `instances` holds:
+
+| Key | Meaning |
+| --- | --- |
+| `requested_context`, `effective_context`, `clamped` | Context asked for and used, as in the session ladder |
+| `native_context` | Model's native window |
+| `kv_quant` | KV cache representation |
+| `pool_kind` | `gpu_cards` (one pool per card), `unified_memory` (one per machine) or `system_ram` (no GPU with a known size) |
+| `pool_basis` | `free` (free VRAM or available RAM) or `capacity` (free VRAM not reported for every card, or a hardware override) |
+| `pools_gb` | Size of each pool in GB |
+| `rows[]` | One per quantization: `quant`, `per_instance_gb`, `instances`, `per_pool` (instances on each pool, empty when `pooled`), `pooled` (no single card holds one instance, so it is split across the cards), `left_over_gb` |
+
 ### Exit codes
 
 | Code | stdout | When |

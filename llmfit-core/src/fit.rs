@@ -1738,7 +1738,7 @@ const FIT_MARGINAL_MAX_RATIO: f64 = 0.98;
 /// The memory a quant may use in a pool of `pool` GB: the most the verdict
 /// still accepts, so the best quant is never one rated Too Tight when a
 /// smaller one would fit.
-fn quant_budget(pool: f64) -> f64 {
+pub(crate) fn quant_budget(pool: f64) -> f64 {
     pool * FIT_MARGINAL_MAX_RATIO
 }
 
@@ -1928,7 +1928,10 @@ fn moe_memory_for_quant(model: &LlmModel, quant: &str) -> Option<(f64, f64)> {
 ///
 /// One place for the rule so dynamic selection, the run-mode walk and the
 /// runtime budget search cannot disagree about which quants a model has.
-fn quant_hierarchy_for(model: &LlmModel, runtime: InferenceRuntime) -> &'static [&'static str] {
+pub(crate) fn quant_hierarchy_for(
+    model: &LlmModel,
+    runtime: InferenceRuntime,
+) -> &'static [&'static str] {
     if model.format == models::ModelFormat::Onnx {
         models::ONNX_QUANT_HIERARCHY
     } else if runtime == InferenceRuntime::Mlx {

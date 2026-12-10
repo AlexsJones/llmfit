@@ -19,10 +19,25 @@
 //! under MoE offload. This is a memory-capacity ceiling, not a throughput
 //! figure: it says how many sessions can be *resident*, not how fast they run
 //! under concurrent load.
+//!
+//! [`estimate_instances`] answers the other question (issue #542): how many
+//! separate instances fit side by side, each with its own weights, runtime
+//! overhead and KV cache, for setups that run one process per user or tenant.
+//! Instances pack per card on discrete GPUs, each card keeping the 2% headroom
+//! `fit` keeps on any pool (a pool filled past 98% does not load):
+//!
+//! ```text
+//! instances = sum over cards of floor( 0.98 * card / per_instance )
+//! ```
+//!
+//! An instance that fits no single card falls back to the cards' combined VRAM,
+//! split across them the way `fit` assumes for a multi-GPU model, and is
+//! flagged as `pooled`.
 
 use serde::Serialize;
 
-use crate::fit::RunMode;
+use crate::fit::{InferenceRuntime, RunMode};
+use crate::hardware::SystemSpecs;
 use crate::models::{KvQuant, LlmModel};
 
 /// Default context ladder reported when no explicit context is given: 4k to
@@ -165,10 +180,275 @@ pub fn estimate_concurrency(
     }
 }
 
+/// Context `--instances` uses when none is given: the first rung of the
+/// session ladder.
+pub const DEFAULT_INSTANCES_CONTEXT: u32 = DEFAULT_CONTEXT_LADDER[0];
+
+/// What the instance pools are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstancePoolKind {
+    /// Discrete GPUs, one pool per card.
+    GpuCards,
+    /// Unified memory shared by the CPU and the GPU (one pool per machine).
+    UnifiedMemory,
+    /// No GPU with a known size: available system RAM.
+    SystemRam,
+}
+
+/// Whether the pool sizes are what is free right now or total capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstancePoolBasis {
+    /// Free right now: per-card free VRAM, or available RAM.
+    Free,
+    /// Total capacity, when free memory is not known for every card (or after
+    /// a hardware override, which describes empty hardware).
+    Capacity,
+}
+
+/// The memory pools separate instances are placed in.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct InstancePools {
+    pub kind: InstancePoolKind,
+    pub basis: InstancePoolBasis,
+    /// Size of each pool in GB: one entry per card for `GpuCards`, a single
+    /// entry otherwise.
+    pub pools_gb: Vec<f64>,
+}
+
+/// Pools separate instances can be placed in on `specs`.
+///
+/// Discrete GPUs give one pool per card, across every detected GPU model. Each
+/// card counts its free VRAM when every card reports it, and its capacity
+/// otherwise, the same all-or-nothing rule
+/// [`SystemSpecs::gpu_fit_pool_gb`] applies to the pooled figure. Unified
+/// memory gives the pool `fit` grades against; with no GPU, or none with a
+/// known size, the pool is available system RAM, as on `fit`'s CPU path.
+pub fn instance_pools(specs: &SystemSpecs) -> InstancePools {
+    let cards: Vec<_> = specs
+        .gpus
+        .iter()
+        .filter(|g| !g.unified_memory && g.vram_gb.is_some_and(|v| v > 0.0))
+        .collect();
+    if specs.has_gpu && !specs.unified_memory && !cards.is_empty() {
+        let every_card_reports_free = cards
+            .iter()
+            .all(|g| g.free_vram_per_card_gb.len() == g.count.max(1) as usize);
+        let mut pools_gb = Vec::new();
+        for g in &cards {
+            let capacity = g.vram_gb.unwrap_or(0.0);
+            if every_card_reports_free {
+                pools_gb.extend(
+                    g.free_vram_per_card_gb
+                        .iter()
+                        .map(|free| free.clamp(0.0, capacity)),
+                );
+            } else {
+                pools_gb.extend(std::iter::repeat_n(capacity, g.count.max(1) as usize));
+            }
+        }
+        let basis = if every_card_reports_free {
+            InstancePoolBasis::Free
+        } else {
+            InstancePoolBasis::Capacity
+        };
+        return InstancePools {
+            kind: InstancePoolKind::GpuCards,
+            basis,
+            pools_gb,
+        };
+    }
+    if specs.has_gpu && specs.unified_memory {
+        // `fit` grades unified memory against each GPU's `vram_gb` (the whole
+        // shared pool on one machine, each node's share on a cluster).
+        let pools_gb: Vec<f64> = specs
+            .gpus
+            .iter()
+            .filter(|g| g.unified_memory)
+            .filter_map(|g| {
+                g.vram_gb
+                    .filter(|&v| v > 0.0)
+                    .map(|v| std::iter::repeat_n(v, g.count.max(1) as usize))
+            })
+            .flatten()
+            .collect();
+        if !pools_gb.is_empty() {
+            return InstancePools {
+                kind: InstancePoolKind::UnifiedMemory,
+                basis: InstancePoolBasis::Capacity,
+                pools_gb,
+            };
+        }
+    }
+    InstancePools {
+        kind: InstancePoolKind::SystemRam,
+        basis: InstancePoolBasis::Free,
+        pools_gb: vec![specs.available_ram_gb.max(0.0)],
+    }
+}
+
+/// Quantizations `--instances` reports for `model` on `runtime`: the ladder
+/// `fit` searches, or the model's own quantization for a pre-quantized vLLM
+/// model, which cannot be re-quantized.
+pub fn instance_quants(model: &LlmModel, runtime: InferenceRuntime) -> Vec<String> {
+    if runtime == InferenceRuntime::Vllm {
+        return vec![model.quantization.clone()];
+    }
+    crate::fit::quant_hierarchy_for(model, runtime)
+        .iter()
+        .map(|q| q.to_string())
+        .collect()
+}
+
+/// Separate-instance capacity at one quantization.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct InstanceRow {
+    /// Weight quantization of this row.
+    pub quant: String,
+    /// Memory one instance holds, in GB: weights, fixed runtime overhead and
+    /// one KV cache at the effective context, as `fit` and `plan` size it
+    /// ([`LlmModel::estimate_memory_gb_with_kv`]). An instance serves one
+    /// sequence, whose recurrent state on hybrid models sits in that fixed
+    /// overhead, so the per-session recurrent term `estimate_concurrency` adds
+    /// for each extra session does not apply. The whole model is resident: MoE
+    /// expert offload and CPU offload are not modelled here.
+    pub per_instance_gb: f64,
+    /// Full instances that fit side by side.
+    pub instances: u32,
+    /// Instances on each pool, in `pools_gb` order. Empty when `pooled`.
+    pub per_pool: Vec<u32>,
+    /// True when an instance fits no single card, so the count is taken
+    /// against the cards' combined VRAM, each instance split across cards.
+    pub pooled: bool,
+    /// Memory left over once the instances are placed, in GB, summed over the
+    /// pools.
+    pub left_over_gb: f64,
+}
+
+/// Separate-instance capacity for one model, one row per quantization.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct InstancesEstimate {
+    /// Context requested.
+    pub requested_context: u32,
+    /// Context used, clamped to the effective ceiling (the native window, or
+    /// the smaller `--max-context` cap).
+    pub effective_context: u32,
+    /// True when `requested_context` was above the ceiling and clamped.
+    pub clamped: bool,
+    /// Model's native context window.
+    pub native_context: u32,
+    /// KV cache element representation the estimate assumes.
+    pub kv_quant: KvQuant,
+    pub pool_kind: InstancePoolKind,
+    pub pool_basis: InstancePoolBasis,
+    /// Size of each pool in GB (one per card on discrete GPUs).
+    pub pools_gb: Vec<f64>,
+    /// One row per quantization, in the order given.
+    pub rows: Vec<InstanceRow>,
+}
+
+/// Estimate how many separate instances of `model` fit side by side in
+/// `pools`, at each quantization in `quants`, at `requested_context` (clamped
+/// like [`estimate_concurrency`]: to the native window, further capped by
+/// `context_cap` when set).
+pub fn estimate_instances(
+    model: &LlmModel,
+    pools: &InstancePools,
+    quants: &[String],
+    kv: KvQuant,
+    requested_context: u32,
+    context_cap: Option<u32>,
+) -> InstancesEstimate {
+    let native_context = model.context_length;
+    let effective_ceiling = context_cap.map_or(native_context, |cap| cap.min(native_context));
+    let effective_context = requested_context.min(effective_ceiling);
+    let rows = quants
+        .iter()
+        .map(|quant| {
+            let per_instance_gb = model.estimate_memory_gb_with_kv(quant, effective_context, kv);
+            let packed = pack_instances(&pools.pools_gb, per_instance_gb);
+            InstanceRow {
+                quant: quant.clone(),
+                per_instance_gb,
+                instances: packed.instances,
+                per_pool: packed.per_pool,
+                pooled: packed.pooled,
+                left_over_gb: packed.left_over_gb,
+            }
+        })
+        .collect();
+    InstancesEstimate {
+        requested_context,
+        effective_context,
+        clamped: requested_context > effective_ceiling,
+        native_context,
+        kv_quant: kv,
+        pool_kind: pools.kind,
+        pool_basis: pools.basis,
+        pools_gb: pools.pools_gb.clone(),
+        rows,
+    }
+}
+
+struct Packed {
+    instances: u32,
+    per_pool: Vec<u32>,
+    pooled: bool,
+    left_over_gb: f64,
+}
+
+/// Place instances of `per_instance_gb` in `pools_gb`: per pool first; if no
+/// single pool holds one and there are several, against their sum. Each pool
+/// only takes what `fit` would accept on it ([`crate::fit::quant_budget`], 98%
+/// of the pool); `left_over_gb` is what remains of the whole pool.
+fn pack_instances(pools_gb: &[f64], per_instance_gb: f64) -> Packed {
+    let total_gb: f64 = pools_gb.iter().map(|p| p.max(0.0)).sum();
+    // Clamp before the cast so a near-zero footprint cannot overflow u32.
+    let fit_in = |gb: f64| -> u32 {
+        (crate::fit::quant_budget(gb.max(0.0)) / per_instance_gb)
+            .floor()
+            .min(f64::from(u32::MAX)) as u32
+    };
+    if per_instance_gb <= f64::EPSILON {
+        return Packed {
+            instances: 0,
+            per_pool: vec![0; pools_gb.len()],
+            pooled: false,
+            left_over_gb: total_gb,
+        };
+    }
+    let per_pool: Vec<u32> = pools_gb.iter().map(|&gb| fit_in(gb)).collect();
+    let instances = per_pool.iter().fold(0u32, |acc, &n| acc.saturating_add(n));
+    if instances == 0 && pools_gb.len() > 1 {
+        let pooled_instances = fit_in(total_gb);
+        if pooled_instances > 0 {
+            return Packed {
+                instances: pooled_instances,
+                per_pool: Vec::new(),
+                pooled: true,
+                left_over_gb: (total_gb - f64::from(pooled_instances) * per_instance_gb).max(0.0),
+            };
+        }
+    }
+    let left_over_gb = pools_gb
+        .iter()
+        .zip(&per_pool)
+        .map(|(&gb, &n)| (gb.max(0.0) - f64::from(n) * per_instance_gb).max(0.0))
+        .sum();
+    Packed {
+        instances,
+        per_pool,
+        pooled: false,
+        left_over_gb,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fit::RunMode;
+    use crate::hardware::{GpuBackend, GpuInfo};
     use crate::models::{self, LlmModel};
 
     /// Synthetic MoE model: 30B total, 3B active, so full weight and active-
@@ -492,5 +772,284 @@ mod tests {
         for w in est.ladder.windows(2) {
             assert!(w[1].max_sessions <= w[0].max_sessions);
         }
+    }
+
+    // ── separate instances (issue #542) ──────────────────────────────────
+
+    /// `calibrated_model` at Q4_K_M, 4k, fp16 KV: 7 * 0.58 GB of weights,
+    /// 0.5 GB of KV cache and 0.5 GB of runtime overhead = 5.06 GB.
+    const CALIBRATED_PER_INSTANCE_GB: f64 = 5.06;
+
+    fn card_pools(cards: &[f64]) -> InstancePools {
+        InstancePools {
+            kind: InstancePoolKind::GpuCards,
+            basis: InstancePoolBasis::Capacity,
+            pools_gb: cards.to_vec(),
+        }
+    }
+
+    fn q4() -> Vec<String> {
+        vec!["Q4_K_M".to_string()]
+    }
+
+    fn instances_on(cards: &[f64]) -> InstanceRow {
+        let m = calibrated_model(262_144);
+        let est = estimate_instances(&m, &card_pools(cards), &q4(), KvQuant::Fp16, 4_096, None);
+        est.rows[0].clone()
+    }
+
+    #[test]
+    fn per_instance_is_the_fit_memory_estimate() {
+        let m = calibrated_model(262_144);
+        let row = instances_on(&[24.0]);
+        assert_eq!(
+            row.per_instance_gb,
+            m.estimate_memory_gb_with_kv("Q4_K_M", 4_096, KvQuant::Fp16)
+        );
+        assert!((row.per_instance_gb - CALIBRATED_PER_INSTANCE_GB).abs() < 1e-9);
+    }
+
+    #[test]
+    fn instances_pack_per_card() {
+        // Two 5.06 GB instances on each 12 GB card, none on the 4 GB one.
+        let row = instances_on(&[12.0, 12.0, 4.0]);
+        assert_eq!(row.per_pool, vec![2, 2, 0]);
+        assert_eq!(row.instances, 4);
+        assert!(!row.pooled);
+        let expected_left = 28.0 - 4.0 * CALIBRATED_PER_INSTANCE_GB;
+        assert!((row.left_over_gb - expected_left).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_card_keeps_the_fit_headroom() {
+        // 5.06 / 5.10 = 0.992 of the card: above the 0.98 ceiling `fit`
+        // applies, so it does not load there. 5.06 / 5.17 = 0.979 does.
+        let tight = instances_on(&[5.10]);
+        assert_eq!(tight.instances, 0);
+        assert!((tight.left_over_gb - 5.10).abs() < 1e-9);
+        assert_eq!(instances_on(&[5.17]).instances, 1);
+        // Same rule for two instances on one card: 10.12 / 10.3 = 0.983.
+        assert_eq!(instances_on(&[10.3]).instances, 1);
+        assert_eq!(instances_on(&[10.4]).instances, 2);
+    }
+
+    #[test]
+    fn per_card_packing_does_not_split_an_instance_across_cards() {
+        // 2 x 8 GB: one instance per card. The pooled 16 GB would say 3 by
+        // splitting the third across both cards.
+        let row = instances_on(&[8.0, 8.0]);
+        assert_eq!(row.instances, 2);
+        assert_eq!(row.per_pool, vec![1, 1]);
+        assert!(!row.pooled);
+    }
+
+    #[test]
+    fn instance_too_big_for_any_card_falls_back_to_pooled_vram() {
+        // 5.06 GB fits neither 4 GB card, but fits the 8 GB they hold together.
+        let row = instances_on(&[4.0, 4.0]);
+        assert!(row.pooled);
+        assert_eq!(row.instances, 1);
+        assert!(row.per_pool.is_empty());
+        assert!((row.left_over_gb - (8.0 - CALIBRATED_PER_INSTANCE_GB)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn nothing_fits_reports_zero_without_pooled_flag() {
+        let single = instances_on(&[4.0]);
+        assert_eq!(single.instances, 0);
+        assert!(!single.pooled);
+        assert_eq!(single.per_pool, vec![0]);
+        assert!((single.left_over_gb - 4.0).abs() < 1e-9);
+
+        let both = instances_on(&[2.0, 2.0]);
+        assert_eq!(both.instances, 0);
+        assert!(!both.pooled);
+        assert_eq!(both.per_pool, vec![0, 0]);
+        assert!((both.left_over_gb - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rows_follow_the_quantizations_given() {
+        let m = calibrated_model(262_144);
+        let quants: Vec<String> = ["Q8_0", "Q4_K_M", "Q2_K"]
+            .iter()
+            .map(|q| q.to_string())
+            .collect();
+        let est = estimate_instances(
+            &m,
+            &card_pools(&[24.0]),
+            &quants,
+            KvQuant::Fp16,
+            4_096,
+            None,
+        );
+        let got: Vec<&str> = est.rows.iter().map(|r| r.quant.as_str()).collect();
+        assert_eq!(got, vec!["Q8_0", "Q4_K_M", "Q2_K"]);
+        for w in est.rows.windows(2) {
+            assert!(w[1].per_instance_gb < w[0].per_instance_gb);
+            assert!(w[1].instances >= w[0].instances);
+        }
+    }
+
+    #[test]
+    fn instances_context_is_clamped_like_sessions() {
+        let m = calibrated_model(16_384);
+        let pools = card_pools(&[24.0]);
+        let over = estimate_instances(&m, &pools, &q4(), KvQuant::Fp16, 32_768, None);
+        assert_eq!(over.requested_context, 32_768);
+        assert_eq!(over.effective_context, 16_384);
+        assert!(over.clamped);
+        assert_eq!(
+            over.rows[0].per_instance_gb,
+            m.estimate_memory_gb_with_kv("Q4_K_M", 16_384, KvQuant::Fp16)
+        );
+
+        let capped = estimate_instances(&m, &pools, &q4(), KvQuant::Fp16, 8_192, Some(4_096));
+        assert_eq!(capped.effective_context, 4_096);
+        assert!(capped.clamped);
+
+        let within = estimate_instances(&m, &pools, &q4(), KvQuant::Fp16, 8_192, None);
+        assert_eq!(within.effective_context, 8_192);
+        assert!(!within.clamped);
+    }
+
+    #[test]
+    fn instance_quants_follow_the_fit_ladder() {
+        let m = calibrated_model(262_144);
+        let ladder: Vec<String> = models::QUANT_HIERARCHY
+            .iter()
+            .map(|q| q.to_string())
+            .collect();
+        assert_eq!(instance_quants(&m, InferenceRuntime::LlamaCpp), ladder);
+        // A pre-quantized vLLM model keeps its own quantization.
+        assert_eq!(
+            instance_quants(&m, InferenceRuntime::Vllm),
+            vec![m.quantization.clone()]
+        );
+    }
+
+    fn test_gpu(vram_gb: f64, count: u32, free_per_card: &[f64]) -> GpuInfo {
+        GpuInfo {
+            name: "Test GPU".to_string(),
+            vram_gb: Some(vram_gb),
+            backend: GpuBackend::Vulkan,
+            count,
+            unified_memory: false,
+            free_vram_gb: (!free_per_card.is_empty()).then(|| free_per_card.iter().sum()),
+            free_vram_per_card_gb: free_per_card.to_vec(),
+            pcie_links: Vec::new(),
+        }
+    }
+
+    fn test_specs(gpus: Vec<GpuInfo>, unified_memory: bool) -> SystemSpecs {
+        let total: f64 = gpus
+            .iter()
+            .filter_map(|g| g.vram_gb.map(|v| v * f64::from(g.count)))
+            .sum();
+        SystemSpecs {
+            total_ram_gb: 64.0,
+            available_ram_gb: 40.0,
+            total_cpu_cores: 8,
+            cpu_name: "Test CPU".to_string(),
+            has_gpu: !gpus.is_empty(),
+            gpu_vram_gb: gpus.first().and_then(|g| g.vram_gb),
+            total_gpu_vram_gb: (total > 0.0).then_some(total),
+            gpu_available_gb: None,
+            gpu_name: gpus.first().map(|g| g.name.clone()),
+            gpu_count: gpus.iter().map(|g| g.count).sum(),
+            unified_memory,
+            backend: if gpus.is_empty() {
+                GpuBackend::CpuX86
+            } else {
+                GpuBackend::Vulkan
+            },
+            gpus,
+            cluster_mode: false,
+            cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pools_use_free_vram_per_card_when_every_card_reports_it() {
+        let pools = instance_pools(&test_specs(vec![test_gpu(20.0, 2, &[18.0, 4.0])], false));
+        assert_eq!(pools.kind, InstancePoolKind::GpuCards);
+        assert_eq!(pools.basis, InstancePoolBasis::Free);
+        assert_eq!(pools.pools_gb, vec![18.0, 4.0]);
+    }
+
+    #[test]
+    fn pools_cover_every_gpu_model() {
+        let pools = instance_pools(&test_specs(
+            vec![test_gpu(24.0, 1, &[20.0]), test_gpu(16.0, 2, &[15.0, 9.0])],
+            false,
+        ));
+        assert_eq!(pools.basis, InstancePoolBasis::Free);
+        assert_eq!(pools.pools_gb, vec![20.0, 15.0, 9.0]);
+    }
+
+    #[test]
+    fn pools_fall_back_to_capacity_unless_every_card_reports_free_vram() {
+        let none = instance_pools(&test_specs(vec![test_gpu(20.0, 4, &[])], false));
+        assert_eq!(none.basis, InstancePoolBasis::Capacity);
+        assert_eq!(none.pools_gb, vec![20.0; 4]);
+
+        // One GPU model reports, the other does not: capacity for all, as
+        // `gpu_fit_pool_gb` does for the pooled figure.
+        let partial = instance_pools(&test_specs(
+            vec![test_gpu(24.0, 1, &[20.0]), test_gpu(8.0, 1, &[])],
+            false,
+        ));
+        assert_eq!(partial.basis, InstancePoolBasis::Capacity);
+        assert_eq!(partial.pools_gb, vec![24.0, 8.0]);
+    }
+
+    #[test]
+    fn memory_override_counts_each_card_at_the_override() {
+        let specs = test_specs(vec![test_gpu(20.0, 4, &[19.0, 5.0, 0.5, 19.0])], false)
+            .with_gpu_memory_override(5.0);
+        let pools = instance_pools(&specs);
+        assert_eq!(pools.basis, InstancePoolBasis::Capacity);
+        assert_eq!(pools.pools_gb, vec![5.0; 4]);
+    }
+
+    #[test]
+    fn free_vram_is_clamped_to_card_capacity() {
+        let pools = instance_pools(&test_specs(vec![test_gpu(20.0, 1, &[25.0])], false));
+        assert_eq!(pools.pools_gb, vec![20.0]);
+    }
+
+    #[test]
+    fn unified_memory_and_cpu_only_use_one_pool() {
+        let mut apple = test_gpu(64.0, 1, &[]);
+        apple.unified_memory = true;
+        let unified = instance_pools(&test_specs(vec![apple], true));
+        assert_eq!(unified.kind, InstancePoolKind::UnifiedMemory);
+        assert_eq!(unified.pools_gb, vec![64.0]);
+
+        let cpu = instance_pools(&test_specs(Vec::new(), false));
+        assert_eq!(cpu.kind, InstancePoolKind::SystemRam);
+        assert_eq!(cpu.basis, InstancePoolBasis::Free);
+        assert_eq!(cpu.pools_gb, vec![40.0]);
+    }
+
+    #[test]
+    fn unified_pool_is_each_gpus_share_like_fit() {
+        // A unified cluster: each GPU's vram_gb is its node's share, which is
+        // what `fit` grades against, not the cluster total.
+        let mut node = test_gpu(128.0, 2, &[]);
+        node.unified_memory = true;
+        let mut specs = test_specs(vec![node], true);
+        specs.total_gpu_vram_gb = Some(256.0);
+        assert_eq!(instance_pools(&specs).pools_gb, vec![128.0, 128.0]);
+    }
+
+    #[test]
+    fn gpu_without_a_known_size_falls_back_to_system_ram() {
+        let mut unknown = test_gpu(8.0, 1, &[]);
+        unknown.vram_gb = None;
+        let pools = instance_pools(&test_specs(vec![unknown], false));
+        assert_eq!(pools.kind, InstancePoolKind::SystemRam);
+        assert_eq!(pools.pools_gb, vec![40.0]);
     }
 }
