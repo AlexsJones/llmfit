@@ -159,13 +159,16 @@ impl SystemSpecs {
     ///
     /// Discrete GPUs grade against what is free right now when it is known,
     /// matching the CPU paths' use of `available_ram_gb`, and against total
-    /// capacity otherwise. Unified memory keeps the total pool: there
-    /// `gpu_available_gb` is Metal's wiring cap, not a free-memory reading.
+    /// capacity otherwise. Unified-memory GPUs share system RAM,
+    /// so they grade against the smaller of total capacity and currently
+    /// available RAM. `gpu_available_gb` is not used for unified memory
+    /// because there it is Metal's wiring cap rather than a free-memory reading.
     pub fn gpu_fit_pool_gb(&self) -> f64 {
         let total = self.total_gpu_vram_gb.or(self.gpu_vram_gb).unwrap_or(0.0);
         match self.gpu_available_gb {
-            Some(free) if !self.unified_memory => free.min(total),
-            _ => total,
+            _ if self.unified_memory => total.min(self.available_ram_gb),
+            Some(free) => free.min(total),
+            None => total,
         }
     }
 

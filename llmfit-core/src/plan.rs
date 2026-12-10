@@ -2172,19 +2172,22 @@ mod tests {
         assert_eq!(a.current.run_mode, b.current.run_mode);
     }
 
-    // On unified memory gpu_available_gb is Metal's wiring cap, not a
-    // free-memory reading, so it must not change the pool; and a reading
-    // above capacity is clamped to it.
+    // A unified-memory GPU shares system RAM,
+    // so current fit capacity cannot exceed currently available RAM.
+    // `gpu_available_gb` remains ignored for unified memory
+    // because there it is the Metal wiring cap rather than a free-memory reading.
     #[test]
-    fn test_gpu_fit_pool_ignores_metal_cap_and_clamps_to_total() {
+    fn test_gpu_fit_pool_uses_available_ram_for_unified_memory() {
         let mut unified = test_specs_known_gpu();
         unified.unified_memory = true;
-        unified.gpu_available_gb = Some(10.0);
-        assert_eq!(unified.gpu_fit_pool_gb(), 24.0);
+        unified.available_ram_gb = 10.0;
+        unified.gpu_available_gb = Some(8.0);
+        assert_eq!(unified.gpu_fit_pool_gb(), 10.0);
 
-        let mut bogus = test_specs_known_gpu();
-        bogus.gpu_available_gb = Some(99.0);
-        assert_eq!(bogus.gpu_fit_pool_gb(), 24.0);
+        // A discrete reading above total capacity is clamped.
+        let mut discrete = test_specs_known_gpu();
+        discrete.gpu_available_gb = Some(99.0);
+        assert_eq!(discrete.gpu_fit_pool_gb(), 24.0);
     }
 
     // What to buy is a capacity question: a busy card must not inflate it.
