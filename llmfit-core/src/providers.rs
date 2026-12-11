@@ -2376,10 +2376,17 @@ impl DockerModelRunnerProvider {
     /// Single-pass startup probe.
     /// Returns `(available, installed_models, count)`.
     pub fn detect_with_installed(&self) -> (bool, HashSet<String>, usize) {
+        self.detect_with_desktop_check(is_docker_desktop_running)
+    }
+
+    fn detect_with_desktop_check(
+        &self,
+        desktop_running: impl FnOnce() -> bool,
+    ) -> (bool, HashSet<String>, usize) {
         // Docker Model Runner is a Docker Desktop feature. On Linux, Docker Desktop
         // is uncommon. Skip the HTTP probe if Docker Desktop is not running to avoid
         // a ~800ms timeout on every startup.
-        if cfg!(target_os = "linux") && !cfg!(test) && !is_docker_desktop_running() {
+        if cfg!(target_os = "linux") && !desktop_running() {
             return (false, HashSet::new(), 0);
         }
 
@@ -7831,7 +7838,7 @@ mod tests {
             let lmstudio = LmStudioProvider::with_base_url(&base);
             let vllm = VllmProvider::with_base_url(&base);
             for (name, result) in [
-                ("docker", docker.detect_with_installed()),
+                ("docker", docker.detect_with_desktop_check(|| true)),
                 ("lmstudio", lmstudio.detect_with_installed()),
                 ("vllm", vllm.detect_with_installed()),
             ] {
@@ -7858,7 +7865,7 @@ mod tests {
             let lmstudio = LmStudioProvider::with_base_url(&base);
             let vllm = VllmProvider::with_base_url(&base);
             if expected != "docker" {
-                assert!(!docker.detect_with_installed().0);
+                assert!(!docker.detect_with_desktop_check(|| true).0);
             }
             assert!(!lmstudio.detect_with_installed().0);
             if expected != "vllm" {
@@ -7882,7 +7889,7 @@ mod tests {
     fn test_model_list_probe_accepts_identified_providers() {
         let docker =
             DockerModelRunnerProvider::with_base_url(&serve_fixture(DOCKER_MR_MODELS_FIXTURE));
-        assert!(docker.detect_with_installed().0);
+        assert!(docker.detect_with_desktop_check(|| true).0);
         let lmstudio = LmStudioProvider::with_base_url(&serve_fixture(LM_STUDIO_MODELS_FIXTURE));
         assert!(lmstudio.detect_with_installed().0);
         let vllm = VllmProvider::with_base_url(&serve_fixture(VLLM_MODELS_FIXTURE));
@@ -8041,43 +8048,49 @@ mod tests {
 
     // #790 follow-up, Docker Model Runner. Positive identification: only an
     // endpoint that identifies as Docker Model Runner (owned_by "docker") is
-    // imported. The OS gate short-circuits the network probe on Linux, so
-    // these exercise the identity gate on macOS/Windows only.
-    #[cfg(not(target_os = "linux"))]
+    // imported. Tests pass a successful desktop check to reach the HTTP probe.
     #[test]
     fn test_llama_swap_endpoint_not_imported_as_docker_mr() {
         let provider =
             DockerModelRunnerProvider::with_base_url(&serve_fixture(LLAMA_SWAP_MODELS_FIXTURE));
-        let (available, installed, count) = provider.detect_with_installed();
+        let (available, installed, count) = provider.detect_with_desktop_check(|| true);
         assert!(!available);
         assert_eq!(count, 0);
         assert!(!installed.contains("llama-3.2-1b-instruct"));
     }
 
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn test_llama_cpp_endpoint_not_imported_as_docker_mr() {
         let provider =
             DockerModelRunnerProvider::with_base_url(&serve_fixture(LLAMA_SERVER_MODELS_FIXTURE));
-        let (available, _installed, count) = provider.detect_with_installed();
+        let (available, _installed, count) = provider.detect_with_desktop_check(|| true);
         assert!(!available);
         assert_eq!(count, 0);
     }
 
     // A genuine Docker Model Runner endpoint (owned_by "docker", measured
     // 2026-09-01) IS imported.
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn test_docker_mr_endpoint_imported_as_docker_mr() {
         let provider =
             DockerModelRunnerProvider::with_base_url(&serve_fixture(DOCKER_MR_MODELS_FIXTURE));
-        let (available, installed, count) = provider.detect_with_installed();
+        let (available, installed, count) = provider.detect_with_desktop_check(|| true);
         assert!(available);
         assert_eq!(count, 1);
         assert!(installed.contains("docker.io/ai/smollm2:360m-q4_k_m"));
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_docker_mr_skips_http_when_desktop_is_stopped() {
+        let provider =
+            DockerModelRunnerProvider::with_base_url(&serve_fixture(DOCKER_MR_MODELS_FIXTURE));
+        assert_eq!(
+            provider.detect_with_desktop_check(|| false),
+            (false, HashSet::new(), 0)
+        );
+    }
+
     #[test]
     fn test_docker_mr_not_available_for_foreign_endpoint() {
         let provider =
@@ -8085,7 +8098,6 @@ mod tests {
         assert!(!provider.is_available());
     }
 
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn test_docker_mr_available_for_docker_mr_endpoint() {
         let provider =
@@ -8095,7 +8107,6 @@ mod tests {
 
     /// Serve different bodies per path prefix on an ephemeral loopback port,
     /// so a probe hitting both `/v1/models` and `/` can be exercised.
-    #[cfg(not(target_os = "linux"))]
     fn serve_routes(routes: &'static [(&'static str, &'static str, &'static str)]) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test listener");
@@ -8126,7 +8137,6 @@ mod tests {
     // A running Docker Model Runner with no models yet returns an empty
     // /v1/models list with no owned_by marker; the root banner identifies it,
     // so the provider stays visible (measured root body, 2026-09-01).
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn test_empty_docker_mr_endpoint_still_available() {
         let base = serve_routes(&[
@@ -8139,7 +8149,7 @@ mod tests {
         ]);
         let provider = DockerModelRunnerProvider::with_base_url(&base);
         assert!(provider.is_available());
-        let (available, installed, count) = provider.detect_with_installed();
+        let (available, installed, count) = provider.detect_with_desktop_check(|| true);
         assert!(available);
         assert_eq!(count, 0);
         assert!(installed.is_empty());
@@ -8147,7 +8157,6 @@ mod tests {
 
     // An empty model list on a server whose root does NOT carry the banner
     // stays unidentified: reachability alone is not evidence.
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn test_empty_unmarked_endpoint_not_available_as_docker_mr() {
         let base = serve_routes(&[
@@ -8160,7 +8169,7 @@ mod tests {
         ]);
         let provider = DockerModelRunnerProvider::with_base_url(&base);
         assert!(!provider.is_available());
-        let (available, _installed, count) = provider.detect_with_installed();
+        let (available, _installed, count) = provider.detect_with_desktop_check(|| true);
         assert!(!available);
         assert_eq!(count, 0);
     }
