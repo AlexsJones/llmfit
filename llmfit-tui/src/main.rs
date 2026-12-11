@@ -3540,15 +3540,14 @@ fn run_instances(
         Some(q) => vec![q],
         None => concurrency::instance_quants(&fit.model, fit.runtime, specs.cluster_mode),
     };
-    let pools = concurrency::instance_pools(specs, fit.runtime);
-    let est = concurrency::estimate_instances(
+    let requested = context.unwrap_or(concurrency::DEFAULT_INSTANCES_CONTEXT);
+    let pools = concurrency::instance_pools_at(
         &fit.model,
-        &pools,
-        &quants,
-        kv,
-        context.unwrap_or(concurrency::DEFAULT_INSTANCES_CONTEXT),
-        context_limit,
+        specs,
+        concurrency::instances_context(&fit.model, requested, context_limit),
     );
+    let est =
+        concurrency::estimate_instances(&fit.model, &pools, &quants, kv, requested, context_limit);
 
     if json {
         let payload = serde_json::json!({
@@ -3677,6 +3676,11 @@ fn run_instances(
     if est.rows.iter().any(|r| r.pooled) {
         println!(
             "  pooled: no single {pool_word} holds one instance, so it is split across them, as fit assumes."
+        );
+    }
+    if est.pool_kind == InstancePoolKind::SystemRam && specs.has_gpu && !specs.cluster_mode {
+        println!(
+            "  system RAM: fit runs this model on the CPU here, so instances are placed in RAM."
         );
     }
     if show_pools && !est.pooled_fallback {

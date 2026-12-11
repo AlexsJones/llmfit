@@ -286,7 +286,7 @@ cache, instead of sessions sharing one copy
 | `requested_context`, `effective_context`, `clamped` | Context asked for and used, as in the session ladder |
 | `native_context` | Model's native window |
 | `kv_quant` | KV cache representation |
-| `pool_kind` | `gpu_cards` (one pool per card), `unified_memory` (one per machine, one per GPU in cluster mode) or `system_ram` (no GPU with a known size, or bitnet.cpp, which runs on the CPU) |
+| `pool_kind` | `gpu_cards` (one pool per card), `unified_memory` (one per machine, one per GPU in cluster mode) or `system_ram` (available RAM, wherever `fit` runs the model on the CPU only: no GPU with a known size, bitnet.cpp, or a model too large for a shared GPU pool smaller than RAM) |
 | `pool_basis` | `free` (free VRAM or available RAM) or `capacity` (free VRAM not reported for every card, or a hardware override) |
 | `pools_gb` | Size of each pool in GB |
 | `pooled_fallback` | Whether a row may count an instance against the pools' sum, split across GPUs: true on one machine with several cards, false in cluster mode (a split there must be a tensor-parallel layout) |

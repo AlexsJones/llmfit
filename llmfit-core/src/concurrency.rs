@@ -192,7 +192,8 @@ pub enum InstancePoolKind {
     GpuCards,
     /// Unified memory shared by the CPU and the GPU (one pool per machine).
     UnifiedMemory,
-    /// No GPU with a known size: available system RAM.
+    /// Available system RAM: no GPU with a known size, or `fit` runs the
+    /// model on the CPU only.
     SystemRam,
 }
 
@@ -223,11 +224,13 @@ pub struct InstancePools {
 }
 
 /// Pools separate instances of a model can be placed in on `specs`, for the
-/// runtime `fit` picked.
+/// runtime and run mode `fit` picked.
 ///
 /// Mirrors where `fit` places the model:
-/// - bitnet.cpp runs on the CPU only, so its pool is available system RAM
-///   whatever GPU is present.
+/// - When `fit` runs the model on the CPU only, the pool is available system
+///   RAM whatever GPU is present: bitnet.cpp, which never uses the GPU, or a
+///   unified-memory GPU whose pool is smaller than RAM (a Windows integrated
+///   GPU) when no quantization fits that pool but one fits RAM.
 /// - Cluster mode gives one pool per GPU at its capacity (cluster nodes report
 ///   no free memory) and no pooled fallback: an instance on one GPU needs no
 ///   tensor-parallel layout, a split would.
@@ -239,14 +242,18 @@ pub struct InstancePools {
 ///   applies to the pooled figure.
 /// - With no GPU, or none with a known size, available system RAM, as on
 ///   `fit`'s CPU path.
-pub fn instance_pools(specs: &SystemSpecs, runtime: InferenceRuntime) -> InstancePools {
+pub fn instance_pools(
+    specs: &SystemSpecs,
+    runtime: InferenceRuntime,
+    run_mode: RunMode,
+) -> InstancePools {
     let system_ram = InstancePools {
         kind: InstancePoolKind::SystemRam,
         basis: InstancePoolBasis::Free,
         pools_gb: vec![specs.available_ram_gb.max(0.0)],
         pooled_fallback: false,
     };
-    if runtime == InferenceRuntime::BitNet || !specs.has_gpu {
+    if runtime == InferenceRuntime::BitNet || run_mode == RunMode::CpuOnly || !specs.has_gpu {
         return system_ram;
     }
     let sized: Vec<_> = specs
@@ -319,6 +326,22 @@ pub fn instance_pools(specs: &SystemSpecs, runtime: InferenceRuntime) -> Instanc
         pooled_fallback: pools_gb.len() > 1,
         pools_gb,
     }
+}
+
+/// Context the instance rows are sized at: `requested` clamped to the native
+/// window, further capped by `context_cap` when set.
+pub fn instances_context(model: &LlmModel, requested: u32, context_cap: Option<u32>) -> u32 {
+    let native_context = model.context_length;
+    requested.min(context_cap.map_or(native_context, |cap| cap.min(native_context)))
+}
+
+/// [`instance_pools`] for the run mode `fit` picks when it sizes `model` at
+/// `context`, the context the rows use. Whether a model fits a pool depends
+/// on its KV cache, so the run mode at `fit`'s default estimation context
+/// could place the rows in a pool they do not fit at `context`.
+pub fn instance_pools_at(model: &LlmModel, specs: &SystemSpecs, context: u32) -> InstancePools {
+    let fit = crate::fit::ModelFit::analyze_with_context_limit(model, specs, Some(context));
+    instance_pools(specs, fit.runtime, fit.run_mode)
 }
 
 /// Quantizations `--instances` reports for `model`, picked the way `fit`
@@ -403,7 +426,7 @@ pub fn estimate_instances(
 ) -> InstancesEstimate {
     let native_context = model.context_length;
     let effective_ceiling = context_cap.map_or(native_context, |cap| cap.min(native_context));
-    let effective_context = requested_context.min(effective_ceiling);
+    let effective_context = instances_context(model, requested_context, context_cap);
     let rows = quants
         .iter()
         .map(|quant| {
@@ -1029,6 +1052,7 @@ mod tests {
         let pools = instance_pools(
             &test_specs(vec![test_gpu(20.0, 2, &[18.0, 4.0])], false),
             InferenceRuntime::LlamaCpp,
+            RunMode::Gpu,
         );
         assert_eq!(pools.kind, InstancePoolKind::GpuCards);
         assert_eq!(pools.basis, InstancePoolBasis::Free);
@@ -1044,6 +1068,7 @@ mod tests {
                 false,
             ),
             InferenceRuntime::LlamaCpp,
+            RunMode::Gpu,
         );
         assert_eq!(pools.basis, InstancePoolBasis::Free);
         assert_eq!(pools.pools_gb, vec![20.0, 15.0, 9.0]);
@@ -1054,6 +1079,7 @@ mod tests {
         let none = instance_pools(
             &test_specs(vec![test_gpu(20.0, 4, &[])], false),
             InferenceRuntime::LlamaCpp,
+            RunMode::Gpu,
         );
         assert_eq!(none.basis, InstancePoolBasis::Capacity);
         assert_eq!(none.pools_gb, vec![20.0; 4]);
@@ -1066,6 +1092,7 @@ mod tests {
                 false,
             ),
             InferenceRuntime::LlamaCpp,
+            RunMode::Gpu,
         );
         assert_eq!(partial.basis, InstancePoolBasis::Capacity);
         assert_eq!(partial.pools_gb, vec![24.0, 8.0]);
@@ -1075,7 +1102,7 @@ mod tests {
     fn memory_override_counts_each_card_at_the_override() {
         let specs = test_specs(vec![test_gpu(20.0, 4, &[19.0, 5.0, 0.5, 19.0])], false)
             .with_gpu_memory_override(5.0);
-        let pools = instance_pools(&specs, InferenceRuntime::LlamaCpp);
+        let pools = instance_pools(&specs, InferenceRuntime::LlamaCpp, RunMode::Gpu);
         assert_eq!(pools.basis, InstancePoolBasis::Capacity);
         assert_eq!(pools.pools_gb, vec![5.0; 4]);
     }
@@ -1085,6 +1112,7 @@ mod tests {
         let pools = instance_pools(
             &test_specs(vec![test_gpu(20.0, 1, &[25.0])], false),
             InferenceRuntime::LlamaCpp,
+            RunMode::Gpu,
         );
         assert_eq!(pools.pools_gb, vec![20.0]);
     }
@@ -1093,11 +1121,19 @@ mod tests {
     fn unified_memory_and_cpu_only_use_one_pool() {
         let mut apple = test_gpu(64.0, 1, &[]);
         apple.unified_memory = true;
-        let unified = instance_pools(&test_specs(vec![apple], true), InferenceRuntime::Mlx);
+        let unified = instance_pools(
+            &test_specs(vec![apple], true),
+            InferenceRuntime::Mlx,
+            RunMode::Gpu,
+        );
         assert_eq!(unified.kind, InstancePoolKind::UnifiedMemory);
         assert_eq!(unified.pools_gb, vec![64.0]);
 
-        let cpu = instance_pools(&test_specs(Vec::new(), false), InferenceRuntime::LlamaCpp);
+        let cpu = instance_pools(
+            &test_specs(Vec::new(), false),
+            InferenceRuntime::LlamaCpp,
+            RunMode::CpuOnly,
+        );
         assert_eq!(cpu.kind, InstancePoolKind::SystemRam);
         assert_eq!(cpu.basis, InstancePoolBasis::Free);
         assert_eq!(cpu.pools_gb, vec![40.0]);
@@ -1109,7 +1145,11 @@ mod tests {
         // whole RAM as its size; `fit` still grades one pool, `gpu_vram_gb`.
         let mut gpus = test_gpu(128.0, 2, &[]);
         gpus.unified_memory = true;
-        let pools = instance_pools(&test_specs(vec![gpus], true), InferenceRuntime::LlamaCpp);
+        let pools = instance_pools(
+            &test_specs(vec![gpus], true),
+            InferenceRuntime::LlamaCpp,
+            RunMode::Gpu,
+        );
         assert_eq!(pools.kind, InstancePoolKind::UnifiedMemory);
         assert_eq!(pools.pools_gb, vec![128.0]);
         assert!(!pools.pooled_fallback);
@@ -1122,7 +1162,7 @@ mod tests {
         // tensor-parallel layout `fit` checks per model, so none is reported.
         let mut specs = test_specs(vec![test_gpu(4.0, 3, &[])], false);
         specs.cluster_mode = true;
-        let pools = instance_pools(&specs, InferenceRuntime::Vllm);
+        let pools = instance_pools(&specs, InferenceRuntime::Vllm, RunMode::TensorParallel);
         assert_eq!(pools.pools_gb, vec![4.0; 3]);
         assert_eq!(pools.basis, InstancePoolBasis::Capacity);
         assert!(!pools.pooled_fallback);
@@ -1135,7 +1175,7 @@ mod tests {
         // A GPU that holds one still counts, one per GPU.
         let mut roomy = test_specs(vec![test_gpu(12.0, 2, &[])], false);
         roomy.cluster_mode = true;
-        let pools = instance_pools(&roomy, InferenceRuntime::Vllm);
+        let pools = instance_pools(&roomy, InferenceRuntime::Vllm, RunMode::TensorParallel);
         let est = estimate_instances(&m, &pools, &q4(), KvQuant::Fp16, 4_096, None);
         assert_eq!(est.rows[0].per_pool, vec![2, 2]);
     }
@@ -1144,7 +1184,7 @@ mod tests {
     fn bitnet_instances_use_system_ram_even_with_a_gpu() {
         // bitnet.cpp runs on the CPU only, as `fit` sizes it.
         let specs = test_specs(vec![test_gpu(24.0, 2, &[20.0, 20.0])], false);
-        let pools = instance_pools(&specs, InferenceRuntime::BitNet);
+        let pools = instance_pools(&specs, InferenceRuntime::BitNet, RunMode::CpuOnly);
         assert_eq!(pools.kind, InstancePoolKind::SystemRam);
         assert_eq!(pools.pools_gb, vec![40.0]);
         assert!(!pools.pooled_fallback);
@@ -1154,11 +1194,110 @@ mod tests {
     fn gpu_without_a_known_size_falls_back_to_system_ram() {
         let mut unknown = test_gpu(8.0, 1, &[]);
         unknown.vram_gb = None;
-        let pools = instance_pools(
-            &test_specs(vec![unknown], false),
-            InferenceRuntime::LlamaCpp,
-        );
-        assert_eq!(pools.kind, InstancePoolKind::SystemRam);
-        assert_eq!(pools.pools_gb, vec![40.0]);
+        // `fit` takes its CPU path here; the pools follow from either input.
+        for run_mode in [RunMode::CpuOnly, RunMode::Gpu] {
+            let pools = instance_pools(
+                &test_specs(vec![unknown.clone()], false),
+                InferenceRuntime::LlamaCpp,
+                run_mode,
+            );
+            assert_eq!(pools.kind, InstancePoolKind::SystemRam, "{run_mode:?}");
+            assert_eq!(pools.pools_gb, vec![40.0], "{run_mode:?}");
+        }
+    }
+
+    /// A unified-memory GPU whose pool is smaller than RAM, as Windows reports
+    /// an integrated GPU: a 16 GB shared pool on 64 GB, 40 GB available.
+    fn shared_pool_specs() -> SystemSpecs {
+        let mut igpu = test_gpu(16.0, 1, &[]);
+        igpu.unified_memory = true;
+        test_specs(vec![igpu], true)
+    }
+
+    #[test]
+    fn unified_pool_follows_fit_to_system_ram_on_its_cpu_path() {
+        let specs = shared_pool_specs();
+        let gpu = instance_pools(&specs, InferenceRuntime::LlamaCpp, RunMode::Gpu);
+        assert_eq!(gpu.kind, InstancePoolKind::UnifiedMemory);
+        assert_eq!(gpu.pools_gb, vec![16.0]);
+
+        // `fit` runs a model too large for the shared pool on the CPU when it
+        // fits system RAM, so its instances go to available RAM.
+        let cpu = instance_pools(&specs, InferenceRuntime::LlamaCpp, RunMode::CpuOnly);
+        assert_eq!(cpu.kind, InstancePoolKind::SystemRam);
+        assert_eq!(cpu.basis, InstancePoolBasis::Free);
+        assert_eq!(cpu.pools_gb, vec![40.0]);
+        assert!(!cpu.pooled_fallback);
+    }
+
+    /// `calibrated_model` resized to `params_b` billion parameters; its KV
+    /// cache is 0.5 GiB at 4k, 1 GiB at 8k and 4 GiB at 32k.
+    fn sized_model(params_b: u64) -> LlmModel {
+        let mut m = calibrated_model(262_144);
+        m.parameter_count = format!("{params_b}B");
+        m.parameters_raw = Some(params_b * 1_000_000_000);
+        m
+    }
+
+    #[test]
+    fn single_pool_is_the_one_fit_grades_against_at_the_rows_context() {
+        use crate::fit::{ModelFit, quant_budget};
+
+        let smallest = models::QUANT_HIERARCHY.last().expect("ladder");
+        // On the 16 GB shared pool with 40 GB of RAM available: 7B fits the
+        // pool at every context below; 50B fits only RAM. 37B fits the pool
+        // up to 8k but not at 16k, so at 32k (where `fit` also tries half the
+        // context) it runs on the CPU, while at 4k it stays on the pool: the
+        // run mode must come from the rows' context, not `fit`'s default 8k.
+        let small = calibrated_model(262_144);
+        let mid = sized_model(37);
+        let large = sized_model(50);
+        assert!(mid.estimate_memory_gb(smallest, 8_192) <= quant_budget(16.0));
+        assert!(mid.estimate_memory_gb(smallest, 16_384) > quant_budget(16.0));
+        assert!(mid.estimate_memory_gb("Q4_K_M", 32_768) <= quant_budget(40.0));
+        assert!(large.estimate_memory_gb(smallest, 4_096) > quant_budget(16.0));
+        assert!(large.estimate_memory_gb("Q4_K_M", 8_192) <= quant_budget(40.0));
+
+        let mut apple = test_gpu(64.0, 1, &[]);
+        apple.unified_memory = true;
+        let systems = [
+            ("shared pool", shared_pool_specs()),
+            ("unified", test_specs(vec![apple], true)),
+            ("no GPU", test_specs(Vec::new(), false)),
+        ];
+        for (label, specs) in &systems {
+            for model in [&small, &mid, &large] {
+                for context in [4_096, 32_768] {
+                    let fit = ModelFit::analyze_with_context_limit(model, specs, Some(context));
+                    let pools = instance_pools_at(model, specs, context);
+                    let case = format!("{label} {} {context}", model.parameter_count);
+                    assert_eq!(
+                        pools.pools_gb,
+                        vec![fit.memory_available_gb],
+                        "{case}: {:?} {:?}",
+                        fit.run_mode,
+                        fit.notes
+                    );
+                    assert_eq!(
+                        pools.kind == InstancePoolKind::SystemRam,
+                        fit.run_mode == RunMode::CpuOnly,
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn instances_context_clamps_like_the_rows() {
+        let m = calibrated_model(32_768);
+        assert_eq!(instances_context(&m, 4_096, None), 4_096);
+        assert_eq!(instances_context(&m, 65_536, None), 32_768);
+        assert_eq!(instances_context(&m, 65_536, Some(8_192)), 8_192);
+        let pools = card_pools(&[24.0]);
+        for (requested, cap) in [(4_096, None), (65_536, None), (65_536, Some(8_192))] {
+            let est = estimate_instances(&m, &pools, &q4(), KvQuant::Fp16, requested, cap);
+            assert_eq!(est.effective_context, instances_context(&m, requested, cap));
+        }
     }
 }
