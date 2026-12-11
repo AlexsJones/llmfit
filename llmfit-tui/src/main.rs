@@ -3493,7 +3493,7 @@ fn run_plan(
     Ok(())
 }
 
-fn fmt_context_short(tokens: u32) -> String {
+pub(crate) fn fmt_context_short(tokens: u32) -> String {
     if tokens % 1024 == 0 {
         format!("{}k", tokens / 1024)
     } else {
@@ -3505,7 +3505,7 @@ fn fmt_context_short(tokens: u32) -> String {
 /// decimals at or above 0.01 GB, and MiB below that, so a sub-10-MiB KV cache
 /// (tiny models or short contexts) does not render as "0.00 GB" beside a large
 /// session count.
-fn fmt_gb_per_session(gb: f64) -> String {
+pub(crate) fn fmt_gb_per_session(gb: f64) -> String {
     if gb >= 0.01 {
         format!("{gb:.2} GB")
     } else {
@@ -5097,6 +5097,7 @@ mod tests {
                 total_ram_gb: 512.0,
                 cpu_cores: 64,
                 gpu_count: 4,
+                allocatable_gpu_count: Some(4),
                 unified_memory: false,
                 is_head,
                 backend: Some(llmfit_core::hardware::GpuBackend::Cuda),
@@ -5138,6 +5139,7 @@ mod tests {
             total_ram_gb: 384.0,
             cpu_cores: 60,
             gpu_count: 3,
+            allocatable_gpu_count: Some(3),
             unified_memory: true,
             is_head: true,
             backend: Some(llmfit_core::hardware::GpuBackend::Cuda),

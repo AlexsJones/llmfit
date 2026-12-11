@@ -1,0 +1,108 @@
+version = 1
+name = "demo-b200-pool (free GPUs at init)"
+head_ip = "10.20.0.1"
+ray_port = 8265
+
+[[nodes]]
+hostname = "b200-1"
+ip = "10.20.0.1"
+gpu_name = "NVIDIA B200"
+gpu_vram_gb = 179.0615234375
+total_ram_gb = 2015.5060119628906
+cpu_cores = 224
+gpu_count = 8
+allocatable_gpu_count = 8
+unified_memory = false
+is_head = false
+backend = "cuda"
+
+[[nodes]]
+hostname = "b200-2"
+ip = "10.20.0.2"
+gpu_name = "NVIDIA B200"
+gpu_vram_gb = 179.0615234375
+total_ram_gb = 2015.5060119628906
+cpu_cores = 224
+gpu_count = 8
+allocatable_gpu_count = 8
+unified_memory = false
+is_head = false
+backend = "cuda"
+
+[[nodes]]
+hostname = "b200-3"
+ip = "10.20.0.3"
+gpu_name = "NVIDIA B200"
+gpu_vram_gb = 179.0615234375
+total_ram_gb = 2015.5060119628906
+cpu_cores = 224
+gpu_count = 8
+allocatable_gpu_count = 8
+unified_memory = false
+is_head = false
+backend = "cuda"
+
+[[nodes]]
+hostname = "b200-4"
+ip = "10.20.0.4"
+gpu_name = "NVIDIA B200"
+gpu_vram_gb = 179.0615234375
+total_ram_gb = 2015.5060119628906
+cpu_cores = 224
+gpu_count = 8
+allocatable_gpu_count = 8
+unified_memory = false
+is_head = false
+backend = "cuda"
+
+[[nodes]]
+hostname = "b200-5"
+ip = "10.20.0.5"
+gpu_name = "NVIDIA B200"
+gpu_vram_gb = 179.0615234375
+total_ram_gb = 2015.5060119628906
+cpu_cores = 224
+gpu_count = 8
+allocatable_gpu_count = 8
+unified_memory = false
+is_head = false
+backend = "cuda"
+
+[[nodes]]
+hostname = "b200-6"
+ip = "10.20.0.6"
+gpu_name = "NVIDIA B200"
+gpu_vram_gb = 179.0615234375
+total_ram_gb = 2015.5060119628906
+cpu_cores = 224
+gpu_count = 8
+allocatable_gpu_count = 8
+unified_memory = false
+is_head = false
+backend = "cuda"
+
+[[nodes]]
+hostname = "b200-7"
+ip = "10.20.0.7"
+gpu_name = "NVIDIA B200"
+gpu_vram_gb = 179.0615234375
+total_ram_gb = 2015.5060119628906
+cpu_cores = 224
+gpu_count = 4
+allocatable_gpu_count = 8
+unified_memory = false
+is_head = false
+backend = "cuda"
+
+[[nodes]]
+hostname = "b200-8"
+ip = "10.20.0.8"
+gpu_name = "NVIDIA B200"
+gpu_vram_gb = 179.0615234375
+total_ram_gb = 2015.5060119628906
+cpu_cores = 224
+gpu_count = 0
+allocatable_gpu_count = 8
+unified_memory = false
+is_head = false
+backend = "cuda"

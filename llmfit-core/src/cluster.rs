@@ -96,6 +96,14 @@ pub struct ClusterNode {
     pub cpu_cores: usize,
     #[serde(default = "default_gpu_count")]
     pub gpu_count: u32,
+    /// Allocatable GPUs on this node, before subtracting what running pods
+    /// hold. `None` when the source doesn't report it (Ray discovery, manual
+    /// entry): `gpu_count` is then the only figure available, and a GPU grid
+    /// cannot distinguish "free" from "occupied by something else" for this
+    /// node. Set by Kubernetes discovery (`kube::cluster_from_kube`), where
+    /// `gpu_count` holds the free count and this holds the allocatable total.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocatable_gpu_count: Option<u32>,
     #[serde(default)]
     pub unified_memory: bool,
     #[serde(default)]
@@ -508,6 +516,28 @@ impl ClusterConfig {
             nodes,
         }
     }
+
+    /// How many nodes have at least one GPU to plan with.
+    pub fn gpu_node_count(&self) -> usize {
+        self.nodes.iter().filter(|node| node.gpu_count > 0).count()
+    }
+
+    /// The first `n` GPU-bearing nodes, in saved order, as a sub-cluster.
+    /// `None` when `n` is zero or the cluster has fewer than `n` such nodes.
+    /// Shared by `cluster plan --nodes` and the TUI's Cluster Plan page.
+    pub fn first_gpu_nodes(&self, n: usize) -> Option<Self> {
+        if n == 0 || self.gpu_node_count() < n {
+            return None;
+        }
+        let nodes: Vec<ClusterNode> = self
+            .nodes
+            .iter()
+            .filter(|node| node.gpu_count > 0)
+            .take(n)
+            .cloned()
+            .collect();
+        Some(Self::from_nodes(&self.head_ip, nodes))
+    }
 }
 
 // ── Module-level helpers ───────────────────────────────────────────────────────
@@ -826,6 +856,8 @@ fn parse_ray_nodes(nodes_data: &[serde_json::Value], head_ip: &str) -> Vec<Clust
             total_ram_gb: total_ram,
             cpu_cores,
             gpu_count: gpu_count_u32,
+            // Ray's dashboard has no allocatable-vs-free distinction.
+            allocatable_gpu_count: None,
             unified_memory: false,
             is_head,
             // Ray has no backend field; infer it from the GPU stats or
@@ -925,6 +957,61 @@ pub fn nodes_label(count: usize) -> String {
     format!("{} node{}", count, if count == 1 { "" } else { "s" })
 }
 
+/// One node's GPU usage for a chosen TP/PP layout, for the Cluster TUI's GPU
+/// grid. Pure function over the already-loaded node list; no fit/model
+/// knowledge, so it is cheap enough to call fresh on every frame redraw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeGpuUsage {
+    pub hostname: String,
+    pub gpu_count: u32,
+    pub allocatable_gpu_count: Option<u32>,
+    /// GPUs on this node the layout would occupy.
+    pub used: u32,
+}
+
+/// Which GPUs on each node a tensor-parallel (`tp_size`) / pipeline-parallel
+/// (`pp_size`) layout would occupy, walking `nodes` in their existing
+/// (hostname-sorted) order.
+///
+/// `pp_size <= 1`: a single TP group spans the flat pool of every GPU in the
+/// cluster, the way the TP-only branch of `ModelFit::analyze_inner`'s cluster
+/// path already models it (no node-boundary awareness; it treats
+/// `system.gpu_count` as one pool — see `fit.rs`'s cluster branch). GPUs are
+/// consumed from nodes in order until `tp_size` are assigned.
+///
+/// `pp_size > 1`: one pipeline stage per node, each stage a `tp_size`-wide TP
+/// group confined to its own node (mirrors `pipeline_layout`'s node-local TP
+/// assumption, which requires `tp_size` to divide evenly into a node's GPU
+/// count). The first `pp_size` GPU-bearing nodes each get `used = tp_size`;
+/// later nodes get `used = 0`.
+pub fn node_gpu_usage(nodes: &[ClusterNode], tp_size: u32, pp_size: u32) -> Vec<NodeGpuUsage> {
+    let mut remaining_tp = tp_size.max(1);
+    let mut remaining_stages = pp_size.max(1);
+    nodes
+        .iter()
+        .map(|n| {
+            let used = if pp_size > 1 {
+                if n.gpu_count > 0 && remaining_stages > 0 {
+                    remaining_stages -= 1;
+                    tp_size.min(n.gpu_count)
+                } else {
+                    0
+                }
+            } else {
+                let used = remaining_tp.min(n.gpu_count);
+                remaining_tp -= used;
+                used
+            };
+            NodeGpuUsage {
+                hostname: n.hostname.clone(),
+                gpu_count: n.gpu_count,
+                allocatable_gpu_count: n.allocatable_gpu_count,
+                used,
+            }
+        })
+        .collect()
+}
+
 /// The backend every node names, or `None` when any node leaves it unset or
 /// two nodes disagree.
 fn uniform_backend(nodes: &[&ClusterNode]) -> Option<GpuBackend> {
@@ -962,6 +1049,7 @@ mod tests {
                     total_ram_gb: 256.0,
                     cpu_cores: 64,
                     gpu_count: 1,
+                    allocatable_gpu_count: None,
                     unified_memory: false,
                     is_head: true,
                     backend: None,
@@ -974,6 +1062,7 @@ mod tests {
                     total_ram_gb: 256.0,
                     cpu_cores: 64,
                     gpu_count: 1,
+                    allocatable_gpu_count: None,
                     unified_memory: false,
                     is_head: false,
                     backend: None,
@@ -1044,6 +1133,7 @@ mod tests {
                 total_ram_gb: 2000.0,
                 cpu_cores: 128,
                 gpu_count: 8, // 8 × 80 GB = 640 GB
+                allocatable_gpu_count: None,
                 unified_memory: false,
                 is_head: true,
                 backend: None,
@@ -1075,6 +1165,7 @@ mod tests {
                     total_ram_gb: 128.0,
                     cpu_cores: 16,
                     gpu_count: 1,
+                    allocatable_gpu_count: None,
                     unified_memory: true,
                     is_head: true,
                     backend: None,
@@ -1087,6 +1178,7 @@ mod tests {
                     total_ram_gb: 128.0,
                     cpu_cores: 16,
                     gpu_count: 1,
+                    allocatable_gpu_count: None,
                     unified_memory: true,
                     is_head: false,
                     backend: None,
@@ -1114,6 +1206,7 @@ mod tests {
                     total_ram_gb: 128.0,
                     cpu_cores: 16,
                     gpu_count: 1,
+                    allocatable_gpu_count: None,
                     unified_memory: true,
                     is_head: true,
                     backend: None,
@@ -1126,6 +1219,7 @@ mod tests {
                     total_ram_gb: 512.0,
                     cpu_cores: 64,
                     gpu_count: 1,
+                    allocatable_gpu_count: None,
                     unified_memory: false,
                     is_head: false,
                     backend: None,
@@ -1742,6 +1836,7 @@ cpu_cores = 64
             total_ram_gb: 256.0,
             cpu_cores: 64,
             gpu_count: 1,
+            allocatable_gpu_count: None,
             unified_memory: false,
             is_head: true,
             backend: None,
@@ -1763,6 +1858,7 @@ cpu_cores = 64
                 total_ram_gb: 512.0,
                 cpu_cores: 96,
                 gpu_count: 8,
+                allocatable_gpu_count: None,
                 unified_memory: false,
                 is_head: true,
                 backend: Some(GpuBackend::Rocm),
@@ -1775,6 +1871,7 @@ cpu_cores = 64
                 total_ram_gb: 512.0,
                 cpu_cores: 96,
                 gpu_count: 8,
+                allocatable_gpu_count: None,
                 unified_memory: false,
                 is_head: false,
                 backend: Some(GpuBackend::Rocm),
@@ -1890,6 +1987,7 @@ cpu_cores = 64
             total_ram_gb: 256.0,
             cpu_cores: 32,
             gpu_count: 4,
+            allocatable_gpu_count: None,
             unified_memory: false,
             is_head: false,
             backend: Some(GpuBackend::Cuda),
@@ -1952,6 +2050,7 @@ cpu_cores = 64
             total_ram_gb: 256.0,
             cpu_cores: 32,
             gpu_count: 2,
+            allocatable_gpu_count: None,
             unified_memory: false,
             is_head: false,
             backend: Some(GpuBackend::Cuda),
@@ -2129,5 +2228,108 @@ cpu_cores = 64
         // RAM and cores still aggregate over every node, head included.
         assert_eq!(specs.total_ram_gb, 512.0);
         assert_eq!(specs.total_cpu_cores, 128);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // node_gpu_usage
+    // ─────────────────────────────────────────────────────────────────────────
+
+    fn gpu_node(hostname: &str, gpu_count: u32) -> ClusterNode {
+        ClusterNode {
+            hostname: hostname.to_string(),
+            ip: "10.0.0.1".to_string(),
+            gpu_name: "NVIDIA B200".to_string(),
+            gpu_vram_gb: 179.0,
+            total_ram_gb: 2015.0,
+            cpu_cores: 224,
+            gpu_count,
+            allocatable_gpu_count: Some(gpu_count),
+            unified_memory: false,
+            is_head: false,
+            backend: Some(GpuBackend::Cuda),
+        }
+    }
+
+    #[test]
+    fn node_gpu_usage_tp_one_fills_only_the_first_node_with_free_gpus() {
+        let nodes = vec![gpu_node("a", 8), gpu_node("b", 8)];
+        let usage = node_gpu_usage(&nodes, 1, 1);
+        assert_eq!(usage[0].used, 1);
+        assert_eq!(usage[1].used, 0);
+    }
+
+    #[test]
+    fn node_gpu_usage_tp_spanning_uneven_nodes_consumes_the_remainder() {
+        let nodes = vec![gpu_node("a", 8), gpu_node("b", 4), gpu_node("c", 8)];
+        let usage = node_gpu_usage(&nodes, 10, 1);
+        assert_eq!(usage[0].used, 8);
+        assert_eq!(usage[1].used, 2, "only 2 more needed to reach TP=10");
+        assert_eq!(usage[2].used, 0);
+    }
+
+    #[test]
+    fn node_gpu_usage_pipeline_assigns_one_stage_per_node() {
+        let nodes = vec![gpu_node("a", 8), gpu_node("b", 8), gpu_node("c", 8)];
+        let usage = node_gpu_usage(&nodes, 4, 2);
+        assert_eq!(usage[0].used, 4);
+        assert_eq!(usage[1].used, 4);
+        assert_eq!(usage[2].used, 0, "only 2 pipeline stages needed");
+    }
+
+    #[test]
+    fn node_gpu_usage_with_no_allocatable_count_does_not_panic() {
+        let mut a = gpu_node("a", 8);
+        a.allocatable_gpu_count = None;
+        let usage = node_gpu_usage(&[a], 1, 1);
+        assert_eq!(usage[0].allocatable_gpu_count, None);
+        assert_eq!(usage[0].used, 1);
+    }
+}
+
+#[cfg(test)]
+mod first_gpu_nodes_tests {
+    use super::*;
+    use crate::hardware::GpuBackend;
+
+    fn node(host: &str, gpu_count: u32) -> ClusterNode {
+        ClusterNode {
+            hostname: host.to_string(),
+            ip: "10.0.0.1".to_string(),
+            gpu_name: "NVIDIA B200".to_string(),
+            gpu_vram_gb: 180.0,
+            total_ram_gb: 1024.0,
+            cpu_cores: 224,
+            gpu_count,
+            allocatable_gpu_count: None,
+            unified_memory: false,
+            is_head: false,
+            backend: Some(GpuBackend::Cuda),
+        }
+    }
+
+    #[test]
+    fn first_gpu_nodes_skips_cpu_only_nodes_and_keeps_saved_order() {
+        let cluster = ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![
+                node("cpu-a", 0),
+                node("gpu-b", 8),
+                node("gpu-c", 8),
+                node("gpu-d", 8),
+            ],
+        );
+        assert_eq!(cluster.gpu_node_count(), 3);
+        let sub = cluster.first_gpu_nodes(2).expect("two GPU nodes exist");
+        let names: Vec<&str> = sub.nodes.iter().map(|n| n.hostname.as_str()).collect();
+        assert_eq!(names, vec!["gpu-b", "gpu-c"]);
+        assert_eq!(sub.head_ip, "10.0.0.1");
+    }
+
+    #[test]
+    fn first_gpu_nodes_is_none_when_too_few_or_zero() {
+        let cluster = ClusterConfig::from_nodes("10.0.0.1", vec![node("gpu-a", 8)]);
+        assert!(cluster.first_gpu_nodes(0).is_none());
+        assert!(cluster.first_gpu_nodes(2).is_none());
+        assert!(cluster.first_gpu_nodes(1).is_some());
     }
 }

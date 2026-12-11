@@ -404,6 +404,7 @@ pub fn cluster_from_kube(
             total_ram_gb,
             cpu_cores,
             gpu_count: free,
+            allocatable_gpu_count: Some(gpus),
             unified_memory: false,
             // Kubernetes has no head node: any node can hold any shard.
             is_head: false,
@@ -699,6 +700,7 @@ mod tests {
         assert_eq!(first.gpu_name, "NVIDIA B200");
         assert!((first.gpu_vram_gb - 183359.0 / 1024.0).abs() < 1e-9);
         assert_eq!(first.gpu_count, 8);
+        assert_eq!(first.allocatable_gpu_count, Some(8));
         assert_eq!(first.cpu_cores, 224, "capacity, not allocatable");
         assert!((first.total_ram_gb - 2113411232.0 / (1024.0 * 1024.0)).abs() < 1e-6);
         assert_eq!(first.backend, Some(GpuBackend::Cuda));
@@ -736,6 +738,10 @@ mod tests {
             .map(|n| (n.hostname.as_str(), n.gpu_count))
             .collect();
         assert_eq!(free, vec![("b200-1", 1), ("b200-2", 8)]);
+        // Free, not allocatable: a GPU grid can tell "free" from "held by
+        // someone else" from this gap.
+        assert_eq!(found.cluster.nodes[0].allocatable_gpu_count, Some(8));
+        assert_eq!(found.cluster.nodes[1].allocatable_gpu_count, Some(8));
         assert!(found.notes[0].starts_with("9 of 24 allocatable GPUs are free on 2 nodes"));
         assert!(
             found

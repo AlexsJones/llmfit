@@ -1352,3 +1352,163 @@ fn codes_flag_is_refused_where_it_would_do_nothing() {
         assert_eq!(out.status.code(), Some(2), "{args:?} must be refused");
     }
 }
+
+/// Writes a kubectl stand-in serving eight B200 nodes with every GPU free,
+/// saves a cluster from it with `cluster init --kubeconfig`, and returns the
+/// temp HOME and the kubectl path. Every `cluster plan` test starts here.
+#[cfg(unix)]
+fn saved_b200_cluster(tag: &str) -> (PathBuf, PathBuf) {
+    let home = unique_temp_dir(tag);
+    fs::create_dir_all(&home).expect("failed to create temp HOME");
+    let node = |i: u32| {
+        serde_json::json!({
+            "metadata": {"name": format!("b200-{i}"), "labels": {
+                "nvidia.com/gpu.product": "NVIDIA-B200",
+                "nvidia.com/gpu.memory": "183359"
+            }},
+            "status": {
+                "capacity": {"cpu": "224", "memory": "2113411232Ki", "nvidia.com/gpu": "8"},
+                "allocatable": {"cpu": "223", "memory": "2100000000Ki", "nvidia.com/gpu": "8"},
+                "addresses": [{"type": "InternalIP", "address": format!("10.20.0.{i}")}],
+                "conditions": [{"type": "Ready", "status": "True"}]
+            }
+        })
+    };
+    let nodes = serde_json::json!({"items": (1..=8).map(node).collect::<Vec<_>>()});
+    fs::write(home.join("nodes.json"), nodes.to_string()).unwrap();
+    fs::write(home.join("pods.json"), r#"{"items":[]}"#).unwrap();
+    let kubectl = home.join("kubectl");
+    fs::write(
+        &kubectl,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *'get nodes'*) cat '{0}/nodes.json';;\n  *'get pods --all-namespaces'*) cat '{0}/pods.json';;\n  *'config current-context'*) echo test-ctx;;\n  *) echo \"unexpected: $*\" >&2; exit 2;;\nesac\n",
+            home.display()
+        ),
+    )
+    .unwrap();
+    make_executable(&kubectl);
+    llmfit_with_home(&home, &kubectl)
+        .args(["--json", "cluster", "init", "--kubeconfig", "/tmp/kc.yaml"])
+        .assert()
+        .success();
+    (home, kubectl)
+}
+
+#[cfg(unix)]
+fn llmfit_with_home(home: &Path, kubectl: &Path) -> Command {
+    let mut cmd = Command::cargo_bin("llmfit").expect("failed to locate llmfit test binary");
+    cmd.env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("LLMFIT_KUBECTL", kubectl);
+    cmd
+}
+
+/// Runs a command that must succeed and parses its stdout as JSON.
+#[cfg(unix)]
+fn json_stdout(cmd: &mut Command) -> Value {
+    let out = cmd.assert().success().get_output().stdout.clone();
+    serde_json::from_slice(&out).expect("command did not emit valid JSON")
+}
+
+/// `cluster plan` merges the saved cluster, the system, and per-variant
+/// concurrency into one JSON document.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_json_merges_cluster_system_and_models() {
+    let (home, kubectl) = saved_b200_cluster("plan-json");
+    let json = json_stdout(
+        llmfit_with_home(&home, &kubectl).args(["--json", "cluster", "plan", "GLM-5.3", "-n", "2"]),
+    );
+    let _ = fs::remove_dir_all(&home);
+
+    assert_eq!(json["cluster"]["node_count"], 8);
+    assert_eq!(json["cluster"]["total_gpus"], 64);
+    assert!(json["system"].is_object());
+    let models = json["models"].as_array().expect("models array");
+    assert_eq!(models.len(), 2, "-n 2 caps the list");
+    assert!(models[0]["precision"].is_string());
+    assert!(
+        !models[0]["concurrency"]["ladder"]
+            .as_array()
+            .expect("concurrency ladder")
+            .is_empty()
+    );
+}
+
+/// `--nodes 1` plans against one node's pool, so the full-precision variant
+/// no longer fits and the 8-bit variant ranks first.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_nodes_override_restricts_the_pool() {
+    let (home, kubectl) = saved_b200_cluster("plan-nodes");
+    let json = json_stdout(llmfit_with_home(&home, &kubectl).args([
+        "--json", "cluster", "plan", "GLM-5.3", "--nodes", "1", "-n", "3",
+    ]));
+    let _ = fs::remove_dir_all(&home);
+
+    assert_eq!(json["cluster"]["node_count"], 1);
+    assert_eq!(json["cluster"]["total_gpus"], 8);
+    assert_eq!(json["models"][0]["precision"], "8-bit");
+}
+
+/// `--precision` keeps only variants served at that precision.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_precision_pin_json_only_returns_that_precision() {
+    let (home, kubectl) = saved_b200_cluster("plan-precision");
+    let json = json_stdout(llmfit_with_home(&home, &kubectl).args([
+        "--json",
+        "cluster",
+        "plan",
+        "GLM-5.3",
+        "--precision",
+        "8bit",
+        "-n",
+        "10",
+    ]));
+    let _ = fs::remove_dir_all(&home);
+
+    let models = json["models"].as_array().expect("models array");
+    assert!(!models.is_empty());
+    assert!(models.iter().all(|m| m["precision"] == "8-bit"));
+}
+
+/// Without a saved cluster, `cluster plan` refuses with a structured error.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_without_saved_cluster_fails_structured() {
+    let home = unique_temp_dir("plan-no-cluster");
+    fs::create_dir_all(&home).expect("failed to create temp HOME");
+    let kubectl = home.join("unused-kubectl");
+    let output = llmfit_with_home(&home, &kubectl)
+        .args(["--json", "cluster", "plan", "GLM-5.3"])
+        .output()
+        .expect("run llmfit");
+    let _ = fs::remove_dir_all(&home);
+
+    assert_eq!(output.status.code(), Some(1));
+    let json: Value = serde_json::from_slice(&output.stdout).expect("JSON error document");
+    assert_eq!(json["error"]["kind"], "cluster_not_configured");
+}
+
+/// A family name that matches nothing gets close catalog names in the error.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_unknown_family_suggests_close_names() {
+    let (home, kubectl) = saved_b200_cluster("plan-typo");
+    let output = llmfit_with_home(&home, &kubectl)
+        .args(["--json", "cluster", "plan", "Glm-53"])
+        .output()
+        .expect("run llmfit");
+    let _ = fs::remove_dir_all(&home);
+
+    assert_eq!(output.status.code(), Some(1));
+    let json: Value = serde_json::from_slice(&output.stdout).expect("JSON error document");
+    assert_eq!(json["error"]["kind"], "family_not_found");
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("GLM-5.3")),
+        "{json}"
+    );
+}

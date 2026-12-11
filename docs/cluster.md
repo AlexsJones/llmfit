@@ -441,6 +441,46 @@ On a single 8-GPU node (1,432 GB) the 16-bit weights no longer fit, so the first
 
 **How it helps.** You get the highest-fidelity build of a model that the free GPUs hold, with the TP and PP sizes to start vLLM with, without reading forty repo names.
 
+
+### Plan a family across the cluster (with overrides)
+
+![Cluster Plan in the TUI: ranked variants beside the per-node GPU grid](../assets/cluster.gif)
+
+![The Cluster Plan page, with the selected layout highlighted in the GPU grid](../assets/cluster-plan.png)
+
+**What you run.** `cluster plan` ranks a family the same way `recommend --family` does, but reads the saved `cluster.toml` itself, so there is no `--cluster` flag to remember. It also estimates how many concurrent sessions the chosen pool holds for each variant, and takes two planning overrides: `--nodes N` plans against the first N GPU-bearing nodes in the saved order, and `--precision` keeps only one served precision (`16bit`/`bf16`, `8bit`/`fp8` or `4bit`/`int4`).
+
+```
+$ llmfit cluster plan GLM-5.3 --nodes 1 --precision 8bit -n 2
+Family GLM-5.3: 35 vLLM-servable variants in the catalog, 5 fit across 1 node, 8 GPUs; base repo zai-org/GLM-5.3
+  left out 65: not a vLLM format (EXL, GGUF, MLX or ONNX)
+  left out 62: different architecture from the base repo
+…
+╭────────────┬────────────────────────────────┬───────────┬────────┬───────┬────────────┬───────┬──────┬─────────┬──────┬───────┬────────────┬─────────────╮
+│ Status     │ Model                          │ Provider  │ Size   │ Score │ tok/s est. │ Quant │ Conf │ Runtime │ Mode │ Mem % │ Context    │ Added to HF │
+├────────────┼────────────────────────────────┼───────────┼────────┼───────┼────────────┼───────┼──────┼─────────┼──────┼───────┼────────────┼─────────────┤
+│ 🟢 Perfect │ destr8803/GLM-5.3-224E-FP8-MAN │ destr8803 │ 661.5B │ 71    │ 3.3        │ FP8   │ est  │ vLLM    │ TP   │ 48.3% │ 1048k→207k │ 2026-09-05  │
+│ 🟢 Perfect │ JANGQ-AI/GLM-5.3-FP8           │ jangq-ai  │ 753.3B │ 71    │ 3.1        │ FP8   │ est  │ vLLM    │ TP   │ 54.7% │ 1048k→182k │ 2026-08-29  │
+╰────────────┴────────────────────────────────┴───────────┴────────┴───────┴────────────┴───────┴──────┴─────────┴──────┴───────┴────────────┴─────────────╯
+…
+Concurrent-session capacity - destr8803/GLM-5.3-224E-FP8-MAN (8-bit)
+  pool 1432.5 GB | weights+overhead 662.0 GB resident | 770.5 GB for KV | quant FP8 | KV fp16
+         4k       14.62 GB        52 sessions
+         8k       29.25 GB        26 sessions
+        16k       58.50 GB        13 sessions
+        32k      117.00 GB         6 sessions
+        64k      234.00 GB         3 sessions
+       128k      468.00 GB         1 sessions
+       256k      936.00 GB         0 sessions
+  JANGQ-AI/GLM-5.3-FP8 (8-bit): 46 sessions @ 4k
+```
+
+**What you see.** The table and the summary are the ones `recommend --family` prints. `--nodes 1` shrinks the pool to 1,432 GB, so the 16-bit repos drop out and the 8-bit repos rank first. The concurrency ladder is for the top variant only; the other variants get a one-line summary. The pool is the memory the variant's TP/PP shard spans, not the whole cluster, so a variant that shards over fewer GPUs reports a smaller pool.
+
+**What the overrides do not do** (CLI and TUI alike). `--nodes` restricts the pool; it does not pack replicas, so one copy still spreads over the largest valid TP. `--precision` filters the ranked list and does not re-rank it. A family name that matches nothing in the catalog fails with close names (`family_not_found`), and `--json` prints one document with `cluster`, `system` and `models`, where each model carries its `precision` and `concurrency`.
+
+**In the TUI.** Press `K` for the Cluster Plan page: the ranked variants on the left, one row per node on the right with each GPU drawn as a block. Blocks held by the selected variant's shard are highlighted, so moving through the list shows where each layout lands. `/` types a different family, and `r` reloads the saved cluster, so a `cluster init` run in another terminal shows up without restarting llmfit. The page takes the same planning settings as the CLI, each on one key that steps through its values: `p` precision (any, 16-bit, 8-bit, 4-bit), `n` nodes (all, then 1 up to the GPU-node count), `f` min fit (perfect, good, marginal), `c` context (ladder, or one length), `v` KV quantization, and `u` users, which adds how far the context goes with that many sessions at once. The settings line under the family shows the current values.
+
 ---
 
 ## 4. Switching cluster mode on and off
@@ -468,6 +508,7 @@ Cluster config removed.
 | `llmfit cluster init --kubeconfig <path>` | Non-interactive discovery of GPU nodes through `kubectl`, recording the GPUs no unfinished pod has requested. `--kubernetes` (alias `--k8s`) uses kubectl's own kubeconfig lookup. `--context <name>` picks a context, `--selector`/`-l <labels>` limits the nodes read, and `--total-capacity` counts every allocatable GPU without listing pods. Cordoned, `NotReady`, fully allocated and CPU-only nodes are left out. Writes `cluster.toml`. |
 | `LLMFIT_KUBECTL` | The binary to run instead of `kubectl` on `PATH` (for example `oc`). |
 | `recommend --family <name>` | Ranks one model family's vLLM-servable repos, each sized at the precision its name declares, highest precision that fits first. Needs CUDA or ROCm GPUs, so it is normally used with `--cluster`. Cannot be combined with `--use-case`, `--force-runtime`, `--capability` or `--output-llamacpp`. |
+| `llmfit cluster plan <family>` | Ranks a family's vLLM-servable repos against the saved cluster, like `recommend --family`, and adds a concurrent-session estimate per variant. Flags: `--nodes N` (first N GPU-bearing nodes), `--precision 16bit\|8bit\|4bit`, `--context`, `--kv-quant`, `--users`, `--min-fit`, `-n`/`--limit`, `--csv`. `--json` prints `cluster`, `system` and `models`. Errors include `cluster_not_configured` and `family_not_found` (with close names). |
 | `llmfit cluster status` | Prints the saved cluster. Add `--json` for machine-readable output. |
 | `llmfit cluster clear` | Deletes the saved cluster config. |
 | `--cluster` / `--no-cluster` | Score against the saved cluster, or skip it and hide the hint. |
@@ -496,5 +537,5 @@ How llmfit sizes a cluster:
 - **Planned, not here yet:** measured pipeline hop costs (#1227), replica counts per cluster, and an `--emit vllm` launch command.
 - **Kubernetes free capacity is a snapshot.** The free-GPU count is taken once, at `cluster init`, and goes stale as pods start and stop. It counts whole-GPU requests for `nvidia.com/gpu` and `amd.com/gpu` only: GPUs handed out through DRA claims, time-slicing or MPS replicas, and renamed resources are not understood. RAM and CPU are node capacity, not what is free. Taints and quotas are not checked.
 - **Family ranking reads names.** Precision and "modified weights" come from the repo name, so a repo that names neither is sized at the catalog's label. Repacked 4-bit repos keep the catalog's parameter count, which for some is the packed tensor count, so their memory can be understated.
-- **One big split, not replicas.** On a cluster with room to spare, the planner still spreads one copy over the largest valid TP (TP=64 above) and does not yet prefer the fewest nodes per copy or count replicas.
+- **One big split, not replicas.** On a cluster with room to spare, the planner still spreads one copy over the largest valid TP (TP=64 above) and does not yet prefer the fewest nodes per copy or count replicas. `cluster plan --nodes N` narrows the pool the same way, but it does not pack replicas either.
 - **No orchestration, ever.** llmfit reads Ray or Kubernetes once, at setup. It never launches, schedules or changes anything on the cluster.

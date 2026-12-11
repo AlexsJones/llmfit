@@ -342,6 +342,11 @@ pub struct FamilyRanking {
     pub selection_reference: Option<String>,
     /// Variants that fit at `min_fit` or better, best first.
     pub fits: Vec<ModelFit>,
+    /// `fits[i]`'s served precision, same length and order as `fits`. Kept
+    /// as a separate, additive field rather than folding into `fits` itself,
+    /// so existing callers matching on `Vec<ModelFit>` (the CLI, the REST/MCP
+    /// JSON, every existing test keyed on `ranking.fits[i]`) are unaffected.
+    pub precisions: Vec<ServedPrecision>,
     /// Servable variants that were analysed, fitting or not.
     pub analysed: usize,
     pub skipped: Vec<(String, SkipReason)>,
@@ -414,11 +419,155 @@ pub fn rank_family(
             .then_with(|| a.3.model.name.cmp(&b.3.model.name))
     });
 
+    let precisions = ranked.iter().map(|(precision, ..)| *precision).collect();
     FamilyRanking {
         selection_reference: selection.reference,
         fits: ranked.into_iter().map(|(_, _, _, fit)| fit).collect(),
+        precisions,
         analysed,
         skipped: selection.skipped,
+    }
+}
+
+/// Catalog repo basenames with no precision/modification token recognised by
+/// [`served_precision`]/[`is_modified_weights`] — the "plain family name"
+/// candidates a fuzzy lookup can suggest, deduplicated.
+fn candidate_family_names(models: &[LlmModel]) -> Vec<String> {
+    let mut names: Vec<String> = models
+        .iter()
+        .map(|m| basename(&m.name))
+        .filter(|name| {
+            let (precision, _, _) = served_precision(name, "", false);
+            precision == ServedPrecision::Unstated && !is_modified_weights(name)
+        })
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Character trigrams of `s` (lowercased), for a dependency-free closeness
+/// score. Shorter than 3 characters yields the whole lowercased string as its
+/// one "trigram", so short names still compare.
+fn trigrams(s: &str) -> std::collections::HashSet<String> {
+    let s = s.to_lowercase();
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() < 3 {
+        return std::collections::HashSet::from([s]);
+    }
+    chars.windows(3).map(|w| w.iter().collect()).collect()
+}
+
+/// Sørensen–Dice overlap of two trigram sets: `2|A∩B| / (|A|+|B|)`, in
+/// `[0.0, 1.0]`.
+fn trigram_similarity(a: &str, b: &str) -> f64 {
+    let (ta, tb) = (trigrams(a), trigrams(b));
+    if ta.is_empty() || tb.is_empty() {
+        return 0.0;
+    }
+    let shared = ta.intersection(&tb).count() as f64;
+    2.0 * shared / (ta.len() + tb.len()) as f64
+}
+
+/// Catalog family names close to `query`, best first, for when nothing
+/// matched it at all. No new dependency: a local trigram (character 3-gram)
+/// Sørensen–Dice score, the same style of substring/term heuristic already
+/// used by [`name_in_family`] and [`crate::models::ModelDatabase::find_model`]
+/// elsewhere in llmfit, extended just enough to tolerate a typo.
+pub fn suggest_family_names(models: &[LlmModel], query: &str, limit: usize) -> Vec<String> {
+    const FLOOR: f64 = 0.2;
+    let mut scored: Vec<(f64, String)> = candidate_family_names(models)
+        .into_iter()
+        .map(|name| (trigram_similarity(&name, query.trim()), name))
+        .filter(|(score, _)| *score >= FLOOR)
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, name)| name)
+        .collect()
+}
+
+/// One family variant, ranked against a cluster, with its concurrent-session
+/// capacity at that variant's TP/PP-shard memory pool.
+pub struct PlannedVariant {
+    pub precision: ServedPrecision,
+    pub fit: ModelFit,
+    pub concurrency: crate::concurrency::ConcurrencyEstimate,
+}
+
+/// A family planned against one cluster/system: ranked variants, each with a
+/// concurrency estimate, plus what [`rank_family`] already reports about the
+/// selection.
+pub struct ClusterPlan {
+    pub selection_reference: Option<String>,
+    pub variants: Vec<PlannedVariant>,
+    pub analysed: usize,
+    pub skipped: Vec<(String, SkipReason)>,
+    /// Close catalog family names, non-empty only when nothing matched
+    /// `family` at all (not just "matched but filtered out").
+    pub suggestions: Vec<String>,
+}
+
+/// Rank `family`'s vLLM-servable variants against `system` (as [`rank_family`]
+/// already does), optionally keep only one served precision, and attach a
+/// concurrent-session estimate to each surviving variant.
+///
+/// `contexts` and `kv` are passed straight through to
+/// [`crate::concurrency::estimate_concurrency`], using each fit's own
+/// `memory_available_gb`/`best_quant`/`run_mode` — the pool a cluster fit
+/// already scopes to the chosen TP/PP shard, not the whole cluster, so one
+/// session's KV budget is sized to the GPUs actually serving that copy (see
+/// `fit.rs`'s cluster branch, which sets `mem_available` to `tp_pool`/the
+/// busiest pipeline stage's pool, never the cluster-wide total).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_family(
+    models: &[LlmModel],
+    family: &str,
+    system: &SystemSpecs,
+    context_limit: Option<u32>,
+    min_fit: FitLevel,
+    precision_pin: Option<ServedPrecision>,
+    contexts: &[u32],
+    kv: crate::models::KvQuant,
+) -> ClusterPlan {
+    let ranking = rank_family(models, family, system, context_limit, min_fit);
+    let suggestions = if ranking.analysed == 0 {
+        suggest_family_names(models, family, 5)
+    } else {
+        Vec::new()
+    };
+    let variants = ranking
+        .fits
+        .into_iter()
+        .zip(ranking.precisions)
+        .filter(|(_, precision)| precision_pin.is_none_or(|pin| pin == *precision))
+        .map(|(fit, precision)| {
+            let concurrency = crate::concurrency::estimate_concurrency(
+                &fit.model,
+                fit.memory_available_gb,
+                &fit.best_quant,
+                kv,
+                contexts,
+                fit.run_mode,
+                context_limit,
+            );
+            PlannedVariant {
+                precision,
+                fit,
+                concurrency,
+            }
+        })
+        .collect();
+
+    ClusterPlan {
+        selection_reference: ranking.selection_reference,
+        variants,
+        analysed: ranking.analysed,
+        skipped: ranking.skipped,
+        suggestions,
     }
 }
 
@@ -502,6 +651,7 @@ mod tests {
                     total_ram_gb: 2015.0,
                     cpu_cores: 224,
                     gpu_count: 8,
+                    allocatable_gpu_count: Some(8),
                     unified_memory: false,
                     is_head: false,
                     backend: Some(GpuBackend::Cuda),
@@ -693,5 +843,137 @@ mod tests {
                 .iter()
                 .all(|f| f.best_quant != "BF16" && f.fit_level != FitLevel::TooTight)
         );
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // plan_family / suggest_family_names
+    // ─────────────────────────────────────────────────────────────────────────
+
+    use crate::models::KvQuant;
+
+    fn plan(system: &SystemSpecs, precision_pin: Option<ServedPrecision>) -> ClusterPlan {
+        plan_family(
+            &catalog(),
+            "GLM-5.3",
+            system,
+            None,
+            FitLevel::Marginal,
+            precision_pin,
+            &[8192],
+            KvQuant::Fp16,
+        )
+    }
+
+    #[test]
+    fn plan_family_pairs_precision_with_each_fit() {
+        let cluster = b200_cluster(8);
+        let planned = plan(&cluster, None);
+        let by_name: std::collections::HashMap<&str, ServedPrecision> = planned
+            .variants
+            .iter()
+            .map(|v| (v.fit.model.name.as_str(), v.precision))
+            .collect();
+        assert_eq!(by_name["zai-org/GLM-5.3"], ServedPrecision::Full);
+        assert_eq!(by_name["zai-org/GLM-5.3-FP8"], ServedPrecision::EightBit);
+        assert_eq!(by_name["nvidia/GLM-5.3-NVFP4"], ServedPrecision::FourBit);
+    }
+
+    #[test]
+    fn plan_family_precision_pin_filters_without_reranking() {
+        let cluster = b200_cluster(8); // BF16 normally wins here.
+        let planned = plan(&cluster, Some(ServedPrecision::EightBit));
+        assert!(!planned.variants.is_empty());
+        assert!(
+            planned
+                .variants
+                .iter()
+                .all(|v| v.precision == ServedPrecision::EightBit)
+        );
+        // Order is preserved from the unfiltered ranking (base org's repo,
+        // then another org's plain re-encoding, then modified weights).
+        let order: Vec<&str> = planned
+            .variants
+            .iter()
+            .map(|v| v.fit.model.name.as_str())
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "zai-org/GLM-5.3-FP8",
+                "other/GLM-5.3-FP8",
+                "lab/GLM-5.3-ABLITERATED-FP8",
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_family_attaches_concurrency_scoped_to_the_chosen_shard_pool() {
+        // 6 nodes = 48 GPUs: the fixture model's 64 attention heads don't
+        // divide evenly into 48, so the largest valid TP is 32, not 48 — a
+        // genuine partial-cluster shard to confirm concurrency is scoped to.
+        let cluster = b200_cluster(6);
+        let planned = plan(&cluster, None);
+        assert!(!planned.variants.is_empty());
+        // Every variant's concurrency pool is exactly its own fit's memory
+        // pool, whatever TP/PP layout that fit picked.
+        for v in &planned.variants {
+            assert_eq!(v.concurrency.pool_gb, v.fit.memory_available_gb);
+        }
+        let best = &planned.variants[0];
+        assert_eq!(best.fit.tp_size, Some(32));
+        assert!(
+            best.fit.memory_available_gb < cluster.total_gpu_vram_gb.unwrap(),
+            "a TP=32 shard's pool must not be the whole 48-GPU cluster's pool"
+        );
+    }
+
+    #[test]
+    fn plan_family_reports_suggestions_only_when_nothing_matches_at_all() {
+        let cluster = b200_cluster(8);
+        let no_match = plan_family(
+            &catalog(),
+            "GLM-5.3X-nonexistent",
+            &cluster,
+            None,
+            FitLevel::Marginal,
+            None,
+            &[8192],
+            KvQuant::Fp16,
+        );
+        assert_eq!(no_match.analysed, 0);
+        assert!(no_match.variants.is_empty());
+        assert!(
+            no_match.suggestions.iter().any(|s| s.contains("GLM-5.3")),
+            "{:?}",
+            no_match.suggestions
+        );
+
+        // A family that matches but is entirely filtered by min_fit is a
+        // different case: no suggestions, since something *did* match.
+        let filtered_out = plan_family(
+            &catalog(),
+            "GLM-5.3",
+            // One GPU with almost no VRAM: every variant is TooTight.
+            &b200_cluster(0),
+            None,
+            FitLevel::Perfect,
+            None,
+            &[8192],
+            KvQuant::Fp16,
+        );
+        assert!(filtered_out.analysed > 0);
+        assert!(filtered_out.suggestions.is_empty());
+    }
+
+    #[test]
+    fn suggest_family_names_ranks_closer_names_first() {
+        let suggestions = suggest_family_names(&catalog(), "GLM-53", 5);
+        assert!(!suggestions.is_empty());
+        assert_eq!(suggestions[0], "GLM-5.3");
+    }
+
+    #[test]
+    fn suggest_family_names_returns_empty_for_unrelated_query() {
+        assert!(suggest_family_names(&catalog(), "totally-unrelated-xyz", 5).is_empty());
     }
 }

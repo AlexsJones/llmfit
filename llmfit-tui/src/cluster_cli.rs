@@ -68,6 +68,54 @@ EXAMPLES:
         #[arg(long)]
         total_capacity: bool,
     },
+    /// Rank one model family's vLLM-servable variants against the saved
+    /// cluster, with a concurrency estimate for each
+    #[command(long_about = "\
+Rank one model family's vLLM-servable variants against the saved cluster,
+like `recommend --family`, but always against the saved `cluster.toml` (no
+--cluster flag needed) and with planning overrides plus a per-variant
+concurrent-session estimate.
+
+PRECONDITIONS:
+  A cluster must already be configured (`llmfit cluster init`). The cluster
+  needs NVIDIA (CUDA) or AMD (ROCm) GPUs, since the ranking sizes repos the
+  way vLLM would serve them.
+
+SIDE EFFECTS:
+  None — read-only.
+
+EXAMPLES:
+  llmfit cluster plan GLM-5.3
+  llmfit cluster plan GLM-5.3 --nodes 4 --precision 8bit --users 8
+  llmfit cluster plan GLM-5.3 --json")]
+    Plan {
+        /// Model family to rank, e.g. GLM-5.3
+        family: String,
+        /// Report a single context instead of the 4k-256k ladder (tokens)
+        #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u32).range(1..))]
+        context: Option<u32>,
+        /// KV cache element representation (fp16, fp8, q8_0, q4_0, tq). Defaults to fp16
+        #[arg(long, value_name = "KV")]
+        kv_quant: Option<String>,
+        /// Also report the largest context that fits this many concurrent sessions
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        users: Option<u32>,
+        /// Keep only one served precision: 16bit|bf16|fp16|full, 8bit|fp8, or 4bit|int4
+        #[arg(long, value_name = "PRECISION")]
+        precision: Option<String>,
+        /// Plan against only the first N GPU-bearing nodes of the saved cluster
+        #[arg(long, value_name = "N")]
+        nodes: Option<usize>,
+        /// Minimum fit level to keep: perfect, good, or marginal (default)
+        #[arg(long, default_value = "marginal")]
+        min_fit: String,
+        /// Maximum number of ranked variants to show
+        #[arg(long, short = 'n', default_value_t = 10)]
+        limit: usize,
+        /// Output as CSV instead of a table or JSON
+        #[arg(long)]
+        csv: bool,
+    },
     /// Show current cluster configuration
     Status,
     /// Remove saved cluster configuration
@@ -288,6 +336,19 @@ pub(crate) fn run(action: ClusterAction, json: bool) {
                 }
             }
         }
+        ClusterAction::Plan {
+            family,
+            context,
+            kv_quant,
+            users,
+            precision,
+            nodes,
+            min_fit,
+            limit,
+            csv,
+        } => run_cluster_plan(
+            &family, context, kv_quant, users, precision, nodes, &min_fit, limit, csv, json,
+        ),
         ClusterAction::Status => match ClusterConfig::load() {
             Ok(Some(cluster)) if json => println!(
                 "{}",
@@ -346,31 +407,292 @@ fn print_cluster(cluster: &ClusterConfig) {
     println!();
 }
 
+/// The cluster fields shared by `cluster status --json` and `cluster plan
+/// --json`'s merged document.
+fn cluster_json_fragment(cluster: &ClusterConfig) -> serde_json::Value {
+    serde_json::json!({
+        "name": cluster.name,
+        "node_count": cluster.node_count(),
+        "head_ip": cluster.head_ip,
+        "ray_port": cluster.ray_port,
+        "total_gpus": cluster.total_gpu_count(),
+        "total_ram_gb": cluster.total_ram_gb(),
+        "total_vram_gb": cluster.total_vram_gb(),
+        "total_cpu_cores": cluster.total_cpu_cores(),
+        "nodes": cluster.nodes.iter().map(|n| serde_json::json!({
+            "hostname": n.hostname,
+            "ip": n.ip,
+            "gpu": n.gpu_name,
+            "gpu_count": n.gpu_count,
+            "allocatable_gpu_count": n.allocatable_gpu_count,
+            "vram_gb": n.gpu_vram_gb,
+            "ram_gb": n.total_ram_gb,
+            "cpu_cores": n.cpu_cores,
+            "is_head": n.is_head,
+            "backend": n.backend.map(|b| b.label()),
+        })).collect::<Vec<_>>(),
+    })
+}
+
 /// The `cluster status --json` document.
 fn cluster_json(cluster: &ClusterConfig) -> serde_json::Value {
-    serde_json::json!({
-        "cluster": {
-            "name": cluster.name,
-            "node_count": cluster.node_count(),
-            "head_ip": cluster.head_ip,
-            "ray_port": cluster.ray_port,
-            "total_gpus": cluster.total_gpu_count(),
-            "total_ram_gb": cluster.total_ram_gb(),
-            "total_vram_gb": cluster.total_vram_gb(),
-            "total_cpu_cores": cluster.total_cpu_cores(),
-            "nodes": cluster.nodes.iter().map(|n| serde_json::json!({
-                "hostname": n.hostname,
-                "ip": n.ip,
-                "gpu": n.gpu_name,
-                "gpu_count": n.gpu_count,
-                "vram_gb": n.gpu_vram_gb,
-                "ram_gb": n.total_ram_gb,
-                "cpu_cores": n.cpu_cores,
-                "is_head": n.is_head,
-                "backend": n.backend.map(|b| b.label()),
-            })).collect::<Vec<_>>(),
+    serde_json::json!({ "cluster": cluster_json_fragment(cluster) })
+}
+
+/// Parse `--precision` into the `ServedPrecision` it pins, or fail.
+fn parse_precision_pin(raw: &str, json: bool) -> llmfit_core::family::ServedPrecision {
+    use llmfit_core::family::ServedPrecision;
+    match raw.trim().to_lowercase().as_str() {
+        "16bit" | "bf16" | "fp16" | "full" => ServedPrecision::Full,
+        "8bit" | "fp8" => ServedPrecision::EightBit,
+        "4bit" | "int4" => ServedPrecision::FourBit,
+        other => fail(
+            json,
+            "precision_invalid",
+            &format!(
+                "Unknown --precision '{}'. Valid options: 16bit, 8bit, 4bit.",
+                other
+            ),
+        ),
+    }
+}
+
+/// `cluster plan <family>`: rank a family against the saved cluster (or the
+/// first `--nodes N` of it), optionally pinned to one served precision, with
+/// a concurrency estimate attached to each surviving variant.
+#[allow(clippy::too_many_arguments)]
+fn run_cluster_plan(
+    family: &str,
+    context: Option<u32>,
+    kv_quant: Option<String>,
+    users: Option<u32>,
+    precision: Option<String>,
+    nodes: Option<usize>,
+    min_fit: &str,
+    limit: usize,
+    csv: bool,
+    json: bool,
+) {
+    let cluster = match ClusterConfig::load() {
+        Ok(Some(cluster)) => cluster,
+        Ok(None) => fail(
+            json,
+            "cluster_not_configured",
+            "No cluster configured. Run `llmfit cluster init` to set up.",
+        ),
+        Err(e) => fail(json, "cluster_config_invalid", &e),
+    };
+
+    let sub_cluster = match nodes {
+        None => cluster.clone(),
+        Some(0) => fail(
+            json,
+            "cluster_plan_not_enough_nodes",
+            "--nodes must be at least 1.",
+        ),
+        Some(n) => {
+            let available = cluster.gpu_node_count();
+            cluster.first_gpu_nodes(n).unwrap_or_else(|| {
+                fail(
+                    json,
+                    "cluster_plan_not_enough_nodes",
+                    &format!(
+                        "--nodes {} was given, but the saved cluster only has {} GPU-bearing node{}.",
+                        n,
+                        available,
+                        if available == 1 { "" } else { "s" }
+                    ),
+                )
+            })
         }
-    })
+    };
+    let specs = sub_cluster.to_system_specs();
+
+    // The ranking sizes safetensors repos the way vLLM serves them, which
+    // describes nothing on a backend vLLM does not run on.
+    if !matches!(
+        specs.backend,
+        llmfit_core::hardware::GpuBackend::Cuda | llmfit_core::hardware::GpuBackend::Rocm
+    ) || !specs.has_gpu
+    {
+        fail(
+            json,
+            "family_needs_vllm_hardware",
+            "cluster plan ranks variants for vLLM serving, which needs a saved cluster with NVIDIA (CUDA) or AMD (ROCm) GPU nodes",
+        );
+    }
+
+    let precision_pin = precision.as_deref().map(|p| parse_precision_pin(p, json));
+    let kv = match kv_quant {
+        Some(s) => llmfit_core::models::KvQuant::parse(&s).unwrap_or_else(|| {
+            fail(
+                json,
+                "kv_quant_invalid",
+                &format!(
+                    "Unsupported --kv-quant '{}'. Valid: fp16, fp8, q8_0, q4_0, tq",
+                    s
+                ),
+            )
+        }),
+        None => llmfit_core::models::KvQuant::Fp16,
+    };
+    let min_level = match min_fit.to_lowercase().as_str() {
+        "perfect" => llmfit_core::fit::FitLevel::Perfect,
+        "good" => llmfit_core::fit::FitLevel::Good,
+        "marginal" => llmfit_core::fit::FitLevel::Marginal,
+        other => fail(
+            json,
+            "min_fit_invalid",
+            &format!(
+                "Unknown --min-fit '{}'. Valid options: perfect, good, marginal",
+                other
+            ),
+        ),
+    };
+    let contexts: Vec<u32> = match context {
+        Some(c) => vec![c],
+        None => llmfit_core::concurrency::DEFAULT_CONTEXT_LADDER.to_vec(),
+    };
+
+    let db = llmfit_core::models::ModelDatabase::new();
+    let plan = llmfit_core::family::plan_family(
+        db.get_all_models(),
+        family,
+        &specs,
+        context,
+        min_level,
+        precision_pin,
+        &contexts,
+        kv,
+    );
+    if plan.analysed == 0 && plan.variants.is_empty() {
+        let message = if plan.suggestions.is_empty() {
+            format!(
+                "No catalog model is named '{}'. Try `llmfit search {}` to see what the catalog calls it.",
+                family.trim(),
+                family.trim()
+            )
+        } else {
+            format!(
+                "No catalog model is named '{}'. Close catalog names: {}.",
+                family.trim(),
+                plan.suggestions.join(", ")
+            )
+        };
+        fail(json, "family_not_found", &message);
+    }
+
+    let fitting = plan.variants.len();
+    eprintln!(
+        "Family {}: {} vLLM-servable variant{} in the catalog, {} fit{} across {}, {} GPUs{}",
+        family.trim(),
+        plan.analysed,
+        if plan.analysed == 1 { "" } else { "s" },
+        fitting,
+        if fitting == 1 { "s" } else { "" },
+        llmfit_core::cluster::nodes_label(sub_cluster.node_count()),
+        sub_cluster.total_gpu_count(),
+        plan.selection_reference
+            .as_deref()
+            .map_or(String::new(), |r| format!("; base repo {r}")),
+    );
+    for reason in [
+        llmfit_core::family::SkipReason::NotVllmFormat,
+        llmfit_core::family::SkipReason::DifferentArchitecture,
+    ] {
+        let n = plan.skipped.iter().filter(|(_, r)| *r == reason).count();
+        if n > 0 {
+            eprintln!("  left out {}: {}", n, reason.label());
+        }
+    }
+
+    let mut variants = plan.variants;
+    variants.truncate(limit);
+    let fits: Vec<llmfit_core::fit::ModelFit> = variants.iter().map(|v| v.fit.clone()).collect();
+
+    if csv {
+        crate::display::display_csv_fits(&fits);
+        return;
+    }
+    if json {
+        let mut doc = serde_json::json!({
+            "cluster": cluster_json_fragment(&sub_cluster),
+            "system": crate::serve_shared::system_json(&specs),
+        });
+        let models: Vec<serde_json::Value> = variants
+            .iter()
+            .map(|v| {
+                let mut m = crate::serve_shared::fit_to_json(&v.fit);
+                if let Some(obj) = m.as_object_mut() {
+                    obj.insert(
+                        "precision".to_string(),
+                        serde_json::json!(v.precision.label()),
+                    );
+                    obj.insert("concurrency".to_string(), serde_json::json!(v.concurrency));
+                }
+                m
+            })
+            .collect();
+        doc["models"] = serde_json::json!(models);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&doc).expect("JSON serialization failed")
+        );
+        return;
+    }
+
+    if !fits.is_empty() {
+        specs.display();
+    }
+    crate::display::display_model_fits(&fits);
+    if let Some(top) = variants.first() {
+        println!();
+        println!(
+            "Concurrent-session capacity - {} ({})",
+            top.fit.model.name,
+            top.precision.label()
+        );
+        println!(
+            "  pool {:.1} GB | weights+overhead {:.1} GB resident | {:.1} GB for KV | quant {} | KV {}",
+            top.concurrency.pool_gb,
+            top.concurrency.weights_resident_gb,
+            top.concurrency.kv_budget_gb,
+            top.concurrency.quant,
+            top.concurrency.kv_quant.label()
+        );
+        for slot in &top.concurrency.ladder {
+            println!(
+                "  {:>9}  {:>13}  {:>8} sessions",
+                crate::fmt_context_short(slot.effective_context),
+                crate::fmt_gb_per_session(slot.per_session_kv_gb),
+                slot.max_sessions
+            );
+        }
+        if let Some(u) = users {
+            match top.concurrency.max_context_for(u) {
+                Some(c) => println!(
+                    "  {} concurrent sessions fit up to a {} context.",
+                    u,
+                    crate::fmt_context_short(c)
+                ),
+                None => println!(
+                    "  {} concurrent sessions do not fit at any listed context.",
+                    u
+                ),
+            }
+        }
+        for other in variants.iter().skip(1) {
+            if let Some(slot) = other.concurrency.ladder.first() {
+                println!(
+                    "  {} ({}): {} sessions @ {}",
+                    other.fit.model.name,
+                    other.precision.label(),
+                    slot.max_sessions,
+                    crate::fmt_context_short(slot.effective_context)
+                );
+            }
+        }
+    }
 }
 
 // ── Prompt helpers ─────────────────────────────────────────────────────────────
@@ -664,6 +986,8 @@ fn interactive_init() -> Result<ClusterConfig, String> {
                     total_ram_gb: ram_gb,
                     cpu_cores,
                     gpu_count: gpus_per_node,
+                    // Interactive entry has no allocatable-vs-free notion.
+                    allocatable_gpu_count: None,
                     unified_memory: false,
                     is_head,
                     backend: None,
@@ -695,6 +1019,7 @@ mod tests {
             total_ram_gb: 512.0,
             cpu_cores: 64,
             gpu_count,
+            allocatable_gpu_count: None,
             unified_memory: false,
             is_head,
             backend: None,
