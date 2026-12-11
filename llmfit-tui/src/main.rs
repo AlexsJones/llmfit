@@ -58,6 +58,16 @@ fn parse_percent(value: &str) -> Result<f64, String> {
     Ok(parsed)
 }
 
+fn parse_budget_gb(value: &str) -> Result<f64, String> {
+    let parsed = value
+        .parse::<f64>()
+        .map_err(|_| format!("invalid memory budget: {value}"))?;
+    if !(parsed.is_finite() && parsed > 0.0) {
+        return Err("memory budget must be a finite number of GB greater than 0".to_string());
+    }
+    Ok(parsed)
+}
+
 const DEFAULT_DASHBOARD_HOST: &str = "127.0.0.1";
 const DEFAULT_DASHBOARD_PORT: u16 = 8787;
 
@@ -882,7 +892,7 @@ AGENT USAGE:
         quant: Option<String>,
 
         /// Maximum memory budget in GB for quantization selection
-        #[arg(long, value_name = "GB")]
+        #[arg(long, value_name = "GB", value_parser = parse_budget_gb)]
         budget: Option<f64>,
 
         /// List available GGUF files in the repo without downloading

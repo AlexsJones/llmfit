@@ -333,6 +333,26 @@ fn percent_flags_reject_out_of_range_values_and_absolute_counterparts() {
 }
 
 #[test]
+fn download_budget_rejects_non_finite_and_non_positive_values() {
+    // NaN and negative budgets used to reach quant selection, which cast them
+    // to a 0-byte budget and downloaded the smallest file; inf allowed any size.
+    for budget in ["nan", "inf", "-inf", "-8", "0", "abc"] {
+        let output = Command::cargo_bin("llmfit")
+            .expect("failed to locate llmfit test binary")
+            .args(["--no-dashboard", "download", "some/repo", "--list"])
+            .arg(format!("--budget={budget}"))
+            .output()
+            .expect("failed to run llmfit");
+        assert_eq!(output.status.code(), Some(2), "budget {budget}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("for '--budget <GB>'"),
+            "budget {budget}: {stderr}"
+        );
+    }
+}
+
+#[test]
 fn size_flags_reject_unparseable_values() {
     for args in [
         vec!["--memory", "24G."],
