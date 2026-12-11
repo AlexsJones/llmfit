@@ -334,10 +334,9 @@ mod tests {
 
     #[test]
     fn an_unreachable_endpoint_is_an_error_not_a_verdict() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let url = format!("http://{}", listener.local_addr().expect("addr"));
-        drop(listener);
-        let err = probe_openai_compat(&url, None, "m", "Ollama", 1).expect_err("unreachable");
-        assert!(err.contains(&url), "{err}");
+        // Port zero cannot name a listening server, so another test cannot claim this endpoint.
+        let url = "http://127.0.0.1:0";
+        let err = probe_openai_compat(url, None, "m", "Ollama", 1).expect_err("unreachable");
+        assert!(err.contains(url), "{err}");
     }
 }
