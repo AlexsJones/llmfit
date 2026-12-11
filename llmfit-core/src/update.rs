@@ -214,13 +214,13 @@ fn parse_param_str(s: &str) -> Option<u64> {
     if let Some(b) = s.strip_suffix('B') {
         let v: f64 = b.parse().ok()?;
         if (0.05..=2_000_000.0).contains(&v) {
-            return Some((v * 1_000_000_000.0) as u64);
+            return Some((v * 1_000_000_000.0).round() as u64);
         }
     }
     if let Some(m) = s.strip_suffix('M') {
         let v: f64 = m.parse().ok()?;
         if (1.0..=999_999.0).contains(&v) {
-            return Some((v * 1_000_000.0) as u64);
+            return Some((v * 1_000_000.0).round() as u64);
         }
     }
     None
@@ -1201,6 +1201,18 @@ mod tests {
         assert_eq!(parse_param_str("70B"), Some(70_000_000_000));
         assert_eq!(parse_param_str("1.5B"), Some(1_500_000_000));
         assert_eq!(parse_param_str("405B"), Some(405_000_000_000));
+    }
+
+    #[test]
+    fn test_parse_param_str_rounds_float_products() {
+        // 4.1 * 1e9 is 4099999999.9999995 in f64; truncating loses a parameter
+        // and the dense label drops the fraction ("4B" instead of "4.1B").
+        assert_eq!(parse_param_str("4.1B"), Some(4_100_000_000));
+        assert_eq!(parse_param_str("8.2B"), Some(8_200_000_000));
+        assert_eq!(parse_param_str("2.01M"), Some(2_010_000));
+        let (s, raw, ..) = extract_model_params("org/Model-4.1B-Instruct");
+        assert_eq!(s, "4.1B");
+        assert_eq!(raw, Some(4_100_000_000));
     }
 
     #[test]
