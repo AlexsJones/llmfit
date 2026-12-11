@@ -323,7 +323,9 @@ pub fn collect_diagnostics(version: &str) -> String {
         );
         // AdapterRAM above is a uint32 and saturates at ~4 GB, so it cannot
         // confirm the size of any modern card. This registry dump carries the
-        // driver-published 64-bit value that detection actually uses (#830).
+        // driver-published 64-bit value that detection actually uses (#830),
+        // and the shared GPU memory limit an integrated GPU's pool is sized
+        // from (#1304).
         section(
             &mut report,
             "PowerShell display adapter registry VRAM",
@@ -402,6 +404,22 @@ mod tests {
         assert!(report.contains("## nvidia-smi (extended query)"));
         assert!(report.contains("## Vulkan memory heaps and budgets"));
         assert!(report.contains("Vulkan heap usage belongs to the vulkaninfo process"));
+    }
+
+    // Issue #1304: a report must carry the shared GPU memory limit that sized
+    // an integrated GPU's pool. The probe is one long PowerShell line that only
+    // Windows can run, so build a real report there: a slip in the command, or
+    // in how its output reaches the report, then fails a test.
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn windows_report_shows_the_commit_limit_line() {
+        let report = collect_diagnostics("0.0.0-test");
+        assert!(
+            report
+                .lines()
+                .any(|line| line.starts_with("SystemPartitionCommitLimitPercentage=")),
+            "{report}"
+        );
     }
 
     #[test]
