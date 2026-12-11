@@ -2362,7 +2362,7 @@ impl DockerModelRunnerProvider {
         Self::default()
     }
 
-    #[cfg(all(test, not(target_os = "linux")))]
+    #[cfg(test)]
     fn with_base_url(url: &str) -> Self {
         Self {
             base_url: url.to_string(),
@@ -2379,7 +2379,7 @@ impl DockerModelRunnerProvider {
         // Docker Model Runner is a Docker Desktop feature. On Linux, Docker Desktop
         // is uncommon. Skip the HTTP probe if Docker Desktop is not running to avoid
         // a ~800ms timeout on every startup.
-        if cfg!(target_os = "linux") && !is_docker_desktop_running() {
+        if cfg!(target_os = "linux") && !cfg!(test) && !is_docker_desktop_running() {
             return (false, HashSet::new(), 0);
         }
 
@@ -2399,7 +2399,7 @@ impl DockerModelRunnerProvider {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let Ok(list) = resp.into_body().read_json::<OpenAiModelList>() else {
-            return (true, set, 0);
+            return (false, set, 0);
         };
         // Identity gate (#791, #790): import only when the endpoint positively
         // identifies as Docker Model Runner, so a foreign OpenAI server on the
@@ -2791,7 +2791,7 @@ impl LmStudioProvider {
         };
 
         let Ok(list) = resp.into_body().read_json::<OpenAiModelList>() else {
-            return (true, set, 0);
+            return (false, set, 0);
         };
         // Identity gate (#791, #790): LM Studio is identified by its native
         // /api/v0 API, not by the OpenAI-compatible /v1 shape (a generic Express
@@ -3494,10 +3494,7 @@ impl VllmProvider {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let Ok(list) = resp.into_body().read_json::<OpenAiModelList>() else {
-            if endpoint_has_omlx_status(&self.base_url, std::time::Duration::from_millis(800)) {
-                return (false, set, 0);
-            }
-            return (true, set, 0);
+            return (false, set, 0);
         };
         if openai_model_list_is_omlx(&list)
             || (list.data.is_empty()
@@ -3706,6 +3703,13 @@ impl RamaLamaProvider {
     /// Model Runner is recognized while "installed but not running").
     /// Returns `(available, installed_models, count)`.
     pub fn detect_with_installed(&self) -> (bool, HashSet<String>, usize) {
+        self.detect_with_installed_using_store(Self::installed_from_store)
+    }
+
+    fn detect_with_installed_using_store(
+        &self,
+        store: impl Fn() -> Option<(HashSet<String>, usize)>,
+    ) -> (bool, HashSet<String>, usize) {
         let Ok(resp) = ureq::get(&self.models_url())
             .config()
             .timeout_global(Some(std::time::Duration::from_millis(800)))
@@ -3713,7 +3717,7 @@ impl RamaLamaProvider {
             .call()
         else {
             // Server not reachable — fall back to the on-disk store.
-            return match Self::installed_from_store() {
+            return match store() {
                 Some((set, count)) => (true, set, count),
                 None => (false, HashSet::new(), 0),
             };
@@ -3725,17 +3729,24 @@ impl RamaLamaProvider {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let Ok(list) = resp.into_body().read_json::<OpenAiModelList>() else {
-            return (true, HashSet::new(), 0);
+            return match store() {
+                Some((set, count)) => (true, set, count),
+                None => (false, HashSet::new(), 0),
+            };
         };
         // Shared identity gate (#791, #790): a llama-swap proxy answering on
         // this port is not RamaLama, so treat it like no server at all and
         // fall back to the on-disk store. A plain llama.cpp identity is not
         // rejected on this path: `ramalama serve` drives llama-server inside
         // its container, so a genuine endpoint may present it.
-        if classify_openai_endpoint(server_header.as_deref(), &list)
-            == OpenAiEndpointIdentity::LlamaSwap
-        {
-            return match Self::installed_from_store() {
+        if matches!(
+            classify_openai_endpoint(server_header.as_deref(), &list),
+            OpenAiEndpointIdentity::LlamaSwap
+                | OpenAiEndpointIdentity::Vllm
+                | OpenAiEndpointIdentity::Ferrum
+                | OpenAiEndpointIdentity::DockerModelRunner
+        ) {
+            return match store() {
                 Some((set, count)) => (true, set, count),
                 None => (false, HashSet::new(), 0),
             };
@@ -7802,6 +7813,78 @@ mod tests {
             }
         });
         format!("http://{}", addr)
+    }
+
+    #[test]
+    fn test_model_list_probe_rejects_invalid_responses() {
+        let invalid = [
+            "<html>not a model list</html>",
+            "{invalid json",
+            r#"{"object":"list","data":{"id":"model"}}"#,
+        ];
+        for body in invalid {
+            let base = serve_fixture(body);
+            let docker = DockerModelRunnerProvider::with_base_url(&base);
+            let lmstudio = LmStudioProvider::with_base_url(&base);
+            let vllm = VllmProvider::with_base_url(&base);
+            for (name, result) in [
+                ("docker", docker.detect_with_installed()),
+                ("lmstudio", lmstudio.detect_with_installed()),
+                ("vllm", vllm.detect_with_installed()),
+            ] {
+                assert_eq!(result, (false, HashSet::new(), 0), "{name}: {body}");
+            }
+            let ramalama = RamaLamaProvider::with_base_url(&base);
+            assert_eq!(
+                ramalama.detect_with_installed_using_store(|| None),
+                (false, HashSet::new(), 0),
+                "ramalama: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_model_list_probe_rejects_foreign_provider() {
+        for (body, expected) in [
+            (VLLM_MODELS_FIXTURE, "vllm"),
+            (DOCKER_MR_MODELS_FIXTURE, "docker"),
+        ] {
+            let base = serve_fixture(body);
+            let docker = DockerModelRunnerProvider::with_base_url(&base);
+            let lmstudio = LmStudioProvider::with_base_url(&base);
+            let vllm = VllmProvider::with_base_url(&base);
+            if expected != "docker" {
+                assert!(!docker.detect_with_installed().0);
+            }
+            assert!(!lmstudio.detect_with_installed().0);
+            if expected != "vllm" {
+                assert!(!vllm.detect_with_installed().0);
+            }
+            let ramalama = RamaLamaProvider::with_base_url(&base);
+            assert!(!ramalama.detect_with_installed_using_store(|| None).0);
+        }
+    }
+
+    #[test]
+    fn test_ramalama_uses_local_store_after_invalid_response() {
+        let provider = RamaLamaProvider::with_base_url(&serve_fixture("<html>not a list</html>"));
+        let mut stored = HashSet::new();
+        stored.insert("local-model".to_string());
+        let result = provider.detect_with_installed_using_store(|| Some((stored.clone(), 1)));
+        assert_eq!(result, (true, stored, 1));
+    }
+
+    #[test]
+    fn test_model_list_probe_accepts_identified_providers() {
+        let docker =
+            DockerModelRunnerProvider::with_base_url(&serve_fixture(DOCKER_MR_MODELS_FIXTURE));
+        assert!(docker.detect_with_installed().0);
+        let lmstudio = LmStudioProvider::with_base_url(&serve_fixture(LM_STUDIO_MODELS_FIXTURE));
+        assert!(lmstudio.detect_with_installed().0);
+        let vllm = VllmProvider::with_base_url(&serve_fixture(VLLM_MODELS_FIXTURE));
+        assert!(vllm.detect_with_installed().0);
+        let ramalama = RamaLamaProvider::with_base_url(&serve_fixture(MLX_LM_MODELS_FIXTURE));
+        assert!(ramalama.detect_with_installed_using_store(|| None).0);
     }
 
     // Regression for #791: a llama-swap response on the probed port must not
