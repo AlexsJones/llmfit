@@ -1094,6 +1094,114 @@ fn cluster_init_manual_fallback_keeps_custom_ray_port() {
     assert_eq!(json["cluster"]["ray_port"], 18265);
 }
 
+/// `cluster init --kubeconfig` reads GPU nodes through kubectl, records only
+/// the GPUs no pod holds, and `recommend --family` then picks a variant for
+/// that pool. kubectl is a shell script serving canned JSON.
+#[cfg(unix)]
+#[test]
+fn cluster_init_from_kubernetes_feeds_the_family_recommendation() {
+    let home = unique_temp_dir("cluster-init-kube");
+    fs::create_dir_all(&home).expect("failed to create temp HOME");
+
+    let node = |i: u32| {
+        serde_json::json!({
+            "metadata": {"name": format!("b200-{i}"), "labels": {
+                "nvidia.com/gpu.product": "NVIDIA-B200",
+                "nvidia.com/gpu.memory": "183359"
+            }},
+            "status": {
+                "capacity": {"cpu": "224", "memory": "2113411232Ki", "nvidia.com/gpu": "8"},
+                "allocatable": {"cpu": "223", "memory": "2100000000Ki", "nvidia.com/gpu": "8"},
+                "addresses": [{"type": "InternalIP", "address": format!("10.20.0.{i}")}],
+                "conditions": [{"type": "Ready", "status": "True"}]
+            }
+        })
+    };
+    let nodes = serde_json::json!({"items": (1..=8).map(node).collect::<Vec<_>>()});
+    // One pod holds every GPU on b200-8.
+    let pods = serde_json::json!({"items": [{
+        "spec": {"nodeName": "b200-8", "containers": [
+            {"resources": {"limits": {"nvidia.com/gpu": "8"}}}
+        ]},
+        "status": {"phase": "Running"}
+    }]});
+    fs::write(home.join("nodes.json"), nodes.to_string()).unwrap();
+    fs::write(home.join("pods.json"), pods.to_string()).unwrap();
+    let kubectl = home.join("kubectl");
+    fs::write(
+        &kubectl,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *'--kubeconfig /tmp/kc.yaml'*'get nodes'*) cat '{0}/nodes.json';;\n  *'get pods --all-namespaces'*) cat '{0}/pods.json';;\n  *'config current-context'*) echo test-ctx;;\n  *) echo \"unexpected: $*\" >&2; exit 2;;\nesac\n",
+            home.display()
+        ),
+    )
+    .unwrap();
+    make_executable(&kubectl);
+
+    let llmfit = || {
+        let mut cmd = Command::cargo_bin("llmfit").expect("failed to locate llmfit test binary");
+        cmd.env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("LLMFIT_KUBECTL", &kubectl);
+        cmd
+    };
+    let stdout = |cmd: &mut Command| -> Value {
+        let out = cmd.assert().success().get_output().stdout.clone();
+        serde_json::from_slice(&out).expect("command did not emit valid JSON")
+    };
+
+    let init = stdout(llmfit().args(["--json", "cluster", "init", "--kubeconfig", "/tmp/kc.yaml"]));
+    let cluster = &init["cluster"];
+    assert_eq!(cluster["name"], "kubernetes:test-ctx (free GPUs at init)");
+    assert_eq!(cluster["node_count"], 7, "b200-8 has no free GPU");
+    assert_eq!(cluster["total_gpus"], 56);
+    assert_eq!(cluster["nodes"][0]["gpu"], "NVIDIA B200");
+    assert_eq!(cluster["nodes"][0]["backend"], "CUDA");
+    assert!(init["warnings"].as_array().unwrap().is_empty());
+    assert!(
+        init["notes"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("56 of 64 allocatable GPUs are free on 7 nodes")
+    );
+
+    let picks = stdout(llmfit().args([
+        "--no-dashboard",
+        "--cluster",
+        "recommend",
+        "--family",
+        "GLM-5.3",
+        "-n",
+        "50",
+    ]));
+    let models = models_array(&picks);
+    let _ = fs::remove_dir_all(&home);
+
+    assert!(!models.is_empty());
+    // 56 × 179 GB holds the 16-bit weights, so that precision ranks first,
+    // sized at 2 bytes per parameter and not the catalog's 4-bit default.
+    assert_eq!(models[0]["best_quant"], "BF16");
+    assert!(models[0]["memory_required_gb"].as_f64().unwrap() > 1000.0);
+    assert!(models[0]["tp_size"].as_u64().is_some());
+    for m in models {
+        let name = m["name"].as_str().unwrap().to_lowercase();
+        assert!(name.contains("glm-5.3"), "{name}");
+        assert!(!name.contains("flash"), "a sibling model: {name}");
+        assert!(!name.contains("exl3") && !name.contains("mlx"), "{name}");
+    }
+    // Precision never improves further down the list.
+    let rank = |q: &str| match q {
+        "BF16" => 2,
+        "FP8" | "MXFP8" => 1,
+        _ => 0,
+    };
+    let ranks: Vec<i32> = models
+        .iter()
+        .map(|m| rank(m["best_quant"].as_str().unwrap()))
+        .collect();
+    assert!(ranks.windows(2).all(|w| w[0] >= w[1]), "{ranks:?}");
+}
+
 #[test]
 fn fit_json_codes_flag_switches_to_machine_codes() {
     // Two separate runs: a fixed profile pins bandwidth too, so both rank the

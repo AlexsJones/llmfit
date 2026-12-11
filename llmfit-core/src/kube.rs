@@ -1,0 +1,898 @@
+//! Kubernetes discovery for cluster mode.
+//!
+//! Builds a [`ClusterConfig`] from what `kubectl` reports: GPU nodes from
+//! `get nodes`, and (unless total capacity is asked for) the GPUs running
+//! pods already hold from `get pods`, so the config describes the GPUs that
+//! are free to schedule on right now.
+//!
+//! llmfit shells out to `kubectl` instead of linking a Kubernetes client, so
+//! whatever authentication the kubeconfig uses (exec plugins, OIDC, client
+//! certificates) works the way it does for the user. Parsing is separate from
+//! fetching: [`cluster_from_kube`] is a pure function over the two JSON
+//! documents.
+//!
+//! Nothing here writes to the cluster. Both calls are read-only `get`s.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Command;
+
+use crate::cluster::{CLUSTER_CONFIG_VERSION, ClusterConfig, ClusterNode};
+use crate::hardware::GpuBackend;
+
+/// Environment variable naming the `kubectl` binary to run (for example
+/// `oc`, or a wrapper). Defaults to `kubectl` on `PATH`.
+pub const KUBECTL_ENV: &str = "LLMFIT_KUBECTL";
+
+/// How one vendor's GPUs appear on a node: the extended resource pods
+/// request, and the node labels that describe the cards.
+struct GpuVendor {
+    /// Extended resource name, e.g. `nvidia.com/gpu`.
+    resource: &'static str,
+    backend: GpuBackend,
+    /// Label holding the GPU model.
+    product_label: &'static str,
+    /// Label holding per-GPU memory.
+    memory_label: &'static str,
+    /// Unit of a bare number in `memory_label`.
+    memory_unit: MemoryUnit,
+    /// Prefixed to a product name that does not name the vendor itself.
+    vendor_prefix: &'static str,
+    /// Words that show a product name already names the vendor.
+    vendor_words: &'static [&'static str],
+}
+
+#[derive(Clone, Copy)]
+enum MemoryUnit {
+    Mib,
+    Gib,
+}
+
+/// NVIDIA labels come from GPU Feature Discovery (`nvidia.com/gpu.product`,
+/// and `nvidia.com/gpu.memory` in MiB). AMD labels come from the AMD GPU
+/// operator's node labeller (`amd.com/gpu.product-name`, and
+/// `amd.com/gpu.vram` such as `192G`).
+const GPU_VENDORS: &[GpuVendor] = &[
+    GpuVendor {
+        resource: "nvidia.com/gpu",
+        backend: GpuBackend::Cuda,
+        product_label: "nvidia.com/gpu.product",
+        memory_label: "nvidia.com/gpu.memory",
+        memory_unit: MemoryUnit::Mib,
+        vendor_prefix: "NVIDIA",
+        vendor_words: &["nvidia", "tesla", "geforce", "quadro"],
+    },
+    GpuVendor {
+        resource: "amd.com/gpu",
+        backend: GpuBackend::Rocm,
+        product_label: "amd.com/gpu.product-name",
+        memory_label: "amd.com/gpu.vram",
+        memory_unit: MemoryUnit::Gib,
+        vendor_prefix: "AMD",
+        vendor_words: &["amd", "radeon", "instinct"],
+    },
+];
+
+/// Where and how to read the cluster.
+#[derive(Debug, Clone, Default)]
+pub struct KubeOptions {
+    /// `--kubeconfig` for kubectl. `None` leaves kubectl's own lookup
+    /// (`KUBECONFIG`, then `~/.kube/config`).
+    pub kubeconfig: Option<PathBuf>,
+    /// `--context` for kubectl. `None` uses the kubeconfig's current context.
+    pub context: Option<String>,
+    /// Label selector limiting which nodes are read, e.g.
+    /// `nvidia.com/gpu.product=NVIDIA-B200`.
+    pub selector: Option<String>,
+    /// Count every allocatable GPU instead of only the free ones. Skips the
+    /// pod listing, so it needs only permission to read nodes.
+    pub total_capacity: bool,
+}
+
+/// A discovered cluster and what discovery left out of it.
+#[derive(Debug, Clone)]
+pub struct KubeDiscovery {
+    pub cluster: ClusterConfig,
+    /// Human-readable facts about the snapshot: GPUs in use, nodes skipped.
+    pub notes: Vec<String>,
+}
+
+/// Parse a Kubernetes resource quantity (`"8"`, `"1500m"`, `"2113411232Ki"`,
+/// `"1.5Gi"`, `"2G"`, `"1e3"`) into its base value: bytes for memory, a count
+/// for everything else. `None` for an empty or malformed quantity.
+pub fn parse_quantity(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    const SUFFIXES: &[(&str, f64)] = &[
+        ("Ki", 1024.0),
+        ("Mi", 1024.0 * 1024.0),
+        ("Gi", 1024.0 * 1024.0 * 1024.0),
+        ("Ti", 1024.0 * 1024.0 * 1024.0 * 1024.0),
+        ("Pi", 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0),
+        ("Ei", 1152921504606846976.0),
+        ("n", 1e-9),
+        ("u", 1e-6),
+        ("m", 1e-3),
+        ("k", 1e3),
+        ("M", 1e6),
+        ("G", 1e9),
+        ("T", 1e12),
+        ("P", 1e15),
+        ("E", 1e18),
+    ];
+    let (number, scale) = SUFFIXES
+        .iter()
+        .find_map(|(suffix, scale)| s.strip_suffix(suffix).map(|n| (n, *scale)))
+        .unwrap_or((s, 1.0));
+    let value = number.parse::<f64>().ok()? * scale;
+    (value.is_finite() && value >= 0.0).then_some(value)
+}
+
+/// A whole number of devices from a quantity. Extended resources are
+/// integers; anything else (or a negative or fractional value) is 0.
+fn device_count(raw: Option<&serde_json::Value>) -> u32 {
+    raw.and_then(quantity_value)
+        .filter(|v| v.fract() == 0.0 && *v <= u32::MAX as f64)
+        .map_or(0, |v| v as u32)
+}
+
+/// A quantity that kubectl may print as a string (`"8"`) or a bare number.
+fn quantity_value(v: &serde_json::Value) -> Option<f64> {
+    match v {
+        serde_json::Value::String(s) => parse_quantity(s),
+        serde_json::Value::Number(n) => n.as_f64().filter(|v| *v >= 0.0),
+        _ => None,
+    }
+}
+
+/// The items of a `kubectl get ... -o json` list, or the document itself
+/// when it is a single object.
+fn list_items(doc: &serde_json::Value) -> Vec<&serde_json::Value> {
+    match doc.get("items").and_then(|i| i.as_array()) {
+        Some(items) => items.iter().collect(),
+        None if doc.get("metadata").is_some() => vec![doc],
+        None => Vec::new(),
+    }
+}
+
+/// GPUs each node's pods hold, per extended resource name.
+///
+/// A pod's effective request is the larger of the sum over its app
+/// containers (plus sidecar init containers, which keep running) and the
+/// largest ordinary init container, as the scheduler counts it. Pods that
+/// have finished (`Succeeded`, `Failed`) and pods not yet bound to a node
+/// hold nothing.
+fn gpu_requests_by_node(pods: &serde_json::Value) -> HashMap<String, HashMap<&'static str, u32>> {
+    let mut held: HashMap<String, HashMap<&'static str, u32>> = HashMap::new();
+    for pod in list_items(pods) {
+        let phase = pod
+            .pointer("/status/phase")
+            .and_then(|p| p.as_str())
+            .unwrap_or("");
+        if phase == "Succeeded" || phase == "Failed" {
+            continue;
+        }
+        let Some(node) = pod
+            .pointer("/spec/nodeName")
+            .and_then(|n| n.as_str())
+            .filter(|n| !n.is_empty())
+        else {
+            continue;
+        };
+        for vendor in GPU_VENDORS {
+            let request = |c: &serde_json::Value| {
+                let res = c.get("resources");
+                device_count(
+                    res.and_then(|r| r.get("requests"))
+                        .and_then(|r| r.get(vendor.resource))
+                        .or_else(|| {
+                            res.and_then(|r| r.get("limits"))
+                                .and_then(|r| r.get(vendor.resource))
+                        }),
+                )
+            };
+            let containers = |key: &str| {
+                pod.pointer(&format!("/spec/{key}"))
+                    .and_then(|c| c.as_array())
+                    .map(|c| c.iter().collect::<Vec<_>>())
+                    .unwrap_or_default()
+            };
+            let is_sidecar = |c: &serde_json::Value| {
+                c.get("restartPolicy").and_then(|p| p.as_str()) == Some("Always")
+            };
+            let init = containers("initContainers");
+            let running: u32 = containers("containers")
+                .iter()
+                .map(|c| request(c))
+                .chain(init.iter().filter(|c| is_sidecar(c)).map(|c| request(c)))
+                .sum();
+            let init_peak = init
+                .iter()
+                .filter(|c| !is_sidecar(c))
+                .map(|c| request(c))
+                .max()
+                .unwrap_or(0);
+            let gpus = running.max(init_peak);
+            if gpus > 0 {
+                *held
+                    .entry(node.to_string())
+                    .or_default()
+                    .entry(vendor.resource)
+                    .or_insert(0) += gpus;
+            }
+        }
+    }
+    held
+}
+
+/// Whether a node can take new pods: not cordoned, and reporting `Ready`.
+/// A node with no conditions at all (hand-built input) counts as ready.
+fn node_is_schedulable(node: &serde_json::Value) -> bool {
+    if node
+        .pointer("/spec/unschedulable")
+        .and_then(|u| u.as_bool())
+        == Some(true)
+    {
+        return false;
+    }
+    match node
+        .pointer("/status/conditions")
+        .and_then(|c| c.as_array())
+    {
+        None => true,
+        Some(conditions) => conditions
+            .iter()
+            .find(|c| c.get("type").and_then(|t| t.as_str()) == Some("Ready"))
+            .is_none_or(|c| c.get("status").and_then(|s| s.as_str()) == Some("True")),
+    }
+}
+
+/// A GPU model from a product label, as llmfit's GPU tables spell it:
+/// `NVIDIA-B200` becomes `NVIDIA B200`, `Tesla-T4-SHARED` becomes `Tesla T4`,
+/// `H100-80GB-HBM3` becomes `NVIDIA H100 80GB HBM3`. A missing label gives
+/// the bare vendor name with `GPU`.
+fn gpu_name(label: Option<&str>, vendor: &GpuVendor) -> String {
+    let cleaned = label
+        .unwrap_or("")
+        .replace(['-', '_'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // GPU Feature Discovery appends this when time-slicing or MPS is on.
+    let cleaned = cleaned
+        .strip_suffix(" SHARED")
+        .unwrap_or(&cleaned)
+        .to_string();
+    if cleaned.is_empty() {
+        return format!("{} GPU", vendor.vendor_prefix);
+    }
+    let lower = cleaned.to_lowercase();
+    if vendor.vendor_words.iter().any(|w| lower.contains(w)) {
+        cleaned
+    } else {
+        format!("{} {}", vendor.vendor_prefix, cleaned)
+    }
+}
+
+/// Per-GPU memory in GB from a memory label, or 0.0 when it is missing or
+/// unreadable. A bare number is in the vendor's unit (`183359` MiB for
+/// NVIDIA); a suffixed one (`192G`, `192Gi`) is read as that many GB, the
+/// way the AMD labeller writes it.
+fn gpu_vram_gb(label: Option<&str>, vendor: &GpuVendor) -> f64 {
+    let Some(raw) = label.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0.0;
+    };
+    let digits_end = raw
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(raw.len());
+    let Ok(value) = raw[..digits_end].parse::<f64>() else {
+        return 0.0;
+    };
+    let gb = match raw[digits_end..].trim().to_lowercase().as_str() {
+        "" => match vendor.memory_unit {
+            MemoryUnit::Mib => value / 1024.0,
+            MemoryUnit::Gib => value,
+        },
+        "m" | "mi" | "mb" | "mib" => value / 1024.0,
+        "g" | "gi" | "gb" | "gib" => value,
+        _ => 0.0,
+    };
+    if gb.is_finite() && gb > 0.0 { gb } else { 0.0 }
+}
+
+/// Build a cluster config from `kubectl get nodes -o json` and, for free
+/// capacity, `kubectl get pods --all-namespaces -o json`.
+///
+/// Only nodes that can take a GPU pod are kept: schedulable, `Ready`, and
+/// with at least one GPU to give. With `pods`, a node's GPU count is its
+/// allocatable GPUs minus those its pods hold; with `None` it is every
+/// allocatable GPU. RAM and CPU are the node's capacity either way. Nodes
+/// left out are counted in the returned notes.
+///
+/// `context` names the cluster in the saved config.
+pub fn cluster_from_kube(
+    nodes: &serde_json::Value,
+    pods: Option<&serde_json::Value>,
+    context: &str,
+) -> Result<KubeDiscovery, String> {
+    let items = list_items(nodes);
+    if items.is_empty() {
+        return Err("kubectl returned no nodes".to_string());
+    }
+    let held = pods.map(gpu_requests_by_node);
+
+    let mut found: Vec<ClusterNode> = Vec::new();
+    let mut gpu_node_count = 0usize;
+    let mut allocatable_total = 0u32;
+    let mut unschedulable: Vec<String> = Vec::new();
+    let mut busy: Vec<String> = Vec::new();
+
+    for node in items {
+        let name = node
+            .pointer("/metadata/name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("")
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let status = |section: &str, key: &str| {
+            node.pointer(&format!("/status/{section}"))
+                .and_then(|s| s.get(key))
+        };
+        // What the scheduler can hand out; `capacity` only when a node
+        // reports no allocatable figure at all.
+        let allocatable =
+            |key: &str| status("allocatable", key).or_else(|| status("capacity", key));
+        let Some((vendor, gpus)) = GPU_VENDORS
+            .iter()
+            .map(|v| (v, device_count(allocatable(v.resource))))
+            .find(|(_, n)| *n > 0)
+        else {
+            continue;
+        };
+        gpu_node_count += 1;
+        if !node_is_schedulable(node) {
+            unschedulable.push(name);
+            continue;
+        }
+        allocatable_total += gpus;
+        let in_use = held
+            .as_ref()
+            .and_then(|h| h.get(&name))
+            .and_then(|r| r.get(vendor.resource))
+            .copied()
+            .unwrap_or(0);
+        let free = gpus.saturating_sub(in_use);
+        if free == 0 {
+            busy.push(name);
+            continue;
+        }
+
+        let label = |key: &str| {
+            node.pointer("/metadata/labels")
+                .and_then(|l| l.get(key))
+                .and_then(|v| v.as_str())
+        };
+        let ip = node
+            .pointer("/status/addresses")
+            .and_then(|a| a.as_array())
+            .and_then(|addresses| {
+                addresses
+                    .iter()
+                    .find(|a| a.get("type").and_then(|t| t.as_str()) == Some("InternalIP"))
+            })
+            .and_then(|a| a.get("address"))
+            .and_then(|a| a.as_str())
+            .filter(|a| !a.is_empty())
+            .unwrap_or(&name)
+            .to_string();
+        let total_ram_gb = status("capacity", "memory")
+            .and_then(quantity_value)
+            .map_or(0.0, |bytes| bytes / (1024.0 * 1024.0 * 1024.0));
+        let cpu_cores = status("capacity", "cpu")
+            .and_then(quantity_value)
+            .map_or(0, |c| c.floor() as usize);
+
+        found.push(ClusterNode {
+            hostname: name,
+            ip,
+            gpu_name: gpu_name(label(vendor.product_label), vendor),
+            gpu_vram_gb: gpu_vram_gb(label(vendor.memory_label), vendor),
+            total_ram_gb,
+            cpu_cores,
+            gpu_count: free,
+            unified_memory: false,
+            // Kubernetes has no head node: any node can hold any shard.
+            is_head: false,
+            backend: Some(vendor.backend),
+        });
+    }
+
+    if gpu_node_count == 0 {
+        return Err(format!(
+            "no node advertises GPUs ({}); check that the GPU operator's device plugin is running, or widen --selector",
+            GPU_VENDORS
+                .iter()
+                .map(|v| v.resource)
+                .collect::<Vec<_>>()
+                .join(" or ")
+        ));
+    }
+    if found.is_empty() {
+        return Err(format!(
+            "no GPU node has a GPU to give: {} fully allocated, {} cordoned or not Ready{}",
+            busy.len(),
+            unschedulable.len(),
+            if pods.is_some() {
+                "; pass --total-capacity to size against the hardware instead of what is free"
+            } else {
+                ""
+            }
+        ));
+    }
+    found.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+
+    let free_total: u32 = found.iter().map(|n| n.gpu_count).sum();
+    let mut notes = Vec::new();
+    if pods.is_some() {
+        notes.push(format!(
+            "{} of {} allocatable GPUs are free on {}; the saved config is a snapshot of this moment, so re-run `llmfit cluster init --kubeconfig` before relying on it later",
+            free_total,
+            allocatable_total,
+            crate::cluster::nodes_label(found.len()),
+        ));
+    }
+    if !busy.is_empty() {
+        notes.push(format!(
+            "Left out {} with every GPU allocated: {}",
+            crate::cluster::nodes_label(busy.len()),
+            busy.join(", ")
+        ));
+    }
+    if !unschedulable.is_empty() {
+        notes.push(format!(
+            "Left out {} that are cordoned or not Ready: {}",
+            crate::cluster::nodes_label(unschedulable.len()),
+            unschedulable.join(", ")
+        ));
+    }
+    let counts: Vec<u32> = found.iter().map(|n| n.gpu_count).collect();
+    if counts.iter().any(|c| c != &counts[0]) {
+        notes.push(format!(
+            "Nodes have different numbers of {} GPUs ({}); pipeline layouts are sized by the node with the fewest",
+            if pods.is_some() { "free" } else { "allocatable" },
+            counts
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join("/")
+        ));
+    }
+
+    let head_ip = found[0].ip.clone();
+    Ok(KubeDiscovery {
+        cluster: ClusterConfig {
+            version: CLUSTER_CONFIG_VERSION,
+            name: format!(
+                "kubernetes:{} ({})",
+                context,
+                if pods.is_some() {
+                    "free GPUs at init"
+                } else {
+                    "total capacity"
+                }
+            ),
+            nodes: found,
+            head_ip,
+            ray_port: 8265,
+        },
+        notes,
+    })
+}
+
+/// The kubectl arguments that select the cluster, before the verb.
+fn base_args(opts: &KubeOptions) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(path) = &opts.kubeconfig {
+        args.push("--kubeconfig".to_string());
+        args.push(path.display().to_string());
+    }
+    if let Some(context) = &opts.context {
+        args.push("--context".to_string());
+        args.push(context.clone());
+    }
+    args
+}
+
+/// The arguments for the node listing.
+fn node_args(opts: &KubeOptions) -> Vec<String> {
+    let mut args = base_args(opts);
+    args.extend(["get", "nodes", "-o", "json"].map(String::from));
+    if let Some(selector) = opts.selector.as_deref().filter(|s| !s.trim().is_empty()) {
+        args.push("-l".to_string());
+        args.push(selector.to_string());
+    }
+    args
+}
+
+/// The arguments for the pod listing: every namespace, finished pods left
+/// out server-side.
+fn pod_args(opts: &KubeOptions) -> Vec<String> {
+    let mut args = base_args(opts);
+    args.extend(
+        [
+            "get",
+            "pods",
+            "--all-namespaces",
+            "-o",
+            "json",
+            "--field-selector=status.phase!=Succeeded,status.phase!=Failed",
+        ]
+        .map(String::from),
+    );
+    args
+}
+
+fn kubectl_binary() -> String {
+    std::env::var(KUBECTL_ENV)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "kubectl".to_string())
+}
+
+/// Run kubectl and return its stdout. Errors carry kubectl's own message.
+fn run_kubectl(binary: &str, args: &[String]) -> Result<String, String> {
+    let output = Command::new(binary).args(args).output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "`{binary}` was not found on PATH; install kubectl, or set {KUBECTL_ENV} to the binary to use"
+            )
+        } else {
+            format!("could not run `{binary}`: {e}")
+        }
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let reason = stderr.trim();
+        return Err(format!(
+            "`{} {}` failed: {}",
+            binary,
+            args.join(" "),
+            if reason.is_empty() {
+                format!("exit status {}", output.status)
+            } else {
+                reason.to_string()
+            }
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(|_| format!("`{binary}` printed non-UTF-8 output"))
+}
+
+fn kubectl_json(binary: &str, args: &[String]) -> Result<serde_json::Value, String> {
+    let stdout = run_kubectl(binary, args)?;
+    serde_json::from_str(&stdout)
+        .map_err(|e| format!("`{} {}` did not print JSON: {}", binary, args.join(" "), e))
+}
+
+/// Discover a cluster by running kubectl against the kubeconfig in `opts`.
+pub fn discover(opts: &KubeOptions) -> Result<KubeDiscovery, String> {
+    let binary = kubectl_binary();
+    let nodes = kubectl_json(&binary, &node_args(opts))?;
+    let pods = if opts.total_capacity {
+        None
+    } else {
+        Some(kubectl_json(&binary, &pod_args(opts)).map_err(|e| {
+            format!(
+                "{e}\nFree GPUs are worked out from the pods on each node, which needs permission to list pods in every namespace. \
+                 Pass --total-capacity to size against the hardware instead."
+            )
+        })?)
+    };
+    let context = match &opts.context {
+        Some(context) => context.clone(),
+        None => {
+            let mut args = base_args(opts);
+            args.extend(["config", "current-context"].map(String::from));
+            run_kubectl(&binary, &args)
+                .map(|s| s.trim().to_string())
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "default".to_string())
+        }
+    };
+    cluster_from_kube(&nodes, pods.as_ref(), &context)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// An NVIDIA GPU node as GPU Feature Discovery labels it.
+    fn b200_node(name: &str, ip: &str) -> serde_json::Value {
+        json!({
+            "metadata": {
+                "name": name,
+                "labels": {
+                    "nvidia.com/gpu.product": "NVIDIA-B200",
+                    "nvidia.com/gpu.memory": "183359",
+                    "nvidia.com/gpu.count": "8"
+                }
+            },
+            "spec": {},
+            "status": {
+                "capacity": {"cpu": "224", "memory": "2113411232Ki", "nvidia.com/gpu": "8"},
+                "allocatable": {"cpu": "223500m", "memory": "2103411232Ki", "nvidia.com/gpu": "8"},
+                "addresses": [
+                    {"type": "Hostname", "address": name},
+                    {"type": "InternalIP", "address": ip}
+                ],
+                "conditions": [{"type": "Ready", "status": "True"}]
+            }
+        })
+    }
+
+    fn cpu_node(name: &str) -> serde_json::Value {
+        json!({
+            "metadata": {"name": name, "labels": {}},
+            "status": {
+                "capacity": {"cpu": "32", "memory": "131072Mi"},
+                "allocatable": {"cpu": "32", "memory": "131072Mi"},
+                "conditions": [{"type": "Ready", "status": "True"}]
+            }
+        })
+    }
+
+    fn gpu_pod(node: &str, phase: &str, gpus: u32) -> serde_json::Value {
+        json!({
+            "metadata": {"name": format!("pod-on-{node}"), "namespace": "serving"},
+            "spec": {
+                "nodeName": node,
+                "containers": [{"name": "vllm", "resources": {
+                    "requests": {"nvidia.com/gpu": gpus.to_string()},
+                    "limits": {"nvidia.com/gpu": gpus.to_string()}
+                }}]
+            },
+            "status": {"phase": phase}
+        })
+    }
+
+    fn list(items: Vec<serde_json::Value>) -> serde_json::Value {
+        json!({"apiVersion": "v1", "kind": "List", "items": items})
+    }
+
+    #[test]
+    fn quantities_parse_binary_decimal_and_milli() {
+        assert_eq!(parse_quantity("8"), Some(8.0));
+        assert_eq!(parse_quantity("1500m"), Some(1.5));
+        assert_eq!(parse_quantity("2Ki"), Some(2048.0));
+        assert_eq!(
+            parse_quantity("1.5Gi"),
+            Some(1.5 * 1024.0 * 1024.0 * 1024.0)
+        );
+        assert_eq!(parse_quantity("2G"), Some(2e9));
+        assert_eq!(parse_quantity("1e3"), Some(1000.0));
+        assert_eq!(parse_quantity("3k"), Some(3000.0));
+        assert_eq!(parse_quantity(""), None);
+        assert_eq!(parse_quantity("lots"), None);
+        assert_eq!(parse_quantity("-4"), None);
+    }
+
+    #[test]
+    fn eight_b200_nodes_are_read_from_gfd_labels() {
+        let nodes = list(
+            (1..=8)
+                .map(|i| b200_node(&format!("b200-{i}"), &format!("10.0.0.{i}")))
+                .chain([cpu_node("control-plane-1")])
+                .collect(),
+        );
+        let found = cluster_from_kube(&nodes, Some(&list(vec![])), "nscale-test").unwrap();
+        let cluster = &found.cluster;
+        assert_eq!(cluster.nodes.len(), 8, "the CPU-only node holds no shard");
+        assert_eq!(cluster.total_gpu_count(), 64);
+        let first = &cluster.nodes[0];
+        assert_eq!(first.hostname, "b200-1");
+        assert_eq!(first.ip, "10.0.0.1");
+        assert_eq!(first.gpu_name, "NVIDIA B200");
+        assert!((first.gpu_vram_gb - 183359.0 / 1024.0).abs() < 1e-9);
+        assert_eq!(first.gpu_count, 8);
+        assert_eq!(first.cpu_cores, 224, "capacity, not allocatable");
+        assert!((first.total_ram_gb - 2113411232.0 / (1024.0 * 1024.0)).abs() < 1e-6);
+        assert_eq!(first.backend, Some(GpuBackend::Cuda));
+        assert!(!first.is_head);
+        assert_eq!(cluster.name, "kubernetes:nscale-test (free GPUs at init)");
+        assert!(cluster.zero_vram_gpu_nodes().is_empty());
+        assert!(cluster.unset_backend_gpu_nodes().is_empty());
+        assert!(found.notes[0].starts_with("64 of 64 allocatable GPUs are free on 8 nodes"));
+        // The saved file must load again.
+        let toml = toml::to_string_pretty(cluster).unwrap();
+        assert_eq!(ClusterConfig::from_toml(&toml).unwrap().nodes.len(), 8);
+    }
+
+    #[test]
+    fn gpus_held_by_running_pods_are_not_free() {
+        let nodes = list(vec![
+            b200_node("b200-1", "10.0.0.1"),
+            b200_node("b200-2", "10.0.0.2"),
+            b200_node("b200-3", "10.0.0.3"),
+        ]);
+        let pods = list(vec![
+            gpu_pod("b200-1", "Running", 6),
+            // Bound but still starting: it already holds its GPUs.
+            gpu_pod("b200-1", "Pending", 1),
+            // Finished pods hold nothing.
+            gpu_pod("b200-2", "Succeeded", 8),
+            gpu_pod("b200-2", "Failed", 8),
+            gpu_pod("b200-3", "Running", 8),
+        ]);
+        let found = cluster_from_kube(&nodes, Some(&pods), "ctx").unwrap();
+        let free: Vec<(&str, u32)> = found
+            .cluster
+            .nodes
+            .iter()
+            .map(|n| (n.hostname.as_str(), n.gpu_count))
+            .collect();
+        assert_eq!(free, vec![("b200-1", 1), ("b200-2", 8)]);
+        assert!(found.notes[0].starts_with("9 of 24 allocatable GPUs are free on 2 nodes"));
+        assert!(
+            found
+                .notes
+                .iter()
+                .any(|n| n.contains("every GPU allocated: b200-3"))
+        );
+        assert!(found.notes.iter().any(|n| n.contains("(1/8)")));
+    }
+
+    #[test]
+    fn total_capacity_ignores_pods() {
+        let nodes = list(vec![b200_node("b200-1", "10.0.0.1")]);
+        let found = cluster_from_kube(&nodes, None, "ctx").unwrap();
+        assert_eq!(found.cluster.nodes[0].gpu_count, 8);
+        assert_eq!(found.cluster.name, "kubernetes:ctx (total capacity)");
+        assert!(found.notes.is_empty());
+    }
+
+    #[test]
+    fn init_containers_count_by_their_peak_and_unbound_pods_hold_nothing() {
+        let nodes = list(vec![b200_node("b200-1", "10.0.0.1")]);
+        let pods = list(vec![
+            json!({
+                "spec": {
+                    "nodeName": "b200-1",
+                    "initContainers": [
+                        {"resources": {"limits": {"nvidia.com/gpu": "4"}}},
+                        {"restartPolicy": "Always", "resources": {"limits": {"nvidia.com/gpu": "1"}}}
+                    ],
+                    "containers": [
+                        {"resources": {"limits": {"nvidia.com/gpu": "1"}}},
+                        {"resources": {}}
+                    ]
+                },
+                "status": {"phase": "Running"}
+            }),
+            json!({
+                "spec": {"containers": [{"resources": {"limits": {"nvidia.com/gpu": "8"}}}]},
+                "status": {"phase": "Pending"}
+            }),
+        ]);
+        let found = cluster_from_kube(&nodes, Some(&pods), "ctx").unwrap();
+        // max(1 app + 1 sidecar, 4 init) = 4 held, so 4 free.
+        assert_eq!(found.cluster.nodes[0].gpu_count, 4);
+    }
+
+    #[test]
+    fn cordoned_and_not_ready_nodes_are_left_out() {
+        let mut cordoned = b200_node("b200-2", "10.0.0.2");
+        cordoned["spec"]["unschedulable"] = json!(true);
+        let mut not_ready = b200_node("b200-3", "10.0.0.3");
+        not_ready["status"]["conditions"] = json!([{"type": "Ready", "status": "Unknown"}]);
+        let nodes = list(vec![b200_node("b200-1", "10.0.0.1"), cordoned, not_ready]);
+        let found = cluster_from_kube(&nodes, None, "ctx").unwrap();
+        assert_eq!(found.cluster.nodes.len(), 1);
+        assert!(
+            found
+                .notes
+                .iter()
+                .any(|n| n.contains("cordoned or not Ready: b200-2, b200-3"))
+        );
+    }
+
+    #[test]
+    fn amd_nodes_use_the_amd_labels_and_rocm() {
+        let nodes = list(vec![json!({
+            "metadata": {"name": "mi300-1", "labels": {
+                "amd.com/gpu.product-name": "AMD_Instinct_MI300X_OAM",
+                "amd.com/gpu.vram": "192G"
+            }},
+            "status": {
+                "capacity": {"cpu": "192", "memory": "2Ti", "amd.com/gpu": "8"},
+                "allocatable": {"cpu": "192", "memory": "2Ti", "amd.com/gpu": "8"}
+            }
+        })]);
+        let found = cluster_from_kube(&nodes, None, "ctx").unwrap();
+        let node = &found.cluster.nodes[0];
+        assert_eq!(node.gpu_name, "AMD Instinct MI300X OAM");
+        assert_eq!(node.gpu_vram_gb, 192.0);
+        assert_eq!(node.backend, Some(GpuBackend::Rocm));
+        assert_eq!(node.total_ram_gb, 2048.0);
+        // No address reported: the node name stands in.
+        assert_eq!(node.ip, "mi300-1");
+    }
+
+    #[test]
+    fn product_names_are_normalised() {
+        let nvidia = &GPU_VENDORS[0];
+        assert_eq!(gpu_name(Some("NVIDIA-B200"), nvidia), "NVIDIA B200");
+        assert_eq!(gpu_name(Some("Tesla-T4-SHARED"), nvidia), "Tesla T4");
+        assert_eq!(
+            gpu_name(Some("H100-80GB-HBM3"), nvidia),
+            "NVIDIA H100 80GB HBM3"
+        );
+        assert_eq!(gpu_name(None, nvidia), "NVIDIA GPU");
+        assert_eq!(gpu_vram_gb(Some("81559"), nvidia), 81559.0 / 1024.0);
+        assert_eq!(gpu_vram_gb(Some("junk"), nvidia), 0.0);
+        assert_eq!(gpu_vram_gb(None, nvidia), 0.0);
+    }
+
+    #[test]
+    fn missing_memory_label_leaves_vram_for_the_user() {
+        let mut node = b200_node("b200-1", "10.0.0.1");
+        node["metadata"]["labels"] = json!({});
+        let found = cluster_from_kube(&list(vec![node]), None, "ctx").unwrap();
+        assert_eq!(found.cluster.nodes[0].gpu_name, "NVIDIA GPU");
+        assert_eq!(found.cluster.zero_vram_gpu_nodes(), vec![0]);
+    }
+
+    #[test]
+    fn clusters_without_usable_gpus_are_errors() {
+        let err = cluster_from_kube(&list(vec![cpu_node("cp-1")]), None, "ctx").unwrap_err();
+        assert!(err.contains("no node advertises GPUs"), "{err}");
+
+        let nodes = list(vec![b200_node("b200-1", "10.0.0.1")]);
+        let pods = list(vec![gpu_pod("b200-1", "Running", 8)]);
+        let err = cluster_from_kube(&nodes, Some(&pods), "ctx").unwrap_err();
+        assert!(err.contains("1 fully allocated"), "{err}");
+        assert!(err.contains("--total-capacity"), "{err}");
+
+        let err = cluster_from_kube(&list(vec![]), None, "ctx").unwrap_err();
+        assert_eq!(err, "kubectl returned no nodes");
+    }
+
+    #[test]
+    fn kubectl_arguments_carry_the_kubeconfig_context_and_selector() {
+        let opts = KubeOptions {
+            kubeconfig: Some(PathBuf::from("/tmp/kc.yaml")),
+            context: Some("nscale".to_string()),
+            selector: Some("nvidia.com/gpu.product=NVIDIA-B200".to_string()),
+            total_capacity: false,
+        };
+        assert_eq!(
+            node_args(&opts),
+            [
+                "--kubeconfig",
+                "/tmp/kc.yaml",
+                "--context",
+                "nscale",
+                "get",
+                "nodes",
+                "-o",
+                "json",
+                "-l",
+                "nvidia.com/gpu.product=NVIDIA-B200"
+            ]
+        );
+        let pods = pod_args(&opts);
+        assert!(pods.contains(&"--all-namespaces".to_string()));
+        assert!(
+            !pods.contains(&"-l".to_string()),
+            "the selector is for nodes"
+        );
+        assert_eq!(
+            node_args(&KubeOptions::default()),
+            ["get", "nodes", "-o", "json"]
+        );
+    }
+}

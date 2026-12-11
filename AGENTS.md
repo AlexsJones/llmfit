@@ -54,12 +54,16 @@ Source modules in `llmfit-core/src/`:
 - `cluster.rs`: Loads, saves, and discovers multi-node cluster configs (Ray
   Dashboard API). It aggregates nodes into one cluster `SystemSpecs`.
 - `doctor.rs`: Collects installation, hardware, runtime, and model diagnostics.
+- `family.rs`: Selects the vLLM-servable repos of one model family, reads each
+  repo's served precision from its name, and ranks the fits.
 - `fit.rs`: Calculates fit level, run mode, runtime, quantization, score, and
   estimated throughput.
 - `hardware.rs`: Detects RAM, CPU, GPUs, unified memory, clusters, and memory
   bandwidth.
 - `hwprofile.rs`: Loads embedded and user hardware profiles (schema v1). Applies
   capacity to `SystemSpecs` and bandwidth/efficiency overrides to `CalcConfig`.
+- `kube.rs`: Builds a cluster config from `kubectl get nodes` and `get pods`
+  JSON (GPU Feature Discovery labels, free GPUs per node).
 - `models.rs`: Defines model metadata. It loads embedded HF and ONNX catalogs,
   custom models, and the update cache.
 - `plan.rs`: Estimates memory, throughput, run paths, and hardware upgrade needs

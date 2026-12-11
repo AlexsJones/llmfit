@@ -794,6 +794,7 @@ AGENT USAGE:
   llmfit recommend --force-runtime llamacpp  # get llama.cpp results on Apple Silicon
   llmfit recommend --license apache-2.0,mit
   llmfit recommend --output-llamacpp  # include llama.cpp commands in output
+  llmfit --cluster recommend --family GLM-5.3  # best GLM-5.3 variant for the cluster
 
   JSON output is the default. Fields: { system: {...}, models: [{ name,
   provider, parameter_count, fit_level, run_mode, score, score_components
@@ -842,6 +843,14 @@ AGENT USAGE:
         /// Include suggested llama.cpp commands in output for llama.cpp-compatible models
         #[arg(long)]
         output_llamacpp: bool,
+
+        /// Rank the variants of one model family for vLLM serving instead
+        /// of the whole catalog, e.g. `--family GLM-5.3`. Each repo is sized
+        /// at the precision its name declares (BF16, FP8, 4-bit) and the
+        /// highest-fidelity variant that fits comes first. Formats vLLM does
+        /// not serve (EXL, GGUF, MLX) are left out. Best with `--cluster`
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["use_case", "force_runtime", "output_llamacpp"])]
+        family: Option<String>,
     },
 
     /// Download a GGUF model from HuggingFace for use with llama.cpp
@@ -2568,11 +2577,30 @@ fn run_recommend(
     codes: bool,
     csv: bool,
     output_llamacpp: bool,
+    family: Option<String>,
     overrides: &HardwareOverrides,
     context_limit: Option<u32>,
 ) {
     let (specs, config) = detect_specs_and_config(overrides);
     let db = ModelDatabase::new();
+
+    if let Some(family) = family {
+        run_recommend_family(
+            &family,
+            limit,
+            &min_fit,
+            &runtime_filter,
+            capability.as_deref(),
+            license.as_deref(),
+            json,
+            codes,
+            csv,
+            &specs,
+            &db,
+            context_limit,
+        );
+        return;
+    }
 
     // Parse --force-runtime into an InferenceRuntime if provided
     let forced_rt = force_runtime
@@ -2737,6 +2765,135 @@ fn run_recommend(
         } else {
             display::display_json_fits(&specs, &fits, codes);
         }
+    } else {
+        if !fits.is_empty() {
+            specs.display();
+        }
+        display::display_model_fits(&fits);
+    }
+}
+
+/// `recommend --family`: rank one model family's variants for vLLM serving
+/// on `specs`, highest served precision first.
+#[allow(clippy::too_many_arguments)]
+fn run_recommend_family(
+    family: &str,
+    limit: usize,
+    min_fit: &str,
+    runtime_filter: &str,
+    capability: Option<&str>,
+    license: Option<&str>,
+    json: bool,
+    codes: bool,
+    csv: bool,
+    specs: &SystemSpecs,
+    db: &ModelDatabase,
+    context_limit: Option<u32>,
+) {
+    let fail = |kind: &str, message: &str| -> ! {
+        if json && !csv {
+            display::display_json_error(kind, message);
+        } else {
+            eprintln!("Error: {}", message);
+        }
+        std::process::exit(1);
+    };
+    if family.trim().is_empty() {
+        fail(
+            "family_invalid",
+            "--family needs a model family name, e.g. GLM-5.3",
+        );
+    }
+    // The ranking sizes safetensors repos the way vLLM serves them, which
+    // describes nothing on a backend vLLM does not run on.
+    if !matches!(
+        specs.backend,
+        llmfit_core::hardware::GpuBackend::Cuda | llmfit_core::hardware::GpuBackend::Rocm
+    ) || !specs.has_gpu
+    {
+        fail(
+            "family_needs_vllm_hardware",
+            "--family ranks variants for vLLM serving, which needs NVIDIA (CUDA) or AMD (ROCm) GPUs; use it with --cluster, or on a machine with such a GPU",
+        );
+    }
+    if !matches!(runtime_filter.to_lowercase().as_str(), "any" | "vllm") {
+        fail(
+            "family_runtime_unsupported",
+            "--family ranks variants for vLLM serving; drop --runtime or pass --runtime vllm",
+        );
+    }
+    if capability.is_some() {
+        fail(
+            "family_filter_unsupported",
+            "--family cannot be combined with --capability: every variant of a family shares the base model's capabilities",
+        );
+    }
+    let min_level = match min_fit.to_lowercase().as_str() {
+        "perfect" => llmfit_core::fit::FitLevel::Perfect,
+        "good" => llmfit_core::fit::FitLevel::Good,
+        "marginal" => llmfit_core::fit::FitLevel::Marginal,
+        other => fail(
+            "min_fit_invalid",
+            &format!(
+                "Unknown --min-fit '{}'. Valid options: perfect, good, marginal",
+                other
+            ),
+        ),
+    };
+
+    let mut ranking = llmfit_core::family::rank_family(
+        db.get_all_models(),
+        family,
+        specs,
+        context_limit,
+        min_level,
+    );
+    if ranking.analysed == 0 && ranking.skipped.is_empty() {
+        fail(
+            "family_not_found",
+            &format!(
+                "No catalog model is named '{}'. Try `llmfit search {}` to see what the catalog calls it.",
+                family.trim(),
+                family.trim()
+            ),
+        );
+    }
+    if let Some(lic) = license {
+        ranking
+            .fits
+            .retain(|f| llmfit_core::models::matches_license_filter(&f.model.license, lic));
+    }
+
+    // What the ranking covered, on stderr so stdout stays one document.
+    let fitting = ranking.fits.len();
+    eprintln!(
+        "Family {}: {} vLLM-servable variant{} in the catalog, {} fit{}{}",
+        family.trim(),
+        ranking.analysed,
+        if ranking.analysed == 1 { "" } else { "s" },
+        fitting,
+        if fitting == 1 { "s" } else { "" },
+        ranking
+            .selection_reference
+            .as_deref()
+            .map_or(String::new(), |r| format!("; base repo {r}")),
+    );
+    for reason in [
+        llmfit_core::family::SkipReason::NotVllmFormat,
+        llmfit_core::family::SkipReason::DifferentArchitecture,
+    ] {
+        let n = ranking.skipped.iter().filter(|(_, r)| *r == reason).count();
+        if n > 0 {
+            eprintln!("  left out {}: {}", n, reason.label());
+        }
+    }
+
+    let mut fits = ranking.fits;
+    fits.truncate(limit);
+    if csv {
+        display::display_csv_fits(&fits);
+    } else if json {
+        display::display_json_fits(specs, &fits, codes);
     } else {
         if !fits.is_empty() {
             specs.display();
@@ -4622,6 +4779,7 @@ fn main() {
                 license,
                 json,
                 output_llamacpp,
+                family,
             } => {
                 run_recommend(
                     limit,
@@ -4635,6 +4793,7 @@ fn main() {
                     cli.codes,
                     cli.csv,
                     output_llamacpp,
+                    family,
                     &overrides,
                     context_limit,
                 );

@@ -1,6 +1,6 @@
 # Cluster mode
 
-Check which models fit across several machines before you launch anything: a homelab of DGX Sparks, or a few multi-GPU servers running Ray and vLLM.
+Check which models fit across several machines before you launch anything: a homelab of DGX Sparks, a few multi-GPU servers running Ray and vLLM, or the GPU nodes of a Kubernetes cluster.
 
 [← Back to README](../README.md) · [CLI & automation](cli.md) · [How it works](how-it-works.md)
 
@@ -11,15 +11,16 @@ Check which models fit across several machines before you launch anything: a hom
 - **Know before you launch.** Find out whether a model fits across your machines before you spend an hour starting vLLM on them.
 - **Catch splits vLLM would refuse.** Most models can't be split 3 ways. On 3 × DGX Spark, llmfit tells you how many GPUs each model can actually use, and when a model needs every node it plans tensor parallelism inside each node and pipeline parallelism across nodes, the way vLLM runs it, instead of you finding out from a vLLM startup crash.
 - **One file you can review.** Ray discovery writes a single `cluster.toml` with every node's GPUs, VRAM, RAM and cores, so you don't have to tally them up by hand.
-- **Works with what you already run, and changes nothing.** llmfit reads Ray's dashboard once, at setup, and plans for vLLM. It never launches, schedules or changes anything on the cluster.
+- **Works with what you already run, and changes nothing.** llmfit reads Ray's dashboard or your Kubernetes nodes once, at setup, and plans for vLLM. It never launches, schedules or changes anything on the cluster.
 
 ## Contents
 
 1. [Homelab: 3 × DGX Spark discovered through Ray](#1-homelab-3--dgx-spark-discovered-through-ray)
 2. [A hand-written cluster.toml, without Ray](#2-a-hand-written-clustertoml-without-ray)
-3. [Switching cluster mode on and off](#3-switching-cluster-mode-on-and-off)
-4. [Reference](#reference)
-5. [Limits today](#limits-today)
+3. [Kubernetes: the GPUs that are free right now](#3-kubernetes-the-gpus-that-are-free-right-now)
+4. [Switching cluster mode on and off](#4-switching-cluster-mode-on-and-off)
+5. [Reference](#reference)
+6. [Limits today](#limits-today)
 
 > **About the output below.** Every block was captured from a real `llmfit` build. Ray discovery was run against a mock Ray Dashboard that serves a `/nodes?view=summary` response in Ray's format and requires a token, so the hostnames, IPs and the `120 GB` VRAM value are example inputs, not measurements. Config paths are shortened to `~`. The tok/s lines are llmfit's own estimates, not benchmarks. Long output is trimmed where marked with `…`.
 
@@ -344,7 +345,105 @@ Error: Invalid cluster config ~/.config/llmfit/cluster.toml: cluster config vers
 
 ---
 
-## 3. Switching cluster mode on and off
+## 3. Kubernetes: the GPUs that are free right now
+
+> **About the output below.** Captured from a real `llmfit` build run against a stand-in `kubectl` that serves canned `get nodes` and `get pods` JSON for eight 8-GPU B200 nodes, so the node names, IPs and context name are example inputs.
+
+### Discover the cluster
+
+**What you run.** Point `cluster init` at a kubeconfig. llmfit runs `kubectl` for you, so whatever sign-in the kubeconfig uses (OIDC, exec plugins, client certificates) works as it does in your shell. Use `--kubernetes` instead of `--kubeconfig <path>` to let kubectl find the kubeconfig itself (`KUBECONFIG`, then `~/.kube/config`).
+
+```
+$ llmfit cluster init --kubeconfig ~/.kube/nscale.yaml
+Cluster configured: 8 nodes, 11460 GB total VRAM
+ℹ️  64 of 64 allocatable GPUs are free on 8 nodes; the saved config is a snapshot of this moment, so re-run `llmfit cluster init --kubeconfig` before relying on it later
+```
+
+**What you see.** The same `cluster.toml` as the other sources, one entry per GPU node:
+
+```
+$ llmfit cluster status
+
+  Cluster: kubernetes:nscale-b200-test (free GPUs at init)
+  Nodes:   8
+
+    b200-1 (WORKER) — 10.20.0.1 | NVIDIA B200 | 8× GPU | 179 GB VRAM | 2016 GB RAM | 224 cores
+    b200-2 (WORKER) — 10.20.0.2 | NVIDIA B200 | 8× GPU | 179 GB VRAM | 2016 GB RAM | 224 cores
+    … b200-3 to b200-8 look the same
+
+  Totals:
+    GPUs:     64
+    VRAM:     11460 GB
+    RAM:      16124 GB
+    CPUs:     1792 cores
+```
+
+Where each field comes from:
+
+| Field | Source |
+|---|---|
+| GPU model | `nvidia.com/gpu.product` (GPU Feature Discovery) or `amd.com/gpu.product-name` |
+| VRAM per GPU | `nvidia.com/gpu.memory` (MiB) or `amd.com/gpu.vram` |
+| GPU count | allocatable `nvidia.com/gpu` or `amd.com/gpu`, minus the GPUs requested by pods on the node that have not finished |
+| RAM, CPU cores | the node's `capacity` |
+| Backend | `cuda` for `nvidia.com/gpu`, `rocm` for `amd.com/gpu` |
+
+**How it helps.** The config describes what you could schedule on now, not what the hardware holds in total. When some GPUs are taken, the nodes with none left are dropped and named:
+
+```
+$ llmfit cluster init --kubernetes --context prod -l nvidia.com/gpu.product=NVIDIA-B200
+Cluster configured: 6 nodes, 7879 GB total VRAM
+ℹ️  44 of 64 allocatable GPUs are free on 6 nodes; the saved config is a snapshot of this moment, so re-run `llmfit cluster init --kubeconfig` before relying on it later
+ℹ️  Left out 2 nodes with every GPU allocated: b200-7, b200-8
+ℹ️  Nodes have different numbers of free GPUs (8/8/8/8/8/4); pipeline layouts are sized by the node with the fewest
+```
+
+Cordoned and `NotReady` nodes are left out the same way. CPU-only nodes are never saved, since they hold no shard.
+
+Counting free GPUs needs permission to list pods in every namespace. Without it, the error says so, and `--total-capacity` sizes against every allocatable GPU using the node list alone:
+
+```
+$ llmfit cluster init --kubernetes
+Error: could not initialize cluster from Kubernetes: `kubectl get pods --all-namespaces -o json --field-selector=status.phase!=Succeeded,status.phase!=Failed` failed: Error from server (Forbidden): pods is forbidden: User "alex" cannot list resource "pods" at the cluster scope
+Free GPUs are worked out from the pods on each node, which needs permission to list pods in every namespace. Pass --total-capacity to size against the hardware instead.
+$ llmfit cluster init --kubernetes --total-capacity
+Cluster configured: 8 nodes, 11460 GB total VRAM
+```
+
+### Pick the best variant of a model family
+
+**What you run.** `recommend --family` ranks one family's repos for vLLM on the cluster, highest fidelity first:
+
+```
+$ llmfit --cluster recommend --family GLM-5.3 -n 2 | jq -r '.models[] | [.name, .best_quant, .fit_level, "TP=\(.tp_size)", "\(.memory_required_gb | round) GB"] | @tsv'
+📡 Using cluster config: 8 nodes, 11460 GB total VRAM
+Family GLM-5.3: 42 vLLM-servable variants in the catalog, 42 fit; base repo zai-org/GLM-5.3
+  left out 65: not a vLLM format (EXL, GGUF, MLX or ONNX)
+  left out 55: different architecture from the base repo
+zai-org/GLM-5.3                              BF16  Perfect  TP=64  1536 GB
+zai-org/GLM-5.3-BF16                         BF16  Perfect  TP=64  1536 GB
+```
+
+**What you see.** The 16-bit repos come first here because 64 free B200s hold them; FP8 repos (783 GB) and then 4-bit ones follow further down the list. Each repo is sized at the precision its name declares, not the catalog's label. The catalog records `Q4_K_M` for any repo whose quantization it could not read, which includes full-precision and FP8 safetensors, so `llmfit --cluster info zai-org/GLM-5.3` sizes the 753B model at 467 GB while its 16-bit weights are 1,536 GB. Every fit carries a note saying which precision was used and why:
+
+```
+Family GLM-5.3: served at 16-bit precision (assumed: the base repo names no precision, so its weights are taken as the 16-bit release)
+```
+
+How the family is put together and ranked:
+
+- **Members:** catalog repos whose name contains the family name as whole tokens (`GLM-5.3` does not match `GLM-5.30`).
+- **Left out:** EXL2/EXL3, GGUF, MLX and ONNX repos, which vLLM does not serve; and sibling models that share the name (`GLM-5.3-Flash`, draft heads), recognised by a different architecture, layer count or hidden size from the base repo, by being under a quarter of its size, or by being named after such a sibling.
+- **Precision:** `BF16`/`FP16` in the name is 16-bit; `NVFP4`, `MXFP4`, `AWQ`, `GPTQ`, `INT4`, `W4A…` are 4-bit, including mixes such as `INT4-FP8Mix`; `FP8`, `INT8`, `W8A…` are 8-bit (1 byte per parameter). The base repo itself is taken as 16-bit. A repo that names no precision is sized at the catalog's label and ranked last.
+- **Order:** highest precision that fits; then repos whose name does not say the weights were modified (abliterated, uncensored, pruned, distilled); then the base repo's org; then fit level and score.
+
+On a single 8-GPU node (1,432 GB) the 16-bit weights no longer fit, so the first pick becomes an FP8 repo.
+
+**How it helps.** You get the highest-fidelity build of a model that the free GPUs hold, with the TP and PP sizes to start vLLM with, without reading forty repo names.
+
+---
+
+## 4. Switching cluster mode on and off
 
 Cluster mode is opt-in. A saved config never changes the results for the machine you're on until you pass `--cluster`:
 
@@ -366,11 +465,14 @@ Cluster config removed.
 |---|---|
 | `llmfit cluster init` | Interactive setup. It tries the Ray Dashboard over plain HTTP first and falls back to manual entry. For HTTPS, use `--ray-url https://…`. |
 | `llmfit cluster init --ray-url <url>` | Non-interactive discovery from a Ray Dashboard URL (`http://`, `https://`, `host:port` or `[ipv6]:port`). The port defaults to 443 for `https://` and to 8265 otherwise. Only ALIVE nodes (or entries with no state) are counted, and nodes without an address are skipped. Writes `cluster.toml`. |
+| `llmfit cluster init --kubeconfig <path>` | Non-interactive discovery of GPU nodes through `kubectl`, recording the GPUs no unfinished pod has requested. `--kubernetes` (alias `--k8s`) uses kubectl's own kubeconfig lookup. `--context <name>` picks a context, `--selector`/`-l <labels>` limits the nodes read, and `--total-capacity` counts every allocatable GPU without listing pods. Cordoned, `NotReady`, fully allocated and CPU-only nodes are left out. Writes `cluster.toml`. |
+| `LLMFIT_KUBECTL` | The binary to run instead of `kubectl` on `PATH` (for example `oc`). |
+| `recommend --family <name>` | Ranks one model family's vLLM-servable repos, each sized at the precision its name declares, highest precision that fits first. Needs CUDA or ROCm GPUs, so it is normally used with `--cluster`. Cannot be combined with `--use-case`, `--force-runtime`, `--capability` or `--output-llamacpp`. |
 | `llmfit cluster status` | Prints the saved cluster. Add `--json` for machine-readable output. |
 | `llmfit cluster clear` | Deletes the saved cluster config. |
 | `--cluster` / `--no-cluster` | Score against the saved cluster, or skip it and hide the hint. |
 | `--memory <size>` with `--cluster` | Overrides per-GPU VRAM for every GPU, for example when Ray reported none. The banner then shows the pool actually used, e.g. `📡 Using cluster config: 2 nodes, 100 GB usable VRAM (VRAM override; config says 253 GB)`. |
-| `--json` | `cluster init --json --ray-url <url>` prints the discovered cluster plus a `warnings` array; without `--ray-url` it refuses (`ray_url_required`), since the interactive prompts can't share stdout with JSON. `cluster clear --json` prints `{"removed": true}`. Errors from `cluster init`, `cluster status`, `cluster clear` and `--cluster --json` (and `--cluster recommend`, which prints JSON by default) are a JSON error document (`{"error": {"kind", "message"}}`) on stdout with exit code 1, as other `--json` commands do. |
+| `--json` | `cluster init --json --ray-url <url>` prints the discovered cluster plus a `warnings` array (Kubernetes discovery adds a `notes` array describing the snapshot); with neither `--ray-url` nor a Kubernetes flag it refuses (`ray_url_required`), since the interactive prompts can't share stdout with JSON. `cluster clear --json` prints `{"removed": true}`. Errors from `cluster init`, `cluster status`, `cluster clear` and `--cluster --json` (and `--cluster recommend`, which prints JSON by default) are a JSON error document (`{"error": {"kind", "message"}}`) on stdout with exit code 1, as other `--json` commands do. |
 | `RAY_AUTH_TOKEN`, `RAY_AUTH_TOKEN_PATH`, `~/.ray/auth_token` | Ray auth token, checked in that order and sent as `Authorization: Bearer`. An unreadable or empty `RAY_AUTH_TOKEN_PATH` is an error. |
 | `cluster.toml` `version` | Schema version. Files without it load as `1`. Unknown keys are rejected. |
 
@@ -392,4 +494,7 @@ How llmfit sizes a cluster:
 - **Speed is a ceiling.** Multi-node tok/s uses a flat interconnect factor and, for pipelines, an uncalibrated per-hop placeholder (#1227). Neither has been measured. Treat it as an upper bound.
 - **Memory is optimistic.** Per-GPU runtime overhead and per-architecture KV-cache layouts aren't counted yet. KV replication is counted for standard attention; MLA models (DeepSeek V2/V3, Kimi K2) aren't adjusted.
 - **Planned, not here yet:** measured pipeline hop costs (#1227), replica counts per cluster, and an `--emit vllm` launch command.
-- **No orchestration, ever.** llmfit reads Ray once, at setup. It never launches, schedules or changes anything on the cluster.
+- **Kubernetes free capacity is a snapshot.** The free-GPU count is taken once, at `cluster init`, and goes stale as pods start and stop. It counts whole-GPU requests for `nvidia.com/gpu` and `amd.com/gpu` only: GPUs handed out through DRA claims, time-slicing or MPS replicas, and renamed resources are not understood. RAM and CPU are node capacity, not what is free. Taints and quotas are not checked.
+- **Family ranking reads names.** Precision and "modified weights" come from the repo name, so a repo that names neither is sized at the catalog's label. Repacked 4-bit repos keep the catalog's parameter count, which for some is the packed tensor count, so their memory can be understated.
+- **One big split, not replicas.** On a cluster with room to spare, the planner still spreads one copy over the largest valid TP (TP=64 above) and does not yet prefer the fewest nodes per copy or count replicas.
+- **No orchestration, ever.** llmfit reads Ray or Kubernetes once, at setup. It never launches, schedules or changes anything on the cluster.

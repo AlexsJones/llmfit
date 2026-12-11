@@ -6,15 +6,67 @@ use clap::Subcommand;
 use std::io::{self, BufRead, Write};
 
 use llmfit_core::cluster::{ClusterConfig, ClusterNode, RayEndpoint};
+use llmfit_core::kube::KubeOptions;
 
 /// Sub-commands for `llmfit cluster`.
 #[derive(Subcommand, Debug)]
 pub(crate) enum ClusterAction {
-    /// Initialize cluster configuration interactively (or via Ray Dashboard)
+    /// Initialize cluster configuration interactively, from a Ray Dashboard,
+    /// or from a Kubernetes cluster
+    #[command(long_about = "\
+Initialize cluster configuration interactively, from a Ray Dashboard, or from
+a Kubernetes cluster.
+
+With no flags, prompts for the nodes. With --ray-url, reads them from a Ray
+Dashboard. With --kubeconfig or --kubernetes, reads GPU nodes through kubectl
+and records the GPUs that are free right now (allocatable GPUs minus those
+requested by pods that have not finished).
+
+PRECONDITIONS:
+  Kubernetes discovery needs kubectl on PATH (or LLMFIT_KUBECTL), permission
+  to list nodes and, unless --total-capacity is given, to list pods in every
+  namespace. GPU model and memory come from the node labels the NVIDIA GPU
+  operator (GPU Feature Discovery) or the AMD GPU operator sets.
+
+SIDE EFFECTS:
+  Writes cluster.toml in the llmfit config directory. Only reads from the
+  cluster: `kubectl get nodes` and `kubectl get pods`.
+
+EXAMPLES:
+  llmfit cluster init --ray-url http://10.0.0.1:8265
+  llmfit cluster init --kubeconfig ~/.kube/nscale.yaml
+  llmfit cluster init --kubernetes --context gpu-prod \\
+      --selector nvidia.com/gpu.product=NVIDIA-B200
+  llmfit cluster init --kubeconfig ~/.kube/nscale.yaml --total-capacity")]
     Init {
         /// Ray Dashboard URL to auto-discover from (e.g. http://10.0.0.1:8265)
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["kubeconfig", "kubernetes", "context", "selector", "total_capacity"])]
         ray_url: Option<String>,
+
+        /// Discover GPU nodes from the Kubernetes cluster this kubeconfig
+        /// points at (implies --kubernetes)
+        #[arg(long, value_name = "PATH")]
+        kubeconfig: Option<std::path::PathBuf>,
+
+        /// Discover GPU nodes from Kubernetes using kubectl's own kubeconfig
+        /// lookup (KUBECONFIG, then ~/.kube/config)
+        #[arg(long, visible_alias = "k8s")]
+        kubernetes: bool,
+
+        /// Kubeconfig context to use (default: the current context;
+        /// implies --kubernetes)
+        #[arg(long, value_name = "NAME")]
+        context: Option<String>,
+
+        /// Only read nodes matching this label selector, e.g.
+        /// nvidia.com/gpu.product=NVIDIA-B200 (implies --kubernetes)
+        #[arg(long, short = 'l', value_name = "LABELS")]
+        selector: Option<String>,
+
+        /// Count every allocatable GPU instead of only the free ones. Needs
+        /// no permission to list pods (implies --kubernetes)
+        #[arg(long)]
+        total_capacity: bool,
     },
     /// Show current cluster configuration
     Status,
@@ -31,6 +83,32 @@ fn fail(json: bool, kind: &str, message: &str) -> ! {
         eprintln!("Error: {}", message);
     }
     std::process::exit(1);
+}
+
+/// Where `cluster init` got its nodes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitSource {
+    Ray,
+    Kubernetes,
+    Interactive,
+}
+
+/// What a Kubernetes-discovered config still needs before `--cluster` gives
+/// a meaningful answer. Discovery always sets the backend and never saves a
+/// node without GPUs, so the only gap is a missing per-GPU memory label.
+fn kube_warnings(cluster: &ClusterConfig) -> Vec<String> {
+    if cluster.zero_vram_gpu_nodes().is_empty() {
+        return Vec::new();
+    }
+    let shown_path = ClusterConfig::config_path().map_or_else(
+        || "the cluster config".to_string(),
+        |p| p.display().to_string(),
+    );
+    vec![format!(
+        "Some GPU nodes carry no per-GPU memory label (nvidia.com/gpu.memory or amd.com/gpu.vram); the saved config has gpu_vram_gb = 0 for them. \
+         Pass --memory <per-GPU VRAM> with `--cluster`, or set gpu_vram_gb per node in {}.",
+        shown_path
+    )]
 }
 
 /// The follow-up warnings for a config just discovered from Ray: what the
@@ -61,12 +139,13 @@ fn discovery_warnings(cluster: &ClusterConfig) -> Vec<String> {
 }
 
 /// Warnings `cluster init` prints after saving: everything discovery left
-/// unset for `--ray-url`, and the missing backend for interactive setup.
-fn init_warnings(cluster: &ClusterConfig, from_ray_url: bool) -> Vec<String> {
-    if from_ray_url {
-        discovery_warnings(cluster)
-    } else {
-        backend_warning(cluster).into_iter().collect()
+/// unset for `--ray-url` or Kubernetes, and the missing backend for
+/// interactive setup.
+fn init_warnings(cluster: &ClusterConfig, source: InitSource) -> Vec<String> {
+    match source {
+        InitSource::Ray => discovery_warnings(cluster),
+        InitSource::Kubernetes => kube_warnings(cluster),
+        InitSource::Interactive => backend_warning(cluster).into_iter().collect(),
     }
 }
 
@@ -92,9 +171,13 @@ fn backend_warning(cluster: &ClusterConfig) -> Option<String> {
 
 /// The `cluster init --json` success document: the saved cluster plus the
 /// warnings a terminal user would see.
-fn init_json(cluster: &ClusterConfig, warnings: &[String]) -> serde_json::Value {
+fn init_json(cluster: &ClusterConfig, warnings: &[String], notes: &[String]) -> serde_json::Value {
     let mut doc = cluster_json(cluster);
     doc["warnings"] = serde_json::json!(warnings);
+    // Kubernetes discovery only: what the snapshot covers and leaves out.
+    if !notes.is_empty() {
+        doc["notes"] = serde_json::json!(notes);
+    }
     doc
 }
 
@@ -110,8 +193,28 @@ fn configured_line(cluster: &ClusterConfig) -> String {
 /// Run a `llmfit cluster` subcommand. Exits the process with status 1 on error.
 pub(crate) fn run(action: ClusterAction, json: bool) {
     match action {
-        ClusterAction::Init { ray_url } => {
-            let from_ray = ray_url.is_some();
+        ClusterAction::Init {
+            ray_url,
+            kubeconfig,
+            kubernetes,
+            context,
+            selector,
+            total_capacity,
+        } => {
+            let use_kube = kubernetes
+                || kubeconfig.is_some()
+                || context.is_some()
+                || selector.is_some()
+                || total_capacity;
+            let source = if ray_url.is_some() {
+                InitSource::Ray
+            } else if use_kube {
+                InitSource::Kubernetes
+            } else {
+                InitSource::Interactive
+            };
+            // Kubernetes discovery only: what the snapshot covers.
+            let mut notes: Vec<String> = Vec::new();
             let cluster = match ray_url {
                 // Non-interactive path: a --ray-url was supplied, so discover
                 // the cluster straight from the Ray Dashboard API. Never drop
@@ -133,29 +236,53 @@ pub(crate) fn run(action: ClusterAction, json: bool) {
                     }
                     cluster
                 }
+                // Non-interactive too: read the nodes through kubectl.
+                None if use_kube => {
+                    let opts = KubeOptions {
+                        kubeconfig,
+                        context,
+                        selector,
+                        total_capacity,
+                    };
+                    let found = llmfit_core::kube::discover(&opts).unwrap_or_else(|e| {
+                        fail(
+                            json,
+                            "cluster_discovery_failed",
+                            &format!("could not initialize cluster from Kubernetes: {}", e),
+                        )
+                    });
+                    if let Err(e) = found.cluster.save() {
+                        fail(json, "cluster_config_write_failed", &e);
+                    }
+                    notes = found.notes;
+                    found.cluster
+                }
                 // The interactive prompts write to stdout, which would corrupt
-                // a JSON document; `--json` needs the non-interactive path.
+                // a JSON document; `--json` needs a non-interactive path.
                 None if json => fail(
                     json,
                     "ray_url_required",
-                    "`cluster init --json` needs --ray-url <dashboard URL>; run `llmfit cluster init` without --json to enter nodes interactively",
+                    "`cluster init --json` needs --ray-url <dashboard URL> or --kubeconfig <path> (or --kubernetes); run `llmfit cluster init` without --json to enter nodes interactively",
                 ),
                 None => {
                     interactive_init().unwrap_or_else(|e| fail(json, "cluster_init_failed", &e))
                 }
             };
-            // --ray-url discovery leaves fields for the user to fill in. The
+            // Discovery leaves fields for the user to fill in. The
             // interactive prompts ask for GPU count and VRAM, but not the
             // backend, which its Ray discovery can still leave unset.
-            let warnings = init_warnings(&cluster, from_ray);
+            let warnings = init_warnings(&cluster, source);
             if json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&init_json(&cluster, &warnings))
+                    serde_json::to_string_pretty(&init_json(&cluster, &warnings, &notes))
                         .expect("JSON serialization failed")
                 );
             } else {
                 println!("{}", configured_line(&cluster));
+                for n in &notes {
+                    eprintln!("ℹ️  {}", n);
+                }
                 for w in &warnings {
                     eprintln!("⚠️  {}", w);
                 }
@@ -588,7 +715,7 @@ mod tests {
         assert!(discovery_warnings(&cluster).is_empty());
         // The JSON document carries the same warnings and the node backend.
         cluster.nodes[0].backend = None;
-        let doc = init_json(&cluster, &discovery_warnings(&cluster));
+        let doc = init_json(&cluster, &discovery_warnings(&cluster), &[]);
         assert_eq!(doc["warnings"].as_array().unwrap().len(), 1);
         assert!(doc["cluster"]["nodes"][0]["backend"].is_null());
     }
@@ -596,11 +723,28 @@ mod tests {
     #[test]
     fn interactive_init_also_names_nodes_without_a_backend() {
         let mut cluster = ClusterConfig::from_nodes("10.0.0.1", vec![node("framework", 1, true)]);
-        let warnings = init_warnings(&cluster, false);
+        let warnings = init_warnings(&cluster, InitSource::Interactive);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("framework") && warnings[0].contains("backend = "));
         cluster.nodes[0].backend = Some(llmfit_core::hardware::GpuBackend::Rocm);
-        assert!(init_warnings(&cluster, false).is_empty());
+        assert!(init_warnings(&cluster, InitSource::Interactive).is_empty());
+    }
+
+    #[test]
+    fn kubernetes_init_warns_only_about_missing_gpu_memory() {
+        // No backend set, which Ray discovery would warn about: Kubernetes
+        // discovery always sets it, so only missing VRAM is reported.
+        let mut cluster = ClusterConfig::from_nodes("10.0.0.1", vec![node("b200-1", 8, false)]);
+        assert!(init_warnings(&cluster, InitSource::Kubernetes).is_empty());
+        cluster.nodes[0].gpu_vram_gb = 0.0;
+        let warnings = init_warnings(&cluster, InitSource::Kubernetes);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("nvidia.com/gpu.memory") && warnings[0].contains("--memory"));
+        // Snapshot notes are a separate JSON key, present only when there are any.
+        let notes = ["8 of 8 allocatable GPUs are free on 1 node".to_string()];
+        let doc = init_json(&cluster, &warnings, &notes);
+        assert_eq!(doc["notes"].as_array().unwrap().len(), 1);
+        assert!(init_json(&cluster, &warnings, &[]).get("notes").is_none());
     }
 
     #[test]

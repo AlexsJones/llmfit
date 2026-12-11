@@ -1,0 +1,697 @@
+//! Picking the best variant of a model family for vLLM serving.
+//!
+//! A family is one base model and the repos that republish it at other
+//! precisions: `zai-org/GLM-5.3`, `…/GLM-5.3-FP8`, `…/GLM-5.3-NVFP4` and so
+//! on. Given a family name, this module finds its catalog entries, works out
+//! the precision vLLM would serve each one at, and ranks the ones that fit:
+//! highest fidelity first.
+//!
+//! The catalog cannot be trusted for the precision. Its scraper records
+//! `Q4_K_M` for any repo whose quantization config it does not recognise,
+//! which covers full-precision and FP8 safetensors repos alike, so a 2
+//! bytes/param checkpoint is otherwise sized as if it were 4-bit. The repo
+//! name is the evidence used here instead (see [`served_precision`]).
+
+use crate::fit::{FitLevel, InferenceRuntime, ModelFit};
+use crate::hardware::SystemSpecs;
+use crate::models::{LlmModel, ModelFormat, quant_bpp};
+
+/// The precision vLLM serves a repo's weights at, ordered from lowest to
+/// highest fidelity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ServedPrecision {
+    /// The repo name does not say, and it is not the family's base repo.
+    /// Sized at the catalog's quantization and ranked last.
+    Unstated,
+    /// 4-bit weights: NVFP4, MXFP4, AWQ, GPTQ, AutoRound, INT4, W4A16, and
+    /// mixes that are mostly 4-bit.
+    FourBit,
+    /// 8-bit weights: FP8, INT8, W8A8, MXFP8.
+    EightBit,
+    /// 16-bit weights as released: BF16 or FP16.
+    Full,
+}
+
+impl ServedPrecision {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ServedPrecision::Full => "16-bit",
+            ServedPrecision::EightBit => "8-bit",
+            ServedPrecision::FourBit => "4-bit",
+            ServedPrecision::Unstated => "unstated",
+        }
+    }
+}
+
+/// Why a catalog entry that matched the family name is not a candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// EXL2/EXL3, GGUF, MLX or ONNX weights, which vLLM does not serve.
+    NotVllmFormat,
+    /// A different model that shares the name (a `-Flash` sibling, a draft
+    /// head): its architecture, layer count or hidden size differs from the
+    /// base repo, it is under a quarter of the base repo's size, or it is
+    /// named after a sibling that is.
+    DifferentArchitecture,
+}
+
+impl SkipReason {
+    pub fn label(&self) -> &'static str {
+        match self {
+            SkipReason::NotVllmFormat => "not a vLLM format (EXL, GGUF, MLX or ONNX)",
+            SkipReason::DifferentArchitecture => "different architecture from the base repo",
+        }
+    }
+}
+
+/// One servable variant of a family.
+#[derive(Debug, Clone)]
+pub struct FamilyMember {
+    /// The catalog entry, with `quantization` set to the served precision
+    /// when the name shows the catalog's label is wrong.
+    pub model: LlmModel,
+    pub precision: ServedPrecision,
+    /// How the precision was decided, for the fit notes.
+    pub basis: String,
+    /// The repo name says the weights were changed, not just re-encoded
+    /// (see [`is_modified_weights`]).
+    pub modified: bool,
+}
+
+/// The catalog entries of one family.
+#[derive(Debug, Clone, Default)]
+pub struct FamilySelection {
+    /// The base repo the others were compared against, when one was found.
+    pub reference: Option<String>,
+    pub members: Vec<FamilyMember>,
+    pub skipped: Vec<(String, SkipReason)>,
+}
+
+/// The repo part of `org/repo`.
+fn basename(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
+}
+
+/// The org part of `org/repo`, lowercased; empty when there is none.
+fn org(name: &str) -> String {
+    name.rsplit_once('/')
+        .map_or(String::new(), |(org, _)| org.to_lowercase())
+}
+
+/// Whether `family` appears in `repo` as a whole run of tokens: `glm-5.3`
+/// matches `GLM-5.3-FP8` and `keys-GLM-5.3`, but not `GLM-5.30` or
+/// `XGLM-5.3`. Both sides are compared case-insensitively.
+pub fn name_in_family(repo: &str, family: &str) -> bool {
+    let repo = basename(repo).to_lowercase();
+    let family = family.trim().to_lowercase();
+    if family.is_empty() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(at) = repo[from..].find(&family) {
+        let start = from + at;
+        let end = start + family.len();
+        let before_ok = repo[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = repo[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+        while !repo.is_char_boundary(from) {
+            from += 1;
+        }
+    }
+    false
+}
+
+/// True for weights vLLM does not load: ExLlama, GGUF, MLX and ONNX repos.
+fn is_not_vllm_format(model: &LlmModel) -> bool {
+    let name = basename(&model.name).to_lowercase();
+    matches!(model.format, ModelFormat::Mlx | ModelFormat::Onnx)
+        || model.is_mlx_model()
+        || model.is_mlx_only()
+        || !model.gguf_sources.is_empty() && name.contains("gguf")
+        || ["exl2", "exl3", "exlr", "gguf", "bpw", "onnx"]
+            .iter()
+            .any(|marker| name.contains(marker))
+}
+
+/// The precision a repo's name declares, and the quantization label to size
+/// it at when that differs from the catalog's.
+///
+/// 4-bit markers are checked before 8-bit ones: `INT4-FP8Mix`, `MXFP4xFP8`
+/// and `W4AFP8` keep most weights at 4 bits and only a few layers (or the
+/// activations) at 8. `is_base_repo` marks the family's own repo, whose
+/// unlabelled weights are the 16-bit release.
+pub fn served_precision(
+    name: &str,
+    catalog_quant: &str,
+    is_base_repo: bool,
+) -> (ServedPrecision, Option<&'static str>, String) {
+    let repo = basename(name).to_lowercase();
+    let has = |markers: &[&'static str]| -> Option<&'static str> {
+        markers.iter().find(|m| repo.contains(**m)).copied()
+    };
+
+    if let Some(m) = has(&["bf16", "fp16", "fp32"]) {
+        return (
+            ServedPrecision::Full,
+            Some("BF16"),
+            format!("\"{m}\" in the repo name"),
+        );
+    }
+    if let Some(m) = has(&[
+        "nvfp4",
+        "mxfp4",
+        "fp4",
+        "awq",
+        "gptq",
+        "autoround",
+        "int4",
+        "w4a",
+        "4bit",
+        "4-bit",
+    ]) {
+        return (
+            ServedPrecision::FourBit,
+            None,
+            format!("\"{m}\" in the repo name"),
+        );
+    }
+    if let Some(m) = has(&["mxfp8", "fp8", "int8", "w8a", "8bit", "8-bit"]) {
+        // Keep an 8-bit label the catalog already has (MXFP8, AWQ-8bit).
+        let known_8bit = (quant_bpp(catalog_quant) - 1.0).abs() < 0.1;
+        return (
+            ServedPrecision::EightBit,
+            (!known_8bit).then_some("FP8"),
+            format!("\"{m}\" in the repo name"),
+        );
+    }
+    match catalog_quant {
+        "BF16" | "F16" | "F32" => (
+            ServedPrecision::Full,
+            None,
+            format!("catalog quantization {catalog_quant}"),
+        ),
+        _ if is_base_repo => (
+            ServedPrecision::Full,
+            Some("BF16"),
+            "assumed: the base repo names no precision, so its weights are taken as the 16-bit release".to_string(),
+        ),
+        _ => (
+            ServedPrecision::Unstated,
+            None,
+            format!("the repo name does not say; sized at the catalog's {catalog_quant}"),
+        ),
+    }
+}
+
+/// True when a repo name says the weights themselves were changed:
+/// abliterated or otherwise "uncensored" fine-tunes, pruned or distilled
+/// builds. Such a repo is not the base model at another precision, so the
+/// ranking puts it after plain re-encodings of the same precision.
+pub fn is_modified_weights(name: &str) -> bool {
+    let repo = basename(name).to_lowercase();
+    [
+        "abliterat",
+        "uncensored",
+        "derestricted",
+        "derisked",
+        "heretic",
+        "pruned",
+        "reap",
+        "distill",
+    ]
+    .iter()
+    .any(|marker| repo.contains(marker))
+}
+
+/// The token that follows the family name in a repo name: `flash` for
+/// `GLM-5.3-Flash-FP8` in family `GLM-5.3`. `None` when nothing follows.
+fn token_after_family(name: &str, family_lower: &str) -> Option<String> {
+    let repo = basename(name).to_lowercase();
+    let rest = &repo[repo.find(family_lower)? + family_lower.len()..];
+    rest.split(|c: char| !c.is_alphanumeric())
+        .find(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
+/// The family's base repo: an entry whose repo name is exactly the family
+/// name, the earliest-released one when several orgs publish it (the
+/// original appears before its mirrors).
+fn reference_model<'a>(matches: &[&'a LlmModel], family: &str) -> Option<&'a LlmModel> {
+    let family = family.trim().to_lowercase();
+    matches
+        .iter()
+        .filter(|m| basename(&m.name).to_lowercase() == family)
+        .min_by(|a, b| {
+            let date = |m: &LlmModel| m.release_date.clone().unwrap_or_else(|| "9999".to_string());
+            date(a).cmp(&date(b)).then_with(|| a.name.cmp(&b.name))
+        })
+        .copied()
+}
+
+/// Find the catalog entries of `family` that vLLM could serve.
+pub fn select_family(models: &[LlmModel], family: &str) -> FamilySelection {
+    let matches: Vec<&LlmModel> = models
+        .iter()
+        .filter(|m| name_in_family(&m.name, family))
+        .collect();
+    let reference = reference_model(&matches, family);
+    let mut selection = FamilySelection {
+        reference: reference.map(|m| m.name.clone()),
+        ..Default::default()
+    };
+    let family_lower = family.trim().to_lowercase();
+    // Whether the catalog shows `model` to be a different network from the
+    // base repo. Unknown fields cannot show a difference.
+    let differs = |model: &LlmModel| {
+        reference.is_some_and(|r| {
+            let differ =
+                |a: Option<u32>, b: Option<u32>| matches!((a, b), (Some(a), Some(b)) if a != b);
+            let arch_differs = matches!(
+                (r.architecture.as_deref(), model.architecture.as_deref()),
+                (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b)
+            );
+            arch_differs
+                || differ(r.num_hidden_layers, model.num_hidden_layers)
+                || differ(r.hidden_size, model.hidden_size)
+                // A repack reports fewer elements than the base repo (packed
+                // 4-bit tensors come to about half), never a small fraction.
+                || model.params_b() < r.params_b() * 0.25
+        })
+    };
+    // Sibling models name themselves after the family (`GLM-5.3-Flash`). A
+    // repack of a sibling whose own dimensions are missing from the catalog
+    // is still that sibling, so it is recognised by the same next token.
+    let sibling_tokens: Vec<String> = matches
+        .iter()
+        .filter(|m| differs(m))
+        .filter_map(|m| token_after_family(&m.name, &family_lower))
+        .filter(|t| !is_precision_token(t))
+        .collect();
+    for model in matches {
+        if is_not_vllm_format(model) {
+            selection
+                .skipped
+                .push((model.name.clone(), SkipReason::NotVllmFormat));
+            continue;
+        }
+        let named_after_sibling = token_after_family(&model.name, &family_lower)
+            .is_some_and(|t| sibling_tokens.contains(&t));
+        if differs(model) || named_after_sibling {
+            selection
+                .skipped
+                .push((model.name.clone(), SkipReason::DifferentArchitecture));
+            continue;
+        }
+        let is_base = basename(&model.name).to_lowercase() == family_lower;
+        let (precision, relabel, basis) =
+            served_precision(&model.name, &model.quantization, is_base);
+        let modified = is_modified_weights(&model.name);
+        let mut model = model.clone();
+        if let Some(label) = relabel {
+            model.quantization = label.to_string();
+        }
+        selection.members.push(FamilyMember {
+            model,
+            precision,
+            basis,
+            modified,
+        });
+    }
+    selection
+}
+
+/// True for a name token that states a precision or packing (`fp8`,
+/// `nvfp4`, `bf16`, `w4a16`, `awq`), which describes the same model and so
+/// never marks a sibling.
+fn is_precision_token(token: &str) -> bool {
+    let (precision, _, _) = served_precision(token, "", false);
+    precision != ServedPrecision::Unstated
+}
+
+/// A family's variants analysed against `system` and ranked.
+pub struct FamilyRanking {
+    pub selection_reference: Option<String>,
+    /// Variants that fit at `min_fit` or better, best first.
+    pub fits: Vec<ModelFit>,
+    /// Servable variants that were analysed, fitting or not.
+    pub analysed: usize,
+    pub skipped: Vec<(String, SkipReason)>,
+}
+
+fn fit_rank(level: FitLevel) -> u8 {
+    match level {
+        FitLevel::Perfect => 3,
+        FitLevel::Good => 2,
+        FitLevel::Marginal => 1,
+        FitLevel::TooTight => 0,
+    }
+}
+
+/// Analyse every servable variant of `family` for vLLM on `system` and rank
+/// the ones that fit.
+///
+/// Order: highest served precision first; then repos whose weights are not
+/// modified (see [`is_modified_weights`]); then repos from the base repo's
+/// org; then the better fit level, the higher score, and the name.
+///
+/// `min_fit` is the lowest fit level kept (`TooTight` keeps everything).
+pub fn rank_family(
+    models: &[LlmModel],
+    family: &str,
+    system: &SystemSpecs,
+    context_limit: Option<u32>,
+    min_fit: FitLevel,
+) -> FamilyRanking {
+    let selection = select_family(models, family);
+    let reference_org = selection.reference.as_deref().map(org);
+    let analysed = selection.members.len();
+
+    let mut ranked: Vec<(ServedPrecision, bool, bool, ModelFit)> = selection
+        .members
+        .iter()
+        .map(|member| {
+            let mut fit = ModelFit::analyze_with_forced_runtime(
+                &member.model,
+                system,
+                context_limit,
+                Some(InferenceRuntime::Vllm),
+            );
+            fit.notes.push(format!(
+                "Family {}: served at {} precision ({})",
+                family.trim(),
+                member.precision.label(),
+                member.basis
+            ));
+            if member.modified {
+                fit.notes.push(format!(
+                    "Family {}: the repo name says these weights are modified (fine-tuned, pruned or distilled), so it ranks after plain re-encodings at the same precision",
+                    family.trim()
+                ));
+            }
+            let same_org = reference_org
+                .as_deref()
+                .is_some_and(|o| !o.is_empty() && org(&member.model.name) == o);
+            (member.precision, !member.modified, same_org, fit)
+        })
+        .filter(|(_, _, _, fit)| fit_rank(fit.fit_level) >= fit_rank(min_fit).max(1))
+        .collect();
+
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then(b.2.cmp(&a.2))
+            .then(fit_rank(b.3.fit_level).cmp(&fit_rank(a.3.fit_level)))
+            .then(b.3.score.total_cmp(&a.3.score))
+            .then_with(|| a.3.model.name.cmp(&b.3.model.name))
+    });
+
+    FamilyRanking {
+        selection_reference: selection.reference,
+        fits: ranked.into_iter().map(|(_, _, _, fit)| fit).collect(),
+        analysed,
+        skipped: selection.skipped,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::{ClusterConfig, ClusterNode};
+    use crate::hardware::GpuBackend;
+
+    fn model(name: &str, params_b: f64, quant: &str, layers: u32, released: &str) -> LlmModel {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "provider": name.split('/').next().unwrap(),
+            "parameter_count": format!("{params_b}B"),
+            "parameters_raw": (params_b * 1e9) as u64,
+            "min_ram_gb": params_b * 0.6,
+            "recommended_ram_gb": params_b,
+            "min_vram_gb": params_b * 0.55,
+            "quantization": quant,
+            "context_length": 131072,
+            "use_case": "General purpose text generation",
+            "release_date": released,
+            "num_hidden_layers": layers,
+            "hidden_size": 8192,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 8
+        }))
+        .unwrap()
+    }
+
+    /// A catalog entry the scraper found no config dimensions for.
+    fn unknown_dims(name: &str, params_b: f64) -> LlmModel {
+        let mut m = model(name, params_b, "Q4_K_M", 0, "2026-09-12");
+        m.num_hidden_layers = None;
+        m.hidden_size = None;
+        m
+    }
+
+    fn catalog() -> Vec<LlmModel> {
+        vec![
+            model("zai-org/GLM-5.3", 750.0, "Q4_K_M", 80, "2026-08-28"),
+            model("mirror/GLM-5.3", 750.0, "Q4_K_M", 80, "2026-09-02"),
+            model("zai-org/GLM-5.3-FP8", 750.0, "Q4_K_M", 80, "2026-08-29"),
+            model("other/GLM-5.3-FP8", 750.0, "Q4_K_M", 80, "2026-08-30"),
+            model("nvidia/GLM-5.3-NVFP4", 750.0, "NVFP4", 80, "2026-09-21"),
+            model("lab/GLM-5.3-INT4-FP8Mix", 750.0, "Q4_K_M", 80, "2026-09-01"),
+            model("lab/GLM-5.3-PTPC", 750.0, "Q4_K_M", 80, "2026-09-01"),
+            model("zai-org/GLM-5.3-Flash", 300.0, "Q4_K_M", 40, "2026-09-10"),
+            unknown_dims("lab/GLM-5.3-Flash-Uncensored-FP8", 300.0),
+            unknown_dims("lab/GLM-5.3-speculator", 1.2),
+            model(
+                "lab/GLM-5.3-ABLITERATED-FP8",
+                750.0,
+                "Q4_K_M",
+                80,
+                "2026-08-29",
+            ),
+            model("lab/GLM-5.3-EXL3-3.0bpw", 750.0, "Q4_K_M", 80, "2026-09-01"),
+            model(
+                "mlx-community/GLM-5.3-4bit",
+                750.0,
+                "Q4_K_M",
+                80,
+                "2026-09-01",
+            ),
+            model("zai-org/GLM-5.30", 10.0, "Q4_K_M", 80, "2026-09-01"),
+            model("zai-org/GLM-4.7", 185.0, "Q4_K_M", 60, "2026-01-01"),
+        ]
+    }
+
+    /// `nodes` × 8 B200-class GPUs.
+    fn b200_cluster(nodes: usize) -> SystemSpecs {
+        ClusterConfig::from_nodes(
+            "10.0.0.1",
+            (1..=nodes)
+                .map(|i| ClusterNode {
+                    hostname: format!("b200-{i}"),
+                    ip: format!("10.0.0.{i}"),
+                    gpu_name: "NVIDIA B200".to_string(),
+                    gpu_vram_gb: 179.0,
+                    total_ram_gb: 2015.0,
+                    cpu_cores: 224,
+                    gpu_count: 8,
+                    unified_memory: false,
+                    is_head: false,
+                    backend: Some(GpuBackend::Cuda),
+                })
+                .collect(),
+        )
+        .to_system_specs()
+    }
+
+    #[test]
+    fn family_names_match_on_token_boundaries() {
+        assert!(name_in_family("zai-org/GLM-5.3", "glm-5.3"));
+        assert!(name_in_family("zai-org/GLM-5.3-FP8", "GLM-5.3"));
+        assert!(name_in_family("x/keys-GLM-5.3-speculator", "GLM-5.3"));
+        assert!(!name_in_family("zai-org/GLM-5.30", "GLM-5.3"));
+        assert!(!name_in_family("zai-org/XGLM-5.3", "GLM-5.3"));
+        assert!(!name_in_family("zai-org/GLM-5.2", "GLM-5.3"));
+        // The org is not part of the family name.
+        assert!(!name_in_family("GLM-5.3/other-model", "GLM-5.3"));
+        assert!(!name_in_family("zai-org/GLM-5.3", "  "));
+    }
+
+    #[test]
+    fn precision_is_read_from_the_repo_name() {
+        let p = |name: &str, quant: &str, base: bool| {
+            let (precision, relabel, _) = served_precision(name, quant, base);
+            (precision, relabel)
+        };
+        assert_eq!(
+            p("zai-org/GLM-5.3-BF16", "Q4_K_M", false),
+            (ServedPrecision::Full, Some("BF16"))
+        );
+        assert_eq!(
+            p("x/GLM-5.3-FP8", "Q4_K_M", false),
+            (ServedPrecision::EightBit, Some("FP8"))
+        );
+        // An 8-bit label the catalog already has is kept.
+        assert_eq!(
+            p("x/Ergo-MXFP8", "MXFP8", false),
+            (ServedPrecision::EightBit, None)
+        );
+        // Mostly-4-bit mixes are 4-bit, whatever else the name mentions.
+        for name in [
+            "x/GLM-5.3-INT4-FP8Mix",
+            "x/GLM-5.3-MXFP4xFP8",
+            "x/GLM-5.3-W4AFP8",
+            "x/GLM-5.3-NVFP4",
+            "x/GLM-5.3-W4A16",
+            "x/GLM-5.3-AWQ-INT4",
+        ] {
+            assert_eq!(
+                p(name, "Q4_K_M", false),
+                (ServedPrecision::FourBit, None),
+                "{name}"
+            );
+        }
+        // Only the base repo is assumed to be the 16-bit release.
+        assert_eq!(
+            p("zai-org/GLM-5.3", "Q4_K_M", true),
+            (ServedPrecision::Full, Some("BF16"))
+        );
+        assert_eq!(
+            p("x/GLM-5.3-PTPC", "Q4_K_M", false),
+            (ServedPrecision::Unstated, None)
+        );
+        assert!(ServedPrecision::Full > ServedPrecision::EightBit);
+        assert!(ServedPrecision::EightBit > ServedPrecision::FourBit);
+        assert!(ServedPrecision::FourBit > ServedPrecision::Unstated);
+    }
+
+    #[test]
+    fn selection_keeps_servable_variants_of_the_base_architecture() {
+        let selection = select_family(&catalog(), "GLM-5.3");
+        assert_eq!(selection.reference.as_deref(), Some("zai-org/GLM-5.3"));
+        let names: Vec<&str> = selection
+            .members
+            .iter()
+            .map(|m| m.model.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "zai-org/GLM-5.3",
+                "mirror/GLM-5.3",
+                "zai-org/GLM-5.3-FP8",
+                "other/GLM-5.3-FP8",
+                "nvidia/GLM-5.3-NVFP4",
+                "lab/GLM-5.3-INT4-FP8Mix",
+                "lab/GLM-5.3-PTPC",
+                "lab/GLM-5.3-ABLITERATED-FP8",
+            ]
+        );
+        assert!(selection.members[7].modified);
+        assert!(!selection.members[2].modified);
+        assert_eq!(selection.members[0].model.quantization, "BF16");
+        assert_eq!(selection.members[2].model.quantization, "FP8");
+        assert_eq!(selection.members[4].model.quantization, "NVFP4");
+        assert_eq!(
+            selection.skipped,
+            [
+                (
+                    "zai-org/GLM-5.3-Flash".to_string(),
+                    SkipReason::DifferentArchitecture
+                ),
+                (
+                    "lab/GLM-5.3-Flash-Uncensored-FP8".to_string(),
+                    SkipReason::DifferentArchitecture
+                ),
+                (
+                    "lab/GLM-5.3-speculator".to_string(),
+                    SkipReason::DifferentArchitecture
+                ),
+                (
+                    "lab/GLM-5.3-EXL3-3.0bpw".to_string(),
+                    SkipReason::NotVllmFormat
+                ),
+                (
+                    "mlx-community/GLM-5.3-4bit".to_string(),
+                    SkipReason::NotVllmFormat
+                ),
+            ]
+        );
+        assert!(
+            select_family(&catalog(), "No-Such-Model")
+                .members
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn full_precision_wins_when_the_cluster_holds_it() {
+        // 64 × 179 GB = 11.4 TB: the 1.5 TB BF16 weights fit.
+        let ranking = rank_family(
+            &catalog(),
+            "GLM-5.3",
+            &b200_cluster(8),
+            None,
+            FitLevel::Marginal,
+        );
+        assert_eq!(ranking.analysed, 8);
+        let best = &ranking.fits[0];
+        assert_eq!(best.model.name, "zai-org/GLM-5.3");
+        assert_eq!(best.best_quant, "BF16");
+        assert!(
+            best.memory_required_gb > 1400.0,
+            "BF16 is 2 bytes/param, got {} GB",
+            best.memory_required_gb
+        );
+        assert!(best.tp_size.is_some());
+        assert!(
+            best.notes
+                .iter()
+                .any(|n| n.starts_with("Family GLM-5.3: served at 16-bit precision"))
+        );
+        // Within FP8: the base org's repo, then another org's plain
+        // re-encoding, then modified weights. All of them before 4-bit.
+        let order: Vec<&str> = ranking.fits.iter().map(|f| f.model.name.as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                "zai-org/GLM-5.3",
+                "mirror/GLM-5.3",
+                "zai-org/GLM-5.3-FP8",
+                "other/GLM-5.3-FP8",
+                "lab/GLM-5.3-ABLITERATED-FP8",
+                "lab/GLM-5.3-INT4-FP8Mix",
+                "nvidia/GLM-5.3-NVFP4",
+                "lab/GLM-5.3-PTPC",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_smaller_cluster_falls_back_to_the_highest_precision_that_fits() {
+        // One node, 8 × 179 GB = 1432 GB: BF16 (1.5 TB) is out, FP8 is in.
+        let ranking = rank_family(
+            &catalog(),
+            "GLM-5.3",
+            &b200_cluster(1),
+            None,
+            FitLevel::Marginal,
+        );
+        let best = &ranking.fits[0];
+        assert_eq!(best.model.name, "zai-org/GLM-5.3-FP8");
+        assert_eq!(best.best_quant, "FP8");
+        assert!(
+            ranking
+                .fits
+                .iter()
+                .all(|f| f.best_quant != "BF16" && f.fit_level != FitLevel::TooTight)
+        );
+    }
+}
