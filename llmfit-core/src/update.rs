@@ -18,9 +18,11 @@ const HF_API: &str = "https://huggingface.co/api/models";
 
 /// Bump this when the `LlmModel` schema changes in a breaking way, or when
 /// cached entries must be fetched again to pick up a metadata fix (5: MoE
-/// fields for GGUF-only repos, #1325; `llmfit update` skips cached names).
+/// fields for GGUF-only repos, #1325; `llmfit update` skips cached names.
+/// 6: parameter counts rounded instead of truncated, so sizes such as
+/// "4.1B" are no longer cached as 4,099,999,999 and labelled "4B").
 /// A cache written by an older version will be discarded and re-fetched.
-const CACHE_VERSION: u32 = 5;
+const CACHE_VERSION: u32 = 6;
 
 const ACCEPTED_PIPELINES: &[&str] = &[
     "text-generation",
