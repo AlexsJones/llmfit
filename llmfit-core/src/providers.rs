@@ -166,6 +166,21 @@ impl OllamaProvider {
         format!("{}/api/{}", self.base_url.trim_end_matches('/'), path)
     }
 
+    fn fetch_tags(base_url: &str, timeout: std::time::Duration) -> Option<TagsResponse> {
+        let url = format!("{}/api/tags", base_url.trim_end_matches('/'));
+        let resp = ureq::get(&url)
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
+            .call()
+            .ok()?;
+        let tags: TagsResponse = resp.into_body().read_json().ok()?;
+        tags.models
+            .iter()
+            .all(|model| !model.name.trim().is_empty())
+            .then_some(tags)
+    }
+
     /// Delete a model from Ollama via its API.
     pub fn delete_model(&self, model_tag: &str) -> Result<(), String> {
         // Ollama DELETE /api/delete requires a JSON body.
@@ -193,45 +208,24 @@ impl OllamaProvider {
         }
     }
 
-    /// Single-pass startup probe to avoid duplicate `/api/tags` calls.
-    /// Returns `(available, installed_models)`.
-    /// When the primary URL (`localhost`) fails and a fallback (`127.0.0.1`)
-    /// is configured, the fallback is tried and—if successful—adopted as the
-    /// provider's base URL for all subsequent requests (pull, show, …).
+    /// Probe each `/api/tags` endpoint once during startup.
+    /// Returns `(available, installed_models, count)`.
+    /// Try the fallback when the primary endpoint has no valid model list.
+    /// Save the fallback URL only after it returns a valid model list.
     pub fn detect_with_installed(&mut self) -> (bool, HashSet<String>, usize) {
-        let set = HashSet::new();
-
-        let primary_ok = ureq::get(&self.api_url("tags"))
-            .config()
-            .timeout_global(Some(std::time::Duration::from_millis(800)))
-            .build()
-            .call();
-
-        let resp = match primary_ok {
-            Ok(r) => r,
-            Err(_) => {
-                // Primary URL failed — try the fallback if one is set.
-                let Some(ref fallback) = self.fallback_url.clone() else {
-                    return (false, set, 0);
-                };
-                let fallback_url = format!("{}/api/tags", fallback.trim_end_matches('/'));
-                let Ok(r) = ureq::get(&fallback_url)
-                    .config()
-                    .timeout_global(Some(std::time::Duration::from_millis(800)))
-                    .build()
-                    .call()
-                else {
-                    return (false, set, 0);
-                };
-                // Fallback worked: adopt it so that pull/show use 127.0.0.1.
-                self.base_url = fallback.clone();
-                self.fallback_url = None;
-                r
-            }
-        };
-
-        let Ok(tags): Result<TagsResponse, _> = resp.into_body().read_json() else {
-            return (true, set, 0);
+        let timeout = std::time::Duration::from_millis(800);
+        let tags = if let Some(tags) = Self::fetch_tags(&self.base_url, timeout) {
+            tags
+        } else {
+            let Some(fallback) = self.fallback_url.as_deref() else {
+                return (false, HashSet::new(), 0);
+            };
+            let Some(tags) = Self::fetch_tags(fallback, timeout) else {
+                return (false, HashSet::new(), 0);
+            };
+            self.base_url = fallback.to_string();
+            self.fallback_url = None;
+            tags
         };
         let (set, count) = build_installed_set(tags.models);
         (true, set, count)
@@ -241,15 +235,13 @@ impl OllamaProvider {
     /// The HashSet may have fewer entries than 2*count due to family-name deduplication,
     /// so `len() / 2` is unreliable for counting models.
     pub fn installed_models_counted(&self) -> (HashSet<String>, usize) {
-        let Ok(resp) = ureq::get(&self.api_url("tags"))
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(5)))
-            .build()
-            .call()
-        else {
-            return (HashSet::new(), 0);
-        };
-        let Ok(tags): Result<TagsResponse, _> = resp.into_body().read_json() else {
+        let timeout = std::time::Duration::from_secs(5);
+        let tags = Self::fetch_tags(&self.base_url, timeout).or_else(|| {
+            self.fallback_url
+                .as_deref()
+                .and_then(|url| Self::fetch_tags(url, timeout))
+        });
+        let Some(tags) = tags else {
             return (HashSet::new(), 0);
         };
         build_installed_set(tags.models)
@@ -389,12 +381,12 @@ impl ModelProvider for OllamaProvider {
     }
 
     fn is_available(&self) -> bool {
-        ureq::get(&self.api_url("tags"))
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(2)))
-            .build()
-            .call()
-            .is_ok()
+        let timeout = std::time::Duration::from_secs(2);
+        Self::fetch_tags(&self.base_url, timeout).is_some()
+            || self
+                .fallback_url
+                .as_deref()
+                .is_some_and(|url| Self::fetch_tags(url, timeout).is_some())
     }
 
     fn installed_models(&self) -> HashSet<String> {
@@ -7802,6 +7794,77 @@ mod tests {
             }
         });
         format!("http://{}", addr)
+    }
+
+    const OLLAMA_TAGS_FIXTURE: &str = r#"{"models":[{"name":"qwen3:8b","size":123456789}]}"#;
+
+    #[test]
+    fn test_ollama_uses_valid_fallback_after_malformed_primary() {
+        let primary = serve_fixture("<html>not Ollama</html>");
+        let fallback = serve_fixture(OLLAMA_TAGS_FIXTURE);
+        let mut provider = OllamaProvider {
+            base_url: primary,
+            fallback_url: Some(fallback.clone()),
+        };
+
+        assert!(provider.is_available());
+        assert_eq!(provider.installed_models_counted().1, 1);
+        let (available, installed, count) = provider.detect_with_installed();
+        assert!(available);
+        assert_eq!(count, 1);
+        assert!(installed.contains("qwen3:8b"));
+        assert_eq!(provider.base_url, fallback);
+        assert_eq!(provider.fallback_url, None);
+    }
+
+    #[test]
+    fn test_ollama_rejects_malformed_fallback_without_changing_urls() {
+        let primary = "http://127.0.0.1:0".to_string();
+        let fallback = serve_fixture("<html>not Ollama</html>");
+        let mut provider = OllamaProvider {
+            base_url: primary.clone(),
+            fallback_url: Some(fallback.clone()),
+        };
+
+        assert!(!provider.is_available());
+        assert_eq!(provider.installed_models_counted(), (HashSet::new(), 0));
+        assert_eq!(provider.detect_with_installed(), (false, HashSet::new(), 0));
+        assert_eq!(provider.base_url, primary);
+        assert_eq!(provider.fallback_url.as_deref(), Some(fallback.as_str()));
+    }
+
+    #[test]
+    fn test_ollama_rejects_invalid_tag_shapes() {
+        for body in [
+            "<html>not Ollama</html>",
+            "{invalid json",
+            r#"{}"#,
+            r#"{"models":null}"#,
+            r#"{"models":[{}]}"#,
+        ] {
+            let base_url = serve_fixture(body);
+            let mut provider = OllamaProvider {
+                base_url,
+                fallback_url: None,
+            };
+            assert!(!provider.is_available(), "{body}");
+            assert_eq!(provider.installed_models_counted(), (HashSet::new(), 0));
+            assert_eq!(provider.detect_with_installed(), (false, HashSet::new(), 0));
+        }
+    }
+
+    #[test]
+    fn test_ollama_keeps_valid_primary_url() {
+        let primary = serve_fixture(OLLAMA_TAGS_FIXTURE);
+        let fallback = serve_fixture("<html>not Ollama</html>");
+        let mut provider = OllamaProvider {
+            base_url: primary.clone(),
+            fallback_url: Some(fallback.clone()),
+        };
+
+        assert_eq!(provider.detect_with_installed().2, 1);
+        assert_eq!(provider.base_url, primary);
+        assert_eq!(provider.fallback_url.as_deref(), Some(fallback.as_str()));
     }
 
     // Regression for #791: a llama-swap response on the probed port must not
