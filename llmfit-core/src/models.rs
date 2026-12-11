@@ -1926,6 +1926,42 @@ pub(crate) fn canonical_slug(name: &str) -> String {
     slug.to_lowercase().replace(['-', '_', '.'], "")
 }
 
+/// The original metadata of the repo that supplies a duplicate group's identity.
+struct HfIdentityMetadata {
+    parameters: Option<(Option<u64>, String)>,
+    release_date: Option<String>,
+}
+
+impl HfIdentityMetadata {
+    fn from_entry(entry: &HfModelEntry) -> Self {
+        // The catalog requires positive raw counts. Older entries can supply
+        // only the formatted count, which the model can already read.
+        let has_parameters = entry
+            .parameters_raw
+            .or_else(|| parse_parameter_count_raw(&entry.parameter_count))
+            .is_some_and(|count| count > 0);
+        Self {
+            parameters: has_parameters
+                .then(|| (entry.parameters_raw, entry.parameter_count.clone())),
+            release_date: entry
+                .release_date
+                .as_ref()
+                .filter(|date| !date.trim().is_empty())
+                .cloned(),
+        }
+    }
+
+    fn apply_to(self, entry: &mut HfModelEntry) {
+        if let Some((raw, count)) = self.parameters {
+            entry.parameters_raw = raw;
+            entry.parameter_count = count;
+        }
+        if let Some(date) = self.release_date {
+            entry.release_date = Some(date);
+        }
+    }
+}
+
 /// Deduplicate a list of [`HfModelEntry`] records by canonical name slug, merging duplicates.
 ///
 /// Uses [`canonical_slug`] as the deduplication key so that entries differing
@@ -1936,15 +1972,17 @@ pub(crate) fn canonical_slug(name: &str) -> String {
 /// - Identity (`name`, `provider`, `format`, `quantization`, `architecture`,
 ///   `use_case`): taken from the most-downloaded duplicate, i.e. the upstream
 ///   repo rather than a re-upload; ties keep the first-seen record.
-/// - Numeric fields (params, RAM, context): higher wins.
+/// - Parameter count and release date: the identity record's value when known,
+///   with the highest raw parameter count or latest date as independent fallbacks.
+/// - RAM, VRAM, context: higher wins.
 /// - MoE info: if either entry is MoE the result is MoE.
-/// - `release_date`: later wins.
 /// - `capabilities`, `languages`, `gguf_sources`: union (no duplicates).
 /// - `hf_downloads`, `hf_likes`: maximum.
 /// - Architecture fields (`num_attention_heads`, etc.): the identity record's
 ///   value, falling back to the first non-`None` duplicate.
 fn dedupe_hf_entries(entries: Vec<HfModelEntry>) -> Vec<HfModelEntry> {
-    let mut map: std::collections::HashMap<String, HfModelEntry> = std::collections::HashMap::new();
+    let mut map: std::collections::HashMap<String, (HfModelEntry, Option<HfIdentityMetadata>)> =
+        std::collections::HashMap::new();
     // First-seen order of each key. HashMap iteration order is randomly
     // seeded per process, so returning `into_values()` shuffled the whole
     // database on every run, and every stable sort downstream inherited it.
@@ -1957,10 +1995,10 @@ fn dedupe_hf_entries(entries: Vec<HfModelEntry>) -> Vec<HfModelEntry> {
         }
         match map.entry(key) {
             std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(entry);
+                slot.insert((entry, None));
             }
             std::collections::hash_map::Entry::Occupied(mut slot) => {
-                let existing = slot.get_mut();
+                let (existing, identity_metadata) = slot.get_mut();
                 let mut entry = entry;
                 // The most-downloaded duplicate is the canonical upstream repo
                 // and supplies the record's identity (name, provider,
@@ -1970,7 +2008,12 @@ fn dedupe_hf_entries(entries: Vec<HfModelEntry>) -> Vec<HfModelEntry> {
                 // `Qwen/Qwen2.5-7B-Instruct` (5.7M downloads) in the catalog.
                 if entry.hf_downloads > existing.hf_downloads {
                     std::mem::swap(existing, &mut entry);
+                    *identity_metadata = None;
                 }
+
+                // Capture the winner before merging. The aggregate must keep
+                // its max/latest values in case the next identity has a gap.
+                identity_metadata.get_or_insert_with(|| HfIdentityMetadata::from_entry(existing));
                 merge_duplicate_entry(existing, entry);
             }
         }
@@ -1978,13 +2021,19 @@ fn dedupe_hf_entries(entries: Vec<HfModelEntry>) -> Vec<HfModelEntry> {
 
     order
         .into_iter()
-        .filter_map(|key| map.remove(&key))
+        .filter_map(|key| {
+            let (mut entry, identity_metadata) = map.remove(&key)?;
+            if let Some(metadata) = identity_metadata {
+                metadata.apply_to(&mut entry);
+            }
+            Some(entry)
+        })
         .collect()
 }
 
-/// Fold a duplicate catalog record into the record that keeps its identity.
+/// Fold a duplicate into the aggregate. Identity metadata is applied after the fold.
 fn merge_duplicate_entry(existing: &mut HfModelEntry, entry: HfModelEntry) {
-    // Keep the higher parameter count.
+    // Accumulate the fallback parameter pair with the higher raw count.
     if entry.parameters_raw.unwrap_or(0) > existing.parameters_raw.unwrap_or(0) {
         existing.parameter_count = entry.parameter_count.clone();
         existing.parameters_raw = entry.parameters_raw;
@@ -2010,7 +2059,7 @@ fn merge_duplicate_entry(existing: &mut HfModelEntry, entry: HfModelEntry) {
         existing.active_experts = entry.active_experts;
         existing.active_parameters = entry.active_parameters;
     }
-    // Prefer the later release date.
+    // Accumulate the latest fallback release date.
     if entry.release_date > existing.release_date {
         existing.release_date = entry.release_date.clone();
     }
@@ -3968,9 +4017,9 @@ mod tests {
         );
         let m = &deduped[0];
 
-        // Parameter count: higher wins
-        assert_eq!(m.parameter_count, "20B");
-        assert_eq!(m.parameters_raw, Some(20_000_000_000));
+        // Parameter count: use the most-downloaded record's pair.
+        assert_eq!(m.parameter_count, "18B");
+        assert_eq!(m.parameters_raw, Some(18_000_000_000));
 
         // Memory: higher wins
         assert_eq!(m.min_ram_gb, 12.0);
@@ -3986,8 +4035,8 @@ mod tests {
         assert_eq!(m.active_experts, Some(8));
         assert_eq!(m.active_parameters, Some(3_000_000_000));
 
-        // Release date: later wins
-        assert_eq!(m.release_date.as_deref(), Some("2026-02-01"));
+        // Release date: use the most-downloaded record's date.
+        assert_eq!(m.release_date.as_deref(), Some("2026-01-01"));
 
         // Capabilities: union of both entries
         assert!(m.capabilities.contains(&Capability::Vision));
@@ -5697,3 +5746,6 @@ mod tests {
         assert_eq!(models[0].active_parameters, Some(3_600_000_000));
     }
 }
+
+#[cfg(test)]
+mod catalog_metadata_tests;
