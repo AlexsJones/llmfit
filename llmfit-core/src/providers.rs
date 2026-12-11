@@ -7821,6 +7821,9 @@ mod tests {
             "<html>not a model list</html>",
             "{invalid json",
             r#"{"object":"list","data":{"id":"model"}}"#,
+            r#"{}"#,
+            r#"{"data":null}"#,
+            r#"{"data":[{}]}"#,
         ];
         for body in invalid {
             let base = serve_fixture(body);
@@ -7848,6 +7851,7 @@ mod tests {
         for (body, expected) in [
             (VLLM_MODELS_FIXTURE, "vllm"),
             (DOCKER_MR_MODELS_FIXTURE, "docker"),
+            (FERRUM_MODELS_FIXTURE, "ferrum"),
         ] {
             let base = serve_fixture(body);
             let docker = DockerModelRunnerProvider::with_base_url(&base);
@@ -7883,7 +7887,7 @@ mod tests {
         assert!(lmstudio.detect_with_installed().0);
         let vllm = VllmProvider::with_base_url(&serve_fixture(VLLM_MODELS_FIXTURE));
         assert!(vllm.detect_with_installed().0);
-        let ramalama = RamaLamaProvider::with_base_url(&serve_fixture(MLX_LM_MODELS_FIXTURE));
+        let ramalama = RamaLamaProvider::with_base_url(&serve_fixture(LLAMA_SERVER_MODELS_FIXTURE));
         assert!(ramalama.detect_with_installed_using_store(|| None).0);
     }
 
