@@ -616,10 +616,13 @@ pub fn estimate_model_plan_with_config(
     if request.context == 0 {
         return Err("--context must be greater than 0".to_string());
     }
-    if let Some(target) = request.target_tps
-        && target <= 0.0
-    {
-        return Err("--target-tps must be greater than 0".to_string());
+    if let Some(target) = request.target_tps {
+        if !target.is_finite() {
+            return Err("--target-tps must be finite".to_string());
+        }
+        if target <= 0.0 {
+            return Err("--target-tps must be greater than 0".to_string());
+        }
     }
 
     let quant = if let Some(ref q) = request.quant {
@@ -1110,6 +1113,20 @@ mod tests {
                 .unwrap_err()
                 .contains("--target-tps must be greater than 0")
         );
+    }
+
+    #[test]
+    fn test_estimate_model_plan_non_finite_tps_errors() {
+        for target in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let req = PlanRequest {
+                context: 4096,
+                quant: None,
+                target_tps: Some(target),
+                kv_quant: None,
+            };
+            let err = estimate_model_plan(&test_model(), &req, &test_specs()).unwrap_err();
+            assert_eq!(err, "--target-tps must be finite", "target: {target}");
+        }
     }
 
     #[test]
