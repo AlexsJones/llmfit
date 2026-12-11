@@ -23,7 +23,7 @@ Set Theme "Catppuccin Mocha"
 Set CursorBlink false
 
 Hide
-Type "export HOME=$PWD/home XDG_CONFIG_HOME=$PWD/home/.config && mkdir -p $HOME/Library/Application\ Support/llmfit && cp cluster-demo.toml $HOME/Library/Application\ Support/llmfit/cluster.toml && clear && llmfit" Enter
+Type "export HOME=$PWD/home XDG_CONFIG_HOME=$PWD/home/.config && mkdir -p $HOME/Library/Application\ Support/llmfit $XDG_CONFIG_HOME/llmfit && cp cluster-demo.toml $HOME/Library/Application\ Support/llmfit/cluster.toml && cp cluster-demo.toml $XDG_CONFIG_HOME/llmfit/cluster.toml && clear && llmfit" Enter
 Sleep 4s
 Show
 

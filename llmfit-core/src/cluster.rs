@@ -529,14 +529,12 @@ impl ClusterConfig {
         if n == 0 || self.gpu_node_count() < n {
             return None;
         }
-        let nodes: Vec<ClusterNode> = self
-            .nodes
-            .iter()
-            .filter(|node| node.gpu_count > 0)
-            .take(n)
-            .cloned()
-            .collect();
-        Some(Self::from_nodes(&self.head_ip, nodes))
+        // Keep the saved name, head and Ray port: this is the same cluster
+        // with fewer nodes, not a new one.
+        let mut sub = self.clone();
+        sub.nodes.retain(|node| node.gpu_count > 0);
+        sub.nodes.truncate(n);
+        Some(sub)
     }
 }
 
@@ -2323,6 +2321,17 @@ mod first_gpu_nodes_tests {
         let names: Vec<&str> = sub.nodes.iter().map(|n| n.hostname.as_str()).collect();
         assert_eq!(names, vec!["gpu-b", "gpu-c"]);
         assert_eq!(sub.head_ip, "10.0.0.1");
+    }
+
+    #[test]
+    fn first_gpu_nodes_keeps_the_saved_name_and_ray_port() {
+        let mut cluster = ClusterConfig::from_nodes("10.0.0.1", vec![node("a", 4), node("b", 4)]);
+        cluster.name = "kubernetes:prod".to_string();
+        cluster.ray_port = 18265;
+        let sub = cluster.first_gpu_nodes(1).expect("one GPU node exists");
+        assert_eq!(sub.name, "kubernetes:prod");
+        assert_eq!(sub.ray_port, 18265);
+        assert_eq!(sub.nodes.len(), 1);
     }
 
     #[test]

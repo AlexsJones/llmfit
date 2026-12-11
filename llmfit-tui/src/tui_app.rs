@@ -1337,6 +1337,9 @@ pub struct App {
     cluster_plan_planned: Option<llmfit_core::cluster::ClusterConfig>,
     /// Last-computed ranking + concurrency for `cluster_plan_family`.
     cluster_plan_variants: Vec<llmfit_core::family::PlannedVariant>,
+    /// The model catalog the plans are ranked from. Parsed on the first plan
+    /// and kept, so a settings key does not re-parse it.
+    cluster_plan_db: Option<ModelDatabase>,
     pub cluster_plan_cursor: usize,
     /// Set when there is no saved cluster, or the family has no match; shown
     /// in the view instead of an empty grid.
@@ -1912,6 +1915,7 @@ impl App {
             cluster_plan_config: None,
             cluster_plan_planned: None,
             cluster_plan_variants: Vec::new(),
+            cluster_plan_db: None,
             cluster_plan_cursor: 0,
             cluster_plan_error: None,
             cluster_plan_precision: None,
@@ -3263,6 +3267,25 @@ impl App {
         if self.cluster_plan_family.trim().is_empty() {
             return;
         }
+        // The checks `--cluster` and `cluster plan` make: a pool that mixes
+        // backends or has no VRAM figure cannot be planned.
+        let backends = planned.conflicting_backends();
+        if !backends.is_empty() {
+            self.cluster_plan_error = Some(format!(
+                "The cluster's GPU nodes name different backends ({}); tensor parallelism cannot span them. Use one backend in cluster.toml, then press r.",
+                backends.join(", ")
+            ));
+            return;
+        }
+        let unset_vram = planned.zero_vram_gpu_nodes().len();
+        if unset_vram > 0 {
+            self.cluster_plan_error = Some(format!(
+                "{unset_vram} GPU node{} in cluster.toml {} no gpu_vram_gb, so nothing can be sized. Set it per node, then press r.",
+                if unset_vram == 1 { "" } else { "s" },
+                if unset_vram == 1 { "has" } else { "have" }
+            ));
+            return;
+        }
         let specs = planned.to_system_specs();
         if !matches!(
             specs.backend,
@@ -3281,7 +3304,7 @@ impl App {
             Some(c) => vec![c],
             None => llmfit_core::concurrency::DEFAULT_CONTEXT_LADDER.to_vec(),
         };
-        let db = llmfit_core::models::ModelDatabase::new();
+        let db = self.cluster_plan_db.get_or_insert_with(ModelDatabase::new);
         let plan = llmfit_core::family::plan_family(
             db.get_all_models(),
             &self.cluster_plan_family,
@@ -3297,6 +3320,24 @@ impl App {
             Some(format!(
                 "No {} variant fits this pool with these settings. Try another precision, a lower min fit, or more nodes.",
                 self.cluster_plan_family.trim()
+            ))
+        } else if plan.variants.is_empty() && !plan.skipped.is_empty() {
+            // The name matched, but vLLM serves none of the repos.
+            let count = |reason| plan.skipped.iter().filter(|(_, r)| *r == reason).count();
+            let mut left_out = Vec::new();
+            for reason in [
+                llmfit_core::family::SkipReason::NotVllmFormat,
+                llmfit_core::family::SkipReason::DifferentArchitecture,
+            ] {
+                let n = count(reason);
+                if n > 0 {
+                    left_out.push(format!("{n} {}", reason.label()));
+                }
+            }
+            Some(format!(
+                "The catalog has no vLLM-servable {} repo. Left out: {}.",
+                self.cluster_plan_family.trim(),
+                left_out.join("; ")
             ))
         } else if plan.variants.is_empty() {
             Some(if plan.suggestions.is_empty() {

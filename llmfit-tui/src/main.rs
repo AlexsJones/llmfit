@@ -4947,7 +4947,7 @@ fn main() {
                 }
             }
 
-            Commands::Cluster { action } => cluster_cli::run(action, cli.json),
+            Commands::Cluster { action } => cluster_cli::run(action, cli.json, &overrides),
         }
         return;
     }

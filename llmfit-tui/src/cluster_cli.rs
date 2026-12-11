@@ -239,7 +239,7 @@ fn configured_line(cluster: &ClusterConfig) -> String {
 }
 
 /// Run a `llmfit cluster` subcommand. Exits the process with status 1 on error.
-pub(crate) fn run(action: ClusterAction, json: bool) {
+pub(crate) fn run(action: ClusterAction, json: bool, overrides: &crate::HardwareOverrides) {
     match action {
         ClusterAction::Init {
             ray_url,
@@ -348,6 +348,7 @@ pub(crate) fn run(action: ClusterAction, json: bool) {
             csv,
         } => run_cluster_plan(
             &family, context, kv_quant, users, precision, nodes, &min_fit, limit, csv, json,
+            overrides,
         ),
         ClusterAction::Status => match ClusterConfig::load() {
             Ok(Some(cluster)) if json => println!(
@@ -472,6 +473,7 @@ fn run_cluster_plan(
     limit: usize,
     csv: bool,
     json: bool,
+    overrides: &crate::HardwareOverrides,
 ) {
     let cluster = match ClusterConfig::load() {
         Ok(Some(cluster)) => cluster,
@@ -506,7 +508,36 @@ fn run_cluster_plan(
             })
         }
     };
-    let specs = sub_cluster.to_system_specs();
+    // The same checks `--cluster` makes before it fits against a cluster: a
+    // pool that mixes backends or has no VRAM figure cannot be planned.
+    let backends = sub_cluster.conflicting_backends();
+    if !backends.is_empty() {
+        fail(
+            json,
+            "cluster_mixed_backends",
+            &format!(
+                "Cluster GPU nodes name different backends ({}); tensor parallelism cannot span them. Use one backend per cluster in cluster.toml.",
+                backends.join(", ")
+            ),
+        );
+    }
+    let unset_vram = crate::unresolved_cluster_vram(&sub_cluster, overrides);
+    if !unset_vram.is_empty() {
+        fail(
+            json,
+            "cluster_vram_unset",
+            &format!(
+                "The cluster config declares GPUs on {} node(s) but gpu_vram_gb is unset (0.0), so nothing can be sized. Pass --memory <per-GPU VRAM>, or set gpu_vram_gb per node in cluster.toml.",
+                unset_vram.len()
+            ),
+        );
+    }
+    if let Some(warning) = sub_cluster.backend_warning() {
+        eprintln!("⚠️  {}", warning);
+    }
+    // `--memory` and the other hardware flags apply here as they do with
+    // `--cluster`.
+    let specs = crate::apply_hardware_overrides(sub_cluster.to_system_specs(), overrides);
 
     // The ranking sizes safetensors repos the way vLLM serves them, which
     // describes nothing on a backend vLLM does not run on.
@@ -565,7 +596,10 @@ fn run_cluster_plan(
         &contexts,
         kv,
     );
-    if plan.analysed == 0 && plan.variants.is_empty() {
+    // Not found only when no catalog name matched. A family whose repos were
+    // all left out (GGUF only, say) did match, and the summary below says why
+    // none of them is servable.
+    if plan.analysed == 0 && plan.skipped.is_empty() {
         let message = if plan.suggestions.is_empty() {
             format!(
                 "No catalog model is named '{}'. Try `llmfit search {}` to see what the catalog calls it.",

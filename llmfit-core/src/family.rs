@@ -145,10 +145,13 @@ fn is_not_vllm_format(model: &LlmModel) -> bool {
 /// The precision a repo's name declares, and the quantization label to size
 /// it at when that differs from the catalog's.
 ///
-/// 4-bit markers are checked before 8-bit ones: `INT4-FP8Mix`, `MXFP4xFP8`
-/// and `W4AFP8` keep most weights at 4 bits and only a few layers (or the
-/// activations) at 8. `is_base_repo` marks the family's own repo, whose
-/// unlabelled weights are the 16-bit release.
+/// A name that states a 4-bit width is checked before one that states an
+/// 8-bit width: `INT4-FP8Mix`, `MXFP4xFP8` and `W4AFP8` keep most weights at 4
+/// bits and only a few layers (or the activations) at 8. `AWQ`, `GPTQ` and
+/// `AutoRound` name a packing method, not a width: `GPTQ-Int8` is 8-bit, and
+/// only a name with no width at all is taken as the usual 4-bit build.
+/// `is_base_repo` marks the family's own repo, whose unlabelled weights are
+/// the 16-bit release.
 pub fn served_precision(
     name: &str,
     catalog_quant: &str,
@@ -159,25 +162,23 @@ pub fn served_precision(
         markers.iter().find(|m| repo.contains(**m)).copied()
     };
 
-    if let Some(m) = has(&["bf16", "fp16", "fp32"]) {
+    // FP32 weights are served as released, at 4 bytes per parameter. They
+    // rank with the 16-bit release: nothing was quantized away.
+    if let Some(m) = has(&["fp32"]) {
+        return (
+            ServedPrecision::Full,
+            Some("F32"),
+            format!("\"{m}\" in the repo name"),
+        );
+    }
+    if let Some(m) = has(&["bf16", "fp16"]) {
         return (
             ServedPrecision::Full,
             Some("BF16"),
             format!("\"{m}\" in the repo name"),
         );
     }
-    if let Some(m) = has(&[
-        "nvfp4",
-        "mxfp4",
-        "fp4",
-        "awq",
-        "gptq",
-        "autoround",
-        "int4",
-        "w4a",
-        "4bit",
-        "4-bit",
-    ]) {
+    if let Some(m) = has(&["nvfp4", "mxfp4", "fp4", "int4", "w4a", "4bit", "4-bit"]) {
         return (
             ServedPrecision::FourBit,
             None,
@@ -191,6 +192,13 @@ pub fn served_precision(
             ServedPrecision::EightBit,
             (!known_8bit).then_some("FP8"),
             format!("\"{m}\" in the repo name"),
+        );
+    }
+    if let Some(m) = has(&["awq", "gptq", "autoround"]) {
+        return (
+            ServedPrecision::FourBit,
+            None,
+            format!("\"{m}\" in the repo name, which names no width; taken as 4-bit"),
         );
     }
     match catalog_quant {
@@ -287,14 +295,40 @@ pub fn select_family(models: &[LlmModel], family: &str) -> FamilySelection {
                 || model.params_b() < r.params_b() * 0.25
         })
     };
+    // Whether the catalog shows `model` to be the base network: it does not
+    // differ, and at least one dimension is known on both sides and equal.
+    let confirmed_same = |model: &LlmModel| {
+        reference.is_some_and(|r| {
+            let same =
+                |a: Option<u32>, b: Option<u32>| matches!((a, b), (Some(a), Some(b)) if a == b);
+            !differs(model)
+                && (same(r.num_hidden_layers, model.num_hidden_layers)
+                    || same(r.hidden_size, model.hidden_size))
+        })
+    };
+    let next_token = |model: &LlmModel| token_after_family(&model.name, &family_lower);
+    // Tokens that follow the family name on a repo known to be the base
+    // network (`Instruct` on `Llama-3.1-8B-Instruct`). Such a token describes
+    // the family, so it never marks a sibling.
+    let family_tokens: Vec<String> = matches
+        .iter()
+        .filter(|m| confirmed_same(m))
+        .filter_map(|m| next_token(m))
+        .collect();
     // Sibling models name themselves after the family (`GLM-5.3-Flash`). A
     // repack of a sibling whose own dimensions are missing from the catalog
     // is still that sibling, so it is recognised by the same next token.
+    //
+    // A repo whose name says its weights were changed (pruned, distilled)
+    // differs because of that change, not because it is a sibling, so it
+    // contributes no token: one pruned `…-Instruct-pruned` repo must not
+    // remove every `…-Instruct` repo from the family.
     let sibling_tokens: Vec<String> = matches
         .iter()
-        .filter(|m| differs(m))
-        .filter_map(|m| token_after_family(&m.name, &family_lower))
-        .filter(|t| !is_precision_token(t))
+        .filter(|m| differs(m) && !is_modified_weights(&m.name))
+        .filter_map(|m| next_token(m))
+        .filter(|t| !is_precision_token(t) && !is_modified_weights(t))
+        .filter(|t| !family_tokens.contains(t))
         .collect();
     for model in matches {
         if is_not_vllm_format(model) {
@@ -368,7 +402,9 @@ fn fit_rank(level: FitLevel) -> u8 {
 /// modified (see [`is_modified_weights`]); then repos from the base repo's
 /// org; then the better fit level, the higher score, and the name.
 ///
-/// `min_fit` is the lowest fit level kept (`TooTight` keeps everything).
+/// `min_fit` is the lowest fit level kept. A variant that does not fit
+/// (`TooTight`) is never returned, whatever `min_fit` says; `analysed` still
+/// counts it.
 pub fn rank_family(
     models: &[LlmModel],
     family: &str,
@@ -515,13 +551,13 @@ pub struct ClusterPlan {
 /// already does), optionally keep only one served precision, and attach a
 /// concurrent-session estimate to each surviving variant.
 ///
-/// `contexts` and `kv` are passed straight through to
-/// [`crate::concurrency::estimate_concurrency`], using each fit's own
-/// `memory_available_gb`/`best_quant`/`run_mode` — the pool a cluster fit
-/// already scopes to the chosen TP/PP shard, not the whole cluster, so one
-/// session's KV budget is sized to the GPUs actually serving that copy (see
-/// `fit.rs`'s cluster branch, which sets `mem_available` to `tp_pool`/the
-/// busiest pipeline stage's pool, never the cluster-wide total).
+/// `contexts` and `kv` are passed to the concurrency estimate with each fit's
+/// own `memory_available_gb`/`best_quant`/`run_mode`. A cluster fit scopes
+/// that pool to the GPUs serving one copy, not the whole cluster: the TP
+/// group for a single-stage fit
+/// ([`crate::concurrency::estimate_concurrency`]), or one stage's GPUs for a
+/// pipeline-parallel fit, where every stage is sized on its own
+/// ([`crate::concurrency::estimate_pipeline_concurrency`]).
 #[allow(clippy::too_many_arguments)]
 pub fn plan_family(
     models: &[LlmModel],
@@ -534,7 +570,9 @@ pub fn plan_family(
     kv: crate::models::KvQuant,
 ) -> ClusterPlan {
     let ranking = rank_family(models, family, system, context_limit, min_fit);
-    let suggestions = if ranking.analysed == 0 {
+    // Suggest other names only when nothing in the catalog matched. A family
+    // whose repos were all skipped (GGUF only, say) did match.
+    let suggestions = if ranking.analysed == 0 && ranking.skipped.is_empty() {
         suggest_family_names(models, family, 5)
     } else {
         Vec::new()
@@ -545,15 +583,32 @@ pub fn plan_family(
         .zip(ranking.precisions)
         .filter(|(_, precision)| precision_pin.is_none_or(|pin| pin == *precision))
         .map(|(fit, precision)| {
-            let concurrency = crate::concurrency::estimate_concurrency(
-                &fit.model,
-                fit.memory_available_gb,
-                &fit.best_quant,
-                kv,
-                contexts,
-                fit.run_mode,
-                context_limit,
-            );
+            // A pipeline-parallel fit reports one stage's pool, which holds
+            // only that stage's share of the weights. Charging the whole
+            // model against it would leave no KV budget, so size each stage.
+            let concurrency = match (fit.tp_size, fit.pp_size) {
+                (Some(tp), Some(pp)) if pp > 1 => {
+                    crate::concurrency::estimate_pipeline_concurrency(
+                        &fit.model,
+                        fit.memory_available_gb,
+                        &fit.best_quant,
+                        kv,
+                        contexts,
+                        context_limit,
+                        tp,
+                        pp,
+                    )
+                }
+                _ => crate::concurrency::estimate_concurrency(
+                    &fit.model,
+                    fit.memory_available_gb,
+                    &fit.best_quant,
+                    kv,
+                    contexts,
+                    fit.run_mode,
+                    context_limit,
+                ),
+            };
             PlannedVariant {
                 precision,
                 fit,
@@ -843,6 +898,176 @@ mod tests {
                 .iter()
                 .all(|f| f.best_quant != "BF16" && f.fit_level != FitLevel::TooTight)
         );
+    }
+
+    #[test]
+    fn packing_names_take_their_width_from_the_name() {
+        let p = |name: &str, quant: &str| {
+            let (precision, relabel, _) = served_precision(name, quant, false);
+            (precision, relabel)
+        };
+        // AWQ, GPTQ and AutoRound are packing methods; the width is separate.
+        for name in [
+            "x/Qwen2.5-72B-Instruct-GPTQ-Int8",
+            "x/Qwen2.5-72B-Instruct-AWQ-8bit",
+            "x/Qwen2.5-72B-Instruct-AutoRound-W8A8",
+        ] {
+            assert_eq!(
+                p(name, "Q4_K_M"),
+                (ServedPrecision::EightBit, Some("FP8")),
+                "{name}"
+            );
+        }
+        // The catalog's own 8-bit label is kept.
+        assert_eq!(
+            p("x/Qwen2.5-72B-Instruct-GPTQ-Int8", "GPTQ-Int8"),
+            (ServedPrecision::EightBit, None)
+        );
+        // No width in the name: the usual 4-bit build.
+        for name in ["x/M-AWQ", "x/M-GPTQ", "x/M-AutoRound", "x/M-GPTQ-Int4"] {
+            assert_eq!(
+                p(name, "Q4_K_M"),
+                (ServedPrecision::FourBit, None),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn fp32_repos_are_sized_at_four_bytes_per_parameter() {
+        let (precision, relabel, _) = served_precision("x/GLM-5.3-FP32", "Q4_K_M", false);
+        assert_eq!((precision, relabel), (ServedPrecision::Full, Some("F32")));
+        assert_eq!(quant_bpp("F32"), 2.0 * quant_bpp("BF16"));
+    }
+
+    #[test]
+    fn a_modified_repo_does_not_turn_a_family_token_into_a_sibling() {
+        let models = vec![
+            model("meta/Llama-3.1-8B", 8.0, "Q4_K_M", 32, "2026-01-01"),
+            model(
+                "meta/Llama-3.1-8B-Instruct",
+                8.0,
+                "Q4_K_M",
+                32,
+                "2026-01-02",
+            ),
+            unknown_dims("lab/Llama-3.1-8B-Instruct-FP8", 8.0),
+            // Pruned: fewer layers than the base, so it differs.
+            model(
+                "lab/Llama-3.1-8B-Instruct-pruned",
+                6.0,
+                "Q4_K_M",
+                24,
+                "2026-02-01",
+            ),
+            // An adapter: a small fraction of the base repo's size.
+            model(
+                "lab/Llama-3.1-8B-Instruct-lora",
+                0.1,
+                "Q4_K_M",
+                32,
+                "2026-02-01",
+            ),
+        ];
+        let selection = select_family(&models, "Llama-3.1-8B");
+        let members: Vec<&str> = selection
+            .members
+            .iter()
+            .map(|m| m.model.name.as_str())
+            .collect();
+        assert_eq!(
+            members,
+            [
+                "meta/Llama-3.1-8B",
+                "meta/Llama-3.1-8B-Instruct",
+                "lab/Llama-3.1-8B-Instruct-FP8",
+            ]
+        );
+        let skipped: Vec<&str> = selection.skipped.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            skipped,
+            [
+                "lab/Llama-3.1-8B-Instruct-pruned",
+                "lab/Llama-3.1-8B-Instruct-lora",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_family_with_only_unservable_repos_matched_and_gets_no_suggestions() {
+        let models = vec![
+            model("lab/Foo-7-GGUF", 8.0, "Q4_K_M", 32, "2026-01-01"),
+            model("lab/Foo-8", 8.0, "Q4_K_M", 32, "2026-01-01"),
+        ];
+        let planned = plan_family(
+            &models,
+            "Foo-7",
+            &b200_cluster(1),
+            None,
+            FitLevel::Marginal,
+            None,
+            &[8192],
+            crate::models::KvQuant::Fp16,
+        );
+        assert_eq!(planned.analysed, 0);
+        assert!(planned.variants.is_empty());
+        assert_eq!(planned.skipped.len(), 1);
+        assert!(planned.suggestions.is_empty(), "{:?}", planned.suggestions);
+    }
+
+    #[test]
+    fn a_pipeline_parallel_variant_has_room_for_sessions() {
+        // Three nodes with one 179 GB GPU each. 360 GB of FP8 weights fit no
+        // two-GPU split, so the fit is a three-stage pipeline.
+        let cluster = ClusterConfig::from_nodes(
+            "10.0.0.1",
+            (1..=3)
+                .map(|i| ClusterNode {
+                    hostname: format!("b200-{i}"),
+                    ip: format!("10.0.0.{i}"),
+                    gpu_name: "NVIDIA B200".to_string(),
+                    gpu_vram_gb: 179.0,
+                    total_ram_gb: 2015.0,
+                    cpu_cores: 224,
+                    gpu_count: 1,
+                    allocatable_gpu_count: Some(1),
+                    unified_memory: false,
+                    is_head: false,
+                    backend: Some(GpuBackend::Cuda),
+                })
+                .collect(),
+        )
+        .to_system_specs();
+        let models = vec![model("lab/Big-1-FP8", 360.0, "Q4_K_M", 80, "2026-01-01")];
+        let planned = plan_family(
+            &models,
+            "Big-1",
+            &cluster,
+            None,
+            FitLevel::Marginal,
+            None,
+            &[8192],
+            crate::models::KvQuant::Fp16,
+        );
+        let variant = planned.variants.first().expect("the pipeline layout fits");
+        assert_eq!(
+            (variant.fit.tp_size, variant.fit.pp_size),
+            (Some(1), Some(3))
+        );
+        // The estimate covers all three stages, not one stage's pool.
+        assert_eq!(
+            variant.concurrency.pool_gb,
+            3.0 * variant.fit.memory_available_gb
+        );
+        assert!(variant.concurrency.kv_budget_gb > 0.0);
+        assert!(
+            variant.concurrency.ladder[0].max_sessions > 0,
+            "{:?}",
+            variant.concurrency
+        );
+        // One stage's pool cannot hold the whole model, which is what the
+        // single-pool estimate charged against it.
+        assert!(variant.concurrency.weights_resident_gb > variant.fit.memory_available_gb);
     }
 
     // ─────────────────────────────────────────────────────────────────────────

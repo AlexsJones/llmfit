@@ -1512,3 +1512,67 @@ fn cluster_plan_unknown_family_suggests_close_names() {
         "{json}"
     );
 }
+
+/// `--nodes` narrows the pool but it is still the saved cluster: the JSON
+/// keeps its name and Ray port.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_nodes_keeps_the_saved_cluster_identity() {
+    let (home, kubectl) = saved_b200_cluster("plan-identity");
+    let whole = json_stdout(
+        llmfit_with_home(&home, &kubectl).args(["--json", "cluster", "plan", "GLM-5.3", "-n", "1"]),
+    );
+    let narrowed = json_stdout(llmfit_with_home(&home, &kubectl).args([
+        "--json", "cluster", "plan", "GLM-5.3", "--nodes", "2", "-n", "1",
+    ]));
+    let _ = fs::remove_dir_all(&home);
+
+    assert_eq!(narrowed["cluster"]["node_count"], 2);
+    assert!(whole["cluster"]["name"].is_string(), "{whole}");
+    assert_eq!(narrowed["cluster"]["name"], whole["cluster"]["name"]);
+    assert_eq!(
+        narrowed["cluster"]["ray_port"],
+        whole["cluster"]["ray_port"]
+    );
+}
+
+/// A saved cluster with no per-GPU VRAM cannot be planned: `cluster plan`
+/// refuses it the way `--cluster` does, and `--memory` supplies the figure.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_refuses_unset_vram_until_memory_is_given() {
+    let (home, kubectl) = saved_b200_cluster("plan-vram-unset");
+    let config = home.join(".config/llmfit/cluster.toml");
+    let saved = fs::read_to_string(&config).expect("saved cluster.toml");
+    let zeroed: String = saved
+        .lines()
+        .map(|line| {
+            if line.trim_start().starts_with("gpu_vram_gb") {
+                "gpu_vram_gb = 0.0"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_ne!(zeroed, saved, "the fixture must have gpu_vram_gb lines");
+    fs::write(&config, zeroed).unwrap();
+
+    let refused = llmfit_with_home(&home, &kubectl)
+        .args(["--json", "cluster", "plan", "GLM-5.3"])
+        .output()
+        .expect("run llmfit");
+    let planned = json_stdout(llmfit_with_home(&home, &kubectl).args([
+        "--json", "--memory", "179G", "cluster", "plan", "GLM-5.3", "-n", "1",
+    ]));
+    let _ = fs::remove_dir_all(&home);
+
+    assert_eq!(refused.status.code(), Some(1));
+    let error: Value = serde_json::from_slice(&refused.stdout).expect("JSON error document");
+    assert_eq!(error["error"]["kind"], "cluster_vram_unset");
+    assert_eq!(
+        planned["models"].as_array().map(Vec::len),
+        Some(1),
+        "--memory makes the pool plannable: {planned}"
+    );
+}
