@@ -1440,11 +1440,15 @@ impl LlamaCppProvider {
     /// expands the first shard back into the full set.
     pub fn select_best_gguf(files: &[(String, u64)], budget_gb: f64) -> Option<(String, u64)> {
         // Quant preference order (best quality first)
+        // The `_L`/`_XL` variants keep the embedding and output tensors at a
+        // higher precision, so each one ranks just above the variant it
+        // extends. `Q6_K_L` must come before `Q6_K`, which is a substring of it.
         let quant_order = [
-            "Q8_0", "q8_0", "Q6_K", "q6_k", "Q6_K_L", "q6_k_l", "Q5_K_M", "q5_k_m", "Q5_K_S",
-            "q5_k_s", "Q4_K_M", "q4_k_m", "Q4_K_S", "q4_k_s", "Q4_0", "q4_0", "IQ4_XS", "iq4_xs",
-            "Q3_K_M", "q3_k_m", "IQ3_M", "iq3_m", "Q3_K_S", "q3_k_s", "Q2_K", "q2_k", "IQ2_M",
-            "iq2_m", "IQ1_M", "iq1_m",
+            "Q8_0", "q8_0", "Q6_K_L", "q6_k_l", "Q6_K", "q6_k", "Q5_K_L", "q5_k_l", "Q5_K_M",
+            "q5_k_m", "Q5_K_S", "q5_k_s", "Q4_K_L", "q4_k_l", "Q4_K_M", "q4_k_m", "Q4_K_S",
+            "q4_k_s", "Q4_0", "q4_0", "IQ4_NL", "iq4_nl", "IQ4_XS", "iq4_xs", "Q3_K_XL", "q3_k_xl",
+            "Q3_K_L", "q3_k_l", "Q3_K_M", "q3_k_m", "IQ3_M", "iq3_m", "Q3_K_S", "q3_k_s", "Q2_K",
+            "q2_k", "IQ2_M", "iq2_m", "IQ1_M", "iq1_m",
         ];
         let budget_bytes = (budget_gb * 1024.0 * 1024.0 * 1024.0) as u64;
         let candidates = build_gguf_candidates(files);
@@ -6319,6 +6323,45 @@ mod tests {
         ];
         let (name, _) = LlamaCppProvider::select_best_gguf(&files, 6.5).unwrap();
         assert_eq!(name, "model-IQ3_M.gguf");
+    }
+
+    #[test]
+    fn test_select_best_gguf_prefers_large_variants_that_fit() {
+        let gib = |g: f64| (g * 1024.0 * 1024.0 * 1024.0) as u64;
+        // A Q5_K_L that fits beats the smaller Q5_K_M.
+        let files = vec![
+            ("model-Q4_K_M.gguf".to_string(), gib(4.7)),
+            ("model-Q5_K_M.gguf".to_string(), gib(5.4)),
+            ("model-Q5_K_L.gguf".to_string(), gib(5.7)),
+            ("model-Q6_K.gguf".to_string(), gib(6.3)),
+        ];
+        let (name, _) = LlamaCppProvider::select_best_gguf(&files, 6.0).unwrap();
+        assert_eq!(name, "model-Q5_K_L.gguf");
+
+        // Q3_K_L used to be passed over for Q3_K_M (and IQ4_NL for Q3 quants).
+        let files = vec![
+            ("model-Q2_K.gguf".to_string(), gib(3.0)),
+            ("model-Q3_K_M.gguf".to_string(), gib(3.8)),
+            ("model-Q3_K_L.gguf".to_string(), gib(4.1)),
+            ("model-Q4_K_M.gguf".to_string(), gib(4.7)),
+        ];
+        let (name, _) = LlamaCppProvider::select_best_gguf(&files, 4.2).unwrap();
+        assert_eq!(name, "model-Q3_K_L.gguf");
+        let files = vec![
+            ("model-Q3_K_M.gguf".to_string(), gib(3.8)),
+            ("model-IQ4_NL.gguf".to_string(), gib(4.4)),
+            ("model-Q4_K_M.gguf".to_string(), gib(4.7)),
+        ];
+        let (name, _) = LlamaCppProvider::select_best_gguf(&files, 4.5).unwrap();
+        assert_eq!(name, "model-IQ4_NL.gguf");
+
+        // Q6_K_L wins over Q6_K whatever order the repo lists them in.
+        let files = vec![
+            ("model-Q6_K.gguf".to_string(), gib(6.3)),
+            ("model-Q6_K_L.gguf".to_string(), gib(6.6)),
+        ];
+        let (name, _) = LlamaCppProvider::select_best_gguf(&files, 7.0).unwrap();
+        assert_eq!(name, "model-Q6_K_L.gguf");
     }
 
     #[test]
