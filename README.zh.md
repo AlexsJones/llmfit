@@ -68,6 +68,15 @@
 ## 安装
 
 ### Windows
+
+#### WinGet
+
+```sh
+winget install --exact --id AlexsJones.llmfit
+```
+
+#### Scoop
+
 ```sh
 scoop install llmfit
 ```

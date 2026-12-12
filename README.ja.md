@@ -44,6 +44,15 @@ LLM モデルをシステムの RAM、CPU、GPU に合わせて最適化する�
 ## インストール
 
 ### Windows
+
+#### WinGet
+
+```sh
+winget install --exact --id AlexsJones.llmfit
+```
+
+#### Scoop
+
 ```sh
 scoop install llmfit
 ```
