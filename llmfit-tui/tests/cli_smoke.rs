@@ -1341,6 +1341,15 @@ fn codes_flag_is_refused_where_it_would_do_nothing() {
     for args in [
         vec!["--no-dashboard", "fit", "--codes"],
         vec!["--no-dashboard", "concurrency", "some-model", "--codes"],
+        // The instances document has no fit_level or run_mode (#542).
+        vec![
+            "--no-dashboard",
+            "--json",
+            "concurrency",
+            "some-model",
+            "--instances",
+            "--codes",
+        ],
         vec!["--no-dashboard", "--json", "system", "--codes"],
         vec!["--no-dashboard", "recommend", "--csv", "--codes"],
     ] {
@@ -1575,4 +1584,130 @@ fn cluster_plan_refuses_unset_vram_until_memory_is_given() {
         Some(1),
         "--memory makes the pool plannable: {planned}"
     );
+}
+
+#[test]
+fn concurrency_instances_json_has_one_row_per_quant_and_one_pool_per_card() {
+    // Issue #542. --memory sizes every card at 24 GB whatever the host has, so
+    // the pools are capacity. A unified-memory host keeps one pool per machine.
+    let v = run_json_command(&[
+        "--no-dashboard",
+        "--memory",
+        "24G",
+        "--json",
+        "concurrency",
+        "Qwen/Qwen3-8B",
+        "--instances",
+        "--context",
+        "8192",
+    ]);
+    assert_eq!(v["mode"], "instances");
+    assert!(v.get("fit_level").is_none());
+    let est = &v["instances"];
+    let kind = est["pool_kind"].as_str().expect("pool_kind");
+    assert!(
+        ["gpu_cards", "unified_memory"].contains(&kind),
+        "unexpected pool_kind {kind}"
+    );
+    assert_eq!(est["pool_basis"], "capacity");
+    assert_eq!(est["effective_context"], 8192);
+    let pools: Vec<f64> = est["pools_gb"]
+        .as_array()
+        .expect("pools_gb")
+        .iter()
+        .map(|p| p.as_f64().expect("pool size"))
+        .collect();
+    assert!(!pools.is_empty());
+    assert!(pools.iter().all(|p| (p - 24.0).abs() < 1e-9), "{pools:?}");
+    let rows = est["rows"].as_array().expect("rows");
+    assert!(rows.len() > 1, "expected one row per quantization");
+    for row in rows {
+        let instances = row["instances"].as_u64().expect("instances");
+        let per_pool: Vec<u64> = row["per_pool"]
+            .as_array()
+            .expect("per_pool")
+            .iter()
+            .map(|n| n.as_u64().expect("count"))
+            .collect();
+        if row["pooled"].as_bool().expect("pooled") {
+            assert!(per_pool.is_empty());
+        } else {
+            assert_eq!(per_pool.len(), pools.len());
+            assert_eq!(per_pool.iter().sum::<u64>(), instances);
+        }
+        assert!(row["left_over_gb"].as_f64().expect("left_over_gb") >= 0.0);
+    }
+}
+
+#[test]
+fn concurrency_instances_text_lists_each_quant() {
+    // The rows follow the runtime `fit` picks (GGUF quants with llama.cpp,
+    // mlx-* on Apple Silicon), so take the expected labels from the JSON of
+    // the same run instead of naming them.
+    let args = [
+        "--no-dashboard",
+        "--memory",
+        "24G",
+        "concurrency",
+        "Qwen/Qwen3-8B",
+        "--instances",
+    ];
+    let json = run_json_command(&[&args[..], &["--json"]].concat());
+    let quants: Vec<String> = json["instances"]["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|r| r["quant"].as_str().expect("quant").to_string())
+        .collect();
+    assert!(!quants.is_empty());
+    let out = Command::cargo_bin("llmfit")
+        .expect("failed to locate llmfit test binary")
+        .args(args)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8(out).expect("utf-8 output");
+    assert!(text.contains("Separate-instance capacity - Qwen/Qwen3-8B"));
+    assert!(text.contains("per instance"));
+    for quant in &quants {
+        assert!(
+            text.lines()
+                .any(|l| l.split_whitespace().next() == Some(quant.as_str())),
+            "no row for {quant}"
+        );
+    }
+}
+
+#[test]
+fn concurrency_instances_rejects_users_and_unrecognized_quant() {
+    for extra in [vec!["--users", "2"], vec!["--quant", "q8_0"]] {
+        Command::cargo_bin("llmfit")
+            .expect("failed to locate llmfit test binary")
+            .args(["concurrency", "Qwen/Qwen3-8B", "--instances"])
+            .args(&extra)
+            .assert()
+            .failure();
+    }
+}
+
+#[test]
+fn concurrency_instances_honors_global_context_cap() {
+    let v = run_json_command(&[
+        "--memory",
+        "24",
+        "--max-context",
+        "8192",
+        "concurrency",
+        "Qwen/Qwen3-8B",
+        "--instances",
+        "--context",
+        "32768",
+        "--json",
+    ]);
+    let est = &v["instances"];
+    assert_eq!(est["requested_context"], 32768);
+    assert_eq!(est["effective_context"], 8192);
+    assert_eq!(est["clamped"], true);
 }
