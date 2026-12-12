@@ -39,6 +39,7 @@ def test_preserves_architecture_when_config_fetch_misses():
         "num_attention_heads": 24,
         "num_key_value_heads": 8,
         "num_hidden_layers": 28,
+        "tie_word_embeddings": False,
         "context_length": 4194304,
         "hf_downloads": 89,
     }
@@ -47,6 +48,7 @@ def test_preserves_architecture_when_config_fetch_misses():
         "num_attention_heads": None,
         "num_key_value_heads": None,
         "num_hidden_layers": None,
+        "tie_word_embeddings": None,
         "context_length": 4096,
         "hf_downloads": 0,
     }
@@ -54,6 +56,8 @@ def test_preserves_architecture_when_config_fetch_misses():
     assert fresh["num_attention_heads"] == 24, restored
     assert fresh["num_key_value_heads"] == 8, restored
     assert fresh["num_hidden_layers"] == 28, restored
+    # False is a value, not a miss: an untied model must stay untied.
+    assert fresh["tie_word_embeddings"] is False, restored
     assert fresh["context_length"] == 4194304, restored
     assert fresh["license"] == "mit", restored
     assert "num_attention_heads" in restored
@@ -502,6 +506,22 @@ def test_arch_metadata_drops_unset_sentinels():
     # hidden_size < heads would derive 0 again; leave it null instead.
     arch = extract_arch_metadata({"hidden_size": 8, "num_attention_heads": 16, "head_dim": 0})
     assert arch["head_dim"] is None
+
+
+def test_arch_metadata_reads_tie_word_embeddings():
+    # #1339: Qwen3.8-27B is untied, so the GPU plan leaves its input
+    # embedding in RAM.
+    untied = {"tie_word_embeddings": False, "text_config": {"tie_word_embeddings": False}}
+    assert extract_arch_metadata(untied)["tie_word_embeddings"] is False
+    # A True at either level keeps the table on the GPU side of the estimate.
+    for top, text in [(True, False), (False, True)]:
+        mixed = {"tie_word_embeddings": top, "text_config": {"tie_word_embeddings": text}}
+        assert extract_arch_metadata(mixed)["tie_word_embeddings"] is True
+    # A config that does not say must not read as untied, which would shrink
+    # the GPU estimate on a guess.
+    assert extract_arch_metadata({})["tie_word_embeddings"] is None
+    # A string is not a flag: "false" must not read as untied either.
+    assert extract_arch_metadata({"tie_word_embeddings": "false"})["tie_word_embeddings"] is None
 
 
 def test_param_estimate_sees_the_same_experts_as_detection():
@@ -1409,6 +1429,7 @@ if __name__ == "__main__":
         test_llama3_rope_scaling_keeps_the_stated_window,
         test_detects_moe_under_family_specific_key_names,
         test_arch_metadata_drops_unset_sentinels,
+        test_arch_metadata_reads_tie_word_embeddings,
         test_param_estimate_sees_the_same_experts_as_detection,
         test_revalidation_ranks_uncorrectable_packed_counts_first,
         test_revalidation_flags_suspect_context_but_not_a_missing_date,

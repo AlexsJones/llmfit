@@ -892,6 +892,7 @@ ARCH_METADATA_KEYS = (
     "vocab_size",
     "moe_intermediate_size",
     "shared_expert_intermediate_size",
+    "tie_word_embeddings",
 )
 
 # A missed config.json fetch falls back to 4096. Restoring prior context is
@@ -1029,6 +1030,11 @@ def extract_arch_metadata(config: dict | None) -> dict:
     if not arch["head_dim"] and arch["num_attention_heads"] and arch["hidden_size"]:
         # A quotient below one is as unusable as the 0 it replaces.
         arch["head_dim"] = arch["hidden_size"] // arch["num_attention_heads"] or None
+    # Whether the output layer reuses the input embedding. A True at either
+    # level counts as tied, the side that keeps the table in the GPU estimate.
+    ties = [src.get("tie_word_embeddings") for src in sources]
+    ties = [t for t in ties if isinstance(t, bool)]
+    arch["tie_word_embeddings"] = (True in ties) if ties else None
     return arch
 
 

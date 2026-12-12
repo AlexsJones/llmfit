@@ -218,6 +218,16 @@
         "vocab_size": {
           "$ref": "#/$defs/positiveIntegerOrNull"
         },
+        "tie_word_embeddings": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "moe_intermediate_size": {
           "oneOf": [
             {
