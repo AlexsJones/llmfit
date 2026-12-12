@@ -3980,16 +3980,18 @@ mod tests {
 
     #[test]
     fn best_quant_is_one_the_verdict_accepts() {
-        // On 24 GB, Q3_K_M of gemma-4-31B needs 23.7 GB (98.7%), above the
-        // Marginal ceiling. Picking it made a 24 GB card Too Tight while a
-        // 23 GB card got Q2_K / Marginal; 24 GB should get Q2_K too.
+        // With the original 32.7B input, Q3_K_M needs 23.7 GB (98.7%) on a
+        // 24 GB card, above the Marginal ceiling. Both cards must pick Q2_K.
         let db = models::ModelDatabase::embedded();
-        let model = db
+        let mut model = db
             .get_all_models()
             .iter()
             .find(|m| m.name == "google/gemma-4-31B-it")
             .expect("catalog is missing google/gemma-4-31B-it")
             .clone();
+        // Pin the parameter count that reproduces this threshold regression.
+        model.parameters_raw = Some(32_682_372_656);
+        model.parameter_count = "32.7B".into();
 
         let fit_24 = ModelFit::analyze(
             &model,
