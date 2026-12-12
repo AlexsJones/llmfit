@@ -1253,22 +1253,37 @@ impl ModelFit {
             }
         } else if system.has_gpu {
             if system.unified_memory {
-                // Unified memory (Apple Silicon or NVIDIA Tegra/Grace Blackwell):
-                // GPU and CPU share the same memory pool.
+                // Unified memory (Apple Silicon, NVIDIA Tegra/Grace Blackwell,
+                // AMD APUs or a Windows integrated GPU): GPU and CPU share
+                // the same memory pool.
                 // No CpuOffload -- there's no separate pool to spill to.
                 if let Some(pool) = system.gpu_vram_gb {
-                    notes.push("Unified memory: GPU and CPU share the same pool".to_string());
-                    if model.is_moe {
+                    let pool_choice = choose_quant(pool);
+                    // A Windows integrated GPU may use only part of RAM
+                    // (issue #1304), so a model too large for the pool can
+                    // still fit system RAM and run on the CPU. Where the
+                    // pool is all of RAM, available RAM is never larger and
+                    // this cannot happen.
+                    if pool_choice.is_none() && choose_quant(system.available_ram_gb).is_some() {
                         notes.push(format!(
-                            "MoE: {}/{} experts active (all share unified memory pool)",
-                            model.active_experts.unwrap_or(0),
-                            model.num_experts.unwrap_or(0)
+                            "Model exceeds the {:.1} GB memory pool shared with the GPU",
+                            pool
                         ));
-                    }
-                    if let Some((_, best_mem)) = choose_quant(pool) {
-                        (RunMode::Gpu, best_mem, pool)
+                        cpu_path(model, system, runtime, estimation_ctx, &mut notes)
                     } else {
-                        (RunMode::Gpu, default_mem_required, pool)
+                        notes.push("Unified memory: GPU and CPU share the same pool".to_string());
+                        if model.is_moe {
+                            notes.push(format!(
+                                "MoE: {}/{} experts active (all share unified memory pool)",
+                                model.active_experts.unwrap_or(0),
+                                model.num_experts.unwrap_or(0)
+                            ));
+                        }
+                        if let Some((_, best_mem)) = pool_choice {
+                            (RunMode::Gpu, best_mem, pool)
+                        } else {
+                            (RunMode::Gpu, default_mem_required, pool)
+                        }
                     }
                 } else {
                     cpu_path(model, system, runtime, estimation_ctx, &mut notes)
@@ -1738,7 +1753,7 @@ const FIT_MARGINAL_MAX_RATIO: f64 = 0.98;
 /// The memory a quant may use in a pool of `pool` GB: the most the verdict
 /// still accepts, so the best quant is never one rated Too Tight when a
 /// smaller one would fit.
-fn quant_budget(pool: f64) -> f64 {
+pub(crate) fn quant_budget(pool: f64) -> f64 {
     pool * FIT_MARGINAL_MAX_RATIO
 }
 
@@ -1928,7 +1943,10 @@ fn moe_memory_for_quant(model: &LlmModel, quant: &str) -> Option<(f64, f64)> {
 ///
 /// One place for the rule so dynamic selection, the run-mode walk and the
 /// runtime budget search cannot disagree about which quants a model has.
-fn quant_hierarchy_for(model: &LlmModel, runtime: InferenceRuntime) -> &'static [&'static str] {
+pub(crate) fn quant_hierarchy_for(
+    model: &LlmModel,
+    runtime: InferenceRuntime,
+) -> &'static [&'static str] {
     if model.format == models::ModelFormat::Onnx {
         models::ONNX_QUANT_HIERARCHY
     } else if runtime == InferenceRuntime::Mlx {
@@ -4216,6 +4234,106 @@ mod tests {
         // Should use GPU path on unified memory
         assert_eq!(fit.run_mode, RunMode::Gpu);
         assert!(fit.notes.iter().any(|n| n.contains("Unified memory")));
+    }
+
+    /// A unified-memory system whose GPU pool is `pool` GB of `ram` GB. A
+    /// Windows integrated GPU reports a pool below RAM (issue #1304).
+    /// `test_system` leaves 80% of RAM available.
+    fn unified_system_with_pool(ram: f64, pool: f64) -> SystemSpecs {
+        let mut system = test_system(ram, true, Some(pool));
+        system.unified_memory = true;
+        system.backend = GpuBackend::Sycl;
+        system
+    }
+
+    /// The memory `model` needs at the smallest quant llmfit can pick for it.
+    fn smallest_quant_mem_gb(model: &LlmModel) -> f64 {
+        let smallest = models::QUANT_HIERARCHY
+            .last()
+            .expect("the quant ladder is not empty");
+        model.estimate_memory_gb(smallest, model.context_length)
+    }
+
+    #[test]
+    fn test_model_fit_unified_pool_below_ram_falls_back_to_cpu() {
+        // 32 GB of RAM with a 16 GB shared pool and 25.6 GB available. A
+        // model larger than the pool and smaller than RAM still runs on the
+        // CPU in system RAM, so it is not Too Tight.
+        let model = test_model("50B", 30.0, Some(30.0));
+        let system = unified_system_with_pool(32.0, 16.0);
+        let need = smallest_quant_mem_gb(&model);
+        assert!(
+            need > quant_budget(16.0),
+            "{need:.1} GB must not fit the pool"
+        );
+        assert!(
+            need <= quant_budget(system.available_ram_gb),
+            "{need:.1} GB must fit system RAM"
+        );
+
+        let fit = ModelFit::analyze(&model, &system);
+
+        assert_eq!(fit.run_mode, RunMode::CpuOnly, "notes: {:?}", fit.notes);
+        assert_ne!(fit.fit_level, FitLevel::TooTight, "notes: {:?}", fit.notes);
+        assert_eq!(fit.memory_available_gb, system.available_ram_gb);
+        assert!(fit.memory_required_gb <= quant_budget(system.available_ram_gb));
+        assert!(
+            !fit.notes.iter().any(|n| n.contains("share the same pool")),
+            "a CPU run does not use the shared pool; notes: {:?}",
+            fit.notes
+        );
+    }
+
+    #[test]
+    fn test_model_fit_unified_pool_below_ram_still_prefers_the_pool() {
+        // The same machine keeps a model that fits the pool on the GPU.
+        let model = test_model("7B", 4.0, Some(4.0));
+        let system = unified_system_with_pool(32.0, 16.0);
+
+        let fit = ModelFit::analyze(&model, &system);
+
+        assert_eq!(fit.run_mode, RunMode::Gpu);
+        assert_eq!(fit.memory_available_gb, 16.0);
+        assert!(fit.notes.iter().any(|n| n.contains("Unified memory")));
+    }
+
+    #[test]
+    fn test_model_fit_unified_too_large_for_pool_and_ram_stays_too_tight() {
+        // Nothing fits the pool or system RAM: the verdict is still reported
+        // against the pool, as before.
+        let model = test_model("120B", 70.0, Some(70.0));
+        let system = unified_system_with_pool(32.0, 16.0);
+        assert!(smallest_quant_mem_gb(&model) > quant_budget(system.available_ram_gb));
+
+        let fit = ModelFit::analyze(&model, &system);
+
+        assert_eq!(fit.fit_level, FitLevel::TooTight);
+        assert_eq!(fit.run_mode, RunMode::Gpu);
+        assert_eq!(fit.memory_available_gb, 16.0);
+    }
+
+    #[test]
+    fn test_model_fit_unified_pool_of_all_ram_never_takes_the_cpu_path() {
+        // Apple Silicon and Ryzen AI MAX report all of RAM as the pool.
+        // Available RAM is never larger than that, so a model too big for
+        // the pool is too big for the CPU path as well.
+        for backend in [GpuBackend::Metal, GpuBackend::Vulkan] {
+            let mut system = unified_system_with_pool(32.0, 32.0);
+            system.backend = backend;
+            for params in ["50B", "70B", "85B", "120B"] {
+                let model = test_model(params, 30.0, Some(30.0));
+
+                let fit = ModelFit::analyze(&model, &system);
+
+                assert_eq!(fit.run_mode, RunMode::Gpu, "{backend:?} {params}");
+                assert_eq!(fit.memory_available_gb, 32.0, "{backend:?} {params}");
+                assert_eq!(
+                    fit.fit_level == FitLevel::TooTight,
+                    smallest_quant_mem_gb(&model) > quant_budget(32.0),
+                    "{backend:?} {params}"
+                );
+            }
+        }
     }
 
     #[test]

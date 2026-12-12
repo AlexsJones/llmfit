@@ -63,8 +63,8 @@ pub struct FitBounds {
 }
 
 pub fn fit_bounds(model: &LlmModel, target: &ClaimTarget) -> Result<FitBounds, String> {
-    if target.min_tps <= 0.0 {
-        return Err("--min-tps must be > 0".to_string());
+    if !(target.min_tps.is_finite() && target.min_tps > 0.0) {
+        return Err("--min-tps must be a finite number > 0".to_string());
     }
     if target.efficiency_pct == 0 || target.efficiency_pct > 100 {
         return Err("--efficiency must be in 1..=100".to_string());
@@ -406,6 +406,29 @@ mod tests {
         moe.active_parameters = None;
         let b = fit_bounds(&moe, &ClaimTarget::default()).unwrap();
         assert_eq!(b.min_bandwidth_gbs, 633); // 20 × 17.4 / 0.55 = 632.7…
+    }
+
+    #[test]
+    fn bounds_reject_non_finite_and_non_positive_min_tps() {
+        for raw in ["NaN", "nan", "inf", "-inf", "-1", "0", "-0", "1e400"] {
+            let t = ClaimTarget {
+                min_tps: raw.parse::<f64>().unwrap(),
+                ..ClaimTarget::default()
+            };
+            let err = fit_bounds(&model("Q4_K_M", Some(6.0)), &t).unwrap_err();
+            assert_eq!(err, "--min-tps must be a finite number > 0", "input {raw}");
+            assert!(render_json(&model("Q4_K_M", Some(6.0)), &t, "x").is_err());
+        }
+        for raw in ["20", "0.5", "1e3"] {
+            let t = ClaimTarget {
+                min_tps: raw.parse::<f64>().unwrap(),
+                ..ClaimTarget::default()
+            };
+            assert!(
+                fit_bounds(&model("Q4_K_M", Some(6.0)), &t).is_ok(),
+                "input {raw}"
+            );
+        }
     }
 
     #[test]

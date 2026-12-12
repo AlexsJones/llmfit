@@ -650,11 +650,25 @@ session adds one KV cache at the chosen context, so:
 The KV term is GQA- and layout-aware. This is a memory-capacity ceiling
 (sessions resident), not a throughput figure under concurrent load.
 
+INSTANCES MODE (--instances):
+  Counts separate instances instead, each with its own weights, runtime
+  overhead and KV cache, for setups that run one process per user or tenant.
+  One row per quantization llmfit considers for the model, or only --quant,
+  at --context (4k when omitted). On discrete GPUs instances pack per card,
+  against each card's free VRAM when every card reports it and its capacity
+  otherwise; an instance that fits no single card falls back to the pooled
+  VRAM and is flagged. In cluster mode each instance stays on one GPU, with
+  no pooled fallback. Unified memory is one pool per machine; without a GPU,
+  and for bitnet.cpp, the pool is available RAM. Every pool keeps the 2%
+  headroom fit keeps. --users does not apply.
+
 JSON OUTPUT (--json):
   fit_level and run_mode carry Rust variant names (TooTight, Gpu), which are
   deprecated. Add --codes for the machine codes (too_tight, gpu), with the
   display text under fit_label and run_mode_label; the next major release
-  makes them the default.
+  makes them the default. With --instances the document carries the rows
+  under the instances key, without fit_level or run_mode, so --codes is
+  refused there.
 
 PRECONDITIONS:
   Requires hardware detection. Use --memory / --profile to model other hardware.
@@ -669,7 +683,8 @@ EXIT CODES:
 AGENT USAGE:
   llmfit concurrency qwen2.5-32b --json
   llmfit concurrency llama-3.1-8b --context 32768
-  llmfit concurrency mistral-7b --users 16")]
+  llmfit concurrency mistral-7b --users 16
+  llmfit concurrency qwen2.5-32b --instances --context 8192 --json")]
     Concurrency {
         /// Model selector (name or unique partial name)
         model: String,
@@ -685,6 +700,10 @@ AGENT USAGE:
         /// Also report the largest context that fits this many concurrent sessions.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
         users: Option<u32>,
+        /// Count separate instances, each with its own weights and KV cache,
+        /// per quantization instead of sessions sharing one copy (issue #542).
+        #[arg(long, conflicts_with = "users")]
+        instances: bool,
     },
 
     /// Plan hardware requirements for a specific model configuration
@@ -3363,6 +3382,7 @@ fn run_concurrency(
     kv_quant: Option<String>,
     context: Option<u32>,
     users: Option<u32>,
+    instances: bool,
     json: bool,
     codes: bool,
     overrides: &HardwareOverrides,
@@ -3390,6 +3410,9 @@ fn run_concurrency(
     };
 
     let fit = ModelFit::analyze_with_context_limit(model, &specs, context_limit);
+    if instances {
+        return run_instances(&fit, &specs, quant, kv, context, json, context_limit);
+    }
     let quant = quant.unwrap_or_else(|| fit.best_quant.clone());
     let pool = fit.memory_available_gb;
 
@@ -3496,6 +3519,178 @@ fn run_concurrency(
     }
     println!();
     println!("  Memory-capacity ceiling (sessions resident), not a throughput figure under load.");
+
+    Ok(())
+}
+
+/// `concurrency --instances` (issue #542): separate instances, each with its
+/// own weights and KV cache, one row per quantization.
+fn run_instances(
+    fit: &ModelFit,
+    specs: &SystemSpecs,
+    quant: Option<String>,
+    kv: llmfit_core::models::KvQuant,
+    context: Option<u32>,
+    json: bool,
+    context_limit: Option<u32>,
+) -> Result<(), String> {
+    use llmfit_core::concurrency::{self, InstancePoolBasis, InstancePoolKind};
+
+    let quants = match quant {
+        Some(q) => vec![q],
+        None => concurrency::instance_quants(&fit.model, fit.runtime, specs.cluster_mode),
+    };
+    let requested = context.unwrap_or(concurrency::DEFAULT_INSTANCES_CONTEXT);
+    let pools = concurrency::instance_pools_at(
+        &fit.model,
+        specs,
+        concurrency::instances_context(&fit.model, requested, context_limit),
+    );
+    let est =
+        concurrency::estimate_instances(&fit.model, &pools, &quants, kv, requested, context_limit);
+
+    if json {
+        let payload = serde_json::json!({
+            "model": fit.model.name,
+            "mode": "instances",
+            "instances": est,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    let gb_list = |pools: &[f64]| {
+        pools
+            .iter()
+            .map(|gb| format!("{gb:.1}"))
+            .collect::<Vec<_>>()
+            .join(" / ")
+    };
+    let pool_line = match est.pool_kind {
+        InstancePoolKind::GpuCards => format!(
+            "{} GPU card{}, {} {} GB",
+            est.pools_gb.len(),
+            if est.pools_gb.len() == 1 { "" } else { "s" },
+            match est.pool_basis {
+                InstancePoolBasis::Free => "free VRAM",
+                InstancePoolBasis::Capacity => "VRAM capacity",
+            },
+            gb_list(&est.pools_gb)
+        ),
+        InstancePoolKind::UnifiedMemory => {
+            format!("unified memory {} GB", gb_list(&est.pools_gb))
+        }
+        InstancePoolKind::SystemRam => {
+            format!("system RAM, {} GB available", gb_list(&est.pools_gb))
+        }
+    };
+    let context_label = if est.clamped {
+        format!(
+            "{} (clamped from {})",
+            fmt_context_short(est.effective_context),
+            fmt_context_short(est.requested_context)
+        )
+    } else {
+        fmt_context_short(est.effective_context)
+    };
+    // Several pools: GPU cards, or the machines of a unified-memory cluster.
+    let show_pools = est.pools_gb.len() > 1;
+    let pool_word = if est.pool_kind == InstancePoolKind::GpuCards {
+        "card"
+    } else {
+        "pool"
+    };
+    let pool_header = format!("per {pool_word}");
+    let placement = |row: &concurrency::InstanceRow| {
+        if row.pooled {
+            "pooled".to_string()
+        } else {
+            row.per_pool
+                .iter()
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join("+")
+        }
+    };
+    let pool_width = est
+        .rows
+        .iter()
+        .map(|r| placement(r).len())
+        .max()
+        .unwrap_or(0)
+        .max(pool_header.len());
+    let quant_width = est
+        .rows
+        .iter()
+        .map(|r| r.quant.len())
+        .max()
+        .unwrap_or(0)
+        .max("quant".len());
+
+    specs.display();
+    println!();
+    println!("Separate-instance capacity - {}", fit.model.name);
+    println!(
+        "  context {} | KV {} | {}",
+        context_label,
+        est.kv_quant.label(),
+        pool_line
+    );
+    println!();
+    if show_pools {
+        println!(
+            "  {:<quant_width$}  {:>12}  {:>9}  {:<pool_width$}  {:>10}",
+            "quant", "per instance", "instances", pool_header, "left over"
+        );
+    } else {
+        println!(
+            "  {:<quant_width$}  {:>12}  {:>9}  {:>10}",
+            "quant", "per instance", "instances", "left over"
+        );
+    }
+    for row in &est.rows {
+        let left = format!("{:.2} GB", row.left_over_gb);
+        if show_pools {
+            println!(
+                "  {:<quant_width$}  {:>12}  {:>9}  {:<pool_width$}  {:>10}",
+                row.quant,
+                fmt_gb_per_session(row.per_instance_gb),
+                row.instances,
+                placement(row),
+                left
+            );
+        } else {
+            println!(
+                "  {:<quant_width$}  {:>12}  {:>9}  {:>10}",
+                row.quant,
+                fmt_gb_per_session(row.per_instance_gb),
+                row.instances,
+                left
+            );
+        }
+    }
+    println!();
+    if est.rows.iter().any(|r| r.pooled) {
+        println!(
+            "  pooled: no single {pool_word} holds one instance, so it is split across them, as fit assumes."
+        );
+    }
+    if est.pool_kind == InstancePoolKind::SystemRam && specs.has_gpu && !specs.cluster_mode {
+        println!(
+            "  system RAM: fit runs this model on the CPU here, so instances are placed in RAM."
+        );
+    }
+    if show_pools && !est.pooled_fallback {
+        println!(
+            "  cluster: each instance stays on one GPU; a split would need a tensor-parallel layout."
+        );
+    }
+    println!(
+        "  Memory-capacity ceiling: each instance holds its own weights, runtime overhead and KV cache."
+    );
 
     Ok(())
 }
@@ -3832,10 +4027,9 @@ fn resolve_bench_target(
             }
         }
         "vllm" => {
-            let url = url_override.clone().unwrap_or_else(|| {
-                let port = std::env::var("VLLM_PORT").unwrap_or_else(|_| "8000".to_string());
-                format!("http://localhost:{}", port)
-            });
+            let url = url_override
+                .clone()
+                .unwrap_or_else(llmfit_core::providers::vllm_url);
             match bench::detect_vllm_model(&url, model.as_deref()) {
                 Ok(model_name) => bench::BenchTarget::VLlm {
                     url,
@@ -4270,6 +4464,10 @@ fn codes_misuse(cli: &Cli) -> Option<&'static str> {
         return None;
     }
     let json = match &cli.command {
+        // The instances document has no fit_level or run_mode to recode.
+        Some(Commands::Concurrency {
+            instances: true, ..
+        }) => return Some("--codes does not apply to concurrency --instances"),
         None
         | Some(Commands::Fit { .. })
         | Some(Commands::Info { .. })
@@ -4562,6 +4760,7 @@ fn main() {
                 kv_quant,
                 context,
                 users,
+                instances,
             } => {
                 if let Err(err) = run_concurrency(
                     &model,
@@ -4569,6 +4768,7 @@ fn main() {
                     kv_quant,
                     context,
                     users,
+                    instances,
                     cli.json,
                     cli.codes,
                     &overrides,
@@ -5214,6 +5414,41 @@ mod tests {
         use clap::Parser;
         assert!(Cli::try_parse_from(["llmfit", "--profile", "x", "--cluster"]).is_err());
         assert!(Cli::try_parse_from(["llmfit", "--profile", "x", "--no-cluster"]).is_ok());
+    }
+
+    /// `--users` asks for sessions sharing one copy of the weights, which
+    /// `--instances` does not count (issue #542).
+    #[test]
+    fn concurrency_instances_rejects_users() {
+        use clap::Parser;
+        let ok = Cli::try_parse_from([
+            "llmfit",
+            "concurrency",
+            "qwen",
+            "--instances",
+            "--context",
+            "8192",
+        ])
+        .expect("--instances parses");
+        assert!(matches!(
+            ok.command,
+            Some(Commands::Concurrency {
+                instances: true,
+                context: Some(8192),
+                ..
+            })
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "llmfit",
+                "concurrency",
+                "qwen",
+                "--instances",
+                "--users",
+                "4"
+            ])
+            .is_err()
+        );
     }
 
     fn mock_fit(name: &str, fit_level: FitLevel) -> ModelFit {
