@@ -1257,7 +1257,8 @@ impl ModelFit {
                 // AMD APUs or a Windows integrated GPU): GPU and CPU share
                 // the same memory pool.
                 // No CpuOffload -- there's no separate pool to spill to.
-                if let Some(pool) = system.gpu_vram_gb {
+                let pool = system.gpu_fit_pool_gb();
+                if pool > 0.0 {
                     let pool_choice = choose_quant(pool);
                     // A Windows integrated GPU may use only part of RAM
                     // (issue #1304), so a model too large for the pool can
@@ -3276,6 +3277,7 @@ mod tests {
             cluster_mode: false,
             cluster_node_count: 0,
             cluster_node_gpu_counts: Vec::new(),
+            simulated_pool_free_gb: None,
         }
     }
 
@@ -4227,11 +4229,13 @@ mod tests {
         let model = test_model("7B", 4.0, Some(4.0));
         let mut system = test_system(16.0, true, Some(16.0));
         system.unified_memory = true;
+        system.available_ram_gb = 6.0;
 
         let fit = ModelFit::analyze(&model, &system);
 
         // Should use GPU path on unified memory
         assert_eq!(fit.run_mode, RunMode::Gpu);
+        assert_eq!(fit.memory_available_gb, 6.0);
         assert!(fit.notes.iter().any(|n| n.contains("Unified memory")));
     }
 
@@ -4313,22 +4317,24 @@ mod tests {
 
     #[test]
     fn test_model_fit_unified_pool_of_all_ram_never_takes_the_cpu_path() {
-        // Apple Silicon and Ryzen AI MAX report all of RAM as the pool.
-        // Available RAM is never larger than that, so a model too big for
-        // the pool is too big for the CPU path as well.
+        // Apple Silicon and Ryzen AI MAX report all of RAM as the pool, which
+        // is graded at the RAM available right now. That is never larger than
+        // available RAM, so a model too big for the pool is too big for the
+        // CPU path as well.
         for backend in [GpuBackend::Metal, GpuBackend::Vulkan] {
             let mut system = unified_system_with_pool(32.0, 32.0);
             system.backend = backend;
+            let available = system.available_ram_gb;
             for params in ["50B", "70B", "85B", "120B"] {
                 let model = test_model(params, 30.0, Some(30.0));
 
                 let fit = ModelFit::analyze(&model, &system);
 
                 assert_eq!(fit.run_mode, RunMode::Gpu, "{backend:?} {params}");
-                assert_eq!(fit.memory_available_gb, 32.0, "{backend:?} {params}");
+                assert_eq!(fit.memory_available_gb, available, "{backend:?} {params}");
                 assert_eq!(
                     fit.fit_level == FitLevel::TooTight,
-                    smallest_quant_mem_gb(&model) > quant_budget(32.0),
+                    smallest_quant_mem_gb(&model) > quant_budget(available),
                     "{backend:?} {params}"
                 );
             }
@@ -5078,6 +5084,7 @@ mod tests {
             cluster_mode: false,
             cluster_node_count: 0,
             cluster_node_gpu_counts: Vec::new(),
+            simulated_pool_free_gb: None,
         })
     }
 
@@ -5812,6 +5819,7 @@ mod tests {
             cluster_mode: false,
             cluster_node_count: 0,
             cluster_node_gpu_counts: Vec::new(),
+            simulated_pool_free_gb: None,
         }
     }
 
@@ -6687,6 +6695,7 @@ mod tests {
             cluster_mode: false,
             cluster_node_count: 0,
             cluster_node_gpu_counts: Vec::new(),
+            simulated_pool_free_gb: None,
         }
     }
 

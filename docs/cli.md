@@ -199,7 +199,7 @@ llmfit --memory=24G fit --perfect -n 5
 llmfit --ram=64G recommend --json
 ```
 
-Accepted suffixes for `--memory` and `--ram`: `G`/`GB`/`GiB` (gigabytes), `M`/`MB`/`MiB` (megabytes), `T`/`TB`/`TiB` (terabytes). Case-insensitive. If no GPU was detected, `--memory` creates a synthetic GPU entry so models are scored for GPU inference. On unified-memory systems (Apple Silicon), `--ram` also updates VRAM; use `--memory` to override VRAM independently.
+Accepted suffixes for `--memory` and `--ram`: `G`/`GB`/`GiB` (gigabytes), `M`/`MB`/`MiB` (megabytes), `T`/`TB`/`TiB` (terabytes). Case-insensitive. If no GPU was detected, `--memory` creates a synthetic GPU entry so models are scored for GPU inference. On unified-memory systems (Apple Silicon), `--ram` also updates VRAM; use `--memory` to override VRAM independently. Either way, the simulated pool is graded as if 90% of it were free, regardless of how much RAM this machine has free right now.
 
 To reserve headroom instead of hardcoding a size, `--memory-percent` and `--ram-percent` take a percentage of the detected capacity (greater than 0, at most 100, fractions allowed):
 
