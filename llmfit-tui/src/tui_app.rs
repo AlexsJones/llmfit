@@ -133,6 +133,7 @@ pub enum InputMode {
     FilterPopup,
     Benchmarks,
     BenchOffer,
+    ClusterPlan,
 }
 
 /// Fields in the Filter Popup modal.
@@ -1322,6 +1323,45 @@ pub struct App {
     pub bench_offer_error: Option<String>,
     bench_offer_rx: Option<mpsc::Receiver<BenchOfferMsg>>,
 
+    // Cluster plan view (`K`): rank a model family against the saved
+    // cluster.toml, with a GPU grid showing the chosen TP/PP shard.
+    pub show_cluster_plan: bool,
+    /// The family being planned; empty until the user types one.
+    pub cluster_plan_family: String,
+    /// True while `cluster_plan_family` is capturing keystrokes.
+    pub cluster_plan_family_active: bool,
+    /// Loaded once on entry and replaced wholesale by `r` (refresh).
+    cluster_plan_config: Option<llmfit_core::cluster::ClusterConfig>,
+    /// The pool the last plan was made against: the saved cluster, or its
+    /// first `cluster_plan_nodes` GPU nodes. The GPU grid draws this.
+    cluster_plan_planned: Option<llmfit_core::cluster::ClusterConfig>,
+    /// Last-computed ranking + concurrency for `cluster_plan_family`.
+    cluster_plan_variants: Vec<llmfit_core::family::PlannedVariant>,
+    /// The model catalog the plans are ranked from. Parsed on the first plan
+    /// and kept, so a settings key does not re-parse it.
+    cluster_plan_db: Option<ModelDatabase>,
+    /// Per-GPU VRAM from `--memory` at launch. It stands in for a saved
+    /// cluster's missing `gpu_vram_gb`, as it does for `cluster plan`.
+    pub cluster_plan_gpu_memory_gb: Option<f64>,
+    pub cluster_plan_cursor: usize,
+    /// Set when there is no saved cluster, or the family has no match; shown
+    /// in the view instead of an empty grid.
+    pub cluster_plan_error: Option<String>,
+    // Planning settings, the same knobs `llmfit cluster plan` takes. Each
+    // defaults to what the CLI does without its flag.
+    /// `None` ranks every served precision (`--precision`).
+    pub cluster_plan_precision: Option<llmfit_core::family::ServedPrecision>,
+    /// `None` plans against every GPU node (`--nodes`).
+    pub cluster_plan_nodes: Option<usize>,
+    /// Lowest fit level shown (`--min-fit`).
+    pub cluster_plan_min_fit: llmfit_core::fit::FitLevel,
+    /// `None` uses the default context ladder (`--context`).
+    pub cluster_plan_context: Option<u32>,
+    /// KV cache quantization (`--kv-quant`).
+    pub cluster_plan_kv: llmfit_core::models::KvQuant,
+    /// `None` shows no concurrency-for-users line (`--users`).
+    pub cluster_plan_users: Option<u32>,
+
     // Background provider detection
     provider_detection_rx: mpsc::Receiver<ProviderDetectionMsg>,
     /// True while background provider detection is still in progress.
@@ -1872,6 +1912,22 @@ impl App {
             bench_offer_share_note: None,
             bench_offer_error: None,
             bench_offer_rx: None,
+            show_cluster_plan: false,
+            cluster_plan_family: String::new(),
+            cluster_plan_family_active: false,
+            cluster_plan_config: None,
+            cluster_plan_planned: None,
+            cluster_plan_variants: Vec::new(),
+            cluster_plan_db: None,
+            cluster_plan_gpu_memory_gb: None,
+            cluster_plan_cursor: 0,
+            cluster_plan_error: None,
+            cluster_plan_precision: None,
+            cluster_plan_nodes: None,
+            cluster_plan_min_fit: llmfit_core::fit::FitLevel::Marginal,
+            cluster_plan_context: None,
+            cluster_plan_kv: llmfit_core::models::KvQuant::Fp16,
+            cluster_plan_users: None,
             provider_detection_rx,
             providers_loading: true,
         };
@@ -3156,6 +3212,339 @@ impl App {
         self.bench_entries.clear();
         self.bench_error = None;
         self.fetch_benchmarks();
+    }
+
+    // ── Cluster plan view (`K`) ─────────────────────────────────────────────
+
+    /// Load the saved `cluster.toml`. `Ok(None)` and `Err` both clear the
+    /// config and set `cluster_plan_error`; the view still opens either way
+    /// so the message is visible rather than a silent empty screen.
+    fn load_cluster_plan_config(&mut self) {
+        match llmfit_core::cluster::ClusterConfig::load() {
+            Ok(Some(cfg)) => {
+                self.cluster_plan_config = Some(cfg);
+                self.cluster_plan_error = None;
+            }
+            Ok(None) => {
+                self.cluster_plan_config = None;
+                self.cluster_plan_error = Some(
+                    "No cluster configured. Run `llmfit cluster init` to set one up, then press r to refresh."
+                        .to_string(),
+                );
+            }
+            Err(e) => {
+                self.cluster_plan_config = None;
+                self.cluster_plan_error = Some(format!("Invalid cluster config: {e}"));
+            }
+        }
+    }
+
+    /// Re-rank `cluster_plan_family` against the loaded cluster config.
+    /// Clears the ranking (without an error) when there is no cluster or no
+    /// family typed yet — those are blank states the view renders as such,
+    /// not failures.
+    fn recompute_cluster_plan(&mut self) {
+        self.cluster_plan_variants.clear();
+        self.cluster_plan_cursor = 0;
+        self.cluster_plan_planned = None;
+        let Some(saved) = self.cluster_plan_config.clone() else {
+            return; // cluster_plan_error already set by load_cluster_plan_config
+        };
+        // The pool to plan against: the whole saved cluster, or its first N
+        // GPU nodes, the same way `cluster plan --nodes N` does it.
+        let planned = match self.cluster_plan_nodes {
+            None => saved.clone(),
+            Some(n) => match saved.first_gpu_nodes(n) {
+                Some(sub) => sub,
+                None => {
+                    self.cluster_plan_error = Some(format!(
+                        "The saved cluster has {} GPU-bearing node{}, not {n}.",
+                        saved.gpu_node_count(),
+                        if saved.gpu_node_count() == 1 { "" } else { "s" }
+                    ));
+                    return;
+                }
+            },
+        };
+        self.cluster_plan_planned = Some(planned.clone());
+        self.cluster_plan_error = None;
+        if self.cluster_plan_family.trim().is_empty() {
+            return;
+        }
+        // The checks `--cluster` and `cluster plan` make: a pool that mixes
+        // backends or has no VRAM figure cannot be planned.
+        let backends = planned.conflicting_backends();
+        if !backends.is_empty() {
+            self.cluster_plan_error = Some(format!(
+                "The cluster's GPU nodes name different backends ({}); tensor parallelism cannot span them. Use one backend in cluster.toml, then press r.",
+                backends.join(", ")
+            ));
+            return;
+        }
+        let unset_vram = match self.cluster_plan_gpu_memory_gb {
+            Some(_) => 0,
+            None => planned.zero_vram_gpu_nodes().len(),
+        };
+        if unset_vram > 0 {
+            self.cluster_plan_error = Some(format!(
+                "{unset_vram} GPU node{} in cluster.toml {} no gpu_vram_gb, so nothing can be sized. Set it per node and press r, or start llmfit with --memory <per-GPU VRAM>.",
+                if unset_vram == 1 { "" } else { "s" },
+                if unset_vram == 1 { "has" } else { "have" }
+            ));
+            return;
+        }
+        let mut specs = planned.to_system_specs();
+        if let Some(gb) = self.cluster_plan_gpu_memory_gb {
+            specs = specs.with_gpu_memory_override(gb);
+        }
+        if !matches!(
+            specs.backend,
+            llmfit_core::hardware::GpuBackend::Cuda | llmfit_core::hardware::GpuBackend::Rocm
+        ) || !specs.has_gpu
+        {
+            self.cluster_plan_error = Some(
+                "The saved cluster needs NVIDIA (CUDA) or AMD (ROCm) GPU nodes to rank vLLM variants."
+                    .to_string(),
+            );
+            return;
+        }
+        // Same calls as `run_cluster_plan`: `--context` both caps the fit and
+        // narrows the ladder to that one length.
+        let contexts: Vec<u32> = match self.cluster_plan_context {
+            Some(c) => vec![c],
+            None => llmfit_core::concurrency::DEFAULT_CONTEXT_LADDER.to_vec(),
+        };
+        let db = self.cluster_plan_db.get_or_insert_with(ModelDatabase::new);
+        let plan = llmfit_core::family::plan_family(
+            db.get_all_models(),
+            &self.cluster_plan_family,
+            &specs,
+            // The page's context setting, else the launch `--max-context`.
+            self.cluster_plan_context.or(self.context_limit),
+            self.cluster_plan_min_fit,
+            self.cluster_plan_precision,
+            &contexts,
+            self.cluster_plan_kv,
+        );
+        self.cluster_plan_error = if !plan.ambiguous.is_empty() {
+            Some(format!(
+                "'{}' names several different models, so there is no one family to rank. Name one, for example: {}.",
+                self.cluster_plan_family.trim(),
+                plan.ambiguous.join(", ")
+            ))
+        } else if plan.variants.is_empty() && plan.analysed > 0 {
+            // The family matched, but nothing survives the settings.
+            Some(format!(
+                "No {} variant fits this pool with these settings. Try another precision, a lower min fit, or more nodes.",
+                self.cluster_plan_family.trim()
+            ))
+        } else if plan.variants.is_empty() && !plan.skipped.is_empty() {
+            // The name matched, but vLLM serves none of the repos.
+            let count = |reason| plan.skipped.iter().filter(|(_, r)| *r == reason).count();
+            let mut left_out = Vec::new();
+            for reason in llmfit_core::family::SkipReason::ALL {
+                let n = count(reason);
+                if n > 0 {
+                    left_out.push(format!("{n} {}", reason.label()));
+                }
+            }
+            Some(format!(
+                "The catalog has no vLLM-servable {} repo. Left out: {}.",
+                self.cluster_plan_family.trim(),
+                left_out.join("; ")
+            ))
+        } else if plan.variants.is_empty() {
+            Some(if plan.suggestions.is_empty() {
+                format!(
+                    "No catalog model is named '{}'.",
+                    self.cluster_plan_family.trim()
+                )
+            } else {
+                format!(
+                    "No catalog model is named '{}'. Close names: {}.",
+                    self.cluster_plan_family.trim(),
+                    plan.suggestions.join(", ")
+                )
+            })
+        } else {
+            None
+        };
+        self.cluster_plan_variants = plan.variants;
+    }
+
+    pub fn open_cluster_plan(&mut self) {
+        self.show_detail = false;
+        self.show_compare = false;
+        self.show_multi_compare = false;
+        self.show_plan = false;
+        self.show_downloads = false;
+        self.show_benchmarks = false;
+        self.show_bench = false;
+        self.show_cluster_plan = true;
+        self.input_mode = InputMode::ClusterPlan;
+        self.cluster_plan_family_active = false;
+        self.load_cluster_plan_config();
+        self.recompute_cluster_plan();
+    }
+
+    pub fn close_cluster_plan(&mut self) {
+        self.show_cluster_plan = false;
+        self.input_mode = InputMode::Normal;
+    }
+
+    /// `r`: reload `cluster.toml` from disk and re-rank. A fast local file
+    /// read, not a background kubectl re-invocation — `cluster.toml` does
+    /// not record which kubeconfig/context produced it, so re-running
+    /// discovery from inside the TUI isn't possible yet; re-run `llmfit
+    /// cluster init` in another terminal, then press `r` here to pick it up.
+    pub fn refresh_cluster_plan(&mut self) {
+        self.load_cluster_plan_config();
+        self.recompute_cluster_plan();
+    }
+
+    pub fn cluster_plan_move_up(&mut self) {
+        if self.cluster_plan_cursor > 0 {
+            self.cluster_plan_cursor -= 1;
+        }
+    }
+
+    pub fn cluster_plan_move_down(&mut self) {
+        if !self.cluster_plan_variants.is_empty()
+            && self.cluster_plan_cursor < self.cluster_plan_variants.len() - 1
+        {
+            self.cluster_plan_cursor += 1;
+        }
+    }
+
+    pub fn cluster_plan_family_start(&mut self) {
+        self.cluster_plan_family_active = true;
+    }
+
+    pub fn cluster_plan_family_accept(&mut self) {
+        self.cluster_plan_family_active = false;
+        self.recompute_cluster_plan();
+    }
+
+    pub fn cluster_plan_family_clear(&mut self) {
+        self.cluster_plan_family_active = false;
+        self.cluster_plan_family.clear();
+        self.recompute_cluster_plan();
+    }
+
+    pub fn cluster_plan_family_input(&mut self, c: char) {
+        if c.is_ascii_graphic() || c == ' ' {
+            self.cluster_plan_family.push(c);
+        }
+    }
+
+    pub fn cluster_plan_family_backspace(&mut self) {
+        self.cluster_plan_family.pop();
+    }
+
+    /// The pool the ranking was made against, for the view to render the GPU
+    /// grid and totals from. With a node limit this is only those nodes.
+    pub fn cluster_plan_cluster(&self) -> Option<&llmfit_core::cluster::ClusterConfig> {
+        self.cluster_plan_planned.as_ref()
+    }
+
+    /// Step `current` to the next entry of `options`, wrapping at the end. A
+    /// value not in the list (a node count from before the cluster changed,
+    /// say) starts again from the first entry.
+    fn next_in_cycle<T: Copy + PartialEq>(options: &[T], current: T) -> T {
+        let next = options
+            .iter()
+            .position(|option| *option == current)
+            .map_or(0, |index| index + 1);
+        options[next % options.len()]
+    }
+
+    /// Re-rank after a setting changed, keeping the cursor on the same row
+    /// position where the new list is long enough.
+    fn recompute_cluster_plan_keeping_cursor(&mut self) {
+        let cursor = self.cluster_plan_cursor;
+        self.recompute_cluster_plan();
+        let last = self.cluster_plan_variants.len().saturating_sub(1);
+        self.cluster_plan_cursor = cursor.min(last);
+    }
+
+    /// `p`: cycle the served precision (any, 16-bit, 8-bit, 4-bit).
+    pub fn cluster_plan_cycle_precision(&mut self) {
+        use llmfit_core::family::ServedPrecision::{EightBit, FourBit, Full};
+        const OPTIONS: [Option<llmfit_core::family::ServedPrecision>; 4] =
+            [None, Some(Full), Some(EightBit), Some(FourBit)];
+        self.cluster_plan_precision = Self::next_in_cycle(&OPTIONS, self.cluster_plan_precision);
+        self.recompute_cluster_plan_keeping_cursor();
+    }
+
+    /// `n`: cycle the node count: every GPU node, then 1 up to the number of
+    /// GPU nodes the saved cluster has.
+    pub fn cluster_plan_cycle_nodes(&mut self) {
+        let gpu_nodes = self
+            .cluster_plan_config
+            .as_ref()
+            .map_or(0, |cluster| cluster.gpu_node_count());
+        let mut options: Vec<Option<usize>> = vec![None];
+        options.extend((1..=gpu_nodes).map(Some));
+        self.cluster_plan_nodes = Self::next_in_cycle(&options, self.cluster_plan_nodes);
+        self.recompute_cluster_plan_keeping_cursor();
+    }
+
+    /// `f`: cycle the lowest fit level shown.
+    pub fn cluster_plan_cycle_min_fit(&mut self) {
+        use llmfit_core::fit::FitLevel::{Good, Marginal, Perfect};
+        const OPTIONS: [llmfit_core::fit::FitLevel; 3] = [Perfect, Good, Marginal];
+        self.cluster_plan_min_fit = Self::next_in_cycle(&OPTIONS, self.cluster_plan_min_fit);
+        self.recompute_cluster_plan_keeping_cursor();
+    }
+
+    /// `c`: cycle the context length: the default ladder, or one length.
+    pub fn cluster_plan_cycle_context(&mut self) {
+        const OPTIONS: [Option<u32>; 8] = [
+            None,
+            Some(4_096),
+            Some(8_192),
+            Some(16_384),
+            Some(32_768),
+            Some(65_536),
+            Some(131_072),
+            Some(262_144),
+        ];
+        self.cluster_plan_context = Self::next_in_cycle(&OPTIONS, self.cluster_plan_context);
+        self.recompute_cluster_plan_keeping_cursor();
+    }
+
+    /// `v`: cycle the KV cache quantization, as `--kv-quant` takes it.
+    pub fn cluster_plan_cycle_kv(&mut self) {
+        use llmfit_core::models::KvQuant::{Fp8, Fp16, Q4_0, Q8_0, TurboQuant};
+        const OPTIONS: [llmfit_core::models::KvQuant; 5] = [Fp16, Fp8, Q8_0, Q4_0, TurboQuant];
+        self.cluster_plan_kv = Self::next_in_cycle(&OPTIONS, self.cluster_plan_kv);
+        self.recompute_cluster_plan_keeping_cursor();
+    }
+
+    /// `u`: cycle the concurrent-user count shown in the footer. It changes
+    /// only that line, so the ranking is not recomputed.
+    pub fn cluster_plan_cycle_users(&mut self) {
+        const OPTIONS: [Option<u32>; 8] = [
+            None,
+            Some(1),
+            Some(2),
+            Some(4),
+            Some(8),
+            Some(16),
+            Some(32),
+            Some(64),
+        ];
+        self.cluster_plan_users = Self::next_in_cycle(&OPTIONS, self.cluster_plan_users);
+    }
+
+    /// The currently selected ranked variant, if any.
+    pub fn cluster_plan_selected(&self) -> Option<&llmfit_core::family::PlannedVariant> {
+        self.cluster_plan_variants.get(self.cluster_plan_cursor)
+    }
+
+    /// Every ranked variant, for the ranking list.
+    pub fn cluster_plan_variants(&self) -> &[llmfit_core::family::PlannedVariant] {
+        &self.cluster_plan_variants
     }
 
     /// Try to find cached benchmark data matching the user's detected hardware.
@@ -8163,5 +8552,183 @@ mod tests {
             assert!(!json_same_but_for_rounding(&a, &other), "{other}");
             assert!(!json_same_but_for_rounding(&other, &a), "{other}");
         }
+    }
+
+    #[test]
+    fn cluster_plan_family_edit_appends_removes_and_clears() {
+        let mut app = test_app();
+        app.cluster_plan_family_start();
+        assert!(app.cluster_plan_family_active);
+        for c in "GLM".chars() {
+            app.cluster_plan_family_input(c);
+        }
+        app.cluster_plan_family_backspace();
+        assert_eq!(app.cluster_plan_family, "GL");
+        app.cluster_plan_family_clear();
+        assert!(app.cluster_plan_family.is_empty());
+        assert!(!app.cluster_plan_family_active);
+    }
+
+    #[test]
+    fn cluster_plan_cursor_stays_put_on_an_empty_ranking() {
+        let mut app = test_app();
+        app.cluster_plan_move_down();
+        app.cluster_plan_move_up();
+        assert_eq!(app.cluster_plan_cursor, 0);
+        assert!(app.cluster_plan_selected().is_none());
+    }
+
+    #[test]
+    fn close_cluster_plan_restores_normal_mode() {
+        let mut app = test_app();
+        app.show_cluster_plan = true;
+        app.input_mode = InputMode::ClusterPlan;
+        app.close_cluster_plan();
+        assert!(!app.show_cluster_plan);
+        assert_eq!(app.input_mode, InputMode::Normal);
+    }
+
+    #[test]
+    fn cluster_plan_settings_cycle_and_wrap() {
+        use llmfit_core::family::ServedPrecision;
+        use llmfit_core::fit::FitLevel;
+        use llmfit_core::models::KvQuant;
+
+        let mut app = test_app();
+        // No cluster is loaded, so these only move the settings and never
+        // touch the disk.
+        assert_eq!(app.cluster_plan_precision, None);
+        app.cluster_plan_cycle_precision();
+        assert_eq!(app.cluster_plan_precision, Some(ServedPrecision::Full));
+        app.cluster_plan_cycle_precision();
+        app.cluster_plan_cycle_precision();
+        app.cluster_plan_cycle_precision();
+        assert_eq!(app.cluster_plan_precision, None, "wraps back to any");
+
+        assert_eq!(app.cluster_plan_min_fit, FitLevel::Marginal);
+        app.cluster_plan_cycle_min_fit();
+        assert_eq!(
+            app.cluster_plan_min_fit,
+            FitLevel::Perfect,
+            "wraps past the end"
+        );
+
+        assert_eq!(app.cluster_plan_kv, KvQuant::Fp16);
+        app.cluster_plan_cycle_kv();
+        assert_eq!(app.cluster_plan_kv, KvQuant::Fp8);
+
+        assert_eq!(app.cluster_plan_context, None);
+        app.cluster_plan_cycle_context();
+        assert_eq!(app.cluster_plan_context, Some(4_096));
+
+        assert_eq!(app.cluster_plan_users, None);
+        app.cluster_plan_cycle_users();
+        assert_eq!(app.cluster_plan_users, Some(1));
+    }
+
+    #[test]
+    fn cluster_plan_node_cycle_is_empty_without_a_cluster() {
+        let mut app = test_app();
+        app.cluster_plan_cycle_nodes();
+        assert_eq!(app.cluster_plan_nodes, None, "no GPU nodes to step through");
+    }
+
+    #[test]
+    fn next_in_cycle_restarts_from_the_first_entry_for_an_unknown_value() {
+        assert_eq!(App::next_in_cycle(&[1u32, 2, 4], 9), 1);
+        assert_eq!(App::next_in_cycle(&[1u32, 2, 4], 4), 1);
+        assert_eq!(App::next_in_cycle(&[1u32, 2, 4], 1), 2);
+    }
+
+    #[test]
+    fn cluster_plan_says_when_settings_leave_nothing_to_rank() {
+        use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+        use llmfit_core::family::ServedPrecision;
+        use llmfit_core::hardware::GpuBackend;
+
+        let mut app = test_app();
+        // One 8-GPU B200 node. The 16-bit GLM-5.3 repos need the whole
+        // pool and more, so pinning 16-bit on one node leaves nothing.
+        app.cluster_plan_config = Some(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![ClusterNode {
+                hostname: "b200-1".to_string(),
+                ip: "10.0.0.1".to_string(),
+                gpu_name: "NVIDIA B200".to_string(),
+                gpu_vram_gb: 179.06,
+                total_ram_gb: 2015.5,
+                cpu_cores: 224,
+                gpu_count: 8,
+                allocatable_gpu_count: Some(8),
+                unified_memory: false,
+                is_head: true,
+                backend: Some(GpuBackend::Cuda),
+            }],
+        ));
+        app.cluster_plan_family = "GLM-5.3".to_string();
+        app.cluster_plan_precision = Some(ServedPrecision::Full);
+        app.recompute_cluster_plan();
+
+        assert!(app.cluster_plan_variants().is_empty());
+        let error = app.cluster_plan_error.clone().unwrap_or_default();
+        assert!(error.contains("fits this pool"), "{error}");
+        assert!(!error.contains("No catalog model"), "{error}");
+    }
+
+    /// One 8-GPU B200 node whose saved config has no per-GPU VRAM, as
+    /// Kubernetes discovery leaves it when the memory label is missing.
+    fn cluster_without_vram() -> llmfit_core::cluster::ClusterConfig {
+        use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+        ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![ClusterNode {
+                hostname: "b200-1".to_string(),
+                ip: "10.0.0.1".to_string(),
+                gpu_name: "NVIDIA B200".to_string(),
+                gpu_vram_gb: 0.0,
+                total_ram_gb: 2015.5,
+                cpu_cores: 224,
+                gpu_count: 8,
+                allocatable_gpu_count: Some(8),
+                unified_memory: false,
+                is_head: true,
+                backend: Some(llmfit_core::hardware::GpuBackend::Cuda),
+            }],
+        )
+    }
+
+    #[test]
+    fn cluster_plan_takes_unset_vram_from_the_memory_flag() {
+        let mut app = test_app();
+        app.cluster_plan_config = Some(cluster_without_vram());
+        app.cluster_plan_family = "GLM-5.3".to_string();
+
+        // Without --memory there is nothing to size against.
+        app.recompute_cluster_plan();
+        assert!(app.cluster_plan_variants().is_empty());
+        let error = app.cluster_plan_error.clone().unwrap_or_default();
+        assert!(error.contains("no gpu_vram_gb"), "{error}");
+        assert!(error.contains("--memory"), "{error}");
+
+        // With it the page plans as `cluster plan --memory` does.
+        app.cluster_plan_gpu_memory_gb = Some(179.0);
+        app.recompute_cluster_plan();
+        assert_eq!(app.cluster_plan_error, None);
+        assert!(!app.cluster_plan_variants().is_empty());
+    }
+
+    #[test]
+    fn cluster_plan_refuses_a_name_shared_by_different_models() {
+        let mut app = test_app();
+        let mut cluster = cluster_without_vram();
+        cluster.nodes[0].gpu_vram_gb = 179.06;
+        app.cluster_plan_config = Some(cluster);
+        // No catalog repo is named exactly "Qwen3"; it prefixes many models.
+        app.cluster_plan_family = "Qwen3".to_string();
+        app.recompute_cluster_plan();
+
+        assert!(app.cluster_plan_variants().is_empty());
+        let error = app.cluster_plan_error.clone().unwrap_or_default();
+        assert!(error.contains("names several different models"), "{error}");
     }
 }

@@ -1094,6 +1094,114 @@ fn cluster_init_manual_fallback_keeps_custom_ray_port() {
     assert_eq!(json["cluster"]["ray_port"], 18265);
 }
 
+/// `cluster init --kubeconfig` reads GPU nodes through kubectl, records only
+/// the GPUs no pod holds, and `recommend --family` then picks a variant for
+/// that pool. kubectl is a shell script serving canned JSON.
+#[cfg(unix)]
+#[test]
+fn cluster_init_from_kubernetes_feeds_the_family_recommendation() {
+    let home = unique_temp_dir("cluster-init-kube");
+    fs::create_dir_all(&home).expect("failed to create temp HOME");
+
+    let node = |i: u32| {
+        serde_json::json!({
+            "metadata": {"name": format!("b200-{i}"), "labels": {
+                "nvidia.com/gpu.product": "NVIDIA-B200",
+                "nvidia.com/gpu.memory": "183359"
+            }},
+            "status": {
+                "capacity": {"cpu": "224", "memory": "2113411232Ki", "nvidia.com/gpu": "8"},
+                "allocatable": {"cpu": "223", "memory": "2100000000Ki", "nvidia.com/gpu": "8"},
+                "addresses": [{"type": "InternalIP", "address": format!("10.20.0.{i}")}],
+                "conditions": [{"type": "Ready", "status": "True"}]
+            }
+        })
+    };
+    let nodes = serde_json::json!({"items": (1..=8).map(node).collect::<Vec<_>>()});
+    // One pod holds every GPU on b200-8.
+    let pods = serde_json::json!({"items": [{
+        "spec": {"nodeName": "b200-8", "containers": [
+            {"resources": {"limits": {"nvidia.com/gpu": "8"}}}
+        ]},
+        "status": {"phase": "Running"}
+    }]});
+    fs::write(home.join("nodes.json"), nodes.to_string()).unwrap();
+    fs::write(home.join("pods.json"), pods.to_string()).unwrap();
+    let kubectl = home.join("kubectl");
+    fs::write(
+        &kubectl,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *'--kubeconfig /tmp/kc.yaml'*'get nodes'*) cat '{0}/nodes.json';;\n  *'get pods --all-namespaces'*) cat '{0}/pods.json';;\n  *'config current-context'*) echo test-ctx;;\n  *) echo \"unexpected: $*\" >&2; exit 2;;\nesac\n",
+            home.display()
+        ),
+    )
+    .unwrap();
+    make_executable(&kubectl);
+
+    let llmfit = || {
+        let mut cmd = Command::cargo_bin("llmfit").expect("failed to locate llmfit test binary");
+        cmd.env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("LLMFIT_KUBECTL", &kubectl);
+        cmd
+    };
+    let stdout = |cmd: &mut Command| -> Value {
+        let out = cmd.assert().success().get_output().stdout.clone();
+        serde_json::from_slice(&out).expect("command did not emit valid JSON")
+    };
+
+    let init = stdout(llmfit().args(["--json", "cluster", "init", "--kubeconfig", "/tmp/kc.yaml"]));
+    let cluster = &init["cluster"];
+    assert_eq!(cluster["name"], "kubernetes:test-ctx (free GPUs at init)");
+    assert_eq!(cluster["node_count"], 7, "b200-8 has no free GPU");
+    assert_eq!(cluster["total_gpus"], 56);
+    assert_eq!(cluster["nodes"][0]["gpu"], "NVIDIA B200");
+    assert_eq!(cluster["nodes"][0]["backend"], "CUDA");
+    assert!(init["warnings"].as_array().unwrap().is_empty());
+    assert!(
+        init["notes"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("56 of 64 allocatable GPUs are free on 7 nodes")
+    );
+
+    let picks = stdout(llmfit().args([
+        "--no-dashboard",
+        "--cluster",
+        "recommend",
+        "--family",
+        "GLM-5.3",
+        "-n",
+        "50",
+    ]));
+    let models = models_array(&picks);
+    let _ = fs::remove_dir_all(&home);
+
+    assert!(!models.is_empty());
+    // 56 × 179 GB holds the 16-bit weights, so that precision ranks first,
+    // sized at 2 bytes per parameter and not the catalog's 4-bit default.
+    assert_eq!(models[0]["best_quant"], "BF16");
+    assert!(models[0]["memory_required_gb"].as_f64().unwrap() > 1000.0);
+    assert!(models[0]["tp_size"].as_u64().is_some());
+    for m in models {
+        let name = m["name"].as_str().unwrap().to_lowercase();
+        assert!(name.contains("glm-5.3"), "{name}");
+        assert!(!name.contains("flash"), "a sibling model: {name}");
+        assert!(!name.contains("exl3") && !name.contains("mlx"), "{name}");
+    }
+    // Precision never improves further down the list.
+    let rank = |q: &str| match q {
+        "BF16" => 2,
+        "FP8" | "MXFP8" => 1,
+        _ => 0,
+    };
+    let ranks: Vec<i32> = models
+        .iter()
+        .map(|m| rank(m["best_quant"].as_str().unwrap()))
+        .collect();
+    assert!(ranks.windows(2).all(|w| w[0] >= w[1]), "{ranks:?}");
+}
+
 #[test]
 fn fit_json_codes_flag_switches_to_machine_codes() {
     // Two separate runs: a fixed profile pins bandwidth too, so both rank the
@@ -1252,6 +1360,330 @@ fn codes_flag_is_refused_where_it_would_do_nothing() {
             .expect("run llmfit");
         assert_eq!(out.status.code(), Some(2), "{args:?} must be refused");
     }
+}
+
+/// Writes a kubectl stand-in serving eight B200 nodes with every GPU free,
+/// saves a cluster from it with `cluster init --kubeconfig`, and returns the
+/// temp HOME and the kubectl path. Every `cluster plan` test starts here.
+#[cfg(unix)]
+fn saved_b200_cluster(tag: &str) -> (PathBuf, PathBuf) {
+    let home = unique_temp_dir(tag);
+    fs::create_dir_all(&home).expect("failed to create temp HOME");
+    let node = |i: u32| {
+        serde_json::json!({
+            "metadata": {"name": format!("b200-{i}"), "labels": {
+                "nvidia.com/gpu.product": "NVIDIA-B200",
+                "nvidia.com/gpu.memory": "183359"
+            }},
+            "status": {
+                "capacity": {"cpu": "224", "memory": "2113411232Ki", "nvidia.com/gpu": "8"},
+                "allocatable": {"cpu": "223", "memory": "2100000000Ki", "nvidia.com/gpu": "8"},
+                "addresses": [{"type": "InternalIP", "address": format!("10.20.0.{i}")}],
+                "conditions": [{"type": "Ready", "status": "True"}]
+            }
+        })
+    };
+    let nodes = serde_json::json!({"items": (1..=8).map(node).collect::<Vec<_>>()});
+    fs::write(home.join("nodes.json"), nodes.to_string()).unwrap();
+    fs::write(home.join("pods.json"), r#"{"items":[]}"#).unwrap();
+    let kubectl = home.join("kubectl");
+    fs::write(
+        &kubectl,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *'get nodes'*) cat '{0}/nodes.json';;\n  *'get pods --all-namespaces'*) cat '{0}/pods.json';;\n  *'config current-context'*) echo test-ctx;;\n  *) echo \"unexpected: $*\" >&2; exit 2;;\nesac\n",
+            home.display()
+        ),
+    )
+    .unwrap();
+    make_executable(&kubectl);
+    llmfit_with_home(&home, &kubectl)
+        .args(["--json", "cluster", "init", "--kubeconfig", "/tmp/kc.yaml"])
+        .assert()
+        .success();
+    (home, kubectl)
+}
+
+#[cfg(unix)]
+fn llmfit_with_home(home: &Path, kubectl: &Path) -> Command {
+    let mut cmd = Command::cargo_bin("llmfit").expect("failed to locate llmfit test binary");
+    cmd.env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("LLMFIT_KUBECTL", kubectl);
+    cmd
+}
+
+/// Runs a command that must succeed and parses its stdout as JSON.
+#[cfg(unix)]
+fn json_stdout(cmd: &mut Command) -> Value {
+    let out = cmd.assert().success().get_output().stdout.clone();
+    serde_json::from_slice(&out).expect("command did not emit valid JSON")
+}
+
+/// `cluster plan` merges the saved cluster, the system, and per-variant
+/// concurrency into one JSON document.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_json_merges_cluster_system_and_models() {
+    let (home, kubectl) = saved_b200_cluster("plan-json");
+    let json = json_stdout(
+        llmfit_with_home(&home, &kubectl).args(["--json", "cluster", "plan", "GLM-5.3", "-n", "2"]),
+    );
+    let _ = fs::remove_dir_all(&home);
+
+    assert_eq!(json["cluster"]["node_count"], 8);
+    assert_eq!(json["cluster"]["total_gpus"], 64);
+    assert!(json["system"].is_object());
+    let models = json["models"].as_array().expect("models array");
+    assert_eq!(models.len(), 2, "-n 2 caps the list");
+    assert!(models[0]["precision"].is_string());
+    assert!(
+        !models[0]["concurrency"]["ladder"]
+            .as_array()
+            .expect("concurrency ladder")
+            .is_empty()
+    );
+}
+
+/// `--nodes 1` plans against one node's pool, so the full-precision variant
+/// no longer fits and the 8-bit variant ranks first.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_nodes_override_restricts_the_pool() {
+    let (home, kubectl) = saved_b200_cluster("plan-nodes");
+    let json = json_stdout(llmfit_with_home(&home, &kubectl).args([
+        "--json", "cluster", "plan", "GLM-5.3", "--nodes", "1", "-n", "3",
+    ]));
+    let _ = fs::remove_dir_all(&home);
+
+    assert_eq!(json["cluster"]["node_count"], 1);
+    assert_eq!(json["cluster"]["total_gpus"], 8);
+    assert_eq!(json["models"][0]["precision"], "8-bit");
+}
+
+/// `--precision` keeps only variants served at that precision.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_precision_pin_json_only_returns_that_precision() {
+    let (home, kubectl) = saved_b200_cluster("plan-precision");
+    let json = json_stdout(llmfit_with_home(&home, &kubectl).args([
+        "--json",
+        "cluster",
+        "plan",
+        "GLM-5.3",
+        "--precision",
+        "8bit",
+        "-n",
+        "10",
+    ]));
+    let _ = fs::remove_dir_all(&home);
+
+    let models = json["models"].as_array().expect("models array");
+    assert!(!models.is_empty());
+    assert!(models.iter().all(|m| m["precision"] == "8-bit"));
+}
+
+/// Without a saved cluster, `cluster plan` refuses with a structured error.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_without_saved_cluster_fails_structured() {
+    let home = unique_temp_dir("plan-no-cluster");
+    fs::create_dir_all(&home).expect("failed to create temp HOME");
+    let kubectl = home.join("unused-kubectl");
+    let output = llmfit_with_home(&home, &kubectl)
+        .args(["--json", "cluster", "plan", "GLM-5.3"])
+        .output()
+        .expect("run llmfit");
+    let _ = fs::remove_dir_all(&home);
+
+    assert_eq!(output.status.code(), Some(1));
+    let json: Value = serde_json::from_slice(&output.stdout).expect("JSON error document");
+    assert_eq!(json["error"]["kind"], "cluster_not_configured");
+}
+
+/// A family name that matches nothing gets close catalog names in the error.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_unknown_family_suggests_close_names() {
+    let (home, kubectl) = saved_b200_cluster("plan-typo");
+    let output = llmfit_with_home(&home, &kubectl)
+        .args(["--json", "cluster", "plan", "Glm-53"])
+        .output()
+        .expect("run llmfit");
+    let _ = fs::remove_dir_all(&home);
+
+    assert_eq!(output.status.code(), Some(1));
+    let json: Value = serde_json::from_slice(&output.stdout).expect("JSON error document");
+    assert_eq!(json["error"]["kind"], "family_not_found");
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("GLM-5.3")),
+        "{json}"
+    );
+}
+
+/// `--nodes` narrows the pool but it is still the saved cluster: the JSON
+/// keeps its name and Ray port.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_nodes_keeps_the_saved_cluster_identity() {
+    let (home, kubectl) = saved_b200_cluster("plan-identity");
+    let whole = json_stdout(
+        llmfit_with_home(&home, &kubectl).args(["--json", "cluster", "plan", "GLM-5.3", "-n", "1"]),
+    );
+    let narrowed = json_stdout(llmfit_with_home(&home, &kubectl).args([
+        "--json", "cluster", "plan", "GLM-5.3", "--nodes", "2", "-n", "1",
+    ]));
+    let _ = fs::remove_dir_all(&home);
+
+    assert_eq!(narrowed["cluster"]["node_count"], 2);
+    assert!(whole["cluster"]["name"].is_string(), "{whole}");
+    assert_eq!(narrowed["cluster"]["name"], whole["cluster"]["name"]);
+    assert_eq!(
+        narrowed["cluster"]["ray_port"],
+        whole["cluster"]["ray_port"]
+    );
+}
+
+/// A prefix that covers several different models is refused with names to
+/// choose from, by `cluster plan` and by `recommend --family` alike.
+#[cfg(unix)]
+#[test]
+fn a_family_name_shared_by_different_models_is_refused() {
+    let (home, kubectl) = saved_b200_cluster("plan-ambiguous");
+    let run = |args: &[&str]| {
+        let output = llmfit_with_home(&home, &kubectl)
+            .args(args)
+            .output()
+            .expect("run llmfit");
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        serde_json::from_slice::<Value>(&output.stdout).expect("JSON error document")
+    };
+    let planned = run(&["--json", "cluster", "plan", "Qwen3"]);
+    let recommended = run(&["--json", "--cluster", "recommend", "--family", "Qwen3"]);
+    let _ = fs::remove_dir_all(&home);
+
+    for json in [planned, recommended] {
+        assert_eq!(json["error"]["kind"], "family_ambiguous", "{json}");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Qwen3-")),
+            "{json}"
+        );
+    }
+}
+
+/// `--users` reaches the JSON as `max_context_for_target`, and is refused
+/// with `--csv`, which has no column for it.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_users_is_answered_in_json_and_refused_with_csv() {
+    let (home, kubectl) = saved_b200_cluster("plan-users");
+    let with_users = json_stdout(llmfit_with_home(&home, &kubectl).args([
+        "--json", "cluster", "plan", "GLM-5.3", "--users", "8", "-n", "1",
+    ]));
+    let without = json_stdout(
+        llmfit_with_home(&home, &kubectl).args(["--json", "cluster", "plan", "GLM-5.3", "-n", "1"]),
+    );
+    let csv = llmfit_with_home(&home, &kubectl)
+        .args(["cluster", "plan", "GLM-5.3", "--users", "8", "--csv"])
+        .output()
+        .expect("run llmfit");
+    let _ = fs::remove_dir_all(&home);
+
+    assert!(
+        with_users["models"][0]["max_context_for_target"].is_u64(),
+        "{with_users}"
+    );
+    assert!(without["models"][0]["max_context_for_target"].is_null());
+    assert_eq!(csv.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&csv.stderr).contains("--users cannot be combined with --csv"));
+}
+
+/// The global `--max-context` caps the fit in `cluster plan` as it does in
+/// `recommend --family`, so the two size a variant the same.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_honours_the_global_max_context() {
+    let (home, kubectl) = saved_b200_cluster("plan-max-context");
+    let mem = |args: &[&str]| {
+        json_stdout(llmfit_with_home(&home, &kubectl).args(args))["models"][0]["memory_required_gb"]
+            .as_f64()
+            .expect("memory_required_gb")
+    };
+    let plain = mem(&["--json", "cluster", "plan", "GLM-5.3", "-n", "1"]);
+    let capped = mem(&[
+        "--json",
+        "--max-context",
+        "131072",
+        "cluster",
+        "plan",
+        "GLM-5.3",
+        "-n",
+        "1",
+    ]);
+    let recommended = mem(&[
+        "--json",
+        "--max-context",
+        "131072",
+        "--cluster",
+        "recommend",
+        "--family",
+        "GLM-5.3",
+        "-n",
+        "1",
+    ]);
+    let _ = fs::remove_dir_all(&home);
+
+    assert_ne!(plain, capped, "--max-context must change the sizing");
+    assert_eq!(capped, recommended);
+}
+
+/// A saved cluster with no per-GPU VRAM cannot be planned: `cluster plan`
+/// refuses it the way `--cluster` does, and `--memory` supplies the figure.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_refuses_unset_vram_until_memory_is_given() {
+    let (home, kubectl) = saved_b200_cluster("plan-vram-unset");
+    // Where the CLI saved it: the platform's config directory under HOME.
+    let config = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/llmfit/cluster.toml")
+    } else {
+        home.join(".config/llmfit/cluster.toml")
+    };
+    let saved = fs::read_to_string(&config).expect("saved cluster.toml");
+    let zeroed: String = saved
+        .lines()
+        .map(|line| {
+            if line.trim_start().starts_with("gpu_vram_gb") {
+                "gpu_vram_gb = 0.0"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_ne!(zeroed, saved, "the fixture must have gpu_vram_gb lines");
+    fs::write(&config, zeroed).unwrap();
+
+    let refused = llmfit_with_home(&home, &kubectl)
+        .args(["--json", "cluster", "plan", "GLM-5.3"])
+        .output()
+        .expect("run llmfit");
+    let planned = json_stdout(llmfit_with_home(&home, &kubectl).args([
+        "--json", "--memory", "179G", "cluster", "plan", "GLM-5.3", "-n", "1",
+    ]));
+    let _ = fs::remove_dir_all(&home);
+
+    assert_eq!(refused.status.code(), Some(1));
+    let error: Value = serde_json::from_slice(&refused.stdout).expect("JSON error document");
+    assert_eq!(error["error"]["kind"], "cluster_vram_unset");
+    assert_eq!(
+        planned["models"].as_array().map(Vec::len),
+        Some(1),
+        "--memory makes the pool plannable: {planned}"
+    );
 }
 
 #[test]

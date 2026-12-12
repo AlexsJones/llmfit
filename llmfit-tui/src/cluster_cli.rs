@@ -6,15 +6,115 @@ use clap::Subcommand;
 use std::io::{self, BufRead, Write};
 
 use llmfit_core::cluster::{ClusterConfig, ClusterNode, RayEndpoint};
+use llmfit_core::kube::KubeOptions;
 
 /// Sub-commands for `llmfit cluster`.
 #[derive(Subcommand, Debug)]
 pub(crate) enum ClusterAction {
-    /// Initialize cluster configuration interactively (or via Ray Dashboard)
+    /// Initialize cluster configuration interactively, from a Ray Dashboard,
+    /// or from a Kubernetes cluster
+    #[command(long_about = "\
+Initialize cluster configuration interactively, from a Ray Dashboard, or from
+a Kubernetes cluster.
+
+With no flags, prompts for the nodes. With --ray-url, reads them from a Ray
+Dashboard. With --kubeconfig or --kubernetes, reads GPU nodes through kubectl
+and records the GPUs that are free right now (allocatable GPUs minus those
+requested by pods that have not finished).
+
+PRECONDITIONS:
+  Kubernetes discovery needs kubectl on PATH (or LLMFIT_KUBECTL), permission
+  to list nodes and, unless --total-capacity is given, to list pods in every
+  namespace. GPU model and memory come from the node labels the NVIDIA GPU
+  operator (GPU Feature Discovery) or the AMD GPU operator sets.
+
+SIDE EFFECTS:
+  Writes cluster.toml in the llmfit config directory. Only reads from the
+  cluster: `kubectl get nodes` and `kubectl get pods`.
+
+EXAMPLES:
+  llmfit cluster init --ray-url http://10.0.0.1:8265
+  llmfit cluster init --kubeconfig ~/.kube/nscale.yaml
+  llmfit cluster init --kubernetes --context gpu-prod \\
+      --selector nvidia.com/gpu.product=NVIDIA-B200
+  llmfit cluster init --kubeconfig ~/.kube/nscale.yaml --total-capacity")]
     Init {
         /// Ray Dashboard URL to auto-discover from (e.g. http://10.0.0.1:8265)
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["kubeconfig", "kubernetes", "context", "selector", "total_capacity"])]
         ray_url: Option<String>,
+
+        /// Discover GPU nodes from the Kubernetes cluster this kubeconfig
+        /// points at (implies --kubernetes)
+        #[arg(long, value_name = "PATH")]
+        kubeconfig: Option<std::path::PathBuf>,
+
+        /// Discover GPU nodes from Kubernetes using kubectl's own kubeconfig
+        /// lookup (KUBECONFIG, then ~/.kube/config)
+        #[arg(long, visible_alias = "k8s")]
+        kubernetes: bool,
+
+        /// Kubeconfig context to use (default: the current context;
+        /// implies --kubernetes)
+        #[arg(long, value_name = "NAME")]
+        context: Option<String>,
+
+        /// Only read nodes matching this label selector, e.g.
+        /// nvidia.com/gpu.product=NVIDIA-B200 (implies --kubernetes)
+        #[arg(long, short = 'l', value_name = "LABELS")]
+        selector: Option<String>,
+
+        /// Count every allocatable GPU instead of only the free ones. Needs
+        /// no permission to list pods (implies --kubernetes)
+        #[arg(long)]
+        total_capacity: bool,
+    },
+    /// Rank one model family's vLLM-servable variants against the saved
+    /// cluster, with a concurrency estimate for each
+    #[command(long_about = "\
+Rank one model family's vLLM-servable variants against the saved cluster,
+like `recommend --family`, but always against the saved `cluster.toml` (no
+--cluster flag needed) and with planning overrides plus a per-variant
+concurrent-session estimate.
+
+PRECONDITIONS:
+  A cluster must already be configured (`llmfit cluster init`). The cluster
+  needs NVIDIA (CUDA) or AMD (ROCm) GPUs, since the ranking sizes repos the
+  way vLLM would serve them.
+
+SIDE EFFECTS:
+  None — read-only.
+
+EXAMPLES:
+  llmfit cluster plan GLM-5.3
+  llmfit cluster plan GLM-5.3 --nodes 4 --precision 8bit --users 8
+  llmfit cluster plan GLM-5.3 --json")]
+    Plan {
+        /// Model family to rank, e.g. GLM-5.3
+        family: String,
+        /// Report a single context instead of the 4k-256k ladder (tokens)
+        #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u32).range(1..))]
+        context: Option<u32>,
+        /// KV cache element representation (fp16, fp8, q8_0, q4_0, tq). Defaults to fp16
+        #[arg(long, value_name = "KV")]
+        kv_quant: Option<String>,
+        /// Also report the largest context that fits this many concurrent sessions
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        users: Option<u32>,
+        /// Keep only one served precision: 16bit|bf16|fp16|full, 8bit|fp8, or 4bit|int4
+        #[arg(long, value_name = "PRECISION")]
+        precision: Option<String>,
+        /// Plan against only the first N GPU-bearing nodes of the saved cluster
+        #[arg(long, value_name = "N")]
+        nodes: Option<usize>,
+        /// Minimum fit level to keep: perfect, good, or marginal (default)
+        #[arg(long, default_value = "marginal")]
+        min_fit: String,
+        /// Maximum number of ranked variants to show
+        #[arg(long, short = 'n', default_value_t = 10)]
+        limit: usize,
+        /// Output as CSV instead of a table or JSON
+        #[arg(long)]
+        csv: bool,
     },
     /// Show current cluster configuration
     Status,
@@ -31,6 +131,32 @@ fn fail(json: bool, kind: &str, message: &str) -> ! {
         eprintln!("Error: {}", message);
     }
     std::process::exit(1);
+}
+
+/// Where `cluster init` got its nodes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitSource {
+    Ray,
+    Kubernetes,
+    Interactive,
+}
+
+/// What a Kubernetes-discovered config still needs before `--cluster` gives
+/// a meaningful answer. Discovery always sets the backend and never saves a
+/// node without GPUs, so the only gap is a missing per-GPU memory label.
+fn kube_warnings(cluster: &ClusterConfig) -> Vec<String> {
+    if cluster.zero_vram_gpu_nodes().is_empty() {
+        return Vec::new();
+    }
+    let shown_path = ClusterConfig::config_path().map_or_else(
+        || "the cluster config".to_string(),
+        |p| p.display().to_string(),
+    );
+    vec![format!(
+        "Some GPU nodes carry no per-GPU memory label (nvidia.com/gpu.memory or amd.com/gpu.vram); the saved config has gpu_vram_gb = 0 for them. \
+         Pass --memory <per-GPU VRAM> with `--cluster`, or set gpu_vram_gb per node in {}.",
+        shown_path
+    )]
 }
 
 /// The follow-up warnings for a config just discovered from Ray: what the
@@ -61,12 +187,13 @@ fn discovery_warnings(cluster: &ClusterConfig) -> Vec<String> {
 }
 
 /// Warnings `cluster init` prints after saving: everything discovery left
-/// unset for `--ray-url`, and the missing backend for interactive setup.
-fn init_warnings(cluster: &ClusterConfig, from_ray_url: bool) -> Vec<String> {
-    if from_ray_url {
-        discovery_warnings(cluster)
-    } else {
-        backend_warning(cluster).into_iter().collect()
+/// unset for `--ray-url` or Kubernetes, and the missing backend for
+/// interactive setup.
+fn init_warnings(cluster: &ClusterConfig, source: InitSource) -> Vec<String> {
+    match source {
+        InitSource::Ray => discovery_warnings(cluster),
+        InitSource::Kubernetes => kube_warnings(cluster),
+        InitSource::Interactive => backend_warning(cluster).into_iter().collect(),
     }
 }
 
@@ -92,9 +219,13 @@ fn backend_warning(cluster: &ClusterConfig) -> Option<String> {
 
 /// The `cluster init --json` success document: the saved cluster plus the
 /// warnings a terminal user would see.
-fn init_json(cluster: &ClusterConfig, warnings: &[String]) -> serde_json::Value {
+fn init_json(cluster: &ClusterConfig, warnings: &[String], notes: &[String]) -> serde_json::Value {
     let mut doc = cluster_json(cluster);
     doc["warnings"] = serde_json::json!(warnings);
+    // Kubernetes discovery only: what the snapshot covers and leaves out.
+    if !notes.is_empty() {
+        doc["notes"] = serde_json::json!(notes);
+    }
     doc
 }
 
@@ -108,10 +239,35 @@ fn configured_line(cluster: &ClusterConfig) -> String {
 }
 
 /// Run a `llmfit cluster` subcommand. Exits the process with status 1 on error.
-pub(crate) fn run(action: ClusterAction, json: bool) {
+pub(crate) fn run(
+    action: ClusterAction,
+    json: bool,
+    overrides: &crate::HardwareOverrides,
+    context_limit: Option<u32>,
+) {
     match action {
-        ClusterAction::Init { ray_url } => {
-            let from_ray = ray_url.is_some();
+        ClusterAction::Init {
+            ray_url,
+            kubeconfig,
+            kubernetes,
+            context,
+            selector,
+            total_capacity,
+        } => {
+            let use_kube = kubernetes
+                || kubeconfig.is_some()
+                || context.is_some()
+                || selector.is_some()
+                || total_capacity;
+            let source = if ray_url.is_some() {
+                InitSource::Ray
+            } else if use_kube {
+                InitSource::Kubernetes
+            } else {
+                InitSource::Interactive
+            };
+            // Kubernetes discovery only: what the snapshot covers.
+            let mut notes: Vec<String> = Vec::new();
             let cluster = match ray_url {
                 // Non-interactive path: a --ray-url was supplied, so discover
                 // the cluster straight from the Ray Dashboard API. Never drop
@@ -133,34 +289,82 @@ pub(crate) fn run(action: ClusterAction, json: bool) {
                     }
                     cluster
                 }
+                // Non-interactive too: read the nodes through kubectl.
+                None if use_kube => {
+                    let opts = KubeOptions {
+                        kubeconfig,
+                        context,
+                        selector,
+                        total_capacity,
+                    };
+                    let found = llmfit_core::kube::discover(&opts).unwrap_or_else(|e| {
+                        fail(
+                            json,
+                            "cluster_discovery_failed",
+                            &format!("could not initialize cluster from Kubernetes: {}", e),
+                        )
+                    });
+                    if let Err(e) = found.cluster.save() {
+                        fail(json, "cluster_config_write_failed", &e);
+                    }
+                    notes = found.notes;
+                    found.cluster
+                }
                 // The interactive prompts write to stdout, which would corrupt
-                // a JSON document; `--json` needs the non-interactive path.
+                // a JSON document; `--json` needs a non-interactive path.
                 None if json => fail(
                     json,
                     "ray_url_required",
-                    "`cluster init --json` needs --ray-url <dashboard URL>; run `llmfit cluster init` without --json to enter nodes interactively",
+                    "`cluster init --json` needs --ray-url <dashboard URL> or --kubeconfig <path> (or --kubernetes); run `llmfit cluster init` without --json to enter nodes interactively",
                 ),
                 None => {
                     interactive_init().unwrap_or_else(|e| fail(json, "cluster_init_failed", &e))
                 }
             };
-            // --ray-url discovery leaves fields for the user to fill in. The
+            // Discovery leaves fields for the user to fill in. The
             // interactive prompts ask for GPU count and VRAM, but not the
             // backend, which its Ray discovery can still leave unset.
-            let warnings = init_warnings(&cluster, from_ray);
+            let warnings = init_warnings(&cluster, source);
             if json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&init_json(&cluster, &warnings))
+                    serde_json::to_string_pretty(&init_json(&cluster, &warnings, &notes))
                         .expect("JSON serialization failed")
                 );
             } else {
                 println!("{}", configured_line(&cluster));
+                for n in &notes {
+                    eprintln!("ℹ️  {}", n);
+                }
                 for w in &warnings {
                     eprintln!("⚠️  {}", w);
                 }
             }
         }
+        ClusterAction::Plan {
+            family,
+            context,
+            kv_quant,
+            users,
+            precision,
+            nodes,
+            min_fit,
+            limit,
+            csv,
+        } => run_cluster_plan(
+            &family,
+            context,
+            kv_quant,
+            users,
+            precision,
+            nodes,
+            &min_fit,
+            limit,
+            csv,
+            json,
+            overrides,
+            context_limit,
+        ),
         ClusterAction::Status => match ClusterConfig::load() {
             Ok(Some(cluster)) if json => println!(
                 "{}",
@@ -219,31 +423,352 @@ fn print_cluster(cluster: &ClusterConfig) {
     println!();
 }
 
+/// The cluster fields shared by `cluster status --json` and `cluster plan
+/// --json`'s merged document.
+fn cluster_json_fragment(cluster: &ClusterConfig) -> serde_json::Value {
+    serde_json::json!({
+        "name": cluster.name,
+        "node_count": cluster.node_count(),
+        "head_ip": cluster.head_ip,
+        "ray_port": cluster.ray_port,
+        "total_gpus": cluster.total_gpu_count(),
+        "total_ram_gb": cluster.total_ram_gb(),
+        "total_vram_gb": cluster.total_vram_gb(),
+        "total_cpu_cores": cluster.total_cpu_cores(),
+        "nodes": cluster.nodes.iter().map(|n| serde_json::json!({
+            "hostname": n.hostname,
+            "ip": n.ip,
+            "gpu": n.gpu_name,
+            "gpu_count": n.gpu_count,
+            "allocatable_gpu_count": n.allocatable_gpu_count,
+            "vram_gb": n.gpu_vram_gb,
+            "ram_gb": n.total_ram_gb,
+            "cpu_cores": n.cpu_cores,
+            "is_head": n.is_head,
+            "backend": n.backend.map(|b| b.label()),
+        })).collect::<Vec<_>>(),
+    })
+}
+
 /// The `cluster status --json` document.
 fn cluster_json(cluster: &ClusterConfig) -> serde_json::Value {
-    serde_json::json!({
-        "cluster": {
-            "name": cluster.name,
-            "node_count": cluster.node_count(),
-            "head_ip": cluster.head_ip,
-            "ray_port": cluster.ray_port,
-            "total_gpus": cluster.total_gpu_count(),
-            "total_ram_gb": cluster.total_ram_gb(),
-            "total_vram_gb": cluster.total_vram_gb(),
-            "total_cpu_cores": cluster.total_cpu_cores(),
-            "nodes": cluster.nodes.iter().map(|n| serde_json::json!({
-                "hostname": n.hostname,
-                "ip": n.ip,
-                "gpu": n.gpu_name,
-                "gpu_count": n.gpu_count,
-                "vram_gb": n.gpu_vram_gb,
-                "ram_gb": n.total_ram_gb,
-                "cpu_cores": n.cpu_cores,
-                "is_head": n.is_head,
-                "backend": n.backend.map(|b| b.label()),
-            })).collect::<Vec<_>>(),
+    serde_json::json!({ "cluster": cluster_json_fragment(cluster) })
+}
+
+/// Parse `--precision` into the `ServedPrecision` it pins, or fail.
+fn parse_precision_pin(raw: &str, json: bool) -> llmfit_core::family::ServedPrecision {
+    use llmfit_core::family::ServedPrecision;
+    match raw.trim().to_lowercase().as_str() {
+        "16bit" | "bf16" | "fp16" | "full" => ServedPrecision::Full,
+        "8bit" | "fp8" => ServedPrecision::EightBit,
+        "4bit" | "int4" => ServedPrecision::FourBit,
+        other => fail(
+            json,
+            "precision_invalid",
+            &format!(
+                "Unknown --precision '{}'. Valid options: 16bit, 8bit, 4bit.",
+                other
+            ),
+        ),
+    }
+}
+
+/// `cluster plan <family>`: rank a family against the saved cluster (or the
+/// first `--nodes N` of it), optionally pinned to one served precision, with
+/// a concurrency estimate attached to each surviving variant.
+#[allow(clippy::too_many_arguments)]
+fn run_cluster_plan(
+    family: &str,
+    context: Option<u32>,
+    kv_quant: Option<String>,
+    users: Option<u32>,
+    precision: Option<String>,
+    nodes: Option<usize>,
+    min_fit: &str,
+    limit: usize,
+    csv: bool,
+    json: bool,
+    overrides: &crate::HardwareOverrides,
+    context_limit: Option<u32>,
+) {
+    // CSV rows are the fit table and have no column for the answer.
+    if csv && users.is_some() {
+        fail(
+            json,
+            "users_needs_table_or_json",
+            "--users cannot be combined with --csv; use the table or --json",
+        );
+    }
+    let cluster = match ClusterConfig::load() {
+        Ok(Some(cluster)) => cluster,
+        Ok(None) => fail(
+            json,
+            "cluster_not_configured",
+            "No cluster configured. Run `llmfit cluster init` to set up.",
+        ),
+        Err(e) => fail(json, "cluster_config_invalid", &e),
+    };
+
+    let sub_cluster = match nodes {
+        None => cluster.clone(),
+        Some(0) => fail(
+            json,
+            "cluster_plan_not_enough_nodes",
+            "--nodes must be at least 1.",
+        ),
+        Some(n) => {
+            let available = cluster.gpu_node_count();
+            cluster.first_gpu_nodes(n).unwrap_or_else(|| {
+                fail(
+                    json,
+                    "cluster_plan_not_enough_nodes",
+                    &format!(
+                        "--nodes {} was given, but the saved cluster only has {} GPU-bearing node{}.",
+                        n,
+                        available,
+                        if available == 1 { "" } else { "s" }
+                    ),
+                )
+            })
         }
-    })
+    };
+    // The same checks `--cluster` makes before it fits against a cluster: a
+    // pool that mixes backends or has no VRAM figure cannot be planned.
+    let backends = sub_cluster.conflicting_backends();
+    if !backends.is_empty() {
+        fail(
+            json,
+            "cluster_mixed_backends",
+            &format!(
+                "Cluster GPU nodes name different backends ({}); tensor parallelism cannot span them. Use one backend per cluster in cluster.toml.",
+                backends.join(", ")
+            ),
+        );
+    }
+    let unset_vram = crate::unresolved_cluster_vram(&sub_cluster, overrides);
+    if !unset_vram.is_empty() {
+        fail(
+            json,
+            "cluster_vram_unset",
+            &format!(
+                "The cluster config declares GPUs on {} node(s) but gpu_vram_gb is unset (0.0), so nothing can be sized. Pass --memory <per-GPU VRAM>, or set gpu_vram_gb per node in cluster.toml.",
+                unset_vram.len()
+            ),
+        );
+    }
+    if let Some(warning) = sub_cluster.backend_warning() {
+        eprintln!("⚠️  {}", warning);
+    }
+    // `--memory` and the other hardware flags apply here as they do with
+    // `--cluster`.
+    let specs = crate::apply_hardware_overrides(sub_cluster.to_system_specs(), overrides);
+
+    // The ranking sizes safetensors repos the way vLLM serves them, which
+    // describes nothing on a backend vLLM does not run on.
+    if !matches!(
+        specs.backend,
+        llmfit_core::hardware::GpuBackend::Cuda | llmfit_core::hardware::GpuBackend::Rocm
+    ) || !specs.has_gpu
+    {
+        fail(
+            json,
+            "family_needs_vllm_hardware",
+            "cluster plan ranks variants for vLLM serving, which needs a saved cluster with NVIDIA (CUDA) or AMD (ROCm) GPU nodes",
+        );
+    }
+
+    let precision_pin = precision.as_deref().map(|p| parse_precision_pin(p, json));
+    let kv = match kv_quant {
+        Some(s) => llmfit_core::models::KvQuant::parse(&s).unwrap_or_else(|| {
+            fail(
+                json,
+                "kv_quant_invalid",
+                &format!(
+                    "Unsupported --kv-quant '{}'. Valid: fp16, fp8, q8_0, q4_0, tq",
+                    s
+                ),
+            )
+        }),
+        None => llmfit_core::models::KvQuant::Fp16,
+    };
+    let min_level = match min_fit.to_lowercase().as_str() {
+        "perfect" => llmfit_core::fit::FitLevel::Perfect,
+        "good" => llmfit_core::fit::FitLevel::Good,
+        "marginal" => llmfit_core::fit::FitLevel::Marginal,
+        other => fail(
+            json,
+            "min_fit_invalid",
+            &format!(
+                "Unknown --min-fit '{}'. Valid options: perfect, good, marginal",
+                other
+            ),
+        ),
+    };
+    let contexts: Vec<u32> = match context {
+        Some(c) => vec![c],
+        None => llmfit_core::concurrency::DEFAULT_CONTEXT_LADDER.to_vec(),
+    };
+
+    let db = llmfit_core::models::ModelDatabase::new();
+    let plan = llmfit_core::family::plan_family(
+        db.get_all_models(),
+        family,
+        &specs,
+        // `--context` sizes the fit at that length. Without it the global
+        // `--max-context` (or OLLAMA_CONTEXT_LENGTH) caps the fit, as it
+        // does for `recommend --family`.
+        context.or(context_limit),
+        min_level,
+        precision_pin,
+        &contexts,
+        kv,
+    );
+    if !plan.ambiguous.is_empty() {
+        fail(
+            json,
+            "family_ambiguous",
+            &format!(
+                "'{}' names several different models, so there is no one family to rank. Name one, for example: {}.",
+                family.trim(),
+                plan.ambiguous.join(", ")
+            ),
+        );
+    }
+    // Not found only when no catalog name matched. A family whose repos were
+    // all left out (GGUF only, say) did match, and the summary below says why
+    // none of them is servable.
+    if plan.analysed == 0 && plan.skipped.is_empty() {
+        let message = if plan.suggestions.is_empty() {
+            format!(
+                "No catalog model is named '{}'. Try `llmfit search {}` to see what the catalog calls it.",
+                family.trim(),
+                family.trim()
+            )
+        } else {
+            format!(
+                "No catalog model is named '{}'. Close catalog names: {}.",
+                family.trim(),
+                plan.suggestions.join(", ")
+            )
+        };
+        fail(json, "family_not_found", &message);
+    }
+
+    let fitting = plan.variants.len();
+    eprintln!(
+        "Family {}: {} vLLM-servable variant{} in the catalog, {} fit{} across {}, {} GPUs{}",
+        family.trim(),
+        plan.analysed,
+        if plan.analysed == 1 { "" } else { "s" },
+        fitting,
+        if fitting == 1 { "s" } else { "" },
+        llmfit_core::cluster::nodes_label(sub_cluster.node_count()),
+        sub_cluster.total_gpu_count(),
+        plan.selection_reference
+            .as_deref()
+            .map_or(String::new(), |r| format!("; base repo {r}")),
+    );
+    for reason in llmfit_core::family::SkipReason::ALL {
+        let n = plan.skipped.iter().filter(|(_, r)| *r == reason).count();
+        if n > 0 {
+            eprintln!("  left out {}: {}", n, reason.label());
+        }
+    }
+
+    let mut variants = plan.variants;
+    variants.truncate(limit);
+    let fits: Vec<llmfit_core::fit::ModelFit> = variants.iter().map(|v| v.fit.clone()).collect();
+
+    if csv {
+        crate::display::display_csv_fits(&fits);
+        return;
+    }
+    if json {
+        let mut doc = serde_json::json!({
+            "cluster": cluster_json_fragment(&sub_cluster),
+            "system": crate::serve_shared::system_json(&specs),
+        });
+        let models: Vec<serde_json::Value> = variants
+            .iter()
+            .map(|v| {
+                let mut m = crate::serve_shared::fit_to_json(&v.fit);
+                if let Some(obj) = m.as_object_mut() {
+                    obj.insert(
+                        "precision".to_string(),
+                        serde_json::json!(v.precision.label()),
+                    );
+                    obj.insert("concurrency".to_string(), serde_json::json!(v.concurrency));
+                    // The answer to `--users N`, under the key `concurrency
+                    // --json` uses; null without the flag or when no context
+                    // on the ladder holds that many sessions.
+                    obj.insert(
+                        "max_context_for_target".to_string(),
+                        serde_json::json!(users.and_then(|u| v.concurrency.max_context_for(u))),
+                    );
+                }
+                m
+            })
+            .collect();
+        doc["models"] = serde_json::json!(models);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&doc).expect("JSON serialization failed")
+        );
+        return;
+    }
+
+    if !fits.is_empty() {
+        specs.display();
+    }
+    crate::display::display_model_fits(&fits);
+    if let Some(top) = variants.first() {
+        println!();
+        println!(
+            "Concurrent-session capacity - {} ({})",
+            top.fit.model.name,
+            top.precision.label()
+        );
+        println!(
+            "  pool {:.1} GB | weights+overhead {:.1} GB resident | {:.1} GB for KV | quant {} | KV {}",
+            top.concurrency.pool_gb,
+            top.concurrency.weights_resident_gb,
+            top.concurrency.kv_budget_gb,
+            top.concurrency.quant,
+            top.concurrency.kv_quant.label()
+        );
+        for slot in &top.concurrency.ladder {
+            println!(
+                "  {:>9}  {:>13}  {:>8} sessions",
+                crate::fmt_context_short(slot.effective_context),
+                crate::fmt_gb_per_session(slot.per_session_kv_gb),
+                slot.max_sessions
+            );
+        }
+        if let Some(u) = users {
+            match top.concurrency.max_context_for(u) {
+                Some(c) => println!(
+                    "  {} concurrent sessions fit up to a {} context.",
+                    u,
+                    crate::fmt_context_short(c)
+                ),
+                None => println!(
+                    "  {} concurrent sessions do not fit at any listed context.",
+                    u
+                ),
+            }
+        }
+        for other in variants.iter().skip(1) {
+            if let Some(slot) = other.concurrency.ladder.first() {
+                println!(
+                    "  {} ({}): {} sessions @ {}",
+                    other.fit.model.name,
+                    other.precision.label(),
+                    slot.max_sessions,
+                    crate::fmt_context_short(slot.effective_context)
+                );
+            }
+        }
+    }
 }
 
 // ── Prompt helpers ─────────────────────────────────────────────────────────────
@@ -537,6 +1062,8 @@ fn interactive_init() -> Result<ClusterConfig, String> {
                     total_ram_gb: ram_gb,
                     cpu_cores,
                     gpu_count: gpus_per_node,
+                    // Interactive entry has no allocatable-vs-free notion.
+                    allocatable_gpu_count: None,
                     unified_memory: false,
                     is_head,
                     backend: None,
@@ -568,6 +1095,7 @@ mod tests {
             total_ram_gb: 512.0,
             cpu_cores: 64,
             gpu_count,
+            allocatable_gpu_count: None,
             unified_memory: false,
             is_head,
             backend: None,
@@ -588,7 +1116,7 @@ mod tests {
         assert!(discovery_warnings(&cluster).is_empty());
         // The JSON document carries the same warnings and the node backend.
         cluster.nodes[0].backend = None;
-        let doc = init_json(&cluster, &discovery_warnings(&cluster));
+        let doc = init_json(&cluster, &discovery_warnings(&cluster), &[]);
         assert_eq!(doc["warnings"].as_array().unwrap().len(), 1);
         assert!(doc["cluster"]["nodes"][0]["backend"].is_null());
     }
@@ -596,11 +1124,28 @@ mod tests {
     #[test]
     fn interactive_init_also_names_nodes_without_a_backend() {
         let mut cluster = ClusterConfig::from_nodes("10.0.0.1", vec![node("framework", 1, true)]);
-        let warnings = init_warnings(&cluster, false);
+        let warnings = init_warnings(&cluster, InitSource::Interactive);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("framework") && warnings[0].contains("backend = "));
         cluster.nodes[0].backend = Some(llmfit_core::hardware::GpuBackend::Rocm);
-        assert!(init_warnings(&cluster, false).is_empty());
+        assert!(init_warnings(&cluster, InitSource::Interactive).is_empty());
+    }
+
+    #[test]
+    fn kubernetes_init_warns_only_about_missing_gpu_memory() {
+        // No backend set, which Ray discovery would warn about: Kubernetes
+        // discovery always sets it, so only missing VRAM is reported.
+        let mut cluster = ClusterConfig::from_nodes("10.0.0.1", vec![node("b200-1", 8, false)]);
+        assert!(init_warnings(&cluster, InitSource::Kubernetes).is_empty());
+        cluster.nodes[0].gpu_vram_gb = 0.0;
+        let warnings = init_warnings(&cluster, InitSource::Kubernetes);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("nvidia.com/gpu.memory") && warnings[0].contains("--memory"));
+        // Snapshot notes are a separate JSON key, present only when there are any.
+        let notes = ["8 of 8 allocatable GPUs are free on 1 node".to_string()];
+        let doc = init_json(&cluster, &warnings, &notes);
+        assert_eq!(doc["notes"].as_array().unwrap().len(), 1);
+        assert!(init_json(&cluster, &warnings, &[]).get("notes").is_none());
     }
 
     #[test]

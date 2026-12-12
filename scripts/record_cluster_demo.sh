@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Re-record assets/cluster.gif and the Cluster Plan screenshots from
+# assets/cluster.tape, against the demo cluster in assets/cluster-demo.toml.
+#
+# Needs: vhs (brew install vhs). Run from the repository root:
+#   scripts/record_cluster_demo.sh
+set -euo pipefail
+
+REPO="$PWD"
+[ -f assets/cluster.tape ] || { echo "run from the repository root" >&2; exit 1; }
+command -v vhs >/dev/null || { echo "vhs not found: brew install vhs" >&2; exit 1; }
+
+# The tape runs `llmfit` from PATH, so put the dev build first.
+cargo build -q -p llmfit
+export PATH="$REPO/target/debug:$PATH"
+
+# VHS writes its outputs relative to the working directory. Run it in a temp
+# directory with the tape and fixture, then move the results into assets/.
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+cp assets/cluster.tape assets/cluster-demo.toml "$WORK/"
+(cd "$WORK" && vhs cluster.tape)
+
+cp "$WORK/cluster.gif" "$WORK/cluster-plan.png" "$WORK/cluster-plan-empty.png" assets/
+ls -la assets/cluster.gif assets/cluster-plan.png assets/cluster-plan-empty.png

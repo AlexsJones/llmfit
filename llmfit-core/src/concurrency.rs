@@ -119,6 +119,38 @@ pub fn estimate_concurrency(
     run_mode: RunMode,
     context_cap: Option<u32>,
 ) -> ConcurrencyEstimate {
+    estimate_tensor_parallel_concurrency(
+        model,
+        pool_gb,
+        quant,
+        kv,
+        contexts,
+        run_mode,
+        context_cap,
+        1,
+    )
+}
+
+/// [`estimate_concurrency`] for a `tp`-way tensor-parallel group sharing
+/// `pool_gb`.
+///
+/// A TP group with more ranks than the model has KV heads keeps a copy of
+/// each KV head on several ranks, so every session's KV cache costs that many
+/// copies. The fit charges them (see `fit.rs`); without them the session
+/// count is overstated. `per_session_kv_gb` in the result includes the
+/// copies. `tp` of 1 is the plain estimate.
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_tensor_parallel_concurrency(
+    model: &LlmModel,
+    pool_gb: f64,
+    quant: &str,
+    kv: KvQuant,
+    contexts: &[u32],
+    run_mode: RunMode,
+    context_cap: Option<u32>,
+    tp: u32,
+) -> ConcurrencyEstimate {
+    let kv_copies = crate::fit::kv_replication_copies(model, tp.max(1));
     // Weights and fixed runtime overhead are resident once (KV at context 0 is
     // zero). A fully-resident model charges its full weight to the pool, but
     // under MoE offload only the active experts sit in the VRAM pool (inactive
@@ -147,7 +179,7 @@ pub fn estimate_concurrency(
         .iter()
         .map(|&requested| {
             let effective_context = requested.min(effective_ceiling);
-            let per_session_kv_gb = model.kv_cache_gb(effective_context, kv);
+            let per_session_kv_gb = model.kv_cache_gb(effective_context, kv) * kv_copies;
             let per_session_total_gb = per_session_kv_gb + per_session_recurrent_gb;
             let max_sessions = if per_session_total_gb > f64::EPSILON {
                 // Clamp before the cast: a near-zero per-session cost (a
@@ -172,6 +204,84 @@ pub fn estimate_concurrency(
         pool_gb,
         weights_resident_gb,
         kv_budget_gb,
+        per_session_recurrent_gb,
+        quant: quant.to_string(),
+        kv_quant: kv,
+        native_context,
+        ladder,
+    }
+}
+
+/// Estimate concurrent-session capacity for a pipeline-parallel layout:
+/// `pp` stages, each a `tp`-way tensor-parallel group with `stage_pool_gb` of
+/// VRAM.
+///
+/// Each stage holds only its share of the layers, and so of the weights and
+/// of every session's KV cache. A session needs room on every stage, so the
+/// stage that fills first sets the count. The stages are sized the way the
+/// fit sizes them (see `fit.rs`), including the KV copies a TP group makes
+/// when it has more ranks than the model has KV heads.
+///
+/// In the result `pool_gb`, `weights_resident_gb` and `kv_budget_gb` are
+/// totals over all stages, and `per_session_kv_gb` is one session's KV cache
+/// over all stages.
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_pipeline_concurrency(
+    model: &LlmModel,
+    stage_pool_gb: f64,
+    quant: &str,
+    kv: KvQuant,
+    contexts: &[u32],
+    context_cap: Option<u32>,
+    tp: u32,
+    pp: u32,
+) -> ConcurrencyEstimate {
+    let pp = pp.max(1);
+    // Context 0: the fixed cost of each stage, with no KV cache.
+    let stages = crate::fit::pipeline_busiest_stage(model, quant, 0, kv, tp, pp).stage_costs;
+    let kv_copies = crate::fit::kv_replication_copies(model, tp);
+    let stage_budget = |fixed_gb: f64| (stage_pool_gb - fixed_gb).max(0.0);
+    let native_context = model.context_length;
+    let effective_ceiling = context_cap.map_or(native_context, |cap| cap.min(native_context));
+    let per_session_recurrent_gb = model.recurrent_state_estimate_gb();
+
+    let ladder = contexts
+        .iter()
+        .map(|&requested| {
+            let effective_context = requested.min(effective_ceiling);
+            let per_session_kv_gb = model.kv_cache_gb(effective_context, kv) * kv_copies;
+            let per_session_total_gb = per_session_kv_gb + per_session_recurrent_gb;
+            let max_sessions = stages
+                .iter()
+                .map(|&(fixed_gb, layer_fraction)| {
+                    let per_session_stage_gb = per_session_total_gb * layer_fraction;
+                    if per_session_stage_gb > f64::EPSILON {
+                        (stage_budget(fixed_gb) / per_session_stage_gb)
+                            .floor()
+                            .min(f64::from(u32::MAX)) as u32
+                    } else {
+                        0
+                    }
+                })
+                .min()
+                .unwrap_or(0);
+            ConcurrencySlot {
+                requested_context: requested,
+                effective_context,
+                clamped: requested > effective_ceiling,
+                per_session_kv_gb,
+                max_sessions,
+            }
+        })
+        .collect();
+
+    ConcurrencyEstimate {
+        pool_gb: stage_pool_gb * f64::from(pp),
+        weights_resident_gb: stages.iter().map(|&(fixed_gb, _)| fixed_gb).sum(),
+        kv_budget_gb: stages
+            .iter()
+            .map(|&(fixed_gb, _)| stage_budget(fixed_gb))
+            .sum(),
         per_session_recurrent_gb,
         quant: quant.to_string(),
         kv_quant: kv,

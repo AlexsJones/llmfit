@@ -1,0 +1,1556 @@
+//! Picking the best variant of a model family for vLLM serving.
+//!
+//! A family is one base model and the repos that republish it at other
+//! precisions: `zai-org/GLM-5.3`, `…/GLM-5.3-FP8`, `…/GLM-5.3-NVFP4` and so
+//! on. Given a family name, this module finds its catalog entries, works out
+//! the precision vLLM would serve each one at, and ranks the ones that fit:
+//! highest fidelity first.
+//!
+//! The catalog cannot be trusted for the precision. Its scraper records
+//! `Q4_K_M` for any repo whose quantization config it does not recognise,
+//! which covers full-precision and FP8 safetensors repos alike, so a 2
+//! bytes/param checkpoint is otherwise sized as if it were 4-bit. The repo
+//! name is the evidence used here instead (see [`served_precision`]).
+
+use crate::fit::{FitLevel, InferenceRuntime, ModelFit};
+use crate::hardware::SystemSpecs;
+use crate::models::{LlmModel, ModelFormat, quant_bpp};
+
+/// The precision vLLM serves a repo's weights at, ordered from lowest to
+/// highest fidelity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ServedPrecision {
+    /// The repo name does not say, and it is not the family's base repo.
+    /// Sized at the catalog's quantization and ranked last.
+    Unstated,
+    /// 4-bit weights: NVFP4, MXFP4, AWQ, GPTQ, AutoRound, INT4, W4A16, and
+    /// mixes that are mostly 4-bit.
+    FourBit,
+    /// 8-bit weights: FP8, INT8, W8A8, MXFP8.
+    EightBit,
+    /// 16-bit weights as released: BF16 or FP16.
+    Full,
+}
+
+impl ServedPrecision {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ServedPrecision::Full => "16-bit",
+            ServedPrecision::EightBit => "8-bit",
+            ServedPrecision::FourBit => "4-bit",
+            ServedPrecision::Unstated => "unstated",
+        }
+    }
+}
+
+/// Why a catalog entry that matched the family name is not a candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// EXL2/EXL3, GGUF, MLX or ONNX weights, which vLLM does not serve.
+    NotVllmFormat,
+    /// A different model that shares the name (a `-Flash` sibling, a draft
+    /// head): its architecture, layer count or hidden size differs from the
+    /// base repo, it is under a quarter of the base repo's size, or it is
+    /// named after a sibling that is.
+    DifferentArchitecture,
+    /// The GPU backend cannot run this repo's quantization (NVFP4 on ROCm,
+    /// say), so no other ranking offers it either.
+    UnsupportedOnBackend,
+    /// The catalog entry is flagged as unreliable (a draft head, or a size
+    /// that contradicts its name), so no ranking offers it.
+    SuspectCatalogEntry,
+}
+
+impl SkipReason {
+    /// Every reason, in the order the summaries print them.
+    pub const ALL: [SkipReason; 4] = [
+        SkipReason::NotVllmFormat,
+        SkipReason::DifferentArchitecture,
+        SkipReason::UnsupportedOnBackend,
+        SkipReason::SuspectCatalogEntry,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            SkipReason::NotVllmFormat => "not a vLLM format (EXL, GGUF, MLX or ONNX)",
+            SkipReason::DifferentArchitecture => "different architecture from the base repo",
+            SkipReason::UnsupportedOnBackend => "quantization this GPU backend cannot run",
+            SkipReason::SuspectCatalogEntry => "catalog entry flagged as unreliable",
+        }
+    }
+}
+
+/// One servable variant of a family.
+#[derive(Debug, Clone)]
+pub struct FamilyMember {
+    /// The catalog entry, with `quantization` set to the served precision
+    /// when the name shows the catalog's label is wrong.
+    pub model: LlmModel,
+    pub precision: ServedPrecision,
+    /// How the precision was decided, for the fit notes.
+    pub basis: String,
+    /// The repo name says the weights were changed, not just re-encoded
+    /// (see [`is_modified_weights`]).
+    pub modified: bool,
+}
+
+/// The catalog entries of one family.
+#[derive(Debug, Clone, Default)]
+pub struct FamilySelection {
+    /// The base repo the others were compared against, when one was found.
+    pub reference: Option<String>,
+    pub members: Vec<FamilyMember>,
+    pub skipped: Vec<(String, SkipReason)>,
+    /// Non-empty when the name is a prefix shared by several different
+    /// models and no repo is named exactly the family (`Llama-3.1` covering
+    /// the 8B, 70B and 405B models). Holds the model names to choose from;
+    /// `members` and `skipped` are then empty, because ranking different
+    /// models as variants of one would be wrong.
+    pub ambiguous: Vec<String>,
+}
+
+/// The repo part of `org/repo`.
+fn basename(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
+}
+
+/// The org part of `org/repo`, lowercased; empty when there is none.
+fn org(name: &str) -> String {
+    name.rsplit_once('/')
+        .map_or(String::new(), |(org, _)| org.to_lowercase())
+}
+
+/// Whether `family` appears in `repo` as a whole run of tokens: `glm-5.3`
+/// matches `GLM-5.3-FP8` and `keys-GLM-5.3`, but not `GLM-5.30` or
+/// `XGLM-5.3`. A match may not stop in the middle of a version number:
+/// `MiniMax-M2` does not match `MiniMax-M2.7`. Both sides are compared
+/// case-insensitively.
+pub fn name_in_family(repo: &str, family: &str) -> bool {
+    let repo = basename(repo).to_lowercase();
+    let family = family.trim().to_lowercase();
+    if family.is_empty() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(at) = repo[from..].find(&family) {
+        let start = from + at;
+        let end = start + family.len();
+        let before_ok = repo[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let mut after = repo[end..].chars();
+        let after_ok = match (after.next(), after.next()) {
+            (None, _) => true,
+            // `.` then a digit continues a version number.
+            (Some('.'), Some(d)) if d.is_ascii_digit() => false,
+            (Some(c), _) => !c.is_alphanumeric(),
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+        while !repo.is_char_boundary(from) {
+            from += 1;
+        }
+    }
+    false
+}
+
+/// True for weights vLLM does not load: ExLlama, GGUF, MLX and ONNX repos.
+fn is_not_vllm_format(model: &LlmModel) -> bool {
+    let name = basename(&model.name).to_lowercase();
+    matches!(model.format, ModelFormat::Mlx | ModelFormat::Onnx)
+        || model.is_mlx_model()
+        || model.is_mlx_only()
+        || !model.gguf_sources.is_empty() && name.contains("gguf")
+        || ["exl2", "exl3", "exlr", "gguf", "bpw", "onnx"]
+            .iter()
+            .any(|marker| name.contains(marker))
+}
+
+/// The precision a repo's name declares, and the quantization label to size
+/// it at when that differs from the catalog's.
+///
+/// A name that states a 4-bit width is checked before one that states an
+/// 8-bit width: `INT4-FP8Mix`, `MXFP4xFP8` and `W4AFP8` keep most weights at 4
+/// bits and only a few layers (or the activations) at 8. `AWQ`, `GPTQ` and
+/// `AutoRound` name a packing method, not a width: `GPTQ-Int8` is 8-bit, and
+/// only a name with no width at all is taken as the usual 4-bit build.
+/// `is_base_repo` marks the family's own repo, whose unlabelled weights are
+/// the 16-bit release.
+pub fn served_precision(
+    name: &str,
+    catalog_quant: &str,
+    is_base_repo: bool,
+) -> (ServedPrecision, Option<&'static str>, String) {
+    let repo = basename(name).to_lowercase();
+    let has = |markers: &[&'static str]| -> Option<&'static str> {
+        markers.iter().find(|m| repo.contains(**m)).copied()
+    };
+
+    // FP32 weights are served as released, at 4 bytes per parameter. They
+    // rank with the 16-bit release: nothing was quantized away.
+    if let Some(m) = has(&["fp32"]) {
+        return (
+            ServedPrecision::Full,
+            Some("F32"),
+            format!("\"{m}\" in the repo name"),
+        );
+    }
+    if let Some(m) = has(&["bf16", "fp16"]) {
+        return (
+            ServedPrecision::Full,
+            Some("BF16"),
+            format!("\"{m}\" in the repo name"),
+        );
+    }
+    if let Some(m) = has(&["nvfp4", "mxfp4", "fp4", "int4", "w4a", "4bit", "4-bit"]) {
+        return (
+            ServedPrecision::FourBit,
+            None,
+            format!("\"{m}\" in the repo name"),
+        );
+    }
+    if let Some(m) = has(&["mxfp8", "fp8", "int8", "w8a", "8bit", "8-bit"]) {
+        // Keep an 8-bit label the catalog already has (MXFP8, AWQ-8bit).
+        let known_8bit = (quant_bpp(catalog_quant) - 1.0).abs() < 0.1;
+        return (
+            ServedPrecision::EightBit,
+            (!known_8bit).then_some("FP8"),
+            format!("\"{m}\" in the repo name"),
+        );
+    }
+    if let Some(m) = has(&["awq", "gptq", "autoround"]) {
+        return (
+            ServedPrecision::FourBit,
+            None,
+            format!("\"{m}\" in the repo name, which names no width; taken as 4-bit"),
+        );
+    }
+    match catalog_quant {
+        "BF16" | "F16" | "F32" => (
+            ServedPrecision::Full,
+            None,
+            format!("catalog quantization {catalog_quant}"),
+        ),
+        _ if is_base_repo => (
+            ServedPrecision::Full,
+            Some("BF16"),
+            "assumed: the base repo names no precision, so its weights are taken as the 16-bit release".to_string(),
+        ),
+        _ => (
+            ServedPrecision::Unstated,
+            None,
+            format!("the repo name does not say; sized at the catalog's {catalog_quant}"),
+        ),
+    }
+}
+
+/// True when a repo name says the weights themselves were changed:
+/// abliterated or otherwise "uncensored" fine-tunes, pruned or distilled
+/// builds. Such a repo is not the base model at another precision, so the
+/// ranking puts it after plain re-encodings of the same precision.
+pub fn is_modified_weights(name: &str) -> bool {
+    has_modification_marker(&basename(name).to_lowercase())
+}
+
+/// [`is_modified_weights`] for a repo of `family`, ignoring the family name
+/// itself: every repo of `DeepSeek-R1-Distill-Qwen-32B` says "distill", and
+/// that is the model's name, not a change to it.
+fn is_modified_in_family(name: &str, family_lower: &str) -> bool {
+    let repo = basename(name).to_lowercase();
+    if family_lower.is_empty() {
+        return has_modification_marker(&repo);
+    }
+    has_modification_marker(&repo.replacen(family_lower, " ", 1))
+}
+
+fn has_modification_marker(repo: &str) -> bool {
+    [
+        "abliterat",
+        "uncensored",
+        "derestricted",
+        "derisked",
+        "heretic",
+        "pruned",
+        "reap",
+        "distill",
+    ]
+    .iter()
+    .any(|marker| repo.contains(marker))
+}
+
+/// The token that follows the family name in a repo name: `flash` for
+/// `GLM-5.3-Flash-FP8` in family `GLM-5.3`. `None` when nothing follows.
+fn token_after_family(name: &str, family_lower: &str) -> Option<String> {
+    let repo = basename(name).to_lowercase();
+    let rest = &repo[repo.find(family_lower)? + family_lower.len()..];
+    rest.split(|c: char| !c.is_alphanumeric())
+        .find(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
+/// The family's base repo: an entry whose repo name is exactly the family
+/// name, the earliest-released one when several orgs publish it (the
+/// original appears before its mirrors).
+fn reference_model<'a>(matches: &[&'a LlmModel], family: &str) -> Option<&'a LlmModel> {
+    let family = family.trim().to_lowercase();
+    matches
+        .iter()
+        .filter(|m| basename(&m.name).to_lowercase() == family)
+        .min_by(|a, b| {
+            let date = |m: &LlmModel| m.release_date.clone().unwrap_or_else(|| "9999".to_string());
+            date(a).cmp(&date(b)).then_with(|| a.name.cmp(&b.name))
+        })
+        .copied()
+}
+
+/// How many model names an ambiguous family name offers.
+const AMBIGUOUS_NAMES_SHOWN: usize = 8;
+
+/// Find the catalog entries of `family` that vLLM could serve.
+pub fn select_family(models: &[LlmModel], family: &str) -> FamilySelection {
+    select_family_on(models, family, None)
+}
+
+/// [`select_family`] for `system`: it also leaves out the repos no other
+/// ranking would offer there, the ones the GPU backend cannot run and the
+/// catalog entries flagged as unreliable (see
+/// [`crate::analysis::rankable_models`]). The base repo is still found among
+/// all entries, so the others are compared against it either way.
+pub fn select_family_on(
+    models: &[LlmModel],
+    family: &str,
+    system: Option<&SystemSpecs>,
+) -> FamilySelection {
+    let matches: Vec<&LlmModel> = models
+        .iter()
+        .filter(|m| name_in_family(&m.name, family))
+        .collect();
+    let reference = reference_model(&matches, family);
+    let mut selection = FamilySelection {
+        reference: reference.map(|m| m.name.clone()),
+        ..Default::default()
+    };
+    let family_lower = family.trim().to_lowercase();
+    // No repo is named exactly the family, and the matches are not one
+    // network: the name is a prefix of several models. Ranking them together
+    // would put a small model's BF16 repo above a large model's FP8 one.
+    if reference.is_none() {
+        let mut shapes: Vec<(u32, u32)> = matches
+            .iter()
+            .filter(|m| !is_not_vllm_format(m))
+            .filter_map(|m| m.num_hidden_layers.zip(m.hidden_size))
+            .collect();
+        shapes.sort_unstable();
+        shapes.dedup();
+        if shapes.len() > 1 {
+            let mut names: Vec<String> = matches
+                .iter()
+                .filter(|m| !is_not_vllm_format(m))
+                .map(|m| basename(&m.name))
+                .filter(|name| {
+                    let (precision, _, _) = served_precision(name, "", false);
+                    precision == ServedPrecision::Unstated
+                        && !is_modified_in_family(name, &family_lower)
+                })
+                .map(str::to_string)
+                .collect();
+            names.sort();
+            names.dedup();
+            // A prefix can match hundreds of repos. Offer the plainest
+            // names: the ones that start with what was typed, shortest
+            // first.
+            let starts = |name: &String| name.to_lowercase().starts_with(&family_lower);
+            if names.iter().any(starts) {
+                names.retain(starts);
+            }
+            names.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+            names.truncate(AMBIGUOUS_NAMES_SHOWN);
+            selection.ambiguous = names;
+            return selection;
+        }
+    }
+    // How small a repo may be next to the base repo and still be the same
+    // network. Unpacked weights report the base repo's count. Packed ones
+    // report fewer elements: 4-bit weights packed eight to an int32 come to
+    // 0.11-0.22 of it in the catalog, 8-bit ones about twice that.
+    let min_size_fraction = |model: &LlmModel| match served_precision(&model.name, "", false).0 {
+        ServedPrecision::FourBit => 0.08,
+        ServedPrecision::EightBit => 0.2,
+        _ => 0.25,
+    };
+    // Whether the catalog shows `model` to be a different network from the
+    // base repo. Unknown fields cannot show a difference.
+    let differs = |model: &LlmModel| {
+        reference.is_some_and(|r| {
+            let differ =
+                |a: Option<u32>, b: Option<u32>| matches!((a, b), (Some(a), Some(b)) if a != b);
+            let arch_differs = matches!(
+                (r.architecture.as_deref(), model.architecture.as_deref()),
+                (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b)
+            );
+            arch_differs
+                || differ(r.num_hidden_layers, model.num_hidden_layers)
+                || differ(r.hidden_size, model.hidden_size)
+                // A repack reports fewer elements than the base repo, but
+                // never a small fraction of what its packing explains.
+                || model.params_b() < r.params_b() * min_size_fraction(model)
+        })
+    };
+    // Whether the catalog shows `model` to be the base network: it does not
+    // differ, and at least one dimension is known on both sides and equal.
+    let confirmed_same = |model: &LlmModel| {
+        reference.is_some_and(|r| {
+            let same =
+                |a: Option<u32>, b: Option<u32>| matches!((a, b), (Some(a), Some(b)) if a == b);
+            !differs(model)
+                && (same(r.num_hidden_layers, model.num_hidden_layers)
+                    || same(r.hidden_size, model.hidden_size))
+        })
+    };
+    let next_token = |model: &LlmModel| token_after_family(&model.name, &family_lower);
+    // Tokens that follow the family name on a repo known to be the base
+    // network (`Instruct` on `Llama-3.1-8B-Instruct`). Such a token describes
+    // the family, so it never marks a sibling.
+    let family_tokens: Vec<String> = matches
+        .iter()
+        .filter(|m| confirmed_same(m))
+        .filter_map(|m| next_token(m))
+        .collect();
+    // Sibling models name themselves after the family (`GLM-5.3-Flash`). A
+    // repack of a sibling whose own dimensions are missing from the catalog
+    // is still that sibling, so it is recognised by the same next token.
+    //
+    // A repo whose name says its weights were changed (pruned, distilled)
+    // differs because of that change, not because it is a sibling, so it
+    // contributes no token: one pruned `…-Instruct-pruned` repo must not
+    // remove every `…-Instruct` repo from the family.
+    let sibling_tokens: Vec<String> = matches
+        .iter()
+        .filter(|m| differs(m) && !is_modified_in_family(&m.name, &family_lower))
+        .filter_map(|m| next_token(m))
+        .filter(|t| !is_precision_token(t) && !is_modified_weights(t))
+        .filter(|t| !family_tokens.contains(t))
+        .collect();
+    for model in matches {
+        if is_not_vllm_format(model) {
+            selection
+                .skipped
+                .push((model.name.clone(), SkipReason::NotVllmFormat));
+            continue;
+        }
+        let named_after_sibling = token_after_family(&model.name, &family_lower)
+            .is_some_and(|t| sibling_tokens.contains(&t));
+        if differs(model) || named_after_sibling {
+            selection
+                .skipped
+                .push((model.name.clone(), SkipReason::DifferentArchitecture));
+            continue;
+        }
+        if let Some(system) = system {
+            if !crate::fit::backend_compatible(model, system) {
+                selection
+                    .skipped
+                    .push((model.name.clone(), SkipReason::UnsupportedOnBackend));
+                continue;
+            }
+            if model.is_sanitization_demoted() {
+                selection
+                    .skipped
+                    .push((model.name.clone(), SkipReason::SuspectCatalogEntry));
+                continue;
+            }
+        }
+        let is_base = basename(&model.name).to_lowercase() == family_lower;
+        let (precision, relabel, basis) =
+            served_precision(&model.name, &model.quantization, is_base);
+        let modified = is_modified_in_family(&model.name, &family_lower);
+        let mut model = model.clone();
+        let mut basis = basis;
+        if let Some(label) = relabel {
+            model.quantization = label.to_string();
+        }
+        // A quantized repack stores packed tensors, so the catalog's count
+        // for it is elements, not parameters: a fraction of the model's
+        // size. The base repo's count is the model's, and the bytes per
+        // parameter of the served precision are applied to that.
+        if let Some(r) = reference
+            && !modified
+            && matches!(
+                precision,
+                ServedPrecision::FourBit | ServedPrecision::EightBit
+            )
+            && model.params_b() < r.params_b() * 0.95
+        {
+            model.parameters_raw = Some((r.params_b() * 1e9) as u64);
+            model.parameter_count = r.parameter_count.clone();
+            basis.push_str(
+                "; sized at the base repo's parameter count, because the catalog counts this repo's packed tensors",
+            );
+        }
+        selection.members.push(FamilyMember {
+            model,
+            precision,
+            basis,
+            modified,
+        });
+    }
+    selection
+}
+
+/// True for a name token that states a precision or packing (`fp8`,
+/// `nvfp4`, `bf16`, `w4a16`, `awq`), which describes the same model and so
+/// never marks a sibling.
+fn is_precision_token(token: &str) -> bool {
+    let (precision, _, _) = served_precision(token, "", false);
+    precision != ServedPrecision::Unstated
+}
+
+/// A family's variants analysed against `system` and ranked.
+pub struct FamilyRanking {
+    pub selection_reference: Option<String>,
+    /// Variants that fit at `min_fit` or better, best first.
+    pub fits: Vec<ModelFit>,
+    /// `fits[i]`'s served precision, same length and order as `fits`. Kept
+    /// as a separate, additive field rather than folding into `fits` itself,
+    /// so existing callers matching on `Vec<ModelFit>` (the CLI, the REST/MCP
+    /// JSON, every existing test keyed on `ranking.fits[i]`) are unaffected.
+    pub precisions: Vec<ServedPrecision>,
+    /// Servable variants that were analysed, fitting or not.
+    pub analysed: usize,
+    pub skipped: Vec<(String, SkipReason)>,
+    /// The models to choose from when the name covers several (see
+    /// [`FamilySelection::ambiguous`]); nothing is ranked then.
+    pub ambiguous: Vec<String>,
+}
+
+fn fit_rank(level: FitLevel) -> u8 {
+    match level {
+        FitLevel::Perfect => 3,
+        FitLevel::Good => 2,
+        FitLevel::Marginal => 1,
+        FitLevel::TooTight => 0,
+    }
+}
+
+/// Analyse every servable variant of `family` for vLLM on `system` and rank
+/// the ones that fit.
+///
+/// Order: highest served precision first; then repos whose weights are not
+/// modified (see [`is_modified_weights`]); then repos from the base repo's
+/// org; then the better fit level, the higher score, and the name.
+///
+/// `min_fit` is the lowest fit level kept. A variant that does not fit
+/// (`TooTight`) is never returned, whatever `min_fit` says; `analysed` still
+/// counts it.
+pub fn rank_family(
+    models: &[LlmModel],
+    family: &str,
+    system: &SystemSpecs,
+    context_limit: Option<u32>,
+    min_fit: FitLevel,
+) -> FamilyRanking {
+    let selection = select_family_on(models, family, Some(system));
+    let reference_org = selection.reference.as_deref().map(org);
+    let analysed = selection.members.len();
+
+    let mut ranked: Vec<(ServedPrecision, bool, bool, ModelFit)> = selection
+        .members
+        .iter()
+        .map(|member| {
+            let mut fit = ModelFit::analyze_with_forced_runtime(
+                &member.model,
+                system,
+                context_limit,
+                Some(InferenceRuntime::Vllm),
+            );
+            fit.notes.push(format!(
+                "Family {}: served at {} precision ({})",
+                family.trim(),
+                member.precision.label(),
+                member.basis
+            ));
+            if member.modified {
+                fit.notes.push(format!(
+                    "Family {}: the repo name says these weights are modified (fine-tuned, pruned or distilled), so it ranks after plain re-encodings at the same precision",
+                    family.trim()
+                ));
+            }
+            let same_org = reference_org
+                .as_deref()
+                .is_some_and(|o| !o.is_empty() && org(&member.model.name) == o);
+            (member.precision, !member.modified, same_org, fit)
+        })
+        .filter(|(_, _, _, fit)| fit_rank(fit.fit_level) >= fit_rank(min_fit).max(1))
+        .collect();
+
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then(b.2.cmp(&a.2))
+            .then(fit_rank(b.3.fit_level).cmp(&fit_rank(a.3.fit_level)))
+            .then(b.3.score.total_cmp(&a.3.score))
+            .then_with(|| a.3.model.name.cmp(&b.3.model.name))
+    });
+
+    let precisions = ranked.iter().map(|(precision, ..)| *precision).collect();
+    FamilyRanking {
+        selection_reference: selection.reference,
+        fits: ranked.into_iter().map(|(_, _, _, fit)| fit).collect(),
+        precisions,
+        analysed,
+        skipped: selection.skipped,
+        ambiguous: selection.ambiguous,
+    }
+}
+
+/// Catalog repo basenames with no precision/modification token recognised by
+/// [`served_precision`]/[`is_modified_weights`] — the "plain family name"
+/// candidates a fuzzy lookup can suggest, deduplicated.
+fn candidate_family_names(models: &[LlmModel]) -> Vec<String> {
+    let mut names: Vec<String> = models
+        .iter()
+        .map(|m| basename(&m.name))
+        .filter(|name| {
+            let (precision, _, _) = served_precision(name, "", false);
+            precision == ServedPrecision::Unstated && !is_modified_weights(name)
+        })
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Character trigrams of `s` (lowercased), for a dependency-free closeness
+/// score. Shorter than 3 characters yields the whole lowercased string as its
+/// one "trigram", so short names still compare.
+fn trigrams(s: &str) -> std::collections::HashSet<String> {
+    let s = s.to_lowercase();
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() < 3 {
+        return std::collections::HashSet::from([s]);
+    }
+    chars.windows(3).map(|w| w.iter().collect()).collect()
+}
+
+/// Sørensen–Dice overlap of two trigram sets: `2|A∩B| / (|A|+|B|)`, in
+/// `[0.0, 1.0]`.
+fn trigram_similarity(a: &str, b: &str) -> f64 {
+    let (ta, tb) = (trigrams(a), trigrams(b));
+    if ta.is_empty() || tb.is_empty() {
+        return 0.0;
+    }
+    let shared = ta.intersection(&tb).count() as f64;
+    2.0 * shared / (ta.len() + tb.len()) as f64
+}
+
+/// Catalog family names close to `query`, best first, for when nothing
+/// matched it at all. No new dependency: a local trigram (character 3-gram)
+/// Sørensen–Dice score, the same style of substring/term heuristic already
+/// used by [`name_in_family`] and [`crate::models::ModelDatabase::find_model`]
+/// elsewhere in llmfit, extended just enough to tolerate a typo.
+pub fn suggest_family_names(models: &[LlmModel], query: &str, limit: usize) -> Vec<String> {
+    const FLOOR: f64 = 0.2;
+    let mut scored: Vec<(f64, String)> = candidate_family_names(models)
+        .into_iter()
+        .map(|name| (trigram_similarity(&name, query.trim()), name))
+        .filter(|(score, _)| *score >= FLOOR)
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, name)| name)
+        .collect()
+}
+
+/// One family variant, ranked against a cluster, with its concurrent-session
+/// capacity at that variant's TP/PP-shard memory pool.
+pub struct PlannedVariant {
+    pub precision: ServedPrecision,
+    pub fit: ModelFit,
+    pub concurrency: crate::concurrency::ConcurrencyEstimate,
+}
+
+/// A family planned against one cluster/system: ranked variants, each with a
+/// concurrency estimate, plus what [`rank_family`] already reports about the
+/// selection.
+pub struct ClusterPlan {
+    pub selection_reference: Option<String>,
+    pub variants: Vec<PlannedVariant>,
+    pub analysed: usize,
+    pub skipped: Vec<(String, SkipReason)>,
+    /// Close catalog family names, non-empty only when nothing matched
+    /// `family` at all (not just "matched but filtered out").
+    pub suggestions: Vec<String>,
+    /// The models to choose from when the name covers several (see
+    /// [`FamilySelection::ambiguous`]); nothing is ranked then.
+    pub ambiguous: Vec<String>,
+}
+
+/// Rank `family`'s vLLM-servable variants against `system` (as [`rank_family`]
+/// already does), optionally keep only one served precision, and attach a
+/// concurrent-session estimate to each surviving variant.
+///
+/// `contexts` and `kv` are passed to the concurrency estimate with each fit's
+/// own `memory_available_gb`/`best_quant`/`run_mode`. A cluster fit scopes
+/// that pool to the GPUs serving one copy, not the whole cluster: the TP
+/// group for a single-stage fit
+/// ([`crate::concurrency::estimate_tensor_parallel_concurrency`]), or one stage's GPUs for a
+/// pipeline-parallel fit, where every stage is sized on its own
+/// ([`crate::concurrency::estimate_pipeline_concurrency`]).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_family(
+    models: &[LlmModel],
+    family: &str,
+    system: &SystemSpecs,
+    context_limit: Option<u32>,
+    min_fit: FitLevel,
+    precision_pin: Option<ServedPrecision>,
+    contexts: &[u32],
+    kv: crate::models::KvQuant,
+) -> ClusterPlan {
+    let ranking = rank_family(models, family, system, context_limit, min_fit);
+    // Suggest other names only when nothing in the catalog matched. A family
+    // whose repos were all skipped (GGUF only, say) did match.
+    let suggestions =
+        if ranking.analysed == 0 && ranking.skipped.is_empty() && ranking.ambiguous.is_empty() {
+            suggest_family_names(models, family, 5)
+        } else {
+            Vec::new()
+        };
+    let variants = ranking
+        .fits
+        .into_iter()
+        .zip(ranking.precisions)
+        .filter(|(_, precision)| precision_pin.is_none_or(|pin| pin == *precision))
+        .map(|(fit, precision)| {
+            // A pipeline-parallel fit reports one stage's pool, which holds
+            // only that stage's share of the weights. Charging the whole
+            // model against it would leave no KV budget, so size each stage.
+            let concurrency = match (fit.tp_size, fit.pp_size) {
+                (Some(tp), Some(pp)) if pp > 1 => {
+                    crate::concurrency::estimate_pipeline_concurrency(
+                        &fit.model,
+                        fit.memory_available_gb,
+                        &fit.best_quant,
+                        kv,
+                        contexts,
+                        context_limit,
+                        tp,
+                        pp,
+                    )
+                }
+                // One stage. A TP group wider than the model's KV heads
+                // keeps several copies of each session's KV cache.
+                _ => crate::concurrency::estimate_tensor_parallel_concurrency(
+                    &fit.model,
+                    fit.memory_available_gb,
+                    &fit.best_quant,
+                    kv,
+                    contexts,
+                    fit.run_mode,
+                    context_limit,
+                    fit.tp_size.unwrap_or(1),
+                ),
+            };
+            PlannedVariant {
+                precision,
+                fit,
+                concurrency,
+            }
+        })
+        .collect();
+
+    ClusterPlan {
+        selection_reference: ranking.selection_reference,
+        variants,
+        analysed: ranking.analysed,
+        skipped: ranking.skipped,
+        suggestions,
+        ambiguous: ranking.ambiguous,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::{ClusterConfig, ClusterNode};
+    use crate::hardware::GpuBackend;
+
+    fn model(name: &str, params_b: f64, quant: &str, layers: u32, released: &str) -> LlmModel {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "provider": name.split('/').next().unwrap(),
+            "parameter_count": format!("{params_b}B"),
+            "parameters_raw": (params_b * 1e9) as u64,
+            "min_ram_gb": params_b * 0.6,
+            "recommended_ram_gb": params_b,
+            "min_vram_gb": params_b * 0.55,
+            "quantization": quant,
+            "context_length": 131072,
+            "use_case": "General purpose text generation",
+            "release_date": released,
+            "num_hidden_layers": layers,
+            "hidden_size": 8192,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 8
+        }))
+        .unwrap()
+    }
+
+    /// A catalog entry the scraper found no config dimensions for.
+    fn unknown_dims(name: &str, params_b: f64) -> LlmModel {
+        let mut m = model(name, params_b, "Q4_K_M", 0, "2026-09-12");
+        m.num_hidden_layers = None;
+        m.hidden_size = None;
+        m
+    }
+
+    fn catalog() -> Vec<LlmModel> {
+        vec![
+            model("zai-org/GLM-5.3", 750.0, "Q4_K_M", 80, "2026-08-28"),
+            model("mirror/GLM-5.3", 750.0, "Q4_K_M", 80, "2026-09-02"),
+            model("zai-org/GLM-5.3-FP8", 750.0, "Q4_K_M", 80, "2026-08-29"),
+            model("other/GLM-5.3-FP8", 750.0, "Q4_K_M", 80, "2026-08-30"),
+            model("nvidia/GLM-5.3-NVFP4", 750.0, "NVFP4", 80, "2026-09-21"),
+            model("lab/GLM-5.3-INT4-FP8Mix", 750.0, "Q4_K_M", 80, "2026-09-01"),
+            model("lab/GLM-5.3-PTPC", 750.0, "Q4_K_M", 80, "2026-09-01"),
+            model("zai-org/GLM-5.3-Flash", 300.0, "Q4_K_M", 40, "2026-09-10"),
+            unknown_dims("lab/GLM-5.3-Flash-Uncensored-FP8", 300.0),
+            unknown_dims("lab/GLM-5.3-speculator", 1.2),
+            model(
+                "lab/GLM-5.3-ABLITERATED-FP8",
+                750.0,
+                "Q4_K_M",
+                80,
+                "2026-08-29",
+            ),
+            model("lab/GLM-5.3-EXL3-3.0bpw", 750.0, "Q4_K_M", 80, "2026-09-01"),
+            model(
+                "mlx-community/GLM-5.3-4bit",
+                750.0,
+                "Q4_K_M",
+                80,
+                "2026-09-01",
+            ),
+            model("zai-org/GLM-5.30", 10.0, "Q4_K_M", 80, "2026-09-01"),
+            model("zai-org/GLM-4.7", 185.0, "Q4_K_M", 60, "2026-01-01"),
+        ]
+    }
+
+    /// `nodes` × 8 B200-class GPUs.
+    fn b200_cluster(nodes: usize) -> SystemSpecs {
+        ClusterConfig::from_nodes(
+            "10.0.0.1",
+            (1..=nodes)
+                .map(|i| ClusterNode {
+                    hostname: format!("b200-{i}"),
+                    ip: format!("10.0.0.{i}"),
+                    gpu_name: "NVIDIA B200".to_string(),
+                    gpu_vram_gb: 179.0,
+                    total_ram_gb: 2015.0,
+                    cpu_cores: 224,
+                    gpu_count: 8,
+                    allocatable_gpu_count: Some(8),
+                    unified_memory: false,
+                    is_head: false,
+                    backend: Some(GpuBackend::Cuda),
+                })
+                .collect(),
+        )
+        .to_system_specs()
+    }
+
+    #[test]
+    fn family_names_match_on_token_boundaries() {
+        assert!(name_in_family("zai-org/GLM-5.3", "glm-5.3"));
+        assert!(name_in_family("zai-org/GLM-5.3-FP8", "GLM-5.3"));
+        assert!(name_in_family("x/keys-GLM-5.3-speculator", "GLM-5.3"));
+        assert!(!name_in_family("zai-org/GLM-5.30", "GLM-5.3"));
+        assert!(!name_in_family("zai-org/XGLM-5.3", "GLM-5.3"));
+        assert!(!name_in_family("zai-org/GLM-5.2", "GLM-5.3"));
+        // The org is not part of the family name.
+        assert!(!name_in_family("GLM-5.3/other-model", "GLM-5.3"));
+        assert!(!name_in_family("zai-org/GLM-5.3", "  "));
+    }
+
+    #[test]
+    fn precision_is_read_from_the_repo_name() {
+        let p = |name: &str, quant: &str, base: bool| {
+            let (precision, relabel, _) = served_precision(name, quant, base);
+            (precision, relabel)
+        };
+        assert_eq!(
+            p("zai-org/GLM-5.3-BF16", "Q4_K_M", false),
+            (ServedPrecision::Full, Some("BF16"))
+        );
+        assert_eq!(
+            p("x/GLM-5.3-FP8", "Q4_K_M", false),
+            (ServedPrecision::EightBit, Some("FP8"))
+        );
+        // An 8-bit label the catalog already has is kept.
+        assert_eq!(
+            p("x/Ergo-MXFP8", "MXFP8", false),
+            (ServedPrecision::EightBit, None)
+        );
+        // Mostly-4-bit mixes are 4-bit, whatever else the name mentions.
+        for name in [
+            "x/GLM-5.3-INT4-FP8Mix",
+            "x/GLM-5.3-MXFP4xFP8",
+            "x/GLM-5.3-W4AFP8",
+            "x/GLM-5.3-NVFP4",
+            "x/GLM-5.3-W4A16",
+            "x/GLM-5.3-AWQ-INT4",
+        ] {
+            assert_eq!(
+                p(name, "Q4_K_M", false),
+                (ServedPrecision::FourBit, None),
+                "{name}"
+            );
+        }
+        // Only the base repo is assumed to be the 16-bit release.
+        assert_eq!(
+            p("zai-org/GLM-5.3", "Q4_K_M", true),
+            (ServedPrecision::Full, Some("BF16"))
+        );
+        assert_eq!(
+            p("x/GLM-5.3-PTPC", "Q4_K_M", false),
+            (ServedPrecision::Unstated, None)
+        );
+        assert!(ServedPrecision::Full > ServedPrecision::EightBit);
+        assert!(ServedPrecision::EightBit > ServedPrecision::FourBit);
+        assert!(ServedPrecision::FourBit > ServedPrecision::Unstated);
+    }
+
+    #[test]
+    fn selection_keeps_servable_variants_of_the_base_architecture() {
+        let selection = select_family(&catalog(), "GLM-5.3");
+        assert_eq!(selection.reference.as_deref(), Some("zai-org/GLM-5.3"));
+        let names: Vec<&str> = selection
+            .members
+            .iter()
+            .map(|m| m.model.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "zai-org/GLM-5.3",
+                "mirror/GLM-5.3",
+                "zai-org/GLM-5.3-FP8",
+                "other/GLM-5.3-FP8",
+                "nvidia/GLM-5.3-NVFP4",
+                "lab/GLM-5.3-INT4-FP8Mix",
+                "lab/GLM-5.3-PTPC",
+                "lab/GLM-5.3-ABLITERATED-FP8",
+            ]
+        );
+        assert!(selection.members[7].modified);
+        assert!(!selection.members[2].modified);
+        assert_eq!(selection.members[0].model.quantization, "BF16");
+        assert_eq!(selection.members[2].model.quantization, "FP8");
+        assert_eq!(selection.members[4].model.quantization, "NVFP4");
+        assert_eq!(
+            selection.skipped,
+            [
+                (
+                    "zai-org/GLM-5.3-Flash".to_string(),
+                    SkipReason::DifferentArchitecture
+                ),
+                (
+                    "lab/GLM-5.3-Flash-Uncensored-FP8".to_string(),
+                    SkipReason::DifferentArchitecture
+                ),
+                (
+                    "lab/GLM-5.3-speculator".to_string(),
+                    SkipReason::DifferentArchitecture
+                ),
+                (
+                    "lab/GLM-5.3-EXL3-3.0bpw".to_string(),
+                    SkipReason::NotVllmFormat
+                ),
+                (
+                    "mlx-community/GLM-5.3-4bit".to_string(),
+                    SkipReason::NotVllmFormat
+                ),
+            ]
+        );
+        assert!(
+            select_family(&catalog(), "No-Such-Model")
+                .members
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn full_precision_wins_when_the_cluster_holds_it() {
+        // 64 × 179 GB = 11.4 TB: the 1.5 TB BF16 weights fit.
+        let ranking = rank_family(
+            &catalog(),
+            "GLM-5.3",
+            &b200_cluster(8),
+            None,
+            FitLevel::Marginal,
+        );
+        assert_eq!(ranking.analysed, 8);
+        let best = &ranking.fits[0];
+        assert_eq!(best.model.name, "zai-org/GLM-5.3");
+        assert_eq!(best.best_quant, "BF16");
+        assert!(
+            best.memory_required_gb > 1400.0,
+            "BF16 is 2 bytes/param, got {} GB",
+            best.memory_required_gb
+        );
+        assert!(best.tp_size.is_some());
+        assert!(
+            best.notes
+                .iter()
+                .any(|n| n.starts_with("Family GLM-5.3: served at 16-bit precision"))
+        );
+        // Within FP8: the base org's repo, then another org's plain
+        // re-encoding, then modified weights. All of them before 4-bit.
+        let order: Vec<&str> = ranking.fits.iter().map(|f| f.model.name.as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                "zai-org/GLM-5.3",
+                "mirror/GLM-5.3",
+                "zai-org/GLM-5.3-FP8",
+                "other/GLM-5.3-FP8",
+                "lab/GLM-5.3-ABLITERATED-FP8",
+                "lab/GLM-5.3-INT4-FP8Mix",
+                "nvidia/GLM-5.3-NVFP4",
+                "lab/GLM-5.3-PTPC",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_smaller_cluster_falls_back_to_the_highest_precision_that_fits() {
+        // One node, 8 × 179 GB = 1432 GB: BF16 (1.5 TB) is out, FP8 is in.
+        let ranking = rank_family(
+            &catalog(),
+            "GLM-5.3",
+            &b200_cluster(1),
+            None,
+            FitLevel::Marginal,
+        );
+        let best = &ranking.fits[0];
+        assert_eq!(best.model.name, "zai-org/GLM-5.3-FP8");
+        assert_eq!(best.best_quant, "FP8");
+        assert!(
+            ranking
+                .fits
+                .iter()
+                .all(|f| f.best_quant != "BF16" && f.fit_level != FitLevel::TooTight)
+        );
+    }
+
+    #[test]
+    fn packing_names_take_their_width_from_the_name() {
+        let p = |name: &str, quant: &str| {
+            let (precision, relabel, _) = served_precision(name, quant, false);
+            (precision, relabel)
+        };
+        // AWQ, GPTQ and AutoRound are packing methods; the width is separate.
+        for name in [
+            "x/Qwen2.5-72B-Instruct-GPTQ-Int8",
+            "x/Qwen2.5-72B-Instruct-AWQ-8bit",
+            "x/Qwen2.5-72B-Instruct-AutoRound-W8A8",
+        ] {
+            assert_eq!(
+                p(name, "Q4_K_M"),
+                (ServedPrecision::EightBit, Some("FP8")),
+                "{name}"
+            );
+        }
+        // The catalog's own 8-bit label is kept.
+        assert_eq!(
+            p("x/Qwen2.5-72B-Instruct-GPTQ-Int8", "GPTQ-Int8"),
+            (ServedPrecision::EightBit, None)
+        );
+        // No width in the name: the usual 4-bit build.
+        for name in ["x/M-AWQ", "x/M-GPTQ", "x/M-AutoRound", "x/M-GPTQ-Int4"] {
+            assert_eq!(
+                p(name, "Q4_K_M"),
+                (ServedPrecision::FourBit, None),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn fp32_repos_are_sized_at_four_bytes_per_parameter() {
+        let (precision, relabel, _) = served_precision("x/GLM-5.3-FP32", "Q4_K_M", false);
+        assert_eq!((precision, relabel), (ServedPrecision::Full, Some("F32")));
+        assert_eq!(quant_bpp("F32"), 2.0 * quant_bpp("BF16"));
+    }
+
+    #[test]
+    fn a_modified_repo_does_not_turn_a_family_token_into_a_sibling() {
+        let models = vec![
+            model("meta/Llama-3.1-8B", 8.0, "Q4_K_M", 32, "2026-01-01"),
+            model(
+                "meta/Llama-3.1-8B-Instruct",
+                8.0,
+                "Q4_K_M",
+                32,
+                "2026-01-02",
+            ),
+            unknown_dims("lab/Llama-3.1-8B-Instruct-FP8", 8.0),
+            // Pruned: fewer layers than the base, so it differs.
+            model(
+                "lab/Llama-3.1-8B-Instruct-pruned",
+                6.0,
+                "Q4_K_M",
+                24,
+                "2026-02-01",
+            ),
+            // An adapter: a small fraction of the base repo's size.
+            model(
+                "lab/Llama-3.1-8B-Instruct-lora",
+                0.1,
+                "Q4_K_M",
+                32,
+                "2026-02-01",
+            ),
+        ];
+        let selection = select_family(&models, "Llama-3.1-8B");
+        let members: Vec<&str> = selection
+            .members
+            .iter()
+            .map(|m| m.model.name.as_str())
+            .collect();
+        assert_eq!(
+            members,
+            [
+                "meta/Llama-3.1-8B",
+                "meta/Llama-3.1-8B-Instruct",
+                "lab/Llama-3.1-8B-Instruct-FP8",
+            ]
+        );
+        let skipped: Vec<&str> = selection.skipped.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            skipped,
+            [
+                "lab/Llama-3.1-8B-Instruct-pruned",
+                "lab/Llama-3.1-8B-Instruct-lora",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_family_name_does_not_stop_inside_a_version_number() {
+        assert!(!name_in_family("MiniMaxAI/MiniMax-M2.7", "MiniMax-M2"));
+        assert!(!name_in_family("MiniMaxAI/MiniMax-M2.5-FP8", "MiniMax-M2"));
+        assert!(name_in_family("MiniMaxAI/MiniMax-M2", "MiniMax-M2"));
+        assert!(name_in_family("MiniMaxAI/MiniMax-M2-FP8", "MiniMax-M2"));
+        // A dot that does not start a digit is an ordinary separator.
+        assert!(name_in_family("x/GLM-5.3.FP8", "GLM-5.3"));
+    }
+
+    #[test]
+    fn a_prefix_shared_by_different_models_is_ambiguous_not_ranked() {
+        let models = vec![
+            model("meta/Llama-3.1-8B", 8.0, "Q4_K_M", 32, "2026-01-01"),
+            model("meta/Llama-3.1-8B-FP8", 8.0, "Q4_K_M", 32, "2026-01-01"),
+            model("meta/Llama-3.1-70B", 70.0, "Q4_K_M", 80, "2026-01-01"),
+            model(
+                "lab/Llama-3.1-70B-abliterated",
+                70.0,
+                "Q4_K_M",
+                80,
+                "2026-01-01",
+            ),
+        ];
+        let selection = select_family(&models, "Llama-3.1");
+        assert!(selection.members.is_empty());
+        assert_eq!(selection.ambiguous, ["Llama-3.1-8B", "Llama-3.1-70B"]);
+
+        let planned = plan_family(
+            &models,
+            "Llama-3.1",
+            &b200_cluster(1),
+            None,
+            FitLevel::Marginal,
+            None,
+            &[8192],
+            crate::models::KvQuant::Fp16,
+        );
+        assert!(planned.variants.is_empty());
+        assert_eq!(planned.ambiguous, ["Llama-3.1-8B", "Llama-3.1-70B"]);
+        assert!(planned.suggestions.is_empty());
+
+        // With no base repo but one network, the repos are still one family.
+        let one = select_family(&models[..2], "Llama-3.1");
+        assert!(one.ambiguous.is_empty());
+        assert_eq!(one.members.len(), 2);
+    }
+
+    #[test]
+    fn packed_four_bit_repos_stay_in_the_family_despite_their_element_count() {
+        // int32-packed 4-bit weights report a sixth of the base repo's
+        // elements (cyankiwi/MiniMax-M2.7-AWQ-4bit: 36.8B against 228.7B).
+        let mut models = vec![
+            model("MiniMaxAI/MiniMax-M2.7", 228.7, "Q4_K_M", 62, "2026-01-01"),
+            unknown_dims("cyankiwi/MiniMax-M2.7-AWQ-4bit", 36.8),
+            // The same count with no packing to explain it is another model.
+            unknown_dims("lab/MiniMax-M2.7-mini", 36.8),
+            // Too small even for packed 4-bit weights.
+            unknown_dims("lab/MiniMax-M2.7-AWQ-draft", 5.0),
+        ];
+        models[1].quantization = "AWQ-4bit".to_string();
+        let selection = select_family(&models, "MiniMax-M2.7");
+        let members: Vec<&str> = selection
+            .members
+            .iter()
+            .map(|m| m.model.name.as_str())
+            .collect();
+        assert_eq!(
+            members,
+            ["MiniMaxAI/MiniMax-M2.7", "cyankiwi/MiniMax-M2.7-AWQ-4bit"]
+        );
+        assert_eq!(selection.skipped.len(), 2);
+        // The packed repo is sized as the model it holds, not as 36.8B.
+        let packed = &selection.members[1];
+        assert!((packed.model.params_b() - 228.7).abs() < 1e-6);
+        assert!(packed.basis.contains("base repo's parameter count"));
+    }
+
+    #[test]
+    fn many_matches_offer_a_short_list_of_plain_names() {
+        let mut models = vec![
+            model("meta/Llama-3.1-8B", 8.0, "Q4_K_M", 32, "2026-01-01"),
+            model("meta/Llama-3.1-70B", 70.0, "Q4_K_M", 80, "2026-01-01"),
+            model("lab/Hermes-3-Llama-3.1-8B", 8.0, "Q4_K_M", 32, "2026-01-01"),
+        ];
+        for i in 0..20 {
+            models.push(model(
+                &format!("lab/Llama-3.1-8B-tune-{i:02}"),
+                8.0,
+                "Q4_K_M",
+                32,
+                "2026-01-01",
+            ));
+        }
+        let names = select_family(&models, "Llama-3.1").ambiguous;
+        assert_eq!(names.len(), 8);
+        assert_eq!(names[..2], ["Llama-3.1-8B", "Llama-3.1-70B"]);
+        assert!(names.iter().all(|n| n.starts_with("Llama-3.1")));
+    }
+
+    #[test]
+    fn a_family_named_after_a_modification_is_not_flagged_as_modified() {
+        let models = vec![
+            model(
+                "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+                32.0,
+                "Q4_K_M",
+                64,
+                "2026-01-01",
+            ),
+            model(
+                "lab/DeepSeek-R1-Distill-Qwen-32B-FP8",
+                32.0,
+                "Q4_K_M",
+                64,
+                "2026-01-02",
+            ),
+            model(
+                "lab/DeepSeek-R1-Distill-Qwen-32B-abliterated",
+                32.0,
+                "Q4_K_M",
+                64,
+                "2026-01-03",
+            ),
+        ];
+        let selection = select_family(&models, "DeepSeek-R1-Distill-Qwen-32B");
+        let modified: Vec<bool> = selection.members.iter().map(|m| m.modified).collect();
+        assert_eq!(modified, [false, false, true]);
+    }
+
+    #[test]
+    fn a_quantization_the_backend_cannot_run_is_left_out() {
+        let mut rocm = b200_cluster(8);
+        rocm.backend = GpuBackend::Rocm;
+        for gpu in &mut rocm.gpus {
+            gpu.backend = GpuBackend::Rocm;
+        }
+        let on_rocm = rank_family(&catalog(), "GLM-5.3", &rocm, None, FitLevel::Marginal);
+        assert!(
+            on_rocm.skipped.contains(&(
+                "nvidia/GLM-5.3-NVFP4".to_string(),
+                SkipReason::UnsupportedOnBackend
+            )),
+            "{:?}",
+            on_rocm.skipped
+        );
+        assert!(
+            on_rocm
+                .fits
+                .iter()
+                .all(|f| f.model.name != "nvidia/GLM-5.3-NVFP4")
+        );
+
+        // CUDA runs it, so it stays a candidate there.
+        let on_cuda = rank_family(
+            &catalog(),
+            "GLM-5.3",
+            &b200_cluster(8),
+            None,
+            FitLevel::Marginal,
+        );
+        assert!(
+            on_cuda
+                .fits
+                .iter()
+                .any(|f| f.model.name == "nvidia/GLM-5.3-NVFP4")
+        );
+        assert!(
+            on_cuda
+                .skipped
+                .iter()
+                .all(|(_, reason)| *reason != SkipReason::UnsupportedOnBackend)
+        );
+    }
+
+    #[test]
+    fn a_family_with_only_unservable_repos_matched_and_gets_no_suggestions() {
+        let models = vec![
+            model("lab/Foo-7-GGUF", 8.0, "Q4_K_M", 32, "2026-01-01"),
+            model("lab/Foo-8", 8.0, "Q4_K_M", 32, "2026-01-01"),
+        ];
+        let planned = plan_family(
+            &models,
+            "Foo-7",
+            &b200_cluster(1),
+            None,
+            FitLevel::Marginal,
+            None,
+            &[8192],
+            crate::models::KvQuant::Fp16,
+        );
+        assert_eq!(planned.analysed, 0);
+        assert!(planned.variants.is_empty());
+        assert_eq!(planned.skipped.len(), 1);
+        assert!(planned.suggestions.is_empty(), "{:?}", planned.suggestions);
+    }
+
+    #[test]
+    fn a_pipeline_parallel_variant_has_room_for_sessions() {
+        // Three nodes with one 179 GB GPU each. 360 GB of FP8 weights fit no
+        // two-GPU split, so the fit is a three-stage pipeline.
+        let cluster = ClusterConfig::from_nodes(
+            "10.0.0.1",
+            (1..=3)
+                .map(|i| ClusterNode {
+                    hostname: format!("b200-{i}"),
+                    ip: format!("10.0.0.{i}"),
+                    gpu_name: "NVIDIA B200".to_string(),
+                    gpu_vram_gb: 179.0,
+                    total_ram_gb: 2015.0,
+                    cpu_cores: 224,
+                    gpu_count: 1,
+                    allocatable_gpu_count: Some(1),
+                    unified_memory: false,
+                    is_head: false,
+                    backend: Some(GpuBackend::Cuda),
+                })
+                .collect(),
+        )
+        .to_system_specs();
+        let models = vec![model("lab/Big-1-FP8", 360.0, "Q4_K_M", 80, "2026-01-01")];
+        let planned = plan_family(
+            &models,
+            "Big-1",
+            &cluster,
+            None,
+            FitLevel::Marginal,
+            None,
+            &[8192],
+            crate::models::KvQuant::Fp16,
+        );
+        let variant = planned.variants.first().expect("the pipeline layout fits");
+        assert_eq!(
+            (variant.fit.tp_size, variant.fit.pp_size),
+            (Some(1), Some(3))
+        );
+        // The estimate covers all three stages, not one stage's pool.
+        assert_eq!(
+            variant.concurrency.pool_gb,
+            3.0 * variant.fit.memory_available_gb
+        );
+        assert!(variant.concurrency.kv_budget_gb > 0.0);
+        assert!(
+            variant.concurrency.ladder[0].max_sessions > 0,
+            "{:?}",
+            variant.concurrency
+        );
+        // One stage's pool cannot hold the whole model, which is what the
+        // single-pool estimate charged against it.
+        assert!(variant.concurrency.weights_resident_gb > variant.fit.memory_available_gb);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // plan_family / suggest_family_names
+    // ─────────────────────────────────────────────────────────────────────────
+
+    use crate::models::KvQuant;
+
+    fn plan(system: &SystemSpecs, precision_pin: Option<ServedPrecision>) -> ClusterPlan {
+        plan_family(
+            &catalog(),
+            "GLM-5.3",
+            system,
+            None,
+            FitLevel::Marginal,
+            precision_pin,
+            &[8192],
+            KvQuant::Fp16,
+        )
+    }
+
+    #[test]
+    fn plan_family_pairs_precision_with_each_fit() {
+        let cluster = b200_cluster(8);
+        let planned = plan(&cluster, None);
+        let by_name: std::collections::HashMap<&str, ServedPrecision> = planned
+            .variants
+            .iter()
+            .map(|v| (v.fit.model.name.as_str(), v.precision))
+            .collect();
+        assert_eq!(by_name["zai-org/GLM-5.3"], ServedPrecision::Full);
+        assert_eq!(by_name["zai-org/GLM-5.3-FP8"], ServedPrecision::EightBit);
+        assert_eq!(by_name["nvidia/GLM-5.3-NVFP4"], ServedPrecision::FourBit);
+    }
+
+    #[test]
+    fn plan_family_precision_pin_filters_without_reranking() {
+        let cluster = b200_cluster(8); // BF16 normally wins here.
+        let planned = plan(&cluster, Some(ServedPrecision::EightBit));
+        assert!(!planned.variants.is_empty());
+        assert!(
+            planned
+                .variants
+                .iter()
+                .all(|v| v.precision == ServedPrecision::EightBit)
+        );
+        // Order is preserved from the unfiltered ranking (base org's repo,
+        // then another org's plain re-encoding, then modified weights).
+        let order: Vec<&str> = planned
+            .variants
+            .iter()
+            .map(|v| v.fit.model.name.as_str())
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "zai-org/GLM-5.3-FP8",
+                "other/GLM-5.3-FP8",
+                "lab/GLM-5.3-ABLITERATED-FP8",
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_family_attaches_concurrency_scoped_to_the_chosen_shard_pool() {
+        // 6 nodes = 48 GPUs: the fixture model's 64 attention heads don't
+        // divide evenly into 48, so the largest valid TP is 32, not 48 — a
+        // genuine partial-cluster shard to confirm concurrency is scoped to.
+        let cluster = b200_cluster(6);
+        let planned = plan(&cluster, None);
+        assert!(!planned.variants.is_empty());
+        // Every variant's concurrency pool is exactly its own fit's memory
+        // pool, whatever TP/PP layout that fit picked.
+        for v in &planned.variants {
+            assert_eq!(v.concurrency.pool_gb, v.fit.memory_available_gb);
+        }
+        let best = &planned.variants[0];
+        assert_eq!(best.fit.tp_size, Some(32));
+        assert!(
+            best.fit.memory_available_gb < cluster.total_gpu_vram_gb.unwrap(),
+            "a TP=32 shard's pool must not be the whole 48-GPU cluster's pool"
+        );
+    }
+
+    #[test]
+    fn a_wide_tp_group_pays_for_its_kv_copies_in_the_session_count() {
+        // The fixture model has 8 KV heads. Its best fit on 6 nodes is TP=32,
+        // which keeps 4 copies of every session's KV cache.
+        let planned = plan(&b200_cluster(6), None);
+        let best = &planned.variants[0];
+        assert_eq!(best.fit.tp_size, Some(32));
+        let copies = crate::fit::kv_replication_copies(&best.fit.model, 32);
+        assert_eq!(copies, 4.0);
+        let slot = &best.concurrency.ladder[0];
+        let one_copy_gb = best
+            .fit
+            .model
+            .kv_cache_gb(slot.effective_context, KvQuant::Fp16);
+        assert!((slot.per_session_kv_gb - 4.0 * one_copy_gb).abs() < 1e-9);
+        let plain = crate::concurrency::estimate_concurrency(
+            &best.fit.model,
+            best.fit.memory_available_gb,
+            &best.fit.best_quant,
+            KvQuant::Fp16,
+            &[8192],
+            best.fit.run_mode,
+            None,
+        );
+        assert!(slot.max_sessions < plain.ladder[0].max_sessions);
+        assert!(slot.max_sessions > 0);
+    }
+
+    #[test]
+    fn plan_family_reports_suggestions_only_when_nothing_matches_at_all() {
+        let cluster = b200_cluster(8);
+        let no_match = plan_family(
+            &catalog(),
+            "GLM-5.3X-nonexistent",
+            &cluster,
+            None,
+            FitLevel::Marginal,
+            None,
+            &[8192],
+            KvQuant::Fp16,
+        );
+        assert_eq!(no_match.analysed, 0);
+        assert!(no_match.variants.is_empty());
+        assert!(
+            no_match.suggestions.iter().any(|s| s.contains("GLM-5.3")),
+            "{:?}",
+            no_match.suggestions
+        );
+
+        // A family that matches but is entirely filtered by min_fit is a
+        // different case: no suggestions, since something *did* match.
+        let filtered_out = plan_family(
+            &catalog(),
+            "GLM-5.3",
+            // One GPU with almost no VRAM: every variant is TooTight.
+            &b200_cluster(0),
+            None,
+            FitLevel::Perfect,
+            None,
+            &[8192],
+            KvQuant::Fp16,
+        );
+        assert!(filtered_out.analysed > 0);
+        assert!(filtered_out.suggestions.is_empty());
+    }
+
+    #[test]
+    fn suggest_family_names_ranks_closer_names_first() {
+        let suggestions = suggest_family_names(&catalog(), "GLM-53", 5);
+        assert!(!suggestions.is_empty());
+        assert_eq!(suggestions[0], "GLM-5.3");
+    }
+
+    #[test]
+    fn suggest_family_names_returns_empty_for_unrelated_query() {
+        assert!(suggest_family_names(&catalog(), "totally-unrelated-xyz", 5).is_empty());
+    }
+}
