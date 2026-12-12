@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.1.23](https://github.com/AlexsJones/llmfit/compare/v1.1.22...v1.1.23) (2026-12-12)
+
+
+### Features
+
+* **cli:** add --codes to concurrency JSON and deprecate variant names ([#1317](https://github.com/AlexsJones/llmfit/issues/1317)) ([967114d](https://github.com/AlexsJones/llmfit/commit/967114d9afe3a0ffaefe5079147459cd6a40c426))
+* **concurrency:** count separate instances with --instances ([#1347](https://github.com/AlexsJones/llmfit/issues/1347)) ([e8ab50f](https://github.com/AlexsJones/llmfit/commit/e8ab50fb116a7d427904cd468fd7ea58d10e4365))
+* **mcp:** add estimate_storage tool ([#1311](https://github.com/AlexsJones/llmfit/issues/1311)) ([71d8283](https://github.com/AlexsJones/llmfit/commit/71d828375fcb557ff7611c14cd04cb5bad4b5f15))
+* **mcp:** add get_model_info tool ([#1320](https://github.com/AlexsJones/llmfit/issues/1320)) ([1006d11](https://github.com/AlexsJones/llmfit/commit/1006d11129dbb926dcfdc38dbaacdc634f194197))
+* **models:** expose catalog pipeline tags to Rust callers ([#1318](https://github.com/AlexsJones/llmfit/issues/1318)) ([a1c9924](https://github.com/AlexsJones/llmfit/commit/a1c99243cbd3c21d1510c3d498c26b9bc459f8e2))
+* **tui:** choose which models the inference bench runs ([#1313](https://github.com/AlexsJones/llmfit/issues/1313)) ([9eb544e](https://github.com/AlexsJones/llmfit/commit/9eb544ed8d1d056a59b082d1b860abeb57ed896e)), closes [#909](https://github.com/AlexsJones/llmfit/issues/909)
+* **tui:** show the model's responses in the inference bench detail ([#1324](https://github.com/AlexsJones/llmfit/issues/1324)) ([4b6109f](https://github.com/AlexsJones/llmfit/commit/4b6109fde51b1132526f88872eb3319f6072d662)), closes [#909](https://github.com/AlexsJones/llmfit/issues/909)
+
+
+### Bug Fixes
+
+* **benchmarks:** match hardware presets on whole tokens, not substrings ([#1323](https://github.com/AlexsJones/llmfit/issues/1323)) ([faab10e](https://github.com/AlexsJones/llmfit/commit/faab10e2491b69d3fc11d5eff63f68c247068256))
+* **bench:** read VLLM_HOST like the vLLM provider does ([#1285](https://github.com/AlexsJones/llmfit/issues/1285)) ([ef928c7](https://github.com/AlexsJones/llmfit/commit/ef928c722fa639cdb5b9a0c54e3a052281ca56fc))
+* **claim:** reject NaN and infinite --min-tps ([#1322](https://github.com/AlexsJones/llmfit/issues/1322)) ([b8dc9d1](https://github.com/AlexsJones/llmfit/commit/b8dc9d104f654bbccfe025a373944f68855f9d37))
+* **hardware:** treat Windows integrated GPUs as unified memory ([#1307](https://github.com/AlexsJones/llmfit/issues/1307)) ([a15a8aa](https://github.com/AlexsJones/llmfit/commit/a15a8aa62c8292ea4018e6da161f745c4643c8a0))
+* **providers:** reject malformed model-list responses before identity checks ([#1352](https://github.com/AlexsJones/llmfit/issues/1352)) ([3729b1e](https://github.com/AlexsJones/llmfit/commit/3729b1e7898de3064a480375541c53fe95891071))
+* **scraper:** cap packed estimates at the base model count ([#1341](https://github.com/AlexsJones/llmfit/issues/1341)) ([07797c0](https://github.com/AlexsJones/llmfit/commit/07797c0bfd098e46bdfa1c21f505f368ce23bc0a))
+* **update:** classify GGUF-only MoE repos via base_model and the GGUF header ([#1330](https://github.com/AlexsJones/llmfit/issues/1330)) ([8b3013a](https://github.com/AlexsJones/llmfit/commit/8b3013aca0b56df503322999913125c449dafaea))
+
 ## [1.1.22](https://github.com/AlexsJones/llmfit/compare/v1.1.21...v1.1.22) (2026-12-02)
 
 
