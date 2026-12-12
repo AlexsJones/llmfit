@@ -437,6 +437,10 @@ pub fn shared_benchmarks() -> Vec<StoredBenchmark> {
 /// Move uploaded submissions from `pending/` to `shared/` so they remain as
 /// local history but are never uploaded twice. Best-effort: a file that cannot
 /// be moved stays pending (worst case a duplicate submission, never data loss).
+///
+/// Callers pass the same collection they gave to [`submit_stored`], which
+/// leaves out submissions whose hardware can't be identified. Those were never
+/// uploaded, so they stay in `pending/` instead of being recorded as shared.
 pub fn mark_shared(stored: &[StoredBenchmark]) {
     let Some(dir) = store_root().map(|r| r.join("shared")) else {
         return;
@@ -445,6 +449,9 @@ pub fn mark_shared(stored: &[StoredBenchmark]) {
         return;
     }
     for s in stored {
+        if !hardware_is_identifiable(&s.payload) {
+            continue;
+        }
         if let Some(name) = s.path.file_name() {
             let _ = std::fs::rename(&s.path, dir.join(name));
         }
@@ -1602,7 +1609,23 @@ mod tests {
         assert!(!pending[0].matches_hardware(&other_gpu));
         assert!(pending[0].matches_hardware(&specs));
 
+        // #1362: submit_stored leaves out a submission whose hardware can't
+        // be identified, so marking the whole pending set as shared must not
+        // move it: it was never uploaded.
+        let unidentified = dir.join("pending").join("1700000001-unident0.json");
+        std::fs::write(
+            &unidentified,
+            r#"{"schemaVersion":1,"hardware":{"hwClass":"DISCRETE_GPU","hardwareName":"N/A","cpu":"AMD Ryzen 9 7950X"},"results":[{"model":"llama3.1:8b","provider":"ollama","avgTps":50.0}]}"#,
+        )
+        .unwrap();
+        let pending = pending_benchmarks();
+        assert_eq!(pending.len(), 2);
+
         mark_shared(&pending);
+        let still_pending = pending_benchmarks();
+        assert_eq!(still_pending.len(), 1);
+        assert_eq!(still_pending[0].path, unidentified);
+        std::fs::remove_file(&unidentified).unwrap();
         // Shared runs still count as local measurements.
         assert!(
             LocalBenchIndex::load(&specs)
