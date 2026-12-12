@@ -5477,6 +5477,22 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
         Style::default().fg(tc.fg)
     };
     let cluster_line = match app.cluster_plan_cluster() {
+        // The warning `cluster plan` prints: some nodes name no backend, so
+        // the plan assumes CUDA for them.
+        Some(cluster) if cluster.backend_warning().is_some() => Line::from(vec![
+            Span::styled(
+                format!(
+                    "{} · {} GPUs",
+                    llmfit_core::cluster::nodes_label(cluster.node_count()),
+                    cluster.total_gpu_count(),
+                ),
+                Style::default().fg(tc.muted),
+            ),
+            Span::styled(
+                " · GPU backend unset on some nodes, assuming CUDA (set backend in cluster.toml)",
+                Style::default().fg(tc.warning),
+            ),
+        ]),
         Some(cluster) => Line::from(Span::styled(
             format!(
                 "{} · {} GPUs · {:.0} GB VRAM",

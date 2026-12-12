@@ -172,8 +172,10 @@ fn is_not_vllm_format(model: &LlmModel) -> bool {
 /// The precision a repo's name declares, and the quantization label to size
 /// it at when that differs from the catalog's.
 ///
-/// A name that states a 4-bit width is checked before one that states an
-/// 8-bit width: `INT4-FP8Mix`, `MXFP4xFP8` and `W4AFP8` keep most weights at 4
+/// A stated weight width (`INT4`, `W8A8`, `NVFP4`) is checked first, so a
+/// packed repo that also names its source precision (`AWQ-BF16-INT4`) is
+/// read by its width. A name that states a 4-bit width is checked before one
+/// that states an 8-bit width: `INT4-FP8Mix`, `MXFP4xFP8` and `W4AFP8` keep most weights at 4
 /// bits and only a few layers (or the activations) at 8. `AWQ`, `GPTQ` and
 /// `AutoRound` name a packing method, not a width: `GPTQ-Int8` is 8-bit, and
 /// only a name with no width at all is taken as the usual 4-bit build.
@@ -189,22 +191,9 @@ pub fn served_precision(
         markers.iter().find(|m| repo.contains(**m)).copied()
     };
 
-    // FP32 weights are served as released, at 4 bytes per parameter. They
-    // rank with the 16-bit release: nothing was quantized away.
-    if let Some(m) = has(&["fp32"]) {
-        return (
-            ServedPrecision::Full,
-            Some("F32"),
-            format!("\"{m}\" in the repo name"),
-        );
-    }
-    if let Some(m) = has(&["bf16", "fp16"]) {
-        return (
-            ServedPrecision::Full,
-            Some("BF16"),
-            format!("\"{m}\" in the repo name"),
-        );
-    }
+    // A stated weight width wins over anything else in the name. A packed
+    // repo often names what it was made from or what it leaves unpacked:
+    // `AWQ-BF16-INT4` holds 4-bit weights, not the 16-bit release.
     if let Some(m) = has(&["nvfp4", "mxfp4", "fp4", "int4", "w4a", "4bit", "4-bit"]) {
         return (
             ServedPrecision::FourBit,
@@ -218,6 +207,22 @@ pub fn served_precision(
         return (
             ServedPrecision::EightBit,
             (!known_8bit).then_some("FP8"),
+            format!("\"{m}\" in the repo name"),
+        );
+    }
+    // FP32 weights are served as released, at 4 bytes per parameter. They
+    // rank with the 16-bit release: nothing was quantized away.
+    if let Some(m) = has(&["fp32"]) {
+        return (
+            ServedPrecision::Full,
+            Some("F32"),
+            format!("\"{m}\" in the repo name"),
+        );
+    }
+    if let Some(m) = has(&["bf16", "fp16"]) {
+        return (
+            ServedPrecision::Full,
+            Some("BF16"),
             format!("\"{m}\" in the repo name"),
         );
     }
@@ -357,6 +362,16 @@ pub fn select_family_on(
                 })
                 .map(str::to_string)
                 .collect();
+            // Every match may name a precision (`GPTQ-Int8` typed as the
+            // family). The name is still ambiguous, so offer the repos as
+            // they are named.
+            if names.is_empty() {
+                names = matches
+                    .iter()
+                    .filter(|m| !is_not_vllm_format(m))
+                    .map(|m| basename(&m.name).to_string())
+                    .collect();
+            }
             names.sort();
             names.dedup();
             // A prefix can match hundreds of repos. Offer the plainest
@@ -1080,6 +1095,59 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn a_stated_width_wins_over_a_source_precision_in_the_name() {
+        let p = |name: &str, quant: &str| {
+            let (precision, relabel, _) = served_precision(name, quant, false);
+            (precision, relabel)
+        };
+        // cyankiwi/Qwen3.5-4B-AWQ-BF16-INT4 is 4-bit and keeps its label.
+        assert_eq!(
+            p("cyankiwi/Qwen3.5-4B-AWQ-BF16-INT4", "AWQ-4bit"),
+            (ServedPrecision::FourBit, None)
+        );
+        assert_eq!(
+            p("x/M-GPTQ-BF16-Int8", "GPTQ-Int8"),
+            (ServedPrecision::EightBit, None)
+        );
+        // With no width, the source precision is the precision.
+        assert_eq!(
+            p("x/M-BF16", "Q4_K_M"),
+            (ServedPrecision::Full, Some("BF16"))
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_name_made_only_of_precision_repos_still_offers_names() {
+        let models = vec![
+            model("lab/Small-GPTQ-Int8", 8.0, "GPTQ-Int8", 32, "2026-01-01"),
+            model("lab/Large-GPTQ-Int8", 70.0, "GPTQ-Int8", 80, "2026-01-01"),
+        ];
+        let selection = select_family(&models, "GPTQ-Int8");
+        assert!(selection.members.is_empty());
+        assert_eq!(selection.ambiguous, ["Large-GPTQ-Int8", "Small-GPTQ-Int8"]);
+    }
+
+    #[test]
+    fn a_local_machine_keeps_each_variant_at_its_served_precision() {
+        // `recommend --family` also runs on one CUDA machine, outside
+        // cluster mode. The quant reported must be the one that was sized.
+        let mut local = b200_cluster(1);
+        local.cluster_mode = false;
+        local.cluster_node_gpu_counts.clear();
+        let ranking = rank_family(&catalog(), "GLM-5.3", &local, None, FitLevel::Marginal);
+        assert!(!ranking.fits.is_empty());
+        for fit in &ranking.fits {
+            assert_eq!(fit.best_quant, fit.model.quantization, "{}", fit.model.name);
+        }
+        let fp8 = ranking
+            .fits
+            .iter()
+            .find(|f| f.model.name == "zai-org/GLM-5.3-FP8")
+            .expect("the FP8 repo fits one node's pool");
+        assert_eq!(fp8.best_quant, "FP8");
     }
 
     #[test]

@@ -1640,6 +1640,32 @@ fn cluster_plan_honours_the_global_max_context() {
     assert_eq!(capped, recommended);
 }
 
+/// `--max-context` also caps an explicit `--context`: the ladder keeps the
+/// requested length and reports the capped one beside it.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_context_is_capped_by_the_global_max_context() {
+    let (home, kubectl) = saved_b200_cluster("plan-context-cap");
+    let json = json_stdout(llmfit_with_home(&home, &kubectl).args([
+        "--json",
+        "--max-context",
+        "4096",
+        "cluster",
+        "plan",
+        "GLM-5.3",
+        "--context",
+        "8192",
+        "-n",
+        "1",
+    ]));
+    let _ = fs::remove_dir_all(&home);
+
+    let slot = &json["models"][0]["concurrency"]["ladder"][0];
+    assert_eq!(slot["requested_context"], 8192);
+    assert_eq!(slot["effective_context"], 4096);
+    assert_eq!(slot["clamped"], true);
+}
+
 /// A saved cluster with no per-GPU VRAM cannot be planned: `cluster plan`
 /// refuses it the way `--cluster` does, and `--memory` supplies the figure.
 #[cfg(unix)]

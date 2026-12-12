@@ -614,10 +614,14 @@ fn run_cluster_plan(
         db.get_all_models(),
         family,
         &specs,
-        // `--context` sizes the fit at that length. Without it the global
-        // `--max-context` (or OLLAMA_CONTEXT_LENGTH) caps the fit, as it
-        // does for `recommend --family`.
-        context.or(context_limit),
+        // `--context` sizes the fit at that length, and the global
+        // `--max-context` (or OLLAMA_CONTEXT_LENGTH) caps it either way, as
+        // it does for `recommend --family`. The ladder keeps the requested
+        // length and marks it clamped.
+        match (context, context_limit) {
+            (Some(c), Some(cap)) => Some(c.min(cap)),
+            (c, cap) => c.or(cap),
+        },
         min_level,
         precision_pin,
         &contexts,

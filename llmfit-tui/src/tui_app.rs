@@ -3319,8 +3319,12 @@ impl App {
             db.get_all_models(),
             &self.cluster_plan_family,
             &specs,
-            // The page's context setting, else the launch `--max-context`.
-            self.cluster_plan_context.or(self.context_limit),
+            // The page's context setting, capped by the launch
+            // `--max-context` as `cluster plan` caps `--context`.
+            match (self.cluster_plan_context, self.context_limit) {
+                (Some(c), Some(cap)) => Some(c.min(cap)),
+                (c, cap) => c.or(cap),
+            },
             self.cluster_plan_min_fit,
             self.cluster_plan_precision,
             &contexts,
