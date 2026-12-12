@@ -2490,6 +2490,13 @@ fn run_tui_inner(
     // Create app state (provider detection runs in background threads)
     let (specs, config) = detect_specs_and_config(overrides);
     let mut app = tui_app::App::with_specs_context_and_config(specs, context_limit, config);
+    // `--memory` gives the Cluster Plan page a per-GPU VRAM figure, as it
+    // does for `cluster plan`.
+    app.cluster_plan_gpu_memory_gb = overrides
+        .memory
+        .as_deref()
+        .and_then(llmfit_core::hardware::parse_memory_size)
+        .filter(|gb| *gb > 0.0);
     if api_key.is_some() {
         app.bench_api_key = api_key;
     }
@@ -2604,6 +2611,18 @@ fn run_recommend(
     let db = ModelDatabase::new();
 
     if let Some(family) = family {
+        // The family ranking sizes every repo for vLLM and takes no profile
+        // config, so refuse the pair rather than print default-config numbers
+        // under a profile's name (the same rule as --force-runtime below).
+        if config.is_some() {
+            let message = "--profile cannot be combined with --family yet";
+            if json && !csv {
+                display::display_json_error("family_profile_unsupported", message);
+            } else {
+                eprintln!("Error: {}", message);
+            }
+            std::process::exit(1);
+        }
         run_recommend_family(
             &family,
             limit,
@@ -2867,6 +2886,16 @@ fn run_recommend_family(
         context_limit,
         min_level,
     );
+    if !ranking.ambiguous.is_empty() {
+        fail(
+            "family_ambiguous",
+            &format!(
+                "'{}' names several different models, so there is no one family to rank. Name one, for example: {}.",
+                family.trim(),
+                ranking.ambiguous.join(", ")
+            ),
+        );
+    }
     if ranking.analysed == 0 && ranking.skipped.is_empty() {
         fail(
             "family_not_found",
@@ -2897,10 +2926,7 @@ fn run_recommend_family(
             .as_deref()
             .map_or(String::new(), |r| format!("; base repo {r}")),
     );
-    for reason in [
-        llmfit_core::family::SkipReason::NotVllmFormat,
-        llmfit_core::family::SkipReason::DifferentArchitecture,
-    ] {
+    for reason in llmfit_core::family::SkipReason::ALL {
         let n = ranking.skipped.iter().filter(|(_, r)| *r == reason).count();
         if n > 0 {
             eprintln!("  left out {}: {}", n, reason.label());
@@ -5148,7 +5174,9 @@ fn main() {
                 }
             }
 
-            Commands::Cluster { action } => cluster_cli::run(action, cli.json, &overrides),
+            Commands::Cluster { action } => {
+                cluster_cli::run(action, cli.json, &overrides, context_limit)
+            }
         }
         return;
     }

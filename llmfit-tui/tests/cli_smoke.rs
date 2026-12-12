@@ -1545,6 +1545,101 @@ fn cluster_plan_nodes_keeps_the_saved_cluster_identity() {
     );
 }
 
+/// A prefix that covers several different models is refused with names to
+/// choose from, by `cluster plan` and by `recommend --family` alike.
+#[cfg(unix)]
+#[test]
+fn a_family_name_shared_by_different_models_is_refused() {
+    let (home, kubectl) = saved_b200_cluster("plan-ambiguous");
+    let run = |args: &[&str]| {
+        let output = llmfit_with_home(&home, &kubectl)
+            .args(args)
+            .output()
+            .expect("run llmfit");
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        serde_json::from_slice::<Value>(&output.stdout).expect("JSON error document")
+    };
+    let planned = run(&["--json", "cluster", "plan", "Qwen3"]);
+    let recommended = run(&["--json", "--cluster", "recommend", "--family", "Qwen3"]);
+    let _ = fs::remove_dir_all(&home);
+
+    for json in [planned, recommended] {
+        assert_eq!(json["error"]["kind"], "family_ambiguous", "{json}");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Qwen3-")),
+            "{json}"
+        );
+    }
+}
+
+/// `--users` reaches the JSON as `max_context_for_target`, and is refused
+/// with `--csv`, which has no column for it.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_users_is_answered_in_json_and_refused_with_csv() {
+    let (home, kubectl) = saved_b200_cluster("plan-users");
+    let with_users = json_stdout(llmfit_with_home(&home, &kubectl).args([
+        "--json", "cluster", "plan", "GLM-5.3", "--users", "8", "-n", "1",
+    ]));
+    let without = json_stdout(
+        llmfit_with_home(&home, &kubectl).args(["--json", "cluster", "plan", "GLM-5.3", "-n", "1"]),
+    );
+    let csv = llmfit_with_home(&home, &kubectl)
+        .args(["cluster", "plan", "GLM-5.3", "--users", "8", "--csv"])
+        .output()
+        .expect("run llmfit");
+    let _ = fs::remove_dir_all(&home);
+
+    assert!(
+        with_users["models"][0]["max_context_for_target"].is_u64(),
+        "{with_users}"
+    );
+    assert!(without["models"][0]["max_context_for_target"].is_null());
+    assert_eq!(csv.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&csv.stderr).contains("--users cannot be combined with --csv"));
+}
+
+/// The global `--max-context` caps the fit in `cluster plan` as it does in
+/// `recommend --family`, so the two size a variant the same.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_honours_the_global_max_context() {
+    let (home, kubectl) = saved_b200_cluster("plan-max-context");
+    let mem = |args: &[&str]| {
+        json_stdout(llmfit_with_home(&home, &kubectl).args(args))["models"][0]["memory_required_gb"]
+            .as_f64()
+            .expect("memory_required_gb")
+    };
+    let plain = mem(&["--json", "cluster", "plan", "GLM-5.3", "-n", "1"]);
+    let capped = mem(&[
+        "--json",
+        "--max-context",
+        "131072",
+        "cluster",
+        "plan",
+        "GLM-5.3",
+        "-n",
+        "1",
+    ]);
+    let recommended = mem(&[
+        "--json",
+        "--max-context",
+        "131072",
+        "--cluster",
+        "recommend",
+        "--family",
+        "GLM-5.3",
+        "-n",
+        "1",
+    ]);
+    let _ = fs::remove_dir_all(&home);
+
+    assert_ne!(plain, capped, "--max-context must change the sizing");
+    assert_eq!(capped, recommended);
+}
+
 /// A saved cluster with no per-GPU VRAM cannot be planned: `cluster plan`
 /// refuses it the way `--cluster` does, and `--memory` supplies the figure.
 #[cfg(unix)]

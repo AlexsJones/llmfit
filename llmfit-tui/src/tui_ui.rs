@@ -5482,7 +5482,12 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
                 "{} · {} GPUs · {:.0} GB VRAM",
                 llmfit_core::cluster::nodes_label(cluster.node_count()),
                 cluster.total_gpu_count(),
-                cluster.total_vram_gb()
+                // `--memory` sets every GPU's VRAM for the plan, so the
+                // header shows the pool the plan is made against.
+                app.cluster_plan_gpu_memory_gb.map_or_else(
+                    || cluster.total_vram_gb(),
+                    |gb| gb * cluster.total_gpu_count() as f64,
+                )
             ),
             Style::default().fg(tc.muted),
         )),

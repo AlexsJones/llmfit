@@ -549,32 +549,124 @@ fn kubectl_binary() -> String {
         .unwrap_or_else(|| "kubectl".to_string())
 }
 
+/// How long kubectl may run before what it writes to stderr is shown as it
+/// arrives. A failing call ends well inside this and reports its message in
+/// the error; a call still running may be waiting for the user.
+const KUBECTL_QUIET: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Run kubectl and return its stdout. Errors carry kubectl's own message.
 fn run_kubectl(binary: &str, args: &[String]) -> Result<String, String> {
-    let output = Command::new(binary).args(args).output().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            format!(
-                "`{binary}` was not found on PATH; install kubectl, or set {KUBECTL_ENV} to the binary to use"
-            )
-        } else {
-            format!("could not run `{binary}`: {e}")
+    run_kubectl_showing(binary, args, KUBECTL_QUIET, Box::new(std::io::stderr()))
+}
+
+/// [`run_kubectl`] with the quiet period and the place prompts go.
+///
+/// kubectl keeps the terminal's stdin, and once it has run for `quiet` its
+/// stderr is copied to `prompts` as it arrives. A sign-in that needs the
+/// user (an exec plugin printing a device code, say) is then visible, where
+/// capturing everything until exit would leave llmfit silent and stuck.
+fn run_kubectl_showing(
+    binary: &str,
+    args: &[String],
+    quiet: std::time::Duration,
+    prompts: Box<dyn std::io::Write + Send>,
+) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::{Arc, Mutex};
+
+    let mut child = Command::new(binary)
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!(
+                    "`{binary}` was not found on PATH; install kubectl, or set {KUBECTL_ENV} to the binary to use"
+                )
+            } else {
+                format!("could not run `{binary}`: {e}")
+            }
+        })?;
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    // Everything kubectl wrote to stderr, whether to show it live, and where.
+    struct Stderr {
+        captured: Vec<u8>,
+        live: bool,
+        prompts: Box<dyn std::io::Write + Send>,
+    }
+    let shared = Arc::new(Mutex::new(Stderr {
+        captured: Vec::new(),
+        live: false,
+        prompts,
+    }));
+    let stderr_reader = {
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        state.captured.extend_from_slice(&chunk[..n]);
+                        if state.live {
+                            let _ = state.prompts.write_all(&chunk[..n]);
+                            let _ = state.prompts.flush();
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    let started = std::time::Instant::now();
+    let mut live = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if !live && started.elapsed() >= quiet {
+                    live = true;
+                    let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    state.live = true;
+                    let so_far = state.captured.clone();
+                    let _ = state.prompts.write_all(&so_far);
+                    let _ = state.prompts.flush();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(format!("could not wait for `{binary}`: {e}")),
         }
-    })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let _ = stderr_reader.join();
+    let stderr = std::mem::take(&mut shared.lock().unwrap_or_else(|e| e.into_inner()).captured);
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
         let reason = stderr.trim();
         return Err(format!(
             "`{} {}` failed: {}",
             binary,
             args.join(" "),
             if reason.is_empty() {
-                format!("exit status {}", output.status)
+                format!("exit status {}", status)
             } else {
                 reason.to_string()
             }
         ));
     }
-    String::from_utf8(output.stdout).map_err(|_| format!("`{binary}` printed non-UTF-8 output"))
+    String::from_utf8(stdout).map_err(|_| format!("`{binary}` printed non-UTF-8 output"))
 }
 
 fn kubectl_json(binary: &str, args: &[String]) -> Result<serde_json::Value, String> {
@@ -792,6 +884,81 @@ mod tests {
         let found = cluster_from_kube(&nodes, Some(&pods), "ctx").unwrap();
         // max(1 app + 1 sidecar, 4 init) = 4 held, so 4 free.
         assert_eq!(found.cluster.nodes[0].gpu_count, 4);
+    }
+
+    /// A writer the test can read back after the kubectl call.
+    #[cfg(unix)]
+    #[derive(Clone, Default)]
+    struct Shown(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    #[cfg(unix)]
+    impl std::io::Write for Shown {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    fn script(name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "llmfit-kubectl-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kubectl");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kubectl_that_waits_for_the_user_shows_its_prompt() {
+        // An exec plugin prints a device code on stderr and waits.
+        let kubectl = script(
+            "prompt",
+            "echo 'open https://example.test/device and enter code ABCD' >&2\nsleep 1\necho '{}'",
+        );
+        let shown = Shown::default();
+        let out = run_kubectl_showing(
+            kubectl.to_str().unwrap(),
+            &[],
+            std::time::Duration::from_millis(100),
+            Box::new(shown.clone()),
+        );
+        let _ = std::fs::remove_dir_all(kubectl.parent().unwrap());
+        assert_eq!(out.as_deref().map(str::trim), Ok("{}"));
+        let shown = String::from_utf8(shown.0.lock().unwrap().clone()).unwrap();
+        assert!(shown.contains("enter code ABCD"), "{shown:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kubectl_that_fails_at_once_reports_its_message_only_in_the_error() {
+        let kubectl = script(
+            "forbidden",
+            "echo 'Error from server (Forbidden)' >&2\nexit 1",
+        );
+        let shown = Shown::default();
+        let out = run_kubectl_showing(
+            kubectl.to_str().unwrap(),
+            &["get".to_string(), "nodes".to_string()],
+            std::time::Duration::from_secs(30),
+            Box::new(shown.clone()),
+        );
+        let _ = std::fs::remove_dir_all(kubectl.parent().unwrap());
+        let err = out.unwrap_err();
+        assert!(
+            err.ends_with("get nodes` failed: Error from server (Forbidden)"),
+            "{err}"
+        );
+        assert!(shown.0.lock().unwrap().is_empty());
     }
 
     #[test]

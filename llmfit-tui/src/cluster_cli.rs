@@ -239,7 +239,12 @@ fn configured_line(cluster: &ClusterConfig) -> String {
 }
 
 /// Run a `llmfit cluster` subcommand. Exits the process with status 1 on error.
-pub(crate) fn run(action: ClusterAction, json: bool, overrides: &crate::HardwareOverrides) {
+pub(crate) fn run(
+    action: ClusterAction,
+    json: bool,
+    overrides: &crate::HardwareOverrides,
+    context_limit: Option<u32>,
+) {
     match action {
         ClusterAction::Init {
             ray_url,
@@ -347,8 +352,18 @@ pub(crate) fn run(action: ClusterAction, json: bool, overrides: &crate::Hardware
             limit,
             csv,
         } => run_cluster_plan(
-            &family, context, kv_quant, users, precision, nodes, &min_fit, limit, csv, json,
+            &family,
+            context,
+            kv_quant,
+            users,
+            precision,
+            nodes,
+            &min_fit,
+            limit,
+            csv,
+            json,
             overrides,
+            context_limit,
         ),
         ClusterAction::Status => match ClusterConfig::load() {
             Ok(Some(cluster)) if json => println!(
@@ -474,7 +489,16 @@ fn run_cluster_plan(
     csv: bool,
     json: bool,
     overrides: &crate::HardwareOverrides,
+    context_limit: Option<u32>,
 ) {
+    // CSV rows are the fit table and have no column for the answer.
+    if csv && users.is_some() {
+        fail(
+            json,
+            "users_needs_table_or_json",
+            "--users cannot be combined with --csv; use the table or --json",
+        );
+    }
     let cluster = match ClusterConfig::load() {
         Ok(Some(cluster)) => cluster,
         Ok(None) => fail(
@@ -590,12 +614,26 @@ fn run_cluster_plan(
         db.get_all_models(),
         family,
         &specs,
-        context,
+        // `--context` sizes the fit at that length. Without it the global
+        // `--max-context` (or OLLAMA_CONTEXT_LENGTH) caps the fit, as it
+        // does for `recommend --family`.
+        context.or(context_limit),
         min_level,
         precision_pin,
         &contexts,
         kv,
     );
+    if !plan.ambiguous.is_empty() {
+        fail(
+            json,
+            "family_ambiguous",
+            &format!(
+                "'{}' names several different models, so there is no one family to rank. Name one, for example: {}.",
+                family.trim(),
+                plan.ambiguous.join(", ")
+            ),
+        );
+    }
     // Not found only when no catalog name matched. A family whose repos were
     // all left out (GGUF only, say) did match, and the summary below says why
     // none of them is servable.
@@ -630,10 +668,7 @@ fn run_cluster_plan(
             .as_deref()
             .map_or(String::new(), |r| format!("; base repo {r}")),
     );
-    for reason in [
-        llmfit_core::family::SkipReason::NotVllmFormat,
-        llmfit_core::family::SkipReason::DifferentArchitecture,
-    ] {
+    for reason in llmfit_core::family::SkipReason::ALL {
         let n = plan.skipped.iter().filter(|(_, r)| *r == reason).count();
         if n > 0 {
             eprintln!("  left out {}: {}", n, reason.label());
@@ -663,6 +698,13 @@ fn run_cluster_plan(
                         serde_json::json!(v.precision.label()),
                     );
                     obj.insert("concurrency".to_string(), serde_json::json!(v.concurrency));
+                    // The answer to `--users N`, under the key `concurrency
+                    // --json` uses; null without the flag or when no context
+                    // on the ladder holds that many sessions.
+                    obj.insert(
+                        "max_context_for_target".to_string(),
+                        serde_json::json!(users.and_then(|u| v.concurrency.max_context_for(u))),
+                    );
                 }
                 m
             })

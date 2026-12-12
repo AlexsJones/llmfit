@@ -1340,6 +1340,9 @@ pub struct App {
     /// The model catalog the plans are ranked from. Parsed on the first plan
     /// and kept, so a settings key does not re-parse it.
     cluster_plan_db: Option<ModelDatabase>,
+    /// Per-GPU VRAM from `--memory` at launch. It stands in for a saved
+    /// cluster's missing `gpu_vram_gb`, as it does for `cluster plan`.
+    pub cluster_plan_gpu_memory_gb: Option<f64>,
     pub cluster_plan_cursor: usize,
     /// Set when there is no saved cluster, or the family has no match; shown
     /// in the view instead of an empty grid.
@@ -1916,6 +1919,7 @@ impl App {
             cluster_plan_planned: None,
             cluster_plan_variants: Vec::new(),
             cluster_plan_db: None,
+            cluster_plan_gpu_memory_gb: None,
             cluster_plan_cursor: 0,
             cluster_plan_error: None,
             cluster_plan_precision: None,
@@ -3277,16 +3281,22 @@ impl App {
             ));
             return;
         }
-        let unset_vram = planned.zero_vram_gpu_nodes().len();
+        let unset_vram = match self.cluster_plan_gpu_memory_gb {
+            Some(_) => 0,
+            None => planned.zero_vram_gpu_nodes().len(),
+        };
         if unset_vram > 0 {
             self.cluster_plan_error = Some(format!(
-                "{unset_vram} GPU node{} in cluster.toml {} no gpu_vram_gb, so nothing can be sized. Set it per node, then press r.",
+                "{unset_vram} GPU node{} in cluster.toml {} no gpu_vram_gb, so nothing can be sized. Set it per node and press r, or start llmfit with --memory <per-GPU VRAM>.",
                 if unset_vram == 1 { "" } else { "s" },
                 if unset_vram == 1 { "has" } else { "have" }
             ));
             return;
         }
-        let specs = planned.to_system_specs();
+        let mut specs = planned.to_system_specs();
+        if let Some(gb) = self.cluster_plan_gpu_memory_gb {
+            specs = specs.with_gpu_memory_override(gb);
+        }
         if !matches!(
             specs.backend,
             llmfit_core::hardware::GpuBackend::Cuda | llmfit_core::hardware::GpuBackend::Rocm
@@ -3309,13 +3319,20 @@ impl App {
             db.get_all_models(),
             &self.cluster_plan_family,
             &specs,
-            self.cluster_plan_context,
+            // The page's context setting, else the launch `--max-context`.
+            self.cluster_plan_context.or(self.context_limit),
             self.cluster_plan_min_fit,
             self.cluster_plan_precision,
             &contexts,
             self.cluster_plan_kv,
         );
-        self.cluster_plan_error = if plan.variants.is_empty() && plan.analysed > 0 {
+        self.cluster_plan_error = if !plan.ambiguous.is_empty() {
+            Some(format!(
+                "'{}' names several different models, so there is no one family to rank. Name one, for example: {}.",
+                self.cluster_plan_family.trim(),
+                plan.ambiguous.join(", ")
+            ))
+        } else if plan.variants.is_empty() && plan.analysed > 0 {
             // The family matched, but nothing survives the settings.
             Some(format!(
                 "No {} variant fits this pool with these settings. Try another precision, a lower min fit, or more nodes.",
@@ -3325,10 +3342,7 @@ impl App {
             // The name matched, but vLLM serves none of the repos.
             let count = |reason| plan.skipped.iter().filter(|(_, r)| *r == reason).count();
             let mut left_out = Vec::new();
-            for reason in [
-                llmfit_core::family::SkipReason::NotVllmFormat,
-                llmfit_core::family::SkipReason::DifferentArchitecture,
-            ] {
+            for reason in llmfit_core::family::SkipReason::ALL {
                 let n = count(reason);
                 if n > 0 {
                     left_out.push(format!("{n} {}", reason.label()));
@@ -8659,5 +8673,62 @@ mod tests {
         let error = app.cluster_plan_error.clone().unwrap_or_default();
         assert!(error.contains("fits this pool"), "{error}");
         assert!(!error.contains("No catalog model"), "{error}");
+    }
+
+    /// One 8-GPU B200 node whose saved config has no per-GPU VRAM, as
+    /// Kubernetes discovery leaves it when the memory label is missing.
+    fn cluster_without_vram() -> llmfit_core::cluster::ClusterConfig {
+        use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+        ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![ClusterNode {
+                hostname: "b200-1".to_string(),
+                ip: "10.0.0.1".to_string(),
+                gpu_name: "NVIDIA B200".to_string(),
+                gpu_vram_gb: 0.0,
+                total_ram_gb: 2015.5,
+                cpu_cores: 224,
+                gpu_count: 8,
+                allocatable_gpu_count: Some(8),
+                unified_memory: false,
+                is_head: true,
+                backend: Some(llmfit_core::hardware::GpuBackend::Cuda),
+            }],
+        )
+    }
+
+    #[test]
+    fn cluster_plan_takes_unset_vram_from_the_memory_flag() {
+        let mut app = test_app();
+        app.cluster_plan_config = Some(cluster_without_vram());
+        app.cluster_plan_family = "GLM-5.3".to_string();
+
+        // Without --memory there is nothing to size against.
+        app.recompute_cluster_plan();
+        assert!(app.cluster_plan_variants().is_empty());
+        let error = app.cluster_plan_error.clone().unwrap_or_default();
+        assert!(error.contains("no gpu_vram_gb"), "{error}");
+        assert!(error.contains("--memory"), "{error}");
+
+        // With it the page plans as `cluster plan --memory` does.
+        app.cluster_plan_gpu_memory_gb = Some(179.0);
+        app.recompute_cluster_plan();
+        assert_eq!(app.cluster_plan_error, None);
+        assert!(!app.cluster_plan_variants().is_empty());
+    }
+
+    #[test]
+    fn cluster_plan_refuses_a_name_shared_by_different_models() {
+        let mut app = test_app();
+        let mut cluster = cluster_without_vram();
+        cluster.nodes[0].gpu_vram_gb = 179.06;
+        app.cluster_plan_config = Some(cluster);
+        // No catalog repo is named exactly "Qwen3"; it prefixes many models.
+        app.cluster_plan_family = "Qwen3".to_string();
+        app.recompute_cluster_plan();
+
+        assert!(app.cluster_plan_variants().is_empty());
+        let error = app.cluster_plan_error.clone().unwrap_or_default();
+        assert!(error.contains("names several different models"), "{error}");
     }
 }
