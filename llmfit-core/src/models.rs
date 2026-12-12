@@ -46,6 +46,10 @@ pub fn quant_bpp(quant: &str) -> f64 {
         // (attention, shared expert, and embeddings left in BF16/FP32) is
         // 1,167,159,588,888 bytes / 1,105,550,933,760 params = 1.06.
         "MXFP8" => 1.06,
+        // FP8 safetensors as vLLM serves them (llm-compressor `FP8-dynamic`
+        // and the like): one byte per weight. Set by the family ranking,
+        // which reads it from the repo name; the catalog never carries it.
+        "FP8" => 1.0,
         "UD-Q2_K_XL" | "UD-Q2_K_L" | "UD-Q2_K_M" | "UD-Q2_K_S" => 0.37,
         "UD-Q3_K_XL" | "UD-Q3_K_L" | "UD-Q3_K_M" | "UD-Q3_K_S" => 0.48,
         "UD-Q4_K_XL" | "UD-Q4_K_L" | "UD-Q4_K_M" | "UD-Q4_K_S" => 0.58,
@@ -88,6 +92,7 @@ pub fn quant_speed_multiplier(quant: &str) -> f64 {
         "I2_S" | "TQ2_0" | "TQ1_0" => 1.3,
         "MXFP4" => 1.15,
         "MXFP8" => 0.8,
+        "FP8" => 0.85,
         "UD-Q2_K_XL" | "UD-Q2_K_L" | "UD-Q2_K_M" | "UD-Q2_K_S" => 1.35,
         "UD-Q3_K_XL" | "UD-Q3_K_L" | "UD-Q3_K_M" | "UD-Q3_K_S" => 1.25,
         "UD-Q4_K_XL" | "UD-Q4_K_L" | "UD-Q4_K_M" | "UD-Q4_K_S" => 1.15,
@@ -119,6 +124,7 @@ pub fn quant_bytes_per_param(quant: &str) -> f64 {
         "MXFP4" => 0.53,
         // 8-bit values plus one 8-bit scale per 32 weights.
         "MXFP8" => 1.03,
+        "FP8" => 1.0,
         "UD-Q2_K_XL" | "UD-Q2_K_L" | "UD-Q2_K_M" | "UD-Q2_K_S" => 0.25,
         "UD-Q3_K_XL" | "UD-Q3_K_L" | "UD-Q3_K_M" | "UD-Q3_K_S" => 0.375,
         "UD-Q4_K_XL" | "UD-Q4_K_L" | "UD-Q4_K_M" | "UD-Q4_K_S" => 0.5,
@@ -158,6 +164,7 @@ pub fn quant_is_recognized(quant: &str) -> bool {
             | "TQ1_0"
             | "MXFP4"
             | "MXFP8"
+            | "FP8"
             | "UD-Q2_K_XL"
             | "UD-Q2_K_L"
             | "UD-Q2_K_M"
@@ -209,6 +216,7 @@ pub fn quant_quality_penalty(quant: &str) -> f64 {
         // no quantization loss to charge.
         "MXFP4" => 0.0,
         "MXFP8" => 0.0,
+        "FP8" => 0.0,
         "UD-Q2_K_XL" | "UD-Q2_K_L" | "UD-Q2_K_M" | "UD-Q2_K_S" => -12.0,
         "UD-Q3_K_XL" | "UD-Q3_K_L" | "UD-Q3_K_M" | "UD-Q3_K_S" => -8.0,
         "UD-Q4_K_XL" | "UD-Q4_K_L" | "UD-Q4_K_M" | "UD-Q4_K_S" => -5.0,

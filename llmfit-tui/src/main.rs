@@ -813,6 +813,7 @@ AGENT USAGE:
   llmfit recommend --force-runtime llamacpp  # get llama.cpp results on Apple Silicon
   llmfit recommend --license apache-2.0,mit
   llmfit recommend --output-llamacpp  # include llama.cpp commands in output
+  llmfit --cluster recommend --family GLM-5.3  # best GLM-5.3 variant for the cluster
 
   JSON output is the default. Fields: { system: {...}, models: [{ name,
   provider, parameter_count, fit_level, run_mode, score, score_components
@@ -861,6 +862,14 @@ AGENT USAGE:
         /// Include suggested llama.cpp commands in output for llama.cpp-compatible models
         #[arg(long)]
         output_llamacpp: bool,
+
+        /// Rank the variants of one model family for vLLM serving instead
+        /// of the whole catalog, e.g. `--family GLM-5.3`. Each repo is sized
+        /// at the precision its name declares (BF16, FP8, 4-bit) and the
+        /// highest-fidelity variant that fits comes first. Formats vLLM does
+        /// not serve (EXL, GGUF, MLX) are left out. Best with `--cluster`
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["use_case", "force_runtime", "output_llamacpp"])]
+        family: Option<String>,
     },
 
     /// Download a GGUF model from HuggingFace for use with llama.cpp
@@ -2481,6 +2490,13 @@ fn run_tui_inner(
     // Create app state (provider detection runs in background threads)
     let (specs, config) = detect_specs_and_config(overrides);
     let mut app = tui_app::App::with_specs_context_and_config(specs, context_limit, config);
+    // `--memory` gives the Cluster Plan page a per-GPU VRAM figure, as it
+    // does for `cluster plan`.
+    app.cluster_plan_gpu_memory_gb = overrides
+        .memory
+        .as_deref()
+        .and_then(llmfit_core::hardware::parse_memory_size)
+        .filter(|gb| *gb > 0.0);
     if api_key.is_some() {
         app.bench_api_key = api_key;
     }
@@ -2587,11 +2603,42 @@ fn run_recommend(
     codes: bool,
     csv: bool,
     output_llamacpp: bool,
+    family: Option<String>,
     overrides: &HardwareOverrides,
     context_limit: Option<u32>,
 ) {
     let (specs, config) = detect_specs_and_config(overrides);
     let db = ModelDatabase::new();
+
+    if let Some(family) = family {
+        // The family ranking sizes every repo for vLLM and takes no profile
+        // config, so refuse the pair rather than print default-config numbers
+        // under a profile's name (the same rule as --force-runtime below).
+        if config.is_some() {
+            let message = "--profile cannot be combined with --family yet";
+            if json && !csv {
+                display::display_json_error("family_profile_unsupported", message);
+            } else {
+                eprintln!("Error: {}", message);
+            }
+            std::process::exit(1);
+        }
+        run_recommend_family(
+            &family,
+            limit,
+            &min_fit,
+            &runtime_filter,
+            capability.as_deref(),
+            license.as_deref(),
+            json,
+            codes,
+            csv,
+            &specs,
+            &db,
+            context_limit,
+        );
+        return;
+    }
 
     // Parse --force-runtime into an InferenceRuntime if provided
     let forced_rt = force_runtime
@@ -2756,6 +2803,142 @@ fn run_recommend(
         } else {
             display::display_json_fits(&specs, &fits, codes);
         }
+    } else {
+        if !fits.is_empty() {
+            specs.display();
+        }
+        display::display_model_fits(&fits);
+    }
+}
+
+/// `recommend --family`: rank one model family's variants for vLLM serving
+/// on `specs`, highest served precision first.
+#[allow(clippy::too_many_arguments)]
+fn run_recommend_family(
+    family: &str,
+    limit: usize,
+    min_fit: &str,
+    runtime_filter: &str,
+    capability: Option<&str>,
+    license: Option<&str>,
+    json: bool,
+    codes: bool,
+    csv: bool,
+    specs: &SystemSpecs,
+    db: &ModelDatabase,
+    context_limit: Option<u32>,
+) {
+    let fail = |kind: &str, message: &str| -> ! {
+        if json && !csv {
+            display::display_json_error(kind, message);
+        } else {
+            eprintln!("Error: {}", message);
+        }
+        std::process::exit(1);
+    };
+    if family.trim().is_empty() {
+        fail(
+            "family_invalid",
+            "--family needs a model family name, e.g. GLM-5.3",
+        );
+    }
+    // The ranking sizes safetensors repos the way vLLM serves them, which
+    // describes nothing on a backend vLLM does not run on.
+    if !matches!(
+        specs.backend,
+        llmfit_core::hardware::GpuBackend::Cuda | llmfit_core::hardware::GpuBackend::Rocm
+    ) || !specs.has_gpu
+    {
+        fail(
+            "family_needs_vllm_hardware",
+            "--family ranks variants for vLLM serving, which needs NVIDIA (CUDA) or AMD (ROCm) GPUs; use it with --cluster, or on a machine with such a GPU",
+        );
+    }
+    if !matches!(runtime_filter.to_lowercase().as_str(), "any" | "vllm") {
+        fail(
+            "family_runtime_unsupported",
+            "--family ranks variants for vLLM serving; drop --runtime or pass --runtime vllm",
+        );
+    }
+    if capability.is_some() {
+        fail(
+            "family_filter_unsupported",
+            "--family cannot be combined with --capability: every variant of a family shares the base model's capabilities",
+        );
+    }
+    let min_level = match min_fit.to_lowercase().as_str() {
+        "perfect" => llmfit_core::fit::FitLevel::Perfect,
+        "good" => llmfit_core::fit::FitLevel::Good,
+        "marginal" => llmfit_core::fit::FitLevel::Marginal,
+        other => fail(
+            "min_fit_invalid",
+            &format!(
+                "Unknown --min-fit '{}'. Valid options: perfect, good, marginal",
+                other
+            ),
+        ),
+    };
+
+    let mut ranking = llmfit_core::family::rank_family(
+        db.get_all_models(),
+        family,
+        specs,
+        context_limit,
+        min_level,
+    );
+    if !ranking.ambiguous.is_empty() {
+        fail(
+            "family_ambiguous",
+            &format!(
+                "'{}' names several different models, so there is no one family to rank. Name one, for example: {}.",
+                family.trim(),
+                ranking.ambiguous.join(", ")
+            ),
+        );
+    }
+    if ranking.analysed == 0 && ranking.skipped.is_empty() {
+        fail(
+            "family_not_found",
+            &format!(
+                "No catalog model is named '{}'. Try `llmfit search {}` to see what the catalog calls it.",
+                family.trim(),
+                family.trim()
+            ),
+        );
+    }
+    if let Some(lic) = license {
+        ranking
+            .fits
+            .retain(|f| llmfit_core::models::matches_license_filter(&f.model.license, lic));
+    }
+
+    // What the ranking covered, on stderr so stdout stays one document.
+    let fitting = ranking.fits.len();
+    eprintln!(
+        "Family {}: {} vLLM-servable variant{} in the catalog, {} fit{}{}",
+        family.trim(),
+        ranking.analysed,
+        if ranking.analysed == 1 { "" } else { "s" },
+        fitting,
+        if fitting == 1 { "s" } else { "" },
+        ranking
+            .selection_reference
+            .as_deref()
+            .map_or(String::new(), |r| format!("; base repo {r}")),
+    );
+    for reason in llmfit_core::family::SkipReason::ALL {
+        let n = ranking.skipped.iter().filter(|(_, r)| *r == reason).count();
+        if n > 0 {
+            eprintln!("  left out {}: {}", n, reason.label());
+        }
+    }
+
+    let mut fits = ranking.fits;
+    fits.truncate(limit);
+    if csv {
+        display::display_csv_fits(&fits);
+    } else if json {
+        display::display_json_fits(specs, &fits, codes);
     } else {
         if !fits.is_empty() {
             specs.display();
@@ -3355,7 +3538,7 @@ fn run_plan(
     Ok(())
 }
 
-fn fmt_context_short(tokens: u32) -> String {
+pub(crate) fn fmt_context_short(tokens: u32) -> String {
     if tokens % 1024 == 0 {
         format!("{}k", tokens / 1024)
     } else {
@@ -3367,7 +3550,7 @@ fn fmt_context_short(tokens: u32) -> String {
 /// decimals at or above 0.01 GB, and MiB below that, so a sub-10-MiB KV cache
 /// (tiny models or short contexts) does not render as "0.00 GB" beside a large
 /// session count.
-fn fmt_gb_per_session(gb: f64) -> String {
+pub(crate) fn fmt_gb_per_session(gb: f64) -> String {
     if gb >= 0.01 {
         format!("{gb:.2} GB")
     } else {
@@ -4823,6 +5006,7 @@ fn main() {
                 license,
                 json,
                 output_llamacpp,
+                family,
             } => {
                 run_recommend(
                     limit,
@@ -4836,6 +5020,7 @@ fn main() {
                     cli.codes,
                     cli.csv,
                     output_llamacpp,
+                    family,
                     &overrides,
                     context_limit,
                 );
@@ -4989,7 +5174,9 @@ fn main() {
                 }
             }
 
-            Commands::Cluster { action } => cluster_cli::run(action, cli.json),
+            Commands::Cluster { action } => {
+                cluster_cli::run(action, cli.json, &overrides, context_limit)
+            }
         }
         return;
     }
@@ -5139,6 +5326,7 @@ mod tests {
                 total_ram_gb: 512.0,
                 cpu_cores: 64,
                 gpu_count: 4,
+                allocatable_gpu_count: Some(4),
                 unified_memory: false,
                 is_head,
                 backend: Some(llmfit_core::hardware::GpuBackend::Cuda),
@@ -5180,6 +5368,7 @@ mod tests {
             total_ram_gb: 384.0,
             cpu_cores: 60,
             gpu_count: 3,
+            allocatable_gpu_count: Some(3),
             unified_memory: true,
             is_head: true,
             backend: Some(llmfit_core::hardware::GpuBackend::Cuda),

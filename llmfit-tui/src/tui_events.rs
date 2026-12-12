@@ -26,6 +26,7 @@ pub fn update_model_viewport(app: &mut App, terminal_area: ratatui::layout::Rect
     }
     if app.show_bench
         || app.show_benchmarks
+        || app.show_cluster_plan
         || app.show_downloads
         || app.show_plan
         || app.show_multi_compare
@@ -166,6 +167,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         InputMode::FilterPopup => handle_filter_popup_mode(app, key),
         InputMode::Benchmarks => handle_benchmarks_mode(app, key),
         InputMode::BenchOffer => handle_bench_offer_mode(app, key),
+        InputMode::ClusterPlan => handle_cluster_plan_mode(app, key),
     }
 }
 
@@ -1181,6 +1183,9 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
         KeyCode::Char('I') if app.show_bench => app.rerun_bench(),
         KeyCode::Char('I') => app.open_bench(),
 
+        // Cluster plan view: rank a model family against the saved cluster.toml
+        KeyCode::Char('K') => app.open_cluster_plan(),
+
         // Advanced Config popup
         KeyCode::Char('A') => app.open_advanced_config_popup(),
 
@@ -1739,6 +1744,38 @@ fn handle_benchmarks_mode(app: &mut App, key: KeyEvent) {
         KeyCode::Down | KeyCode::Char('j') => app.bench_move_down(),
         KeyCode::Char('r') => app.bench_refresh(),
         KeyCode::Char('H') => app.open_bench_hw_picker(),
+        _ => {}
+    }
+}
+
+fn handle_cluster_plan_mode(app: &mut App, key: KeyEvent) {
+    // `/` family box captures keystrokes while active
+    if app.cluster_plan_family_active {
+        match key.code {
+            KeyCode::Esc => app.cluster_plan_family_clear(),
+            KeyCode::Enter => app.cluster_plan_family_accept(),
+            KeyCode::Backspace => app.cluster_plan_family_backspace(),
+            KeyCode::Char(c) if allows_search_text_input(key.modifiers) => {
+                app.cluster_plan_family_input(c)
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => app.close_cluster_plan(),
+        KeyCode::Char('/') => app.cluster_plan_family_start(),
+        KeyCode::Up | KeyCode::Char('k') => app.cluster_plan_move_up(),
+        KeyCode::Down | KeyCode::Char('j') => app.cluster_plan_move_down(),
+        KeyCode::Char('r') => app.refresh_cluster_plan(),
+        // Planning settings, one key each, the same knobs as `cluster plan`.
+        KeyCode::Char('p') => app.cluster_plan_cycle_precision(),
+        KeyCode::Char('n') => app.cluster_plan_cycle_nodes(),
+        KeyCode::Char('f') => app.cluster_plan_cycle_min_fit(),
+        KeyCode::Char('c') => app.cluster_plan_cycle_context(),
+        KeyCode::Char('v') => app.cluster_plan_cycle_kv(),
+        KeyCode::Char('u') => app.cluster_plan_cycle_users(),
         _ => {}
     }
 }

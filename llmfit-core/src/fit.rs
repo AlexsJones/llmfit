@@ -1399,6 +1399,13 @@ impl ModelFit {
             // Re-picking against the whole pool would show a different quant,
             // and a speed and usable context for it, than the memory figure.
             (model.quantization.as_str(), mem_required)
+        } else if runtime == InferenceRuntime::Vllm {
+            // vLLM serves the weights as published, and the memory above was
+            // sized at the model's own quantization for that reason (see
+            // `best_quant_for_runtime_budget`). Picking a GGUF quantization
+            // here would report a quant, speed and usable context for
+            // weights the memory figure does not describe.
+            (model.quantization.as_str(), mem_required)
         } else {
             let budget = quant_budget(mem_available);
             let hierarchy = quant_hierarchy_for(model, runtime);

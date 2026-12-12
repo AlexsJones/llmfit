@@ -23,6 +23,16 @@
 
 Find out which open-source Large Language Models (LLMs) your hardware can comfortably run. `llmfit` inspects your CPU, system RAM, GPU(s), VRAM, and accelerator configuration to recommend models across popular quantizations.
 
+**🖧 New: cluster mode — the biggest model your GPU cluster can serve.** Point llmfit at a Kubernetes cluster (`llmfit cluster init --kubernetes`), a Ray dashboard, or a hand-written `cluster.toml`. It ranks a model family's vLLM-servable variants against the GPUs that are free right now, shows which GPUs a tensor/pipeline-parallel layout would occupy, and estimates concurrent sessions. Press `K` in the TUI, or run `llmfit cluster plan <family>`. [Read the cluster guide →](docs/cluster.md)
+
+<p align="center">
+  <img src="assets/cluster.gif" alt="Cluster Plan: ranking GLM-5.3 variants across an 8-node B200 pool, with the GPU grid showing the TP32 shard">
+</p>
+
+<p align="center">
+  <img src="assets/cluster-plan.png" alt="Cluster Plan page: ranked variants beside a per-node GPU grid, with the selected layout highlighted" width="900">
+</p>
+
 **📊 New: benchmark & share — real numbers from your machine, better estimates for everyone.** Download a model, serve it, and measure real tok/s on your hardware — then contribute the results back to the project as a PR, straight from the TUI. No `gh` CLI, no third-party account. Every run is saved locally first, your own measurements replace estimates in the fit table, and each merged submission ships in the next release: anyone on identical hardware gets measured `✓` numbers before they ever run a benchmark. [Follow the step-by-step benchmarking guide →](docs/benchmarking.md)
 
 ![llmfit demo: searching for a model, simulating different hardware, and planning a deployment](assets/demo.gif)

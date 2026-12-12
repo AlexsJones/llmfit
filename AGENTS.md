@@ -52,14 +52,20 @@ Source modules in `llmfit-core/src/`:
 - `claim.rs`: Calculates model resource bounds. It renders Kubernetes DRA
   `ResourceClaim` and `ResourceClaimTemplate` manifests.
 - `cluster.rs`: Loads, saves, and discovers multi-node cluster configs (Ray
-  Dashboard API). It aggregates nodes into one cluster `SystemSpecs`.
+  Dashboard API). It aggregates nodes into one cluster `SystemSpecs` and maps
+  each node's GPUs to a TP/PP shard for the planner and the Cluster Plan grid.
 - `doctor.rs`: Collects installation, hardware, runtime, and model diagnostics.
+- `family.rs`: Selects the vLLM-servable repos of one model family, reads each
+  repo's served precision from its name, and ranks the fits. `plan_family`
+  adds a precision pin and a per-variant concurrency estimate for `cluster plan`.
 - `fit.rs`: Calculates fit level, run mode, runtime, quantization, score, and
   estimated throughput.
 - `hardware.rs`: Detects RAM, CPU, GPUs, unified memory, clusters, and memory
   bandwidth.
 - `hwprofile.rs`: Loads embedded and user hardware profiles (schema v1). Applies
   capacity to `SystemSpecs` and bandwidth/efficiency overrides to `CalcConfig`.
+- `kube.rs`: Builds a cluster config from `kubectl get nodes` and `get pods`
+  JSON (GPU Feature Discovery labels, free GPUs per node).
 - `models.rs`: Defines model metadata. It loads embedded HF and ONNX catalogs,
   custom models, and the update cache.
 - `plan.rs`: Estimates memory, throughput, run paths, and hardware upgrade needs
@@ -78,7 +84,8 @@ Source modules in `llmfit-tui/src/`:
 - `main.rs`: Owns CLI parsing, hardware overrides, command execution, and
   interface dispatch.
 - `cluster_cli.rs`: Runs `llmfit cluster` subcommands: interactive setup,
-  status output, and clearing the saved config.
+  status output, clearing the saved config, and `plan` (family ranking with
+  overrides).
 - `display.rs`: Renders classic CLI tables, model plans, JSON, and CSV output.
 - `download_history.rs`: Stores persistent model download records.
 - `events.rs`: Publishes optional NATS system events and periodic snapshots.
