@@ -1551,7 +1551,12 @@ fn cluster_plan_nodes_keeps_the_saved_cluster_identity() {
 #[test]
 fn cluster_plan_refuses_unset_vram_until_memory_is_given() {
     let (home, kubectl) = saved_b200_cluster("plan-vram-unset");
-    let config = home.join(".config/llmfit/cluster.toml");
+    // Where the CLI saved it: the platform's config directory under HOME.
+    let config = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/llmfit/cluster.toml")
+    } else {
+        home.join(".config/llmfit/cluster.toml")
+    };
     let saved = fs::read_to_string(&config).expect("saved cluster.toml");
     let zeroed: String = saved
         .lines()

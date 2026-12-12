@@ -119,6 +119,38 @@ pub fn estimate_concurrency(
     run_mode: RunMode,
     context_cap: Option<u32>,
 ) -> ConcurrencyEstimate {
+    estimate_tensor_parallel_concurrency(
+        model,
+        pool_gb,
+        quant,
+        kv,
+        contexts,
+        run_mode,
+        context_cap,
+        1,
+    )
+}
+
+/// [`estimate_concurrency`] for a `tp`-way tensor-parallel group sharing
+/// `pool_gb`.
+///
+/// A TP group with more ranks than the model has KV heads keeps a copy of
+/// each KV head on several ranks, so every session's KV cache costs that many
+/// copies. The fit charges them (see `fit.rs`); without them the session
+/// count is overstated. `per_session_kv_gb` in the result includes the
+/// copies. `tp` of 1 is the plain estimate.
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_tensor_parallel_concurrency(
+    model: &LlmModel,
+    pool_gb: f64,
+    quant: &str,
+    kv: KvQuant,
+    contexts: &[u32],
+    run_mode: RunMode,
+    context_cap: Option<u32>,
+    tp: u32,
+) -> ConcurrencyEstimate {
+    let kv_copies = crate::fit::kv_replication_copies(model, tp.max(1));
     // Weights and fixed runtime overhead are resident once (KV at context 0 is
     // zero). A fully-resident model charges its full weight to the pool, but
     // under MoE offload only the active experts sit in the VRAM pool (inactive
@@ -147,7 +179,7 @@ pub fn estimate_concurrency(
         .iter()
         .map(|&requested| {
             let effective_context = requested.min(effective_ceiling);
-            let per_session_kv_gb = model.kv_cache_gb(effective_context, kv);
+            let per_session_kv_gb = model.kv_cache_gb(effective_context, kv) * kv_copies;
             let per_session_total_gb = per_session_kv_gb + per_session_recurrent_gb;
             let max_sessions = if per_session_total_gb > f64::EPSILON {
                 // Clamp before the cast: a near-zero per-session cost (a

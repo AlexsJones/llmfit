@@ -5558,7 +5558,8 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
             Paragraph::new(Line::from(Span::styled(
                 format!("  {}", err),
                 Style::default().fg(tc.warning),
-            ))),
+            )))
+            .wrap(Wrap { trim: false }),
             rows[1],
         );
     } else if app.cluster_plan_variants().is_empty() {

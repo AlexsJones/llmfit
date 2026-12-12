@@ -555,7 +555,7 @@ pub struct ClusterPlan {
 /// own `memory_available_gb`/`best_quant`/`run_mode`. A cluster fit scopes
 /// that pool to the GPUs serving one copy, not the whole cluster: the TP
 /// group for a single-stage fit
-/// ([`crate::concurrency::estimate_concurrency`]), or one stage's GPUs for a
+/// ([`crate::concurrency::estimate_tensor_parallel_concurrency`]), or one stage's GPUs for a
 /// pipeline-parallel fit, where every stage is sized on its own
 /// ([`crate::concurrency::estimate_pipeline_concurrency`]).
 #[allow(clippy::too_many_arguments)]
@@ -599,7 +599,9 @@ pub fn plan_family(
                         pp,
                     )
                 }
-                _ => crate::concurrency::estimate_concurrency(
+                // One stage. A TP group wider than the model's KV heads
+                // keeps several copies of each session's KV cache.
+                _ => crate::concurrency::estimate_tensor_parallel_concurrency(
                     &fit.model,
                     fit.memory_available_gb,
                     &fit.best_quant,
@@ -607,6 +609,7 @@ pub fn plan_family(
                     contexts,
                     fit.run_mode,
                     context_limit,
+                    fit.tp_size.unwrap_or(1),
                 ),
             };
             PlannedVariant {
@@ -1150,6 +1153,34 @@ mod tests {
             best.fit.memory_available_gb < cluster.total_gpu_vram_gb.unwrap(),
             "a TP=32 shard's pool must not be the whole 48-GPU cluster's pool"
         );
+    }
+
+    #[test]
+    fn a_wide_tp_group_pays_for_its_kv_copies_in_the_session_count() {
+        // The fixture model has 8 KV heads. Its best fit on 6 nodes is TP=32,
+        // which keeps 4 copies of every session's KV cache.
+        let planned = plan(&b200_cluster(6), None);
+        let best = &planned.variants[0];
+        assert_eq!(best.fit.tp_size, Some(32));
+        let copies = crate::fit::kv_replication_copies(&best.fit.model, 32);
+        assert_eq!(copies, 4.0);
+        let slot = &best.concurrency.ladder[0];
+        let one_copy_gb = best
+            .fit
+            .model
+            .kv_cache_gb(slot.effective_context, KvQuant::Fp16);
+        assert!((slot.per_session_kv_gb - 4.0 * one_copy_gb).abs() < 1e-9);
+        let plain = crate::concurrency::estimate_concurrency(
+            &best.fit.model,
+            best.fit.memory_available_gb,
+            &best.fit.best_quant,
+            KvQuant::Fp16,
+            &[8192],
+            best.fit.run_mode,
+            None,
+        );
+        assert!(slot.max_sessions < plain.ladder[0].max_sessions);
+        assert!(slot.max_sessions > 0);
     }
 
     #[test]

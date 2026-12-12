@@ -202,18 +202,23 @@ fn gpu_requests_by_node(pods: &serde_json::Value) -> HashMap<String, HashMap<&'s
             let is_sidecar = |c: &serde_json::Value| {
                 c.get("restartPolicy").and_then(|p| p.as_str()) == Some("Always")
             };
-            let init = containers("initContainers");
+            // Init containers start in order. A sidecar (restartable init
+            // container) keeps running once started, so an ordinary init
+            // container runs beside every sidecar listed before it.
+            let mut sidecars: u32 = 0;
+            let mut init_peak: u32 = 0;
+            for c in containers("initContainers") {
+                if is_sidecar(c) {
+                    sidecars += request(c);
+                } else {
+                    init_peak = init_peak.max(sidecars + request(c));
+                }
+            }
             let running: u32 = containers("containers")
                 .iter()
                 .map(|c| request(c))
-                .chain(init.iter().filter(|c| is_sidecar(c)).map(|c| request(c)))
-                .sum();
-            let init_peak = init
-                .iter()
-                .filter(|c| !is_sidecar(c))
-                .map(|c| request(c))
-                .max()
-                .unwrap_or(0);
+                .sum::<u32>()
+                + sidecars;
             let gpus = running.max(init_peak);
             if gpus > 0 {
                 *held
@@ -787,6 +792,25 @@ mod tests {
         let found = cluster_from_kube(&nodes, Some(&pods), "ctx").unwrap();
         // max(1 app + 1 sidecar, 4 init) = 4 held, so 4 free.
         assert_eq!(found.cluster.nodes[0].gpu_count, 4);
+    }
+
+    #[test]
+    fn an_init_container_runs_beside_the_sidecars_started_before_it() {
+        let nodes = list(vec![b200_node("b200-1", "10.0.0.1")]);
+        let pods = list(vec![json!({
+            "spec": {
+                "nodeName": "b200-1",
+                "initContainers": [
+                    {"restartPolicy": "Always", "resources": {"limits": {"nvidia.com/gpu": "1"}}},
+                    {"resources": {"limits": {"nvidia.com/gpu": "4"}}}
+                ],
+                "containers": [{"resources": {"limits": {"nvidia.com/gpu": "1"}}}]
+            },
+            "status": {"phase": "Running"}
+        })]);
+        let found = cluster_from_kube(&nodes, Some(&pods), "ctx").unwrap();
+        // max(1 app + 1 sidecar, 1 sidecar + 4 init) = 5 held, so 3 free.
+        assert_eq!(found.cluster.nodes[0].gpu_count, 3);
     }
 
     #[test]
