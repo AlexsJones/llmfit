@@ -2470,8 +2470,8 @@ fn ddr_bandwidth_gbps(config: &CalcConfig) -> f64 {
 /// Dense `CpuOffload` decode tok/s when GPU bandwidth is known (issue #1085).
 ///
 /// Weight bytes are the same `active_gb` the dense GPU roofline uses. VRAM
-/// left after the fp16 KV cache (context capped by [`DEFAULT_ESTIMATION_CTX`]
-/// and [`CalcConfig::context_cap`]) and the 0.5 GB runtime overhead from
+/// left after the fp16 KV cache (the explicit context cap when set, otherwise
+/// [`DEFAULT_ESTIMATION_CTX`]) and the 0.5 GB runtime overhead from
 /// [`LlmModel::estimate_memory_gb_with_kv`] holds a prefix of those weights;
 /// the rest streams from DDR. When `num_hidden_layers` is known, the GPU
 /// share snaps down to a whole-layer count — llama.cpp offloads whole layers
@@ -2488,10 +2488,10 @@ fn dense_cpu_offload_tps(
     gpu_bandwidth_gbps: f64,
     weight_gb: f64,
 ) -> f64 {
-    let ctx = model
-        .context_length
-        .min(DEFAULT_ESTIMATION_CTX)
-        .min(config.context_cap.unwrap_or(u32::MAX));
+    let ctx = config
+        .context_cap
+        .map(|cap| cap.min(model.context_length))
+        .unwrap_or_else(|| model.context_length.min(DEFAULT_ESTIMATION_CTX));
     // Same 0.5 GB runtime overhead as `LlmModel::estimate_memory_gb_with_kv`.
     let vram_for_weights =
         (system.gpu_fit_pool_gb() - model.kv_cache_gb(ctx, KvQuant::Fp16) - 0.5).max(0.0);
