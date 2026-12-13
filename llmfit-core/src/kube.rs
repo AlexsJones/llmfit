@@ -322,6 +322,17 @@ pub fn cluster_from_kube(
     pods: Option<&serde_json::Value>,
     context: &str,
 ) -> Result<KubeDiscovery, String> {
+    cluster_from_kube_rerun(nodes, pods, context, "llmfit cluster init --kubernetes")
+}
+
+/// [`cluster_from_kube`], with the command the free-GPU snapshot note tells
+/// the user to re-run.
+fn cluster_from_kube_rerun(
+    nodes: &serde_json::Value,
+    pods: Option<&serde_json::Value>,
+    context: &str,
+    rerun: &str,
+) -> Result<KubeDiscovery, String> {
     let items = list_items(nodes);
     if items.is_empty() {
         return Err("kubectl returned no nodes".to_string());
@@ -445,10 +456,11 @@ pub fn cluster_from_kube(
     let mut notes = Vec::new();
     if pods.is_some() {
         notes.push(format!(
-            "{} of {} allocatable GPUs are free on {}; the saved config is a snapshot of this moment, so re-run `llmfit cluster init --kubeconfig` before relying on it later",
+            "{} of {} allocatable GPUs are free on {}; the saved config is a snapshot of this moment, so re-run `{}` before relying on it later",
             free_total,
             allocatable_total,
             crate::cluster::nodes_label(found.len()),
+            rerun,
         ));
     }
     if !busy.is_empty() {
@@ -483,7 +495,8 @@ pub fn cluster_from_kube(
         cluster: ClusterConfig {
             version: CLUSTER_CONFIG_VERSION,
             name: format!(
-                "kubernetes:{} ({})",
+                "{}{} ({})",
+                crate::cluster::KUBERNETES_NAME_PREFIX,
                 context,
                 if pods.is_some() {
                     "free GPUs at init"
@@ -511,6 +524,45 @@ fn base_args(opts: &KubeOptions) -> Vec<String> {
         args.push(context.clone());
     }
     args
+}
+
+/// One argument as a POSIX shell would need it typed.
+fn shell_word(arg: &str) -> String {
+    let plain = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:,@+~".contains(c));
+    if plain {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+/// The `llmfit cluster init` command that repeats this discovery: the
+/// kubeconfig, context and selector in `opts`, or `--kubernetes` when
+/// kubectl's own kubeconfig lookup was used.
+fn init_command(opts: &KubeOptions) -> String {
+    let mut words = vec!["llmfit cluster init".to_string()];
+    match &opts.kubeconfig {
+        Some(path) => {
+            words.push("--kubeconfig".to_string());
+            words.push(shell_word(&path.display().to_string()));
+        }
+        None => words.push("--kubernetes".to_string()),
+    }
+    if let Some(context) = &opts.context {
+        words.push("--context".to_string());
+        words.push(shell_word(context));
+    }
+    if let Some(selector) = opts.selector.as_deref().filter(|s| !s.trim().is_empty()) {
+        words.push("-l".to_string());
+        words.push(shell_word(selector));
+    }
+    if opts.total_capacity {
+        words.push("--total-capacity".to_string());
+    }
+    words.join(" ")
 }
 
 /// The arguments for the node listing.
@@ -701,13 +753,58 @@ pub fn discover(opts: &KubeOptions) -> Result<KubeDiscovery, String> {
                 .unwrap_or_else(|| "default".to_string())
         }
     };
-    cluster_from_kube(&nodes, pods.as_ref(), &context)
+    cluster_from_kube_rerun(&nodes, pods.as_ref(), &context, &init_command(opts))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The snapshot note names the flags the discovery was run with, not a
+    /// fixed `--kubeconfig` (#1365).
+    #[test]
+    fn init_command_repeats_the_flags_used() {
+        assert_eq!(
+            init_command(&KubeOptions::default()),
+            "llmfit cluster init --kubernetes"
+        );
+        assert_eq!(
+            init_command(&KubeOptions {
+                context: Some("prod".to_string()),
+                selector: Some("nvidia.com/gpu.product=NVIDIA-B200".to_string()),
+                ..Default::default()
+            }),
+            "llmfit cluster init --kubernetes --context prod -l nvidia.com/gpu.product=NVIDIA-B200"
+        );
+        assert_eq!(
+            init_command(&KubeOptions {
+                kubeconfig: Some(PathBuf::from("/home/me/my kube/config")),
+                selector: Some("pool in (a, b)".to_string()),
+                total_capacity: true,
+                ..Default::default()
+            }),
+            "llmfit cluster init --kubeconfig '/home/me/my kube/config' -l 'pool in (a, b)' --total-capacity"
+        );
+
+        let nodes = list(vec![b200_node("b200-1", "10.0.0.1")]);
+        let pods = list(vec![]);
+        let note = |rerun: &str| {
+            cluster_from_kube_rerun(&nodes, Some(&pods), "ctx", rerun)
+                .unwrap()
+                .notes
+                .remove(0)
+        };
+        assert!(
+            note("llmfit cluster init --kubernetes --context prod")
+                .ends_with("re-run `llmfit cluster init --kubernetes --context prod` before relying on it later")
+        );
+        let default_note = cluster_from_kube(&nodes, Some(&pods), "ctx")
+            .unwrap()
+            .notes
+            .remove(0);
+        assert!(!default_note.contains("--kubeconfig"), "{default_note}");
+    }
 
     /// An NVIDIA GPU node as GPU Feature Discovery labels it.
     fn b200_node(name: &str, ip: &str) -> serde_json::Value {
