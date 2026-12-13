@@ -1838,32 +1838,33 @@ fn parse_shard_info(filename: &str) -> Option<(u32, u32)> {
     Some((index, total))
 }
 
+/// The shard set a shard path belongs to: everything before its index (with
+/// the trailing '-') and its `-of-MMMMM.gguf` tail. Two shards are siblings
+/// only when both parts are equal, so `m-Q8_0-00001-of-00002.gguf` is not in
+/// the `m-…-of-00002.gguf` set. `None` if `path` isn't a shard.
+fn shard_group(path: &str) -> Option<(&str, &str)> {
+    parse_shard_info(path)?;
+    let stem = path.strip_suffix(".gguf")?;
+    let of_pos = stem.rfind("-of-")?;
+    let dash_pos = stem[..of_pos].rfind('-')?;
+    // Positions in `path` and `stem` align: `stem` is `path` minus ".gguf".
+    Some((&path[..=dash_pos], &path[of_pos..]))
+}
+
 /// Given a shard path and a listing of repo files, return all sibling shards
 /// in the same set, sorted by index. Returns `None` if `path` isn't a shard.
 /// The returned vec is empty only if no matching siblings exist (which
 /// shouldn't normally happen since the path itself is a shard).
 pub fn collect_shard_set(files: &[(String, u64)], path: &str) -> Option<Vec<(String, u64)>> {
-    let (_, total) = parse_shard_info(path)?;
-    let stem = path.strip_suffix(".gguf")?;
-    let of_pos = stem.rfind("-of-")?;
-    let before = &stem[..of_pos];
-    let dash_pos = before.rfind('-')?;
-    // `prefix` includes the trailing '-' that separates the shard index.
-    let prefix = &path[..=dash_pos];
-    // `suffix` is the "-of-MMMMM.gguf" tail (positions in `path` and `stem`
-    // align since `stem` is just `path` minus the trailing ".gguf").
-    let suffix = &path[of_pos..];
+    let group = shard_group(path)?;
 
     let mut matches: Vec<(u32, String, u64)> = files
         .iter()
         .filter_map(|(f, s)| {
-            if !f.starts_with(prefix) || !f.ends_with(suffix) {
+            if shard_group(f)? != group {
                 return None;
             }
-            let (idx, t) = parse_shard_info(f)?;
-            if t != total {
-                return None;
-            }
+            let (idx, _) = parse_shard_info(f)?;
             Some((idx, f.clone(), *s))
         })
         .collect();
@@ -1879,23 +1880,11 @@ pub fn collect_shard_set(files: &[(String, u64)], path: &str) -> Option<Vec<(Str
 /// whose size is the sum of all shards. Non-shard files are passed through
 /// unchanged. Order is preserved relative to the first occurrence.
 fn build_gguf_candidates(files: &[(String, u64)]) -> Vec<(String, u64)> {
-    let mut seen_groups: HashSet<String> = HashSet::new();
+    let mut seen_groups: HashSet<(&str, &str)> = HashSet::new();
     let mut out: Vec<(String, u64)> = Vec::new();
     for (f, s) in files {
-        if parse_shard_info(f).is_some() {
-            // Build a stable group key from prefix + suffix.
-            let Some(stem) = f.strip_suffix(".gguf") else {
-                continue;
-            };
-            let Some(of_pos) = stem.rfind("-of-") else {
-                continue;
-            };
-            let before = &stem[..of_pos];
-            let Some(dash_pos) = before.rfind('-') else {
-                continue;
-            };
-            let key = format!("{}|{}", &f[..=dash_pos], &f[of_pos..]);
-            if !seen_groups.insert(key) {
+        if let Some(group) = shard_group(f) {
+            if !seen_groups.insert(group) {
                 continue;
             }
             if let Some(shards) = collect_shard_set(files, f) {
@@ -6465,6 +6454,36 @@ mod tests {
         assert_eq!(q4.len(), 2);
         let q5 = collect_shard_set(&files, "Q5_K_M/m-Q5_K_M-00002-of-00003.gguf").unwrap();
         assert_eq!(q5.len(), 3);
+    }
+
+    #[test]
+    fn test_collect_shard_set_skips_groups_that_extend_its_prefix() {
+        // An untagged shard set next to a tagged one with the same part count:
+        // `m-Q8_0-…` starts with `m-` and ends with `-of-00002.gguf`, but it is
+        // a different group and must not be pulled into the `m-` set.
+        let files = vec![
+            ("m-00001-of-00002.gguf".to_string(), 10_000),
+            ("m-00002-of-00002.gguf".to_string(), 10_000),
+            ("m-Q8_0-00001-of-00002.gguf".to_string(), 5_000),
+            ("m-Q8_0-00002-of-00002.gguf".to_string(), 5_000),
+        ];
+        let plain = collect_shard_set(&files, "m-00001-of-00002.gguf").unwrap();
+        let names: Vec<&str> = plain.iter().map(|(f, _)| f.as_str()).collect();
+        assert_eq!(names, ["m-00001-of-00002.gguf", "m-00002-of-00002.gguf"]);
+
+        let q8 = collect_shard_set(&files, "m-Q8_0-00001-of-00002.gguf").unwrap();
+        assert_eq!(q8.len(), 2);
+
+        // Each group is one candidate with its own summed size.
+        let mut candidates = build_gguf_candidates(&files);
+        candidates.sort();
+        assert_eq!(
+            candidates,
+            [
+                ("m-00001-of-00002.gguf".to_string(), 20_000),
+                ("m-Q8_0-00001-of-00002.gguf".to_string(), 10_000),
+            ]
+        );
     }
 
     // ── select_best_gguf shard awareness ─────────────────────────────
