@@ -94,6 +94,60 @@ struct HwPayload {
     os: &'static str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pcie_links: Vec<PcieLink>,
+    /// Present only for a result recorded against a cluster.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cluster: Option<ClusterPayload>,
+}
+
+/// How the cluster behind a result was built. A tok/s figure from a pool of
+/// GPUs cannot be read without it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClusterPayload {
+    node_count: u32,
+    /// GPUs on each GPU node, in config order.
+    gpus_per_node: Vec<u32>,
+    /// What links the nodes, as the user described it (`"400GbE RoCE"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interconnect: Option<String>,
+    /// Where the cluster config came from, when known (`"kubernetes"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovery: Option<String>,
+}
+
+/// How one model was served on the cluster.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServingPayload {
+    tp_size: u32,
+    pp_size: u32,
+    /// `"declared"` when the user stated the layout, `"planned"` when it is
+    /// the layout llmfit's plan chose and the endpoint was assumed to use.
+    layout_source: &'static str,
+}
+
+/// Where a recorded layout came from. vLLM does not report its
+/// tensor-parallel or pipeline size, so llmfit cannot read it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutSource {
+    /// The user passed `--tp` / `--pp`.
+    Declared,
+    /// The layout `--cluster` plans for the model.
+    Planned,
+}
+
+/// What a benchmark result needs beyond the hardware to be interpreted when
+/// it was taken on a cluster.
+#[derive(Debug, Clone, Default)]
+pub struct BenchContext {
+    /// What links the nodes, free text.
+    pub interconnect: Option<String>,
+    /// Where the cluster config came from, when known.
+    pub discovery: Option<String>,
+    /// The layout each result was served at, in result order. A missing or
+    /// `None` entry records no layout, and the result then calibrates no
+    /// cluster plan.
+    pub layouts: Vec<Option<(crate::benchmarks::ServingLayout, LayoutSource)>>,
 }
 
 #[derive(Serialize)]
@@ -108,6 +162,8 @@ struct ResultPayload {
     avg_ttft_ms: Option<f64>,
     avg_total_ms: f64,
     avg_output_tokens: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    serving: Option<ServingPayload>,
 }
 
 fn os_name() -> &'static str {
@@ -148,7 +204,11 @@ fn declared_mem_tier(gb: f64) -> u32 {
     best
 }
 
-fn build_submission(results: &[BenchResult], specs: &SystemSpecs) -> Submission {
+fn build_submission(
+    results: &[BenchResult],
+    specs: &SystemSpecs,
+    context: &BenchContext,
+) -> Submission {
     let hw_class = if specs.unified_memory {
         "UNIFIED"
     } else if specs.has_gpu {
@@ -169,7 +229,8 @@ fn build_submission(results: &[BenchResult], specs: &SystemSpecs) -> Submission 
 
     let results = results
         .iter()
-        .map(|r| ResultPayload {
+        .enumerate()
+        .map(|(i, r)| ResultPayload {
             // For the llamacpp provider `r.model` is the id reported by
             // llama-server, which is usually the absolute path of the loaded
             // GGUF. Store the bare file name instead (#819).
@@ -182,6 +243,20 @@ fn build_submission(results: &[BenchResult], specs: &SystemSpecs) -> Submission 
             avg_ttft_ms: r.summary.avg_ttft_ms.map(round2),
             avg_total_ms: round2(r.summary.avg_total_ms),
             avg_output_tokens: round2(r.summary.avg_output_tokens),
+            serving: context
+                .layouts
+                .get(i)
+                .copied()
+                .flatten()
+                .filter(|_| specs.cluster_mode)
+                .map(|(layout, source)| ServingPayload {
+                    tp_size: layout.tp_size,
+                    pp_size: layout.pp_size,
+                    layout_source: match source {
+                        LayoutSource::Declared => "declared",
+                        LayoutSource::Planned => "planned",
+                    },
+                }),
         })
         .collect();
 
@@ -204,6 +279,18 @@ fn build_submission(results: &[BenchResult], specs: &SystemSpecs) -> Submission 
             ram_gb: round2(specs.total_ram_gb),
             os: os_name(),
             pcie_links: crate::benchmarks::benchmark_pcie_links(specs),
+            cluster: specs.cluster_mode.then(|| ClusterPayload {
+                node_count: specs.cluster_node_count,
+                gpus_per_node: specs.cluster_node_gpu_counts.clone(),
+                interconnect: context
+                    .interconnect
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    // Free text from a flag: the schema caps it.
+                    .map(|s| s.chars().take(80).collect()),
+                discovery: context.discovery.clone(),
+            }),
         },
         results,
     }
@@ -307,6 +394,46 @@ impl StoredBenchmark {
         self.match_grade(specs).is_some()
     }
 
+    /// ` (2×8 GPUs, TP=16, 400GbE RoCE)` for a result recorded on a cluster,
+    /// empty otherwise.
+    fn cluster_context_label(&self, result: &Value) -> String {
+        let cluster = &self.payload["hardware"]["cluster"];
+        let Some(counts) = cluster["gpusPerNode"].as_array() else {
+            return String::new();
+        };
+        let counts: Vec<u64> = counts.iter().filter_map(Value::as_u64).collect();
+        let shape = match counts.first() {
+            Some(first) if counts.iter().all(|c| c == first) => {
+                format!("{}×{} GPUs", counts.len(), first)
+            }
+            _ => format!(
+                "{} GPUs",
+                counts
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join("/")
+            ),
+        };
+        let mut parts = vec![shape];
+        match crate::benchmarks::result_serving_layout(result) {
+            Some(layout) => parts.push(format!(
+                "{}{}",
+                layout.label(),
+                if result["serving"]["layoutSource"] == "planned" {
+                    " assumed from plan"
+                } else {
+                    ""
+                }
+            )),
+            None => parts.push("layout not recorded".to_string()),
+        }
+        if let Some(interconnect) = cluster["interconnect"].as_str() {
+            parts.push(interconnect.to_string());
+        }
+        format!(" ({})", parts.join(", "))
+    }
+
     /// One line per benchmark result: `model via provider — N tok/s`.
     pub fn result_lines(&self) -> Vec<String> {
         let Some(results) = self.payload["results"].as_array() else {
@@ -316,10 +443,11 @@ impl StoredBenchmark {
             .iter()
             .map(|r| {
                 format!(
-                    "{} via {} — {:.1} tok/s",
+                    "{} via {} — {:.1} tok/s{}",
                     r["model"].as_str().unwrap_or("?"),
                     r["provider"].as_str().unwrap_or("?"),
                     r["avgTps"].as_f64().unwrap_or(0.0),
+                    self.cluster_context_label(r),
                 )
             })
             .collect()
@@ -409,10 +537,20 @@ fn read_store(subdir: &str) -> Vec<StoredBenchmark> {
 /// Record benchmark results locally as a ready-to-upload submission payload.
 /// Returns the path of the stored file.
 pub fn store_local(results: &[BenchResult], specs: &SystemSpecs) -> Result<PathBuf, String> {
+    store_local_with_context(results, specs, &BenchContext::default())
+}
+
+/// [`store_local`], recording how a cluster served each result. `context` is
+/// ignored unless `specs` describe a cluster.
+pub fn store_local_with_context(
+    results: &[BenchResult],
+    specs: &SystemSpecs,
+    context: &BenchContext,
+) -> Result<PathBuf, String> {
     if results.is_empty() {
         return Err("no benchmark results to store".to_string());
     }
-    let submission = build_submission(results, specs);
+    let submission = build_submission(results, specs, context);
     let json =
         serde_json::to_string_pretty(&submission).map_err(|e| format!("serialize failed: {e}"))?;
     let dir = store_root()
@@ -451,11 +589,19 @@ pub fn mark_shared(stored: &[StoredBenchmark]) {
     }
 }
 
+type LocalBenchEntry = (
+    String,
+    f64,
+    crate::benchmarks::HardwareMatch,
+    Option<crate::benchmarks::ServingLayout>,
+);
+
 /// Index of the user's stored benchmark runs, pending and shared.
 /// Local runs take priority over community medians and formula estimates.
 pub struct LocalBenchIndex {
-    /// (provider model tag, tok/s, PCIe match), newest run first.
-    entries: Vec<(String, f64, crate::benchmarks::HardwareMatch)>,
+    /// (provider model tag, tok/s, PCIe match, cluster layout), newest run
+    /// first.
+    entries: Vec<LocalBenchEntry>,
 }
 
 impl LocalBenchIndex {
@@ -472,10 +618,16 @@ impl LocalBenchIndex {
                 continue;
             };
             for r in results {
+                let layout = crate::benchmarks::result_serving_layout(r);
+                // A cluster run that does not say how the model was laid
+                // out cannot be attributed to any plan.
+                if specs.cluster_mode && layout.is_none() {
+                    continue;
+                }
                 if let (Some(model), Some(tps)) = (r["model"].as_str(), r["avgTps"].as_f64())
                     && crate::bench::is_plausible_tps(tps)
                 {
-                    entries.push((model.to_string(), tps, match_grade));
+                    entries.push((model.to_string(), tps, match_grade, layout));
                 }
             }
         }
@@ -484,29 +636,41 @@ impl LocalBenchIndex {
         (!entries.is_empty()).then_some(Self { entries })
     }
 
-    /// Prefer exact PCIe matches for this model. Use the newest run in that grade.
-    pub fn lookup(&self, model_hf_name: &str) -> Option<crate::benchmarks::MeasuredTps> {
+    /// Prefer exact PCIe matches for this model. Use the newest run in that
+    /// grade. On a cluster, only runs served at `layout` count.
+    pub fn lookup(
+        &self,
+        model_hf_name: &str,
+        layout: Option<crate::benchmarks::ServingLayout>,
+    ) -> Option<crate::benchmarks::MeasuredTps> {
         use crate::benchmarks::HardwareMatch;
 
-        let matching: Vec<&(String, f64, HardwareMatch)> = self
+        let matching: Vec<&LocalBenchEntry> = self
             .entries
             .iter()
-            .filter(|(tag, _, _)| crate::providers::tag_matches_model(tag, model_hf_name))
+            .filter(|(_, _, _, recorded)| crate::benchmarks::layout_applies(*recorded, layout))
+            .filter(|(tag, _, _, _)| crate::providers::tag_matches_model(tag, model_hf_name))
             .collect();
+        let on_cluster = matching
+            .iter()
+            .any(|(_, _, _, recorded)| recorded.is_some());
         let match_grade = matching
             .iter()
-            .any(|(_, _, grade)| *grade == HardwareMatch::ExactPcie)
+            .any(|(_, _, grade, _)| *grade == HardwareMatch::ExactPcie)
             .then_some(HardwareMatch::ExactPcie)
             .or_else(|| matching.first().map(|_| HardwareMatch::Legacy))?;
         let matches: Vec<f64> = matching
             .into_iter()
-            .filter(|(_, _, grade)| *grade == match_grade)
-            .map(|(_, tps, _)| *tps)
+            .filter(|(_, _, grade, _)| *grade == match_grade)
+            .map(|(_, tps, _, _)| *tps)
             .collect();
         Some(crate::benchmarks::MeasuredTps {
             tok_s: *matches.first()?,
             sample_count: matches.len() as u32,
-            hardware_label: "this machine".to_string(),
+            hardware_label: match layout {
+                Some(l) if on_cluster => format!("this cluster, {}", l.label()),
+                _ => "this machine".to_string(),
+            },
             source: crate::benchmarks::MeasuredSource::LocalBench,
             match_grade: Some(match_grade),
         })
@@ -1278,8 +1442,12 @@ mod tests {
                 max_width: Some(16),
             }],
         });
-        let payload = serde_json::to_value(build_submission(&[sample_result()], &specs))
-            .expect("valid submission");
+        let payload = serde_json::to_value(build_submission(
+            &[sample_result()],
+            &specs,
+            &BenchContext::default(),
+        ))
+        .expect("valid submission");
         assert_eq!(payload["hardware"]["pcieLinks"][0]["width"], 4);
         assert!(crate::benchmarks::hardware_payload_matches(
             &payload["hardware"],
@@ -1308,6 +1476,7 @@ mod tests {
         let submission = build_submission(
             &[sample_result()],
             &specs_with_vram("NVIDIA GeForce GTX 1050 Ti", 4.0),
+            &BenchContext::default(),
         );
         let value = serde_json::to_value(&submission).unwrap();
         assert_eq!(value["hardware"]["vramGb"], 4.0);
@@ -1433,7 +1602,11 @@ mod tests {
 
     #[test]
     fn slug_is_filename_safe() {
-        let submission = build_submission(&[sample_result()], &specs_with_gpu("NVIDIA RTX 4090!!"));
+        let submission = build_submission(
+            &[sample_result()],
+            &specs_with_gpu("NVIDIA RTX 4090!!"),
+            &BenchContext::default(),
+        );
         let payload = serde_json::to_value(&submission).unwrap();
         let slug = payload_slug(&payload);
         assert!(slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
@@ -1444,8 +1617,12 @@ mod tests {
         // No GPU name → falls back to a cpu-derived slug.
         let mut cpu_only = specs_with_gpu("unused");
         cpu_only.gpu_name = None;
-        let payload =
-            serde_json::to_value(build_submission(&[sample_result()], &cpu_only)).unwrap();
+        let payload = serde_json::to_value(build_submission(
+            &[sample_result()],
+            &cpu_only,
+            &BenchContext::default(),
+        ))
+        .unwrap();
         assert_eq!(payload_slug(&payload), "cpu-test-cpu");
     }
 
@@ -1482,6 +1659,7 @@ mod tests {
         let submission = build_submission(
             &[sample_result()],
             &specs_with_gpu("NVIDIA GeForce RTX 4090"),
+            &BenchContext::default(),
         );
         let stored = StoredBenchmark {
             path: PathBuf::from("/store/pending/1752100000-abcd1234.json"),
@@ -1548,11 +1726,13 @@ mod tests {
         // model (ollama tag "llama3.1:8b" ↔ HF-style name) and outranks
         // nothing else: unknown models get no local measurement.
         let idx = LocalBenchIndex::load(&specs).expect("store has one run");
-        let m = idx.lookup("test/llama-3.1-8b").expect("tag should match");
+        let m = idx
+            .lookup("test/llama-3.1-8b", None)
+            .expect("tag should match");
         assert_eq!(m.tok_s, 128.44);
         assert_eq!(m.sample_count, 1);
         assert_eq!(m.source, crate::benchmarks::MeasuredSource::LocalBench);
-        assert!(idx.lookup("test/qwen2.5-7b").is_none());
+        assert!(idx.lookup("test/qwen2.5-7b", None).is_none());
 
         // Old local runs can calibrate after PCIe detection becomes available.
         let mut upgraded = specs.clone();
@@ -1580,7 +1760,7 @@ mod tests {
         );
         assert_eq!(
             LocalBenchIndex::load(&upgraded)
-                .and_then(|index| index.lookup("test/llama-3.1-8b"))
+                .and_then(|index| index.lookup("test/llama-3.1-8b", None))
                 .map(|measured| (measured.tok_s, measured.match_grade)),
             Some((128.44, Some(crate::benchmarks::HardwareMatch::Legacy)))
         );
@@ -1606,7 +1786,7 @@ mod tests {
         // Shared runs still count as local measurements.
         assert!(
             LocalBenchIndex::load(&specs)
-                .and_then(|i| i.lookup("test/llama-3.1-8b"))
+                .and_then(|i| i.lookup("test/llama-3.1-8b", None))
                 .is_some()
         );
         assert!(pending_benchmarks().is_empty());
@@ -1624,24 +1804,184 @@ mod tests {
 
         let index = LocalBenchIndex {
             entries: vec![
-                ("llama3.1:8b".to_string(), 100.0, HardwareMatch::Legacy),
-                ("llama3.1:8b".to_string(), 40.0, HardwareMatch::ExactPcie),
-                ("llama3.1:8b".to_string(), 30.0, HardwareMatch::ExactPcie),
+                (
+                    "llama3.1:8b".to_string(),
+                    100.0,
+                    HardwareMatch::Legacy,
+                    None,
+                ),
+                (
+                    "llama3.1:8b".to_string(),
+                    40.0,
+                    HardwareMatch::ExactPcie,
+                    None,
+                ),
+                (
+                    "llama3.1:8b".to_string(),
+                    30.0,
+                    HardwareMatch::ExactPcie,
+                    None,
+                ),
             ],
         };
-        let exact = index.lookup("test/llama-3.1-8b").expect("exact run");
+        let exact = index.lookup("test/llama-3.1-8b", None).expect("exact run");
         assert_eq!(exact.tok_s, 40.0);
         assert_eq!(exact.sample_count, 2);
         assert_eq!(exact.match_grade, Some(HardwareMatch::ExactPcie));
         assert_eq!(exact.hardware_label, "this machine");
 
         let legacy = LocalBenchIndex {
-            entries: vec![("llama3.1:8b".to_string(), 100.0, HardwareMatch::Legacy)],
+            entries: vec![(
+                "llama3.1:8b".to_string(),
+                100.0,
+                HardwareMatch::Legacy,
+                None,
+            )],
         }
-        .lookup("test/llama-3.1-8b")
+        .lookup("test/llama-3.1-8b", None)
         .expect("legacy run");
         assert_eq!(legacy.match_grade, Some(HardwareMatch::Legacy));
         assert_eq!(legacy.hardware_label, "this machine");
+    }
+
+    /// Two nodes of eight GPUs, as `--cluster` presents them.
+    fn cluster_specs() -> SystemSpecs {
+        let mut specs = specs_with_gpu("NVIDIA B200");
+        specs.cpu_name = "Cluster (×2 nodes)".to_string();
+        specs.gpu_count = 16;
+        specs.cluster_mode = true;
+        specs.cluster_node_count = 2;
+        specs.cluster_node_gpu_counts = vec![8, 8];
+        specs
+    }
+
+    fn tp(tp_size: u32) -> crate::benchmarks::ServingLayout {
+        crate::benchmarks::ServingLayout {
+            tp_size,
+            pp_size: 1,
+        }
+    }
+
+    #[test]
+    fn cluster_submission_records_the_cluster_and_the_layout() {
+        let context = BenchContext {
+            interconnect: Some(" 400GbE RoCE ".to_string()),
+            discovery: Some("kubernetes".to_string()),
+            layouts: vec![Some((tp(16), LayoutSource::Planned))],
+        };
+        let payload = serde_json::to_value(build_submission(
+            &[sample_result()],
+            &cluster_specs(),
+            &context,
+        ))
+        .unwrap();
+        assert_eq!(
+            payload["hardware"]["cluster"],
+            serde_json::json!({
+                "nodeCount": 2,
+                "gpusPerNode": [8, 8],
+                "interconnect": "400GbE RoCE",
+                "discovery": "kubernetes"
+            })
+        );
+        assert_eq!(
+            payload["results"][0]["serving"],
+            serde_json::json!({ "tpSize": 16, "ppSize": 1, "layoutSource": "planned" })
+        );
+        let schema: Value =
+            serde_json::from_str(include_str!("../data/community/schema.json")).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let errors: Vec<String> = validator
+            .iter_errors(&payload)
+            .map(|e| format!("[{}] {}", e.instance_path(), e))
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let stored = StoredBenchmark {
+            path: PathBuf::new(),
+            payload,
+        };
+        assert_eq!(
+            stored.result_lines(),
+            [
+                "llama3.1:8b via ollama — 128.4 tok/s (2×8 GPUs, TP=16 assumed from plan, 400GbE RoCE)"
+            ]
+        );
+        assert!(stored.matches_hardware(&cluster_specs()));
+
+        // The same context on a single machine records nothing extra.
+        let local = serde_json::to_value(build_submission(
+            &[sample_result()],
+            &specs_with_gpu("NVIDIA B200"),
+            &context,
+        ))
+        .unwrap();
+        assert!(local["hardware"].get("cluster").is_none());
+        assert!(local["results"][0].get("serving").is_none());
+    }
+
+    #[test]
+    fn cluster_results_match_only_the_same_cluster_shape() {
+        let stored = |specs: &SystemSpecs| StoredBenchmark {
+            path: PathBuf::new(),
+            payload: serde_json::to_value(build_submission(
+                &[sample_result()],
+                specs,
+                &BenchContext::default(),
+            ))
+            .unwrap(),
+        };
+        let cluster = cluster_specs();
+        // Same 16 GPUs spread over four nodes instead of two.
+        let mut wider = cluster_specs();
+        wider.cpu_name = cluster.cpu_name.clone();
+        wider.cluster_node_count = 4;
+        wider.cluster_node_gpu_counts = vec![4, 4, 4, 4];
+        // One machine holding the same 16 GPUs.
+        let mut single = cluster_specs();
+        single.cluster_mode = false;
+        single.cluster_node_count = 0;
+        single.cluster_node_gpu_counts = Vec::new();
+
+        assert!(stored(&cluster).matches_hardware(&cluster));
+        assert!(!stored(&cluster).matches_hardware(&wider));
+        assert!(!stored(&cluster).matches_hardware(&single));
+        assert!(!stored(&single).matches_hardware(&cluster));
+        assert!(stored(&single).matches_hardware(&single));
+    }
+
+    #[test]
+    fn local_index_applies_a_cluster_run_only_to_its_layout() {
+        use crate::benchmarks::HardwareMatch;
+
+        let index = LocalBenchIndex {
+            entries: vec![(
+                "llama3.1:8b".to_string(),
+                90.0,
+                HardwareMatch::Legacy,
+                Some(tp(16)),
+            )],
+        };
+        let hit = index
+            .lookup("test/llama-3.1-8b", Some(tp(16)))
+            .expect("same layout");
+        assert_eq!(hit.tok_s, 90.0);
+        assert_eq!(hit.hardware_label, "this cluster, TP=16");
+        assert!(index.lookup("test/llama-3.1-8b", Some(tp(8))).is_none());
+        assert!(index.lookup("test/llama-3.1-8b", None).is_none());
+        let pipeline = crate::benchmarks::ServingLayout {
+            tp_size: 16,
+            pp_size: 2,
+        };
+        assert!(index.lookup("test/llama-3.1-8b", Some(pipeline)).is_none());
+
+        // A single-machine run is not bound to a layout.
+        let local = LocalBenchIndex {
+            entries: vec![("llama3.1:8b".to_string(), 50.0, HardwareMatch::Legacy, None)],
+        };
+        let hit = local
+            .lookup("test/llama-3.1-8b", Some(tp(2)))
+            .expect("single-machine run");
+        assert_eq!(hit.hardware_label, "this machine");
     }
 
     #[test]
@@ -1693,6 +2033,7 @@ mod tests {
         let submission = build_submission(
             &[result, llamacpp_result, ferrum_result, lmstudio_result],
             &specs_with_gpu("NVIDIA GeForce RTX 4090"),
+            &BenchContext::default(),
         );
         let value = serde_json::to_value(&submission).unwrap();
 
@@ -1803,9 +2144,12 @@ mod tests {
         let mut result = sample_result();
         result.model = "/home/user/gguf/SmolLM2-135M-Instruct-Q4_K_M.gguf".to_string();
         result.provider = "llamacpp".to_string();
-        let payload =
-            serde_json::to_value(build_submission(&[result], &specs_with_gpu("GTX 1050 Ti")))
-                .unwrap();
+        let payload = serde_json::to_value(build_submission(
+            &[result],
+            &specs_with_gpu("GTX 1050 Ti"),
+            &BenchContext::default(),
+        ))
+        .unwrap();
         assert_eq!(
             payload["results"][0]["model"],
             "SmolLM2-135M-Instruct-Q4_K_M.gguf"

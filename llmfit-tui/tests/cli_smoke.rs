@@ -1837,3 +1837,32 @@ fn concurrency_instances_honors_global_context_cap() {
     assert_eq!(est["effective_context"], 8192);
     assert_eq!(est["clamped"], true);
 }
+
+/// `--tp`, `--pp` and `--interconnect` describe how a cluster serves a model,
+/// so `bench` refuses them without `--cluster` instead of dropping them.
+#[test]
+fn bench_refuses_cluster_layout_flags_without_cluster() {
+    for flags in [&["--tp", "4"][..], &["--interconnect", "400GbE RoCE"][..]] {
+        let output = Command::cargo_bin("llmfit")
+            .expect("failed to locate llmfit test binary")
+            .args(["bench", "some-model"])
+            .args(flags)
+            .output()
+            .expect("failed to run llmfit");
+        assert_eq!(output.status.code(), Some(1), "{flags:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("llmfit --cluster bench"), "{stderr}");
+    }
+    // --pp says nothing without --tp, and a layout is per model.
+    for args in [
+        &["bench", "m", "--pp", "2"][..],
+        &["bench", "--all", "--tp", "4"][..],
+    ] {
+        let output = Command::cargo_bin("llmfit")
+            .expect("failed to locate llmfit test binary")
+            .args(args)
+            .output()
+            .expect("failed to run llmfit");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+}

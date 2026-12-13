@@ -325,10 +325,15 @@ pub fn annotate_measured(fits: &mut [ModelFit], specs: &SystemSpecs) {
     for fit in fits.iter_mut() {
         let name = fit.model.name.as_str();
         // `set_measured_tps` drops it for a refused cluster layout.
+        let layout = fit.serving_layout();
         let measured = local_index
             .as_ref()
-            .and_then(|idx| idx.lookup(name))
-            .or_else(|| community_index.as_ref().and_then(|idx| idx.lookup(name)))
+            .and_then(|idx| idx.lookup(name, layout))
+            .or_else(|| {
+                community_index
+                    .as_ref()
+                    .and_then(|idx| idx.lookup(name, layout))
+            })
             .or_else(|| {
                 measured_index
                     .as_ref()

@@ -54,6 +54,9 @@ MAX_RAM_GB = 8192
 MAX_VRAM_GB = 2048
 MAX_CPU_CORES = 1024
 MAX_GPU_COUNT = 64
+# A cluster submission reports the whole pool, so the caps above apply per
+# node, for at most this many nodes.
+MAX_CLUSTER_NODES = 64
 
 
 def check_file(path: Path, validator: jsonschema.Draft7Validator) -> list[str]:
@@ -100,14 +103,26 @@ def check_file(path: Path, validator: jsonschema.Draft7Validator) -> list[str]:
         bad(f"submittedAtUnix {submitted} is in the future")
 
     hw = payload["hardware"]
-    if hw["ramGb"] > MAX_RAM_GB:
-        bad(f"ramGb {hw['ramGb']} exceeds sanity cap {MAX_RAM_GB}")
-    if (hw.get("vramGb") or 0) > MAX_VRAM_GB:
-        bad(f"vramGb {hw['vramGb']} exceeds sanity cap {MAX_VRAM_GB}")
-    if hw["cpuCores"] > MAX_CPU_CORES:
-        bad(f"cpuCores {hw['cpuCores']} exceeds sanity cap {MAX_CPU_CORES}")
-    if hw["gpuCount"] > MAX_GPU_COUNT:
-        bad(f"gpuCount {hw['gpuCount']} exceeds sanity cap {MAX_GPU_COUNT}")
+    cluster = hw.get("cluster")
+    nodes = 1
+    if cluster is not None:
+        nodes = cluster["nodeCount"]
+        per_node = cluster["gpusPerNode"]
+        if nodes > MAX_CLUSTER_NODES:
+            bad(f"cluster nodeCount {nodes} exceeds sanity cap {MAX_CLUSTER_NODES}")
+            nodes = MAX_CLUSTER_NODES
+        if len(per_node) > cluster["nodeCount"]:
+            bad(f"cluster gpusPerNode lists {len(per_node)} nodes but nodeCount is {cluster['nodeCount']}")
+        if sum(per_node) != hw["gpuCount"]:
+            bad(f"cluster gpusPerNode sums to {sum(per_node)} but gpuCount is {hw['gpuCount']}")
+    if hw["ramGb"] > MAX_RAM_GB * nodes:
+        bad(f"ramGb {hw['ramGb']} exceeds sanity cap {MAX_RAM_GB * nodes}")
+    if (hw.get("vramGb") or 0) > MAX_VRAM_GB * nodes:
+        bad(f"vramGb {hw['vramGb']} exceeds sanity cap {MAX_VRAM_GB * nodes}")
+    if hw["cpuCores"] > MAX_CPU_CORES * nodes:
+        bad(f"cpuCores {hw['cpuCores']} exceeds sanity cap {MAX_CPU_CORES * nodes}")
+    if hw["gpuCount"] > MAX_GPU_COUNT * nodes:
+        bad(f"gpuCount {hw['gpuCount']} exceeds sanity cap {MAX_GPU_COUNT * nodes}")
 
     results = payload["results"]
     if len(results) > MAX_RESULTS_PER_FILE:
@@ -120,6 +135,15 @@ def check_file(path: Path, validator: jsonschema.Draft7Validator) -> list[str]:
             )
         if r["avgTps"] <= 0:
             bad(f"results[{i}] ({r['model']}): avgTps must be positive")
+        serving = r.get("serving")
+        if serving is not None:
+            if cluster is None:
+                bad(f"results[{i}] ({r['model']}): serving layout without hardware.cluster")
+            elif serving["tpSize"] * serving["ppSize"] > hw["gpuCount"]:
+                bad(
+                    f"results[{i}] ({r['model']}): layout TP={serving['tpSize']} x PP={serving['ppSize']} "
+                    f"needs more GPUs than the cluster's {hw['gpuCount']}"
+                )
 
     return problems
 

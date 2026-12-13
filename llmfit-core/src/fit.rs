@@ -1657,6 +1657,15 @@ impl ModelFit {
 
     /// Attach a measured throughput, unless this is a cluster layout vLLM
     /// refuses: a refused layout has no speed to report, measured or not.
+    /// The cluster layout this fit plans, for matching measured results
+    /// taken at the same layout. `None` when no layout was chosen.
+    pub fn serving_layout(&self) -> Option<crate::benchmarks::ServingLayout> {
+        Some(crate::benchmarks::ServingLayout {
+            tp_size: self.tp_size?,
+            pp_size: self.pp_size?,
+        })
+    }
+
     pub fn set_measured_tps(&mut self, measured: Option<crate::benchmarks::MeasuredTps>) {
         self.measured_tps = if !self.reports_speed() {
             None

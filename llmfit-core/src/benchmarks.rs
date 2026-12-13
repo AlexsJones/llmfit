@@ -640,7 +640,7 @@ pub fn hardware_payload_match_grade(
         (None, None) => true,
         _ => false,
     };
-    if !cpu_ok || !gpu_ok {
+    if !cpu_ok || !gpu_ok || !cluster_shape_matches(hw, specs) {
         return None;
     }
     if let Some(recorded) = hw.get("gpuCount") {
@@ -667,6 +667,73 @@ pub fn hardware_payload_match_grade(
     }
 }
 
+/// How a cluster served a benchmarked model: the tensor-parallel width of
+/// each stage and the number of pipeline stages. A measured tok/s only
+/// describes the layout it was taken at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServingLayout {
+    pub tp_size: u32,
+    pub pp_size: u32,
+}
+
+impl ServingLayout {
+    /// `TP=16`, or `TP=8 PP=2` for a pipeline.
+    pub fn label(&self) -> String {
+        if self.pp_size > 1 {
+            format!("TP={} PP={}", self.tp_size, self.pp_size)
+        } else {
+            format!("TP={}", self.tp_size)
+        }
+    }
+}
+
+/// The layout a stored result records in its `serving` object, if any.
+pub fn result_serving_layout(result: &serde_json::Value) -> Option<ServingLayout> {
+    let size = |key: &str| {
+        result["serving"][key]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+    };
+    Some(ServingLayout {
+        tp_size: size("tpSize")?,
+        pp_size: size("ppSize")?,
+    })
+}
+
+/// Whether a result recorded at `recorded` describes a fit planned at
+/// `planned`. A result with no layout is a single-machine run and is not
+/// layout-bound; a cluster result applies only to the layout it ran at.
+pub fn layout_applies(recorded: Option<ServingLayout>, planned: Option<ServingLayout>) -> bool {
+    recorded.is_none_or(|r| Some(r) == planned)
+}
+
+/// A cluster result matches only a cluster with the same GPUs per node, and
+/// a single-machine result only a single machine. A result recorded under
+/// `--cluster` before the `cluster` object existed matches nothing: it does
+/// not say how the model was laid out.
+fn cluster_shape_matches(hw: &serde_json::Value, specs: &SystemSpecs) -> bool {
+    let recorded = hw.get("cluster").filter(|c| !c.is_null());
+    match (specs.cluster_mode, recorded) {
+        (false, None) => true,
+        (true, Some(cluster)) => {
+            let Some(mut then) = cluster["gpusPerNode"].as_array().and_then(|counts| {
+                counts
+                    .iter()
+                    .map(|c| c.as_u64().and_then(|c| u32::try_from(c).ok()))
+                    .collect::<Option<Vec<u32>>>()
+            }) else {
+                return false;
+            };
+            let mut now = specs.cluster_node_gpu_counts.clone();
+            then.sort_unstable();
+            now.sort_unstable();
+            then == now
+        }
+        _ => false,
+    }
+}
+
 /// Keep the boolean matcher for callers that only need eligibility.
 pub fn hardware_payload_matches(hw: &serde_json::Value, specs: &SystemSpecs) -> bool {
     hardware_payload_match_grade(hw, specs).is_some()
@@ -680,6 +747,9 @@ pub struct CommunityResult {
     pub avg_tps: f64,
     pub ttft_ms: Option<f64>,
     pub match_grade: HardwareMatch,
+    /// The cluster layout the result was served at. `None` for a
+    /// single-machine run.
+    pub layout: Option<ServingLayout>,
 }
 
 /// Community results recorded on hardware matching `specs`, newest
@@ -710,6 +780,7 @@ pub fn community_results_for_specs(specs: &SystemSpecs) -> Vec<CommunityResult> 
                 avg_tps: tps,
                 ttft_ms: r["avgTtftMs"].as_f64(),
                 match_grade,
+                layout: result_serving_layout(r),
             });
         }
     }
@@ -726,16 +797,25 @@ pub struct CommunityBenchIndex {
 
 impl CommunityBenchIndex {
     pub fn for_specs(specs: &SystemSpecs) -> Option<Self> {
-        let entries = community_results_for_specs(specs);
+        let mut entries = community_results_for_specs(specs);
+        // A cluster result that does not say how it was laid out cannot be
+        // attributed to any plan.
+        entries.retain(|r| !specs.cluster_mode || r.layout.is_some());
         (!entries.is_empty()).then_some(Self { entries })
     }
 
     /// Median community tok/s for a catalog model.
-    /// Use exact PCIe runs when they exist for that model.
-    pub fn lookup(&self, model_hf_name: &str) -> Option<MeasuredTps> {
+    /// Use exact PCIe runs when they exist for that model. On a cluster,
+    /// only runs served at `layout` count.
+    pub fn lookup(
+        &self,
+        model_hf_name: &str,
+        layout: Option<ServingLayout>,
+    ) -> Option<MeasuredTps> {
         let matching: Vec<&CommunityResult> = self
             .entries
             .iter()
+            .filter(|r| layout_applies(r.layout, layout))
             .filter(|r| crate::providers::tag_matches_model(&r.model, model_hf_name))
             .collect();
         let match_grade = matching
@@ -758,7 +838,12 @@ impl CommunityBenchIndex {
         Some(MeasuredTps {
             tok_s: median,
             sample_count: n as u32,
-            hardware_label: "matching CPU/GPU".to_string(),
+            hardware_label: match layout {
+                Some(l) if self.entries.iter().any(|r| r.layout.is_some()) => {
+                    format!("matching cluster, {}", l.label())
+                }
+                _ => "matching CPU/GPU".to_string(),
+            },
             source: MeasuredSource::CommunityLlmfit,
             match_grade: Some(match_grade),
         })
@@ -1312,6 +1397,7 @@ mod tests {
             avg_tps,
             ttft_ms: None,
             match_grade,
+            layout: None,
         };
         let index = CommunityBenchIndex {
             entries: vec![
@@ -1320,7 +1406,7 @@ mod tests {
                 entry(60.0, HardwareMatch::ExactPcie),
             ],
         };
-        let exact = index.lookup("test/llama-3.1-8b").expect("exact runs");
+        let exact = index.lookup("test/llama-3.1-8b", None).expect("exact runs");
         assert_eq!(exact.tok_s, 50.0);
         assert_eq!(exact.sample_count, 2);
         assert_eq!(exact.match_grade, Some(HardwareMatch::ExactPcie));
@@ -1329,7 +1415,7 @@ mod tests {
         let legacy = CommunityBenchIndex {
             entries: vec![entry(100.0, HardwareMatch::Legacy)],
         }
-        .lookup("test/llama-3.1-8b")
+        .lookup("test/llama-3.1-8b", None)
         .expect("legacy run");
         assert_eq!(legacy.match_grade, Some(HardwareMatch::Legacy));
         assert_eq!(legacy.hardware_label, "matching CPU/GPU");
