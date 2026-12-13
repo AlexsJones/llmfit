@@ -345,6 +345,25 @@ pub fn annotate_measured(fits: &mut [ModelFit], specs: &SystemSpecs) {
     apply_local_calibration(fits);
 }
 
+/// The measured throughput for one fit, from the same sources in the same
+/// order as [`annotate_measured`]. For surfaces that analyze a single model
+/// (`llmfit info`); it loads the indexes on every call and calibrates
+/// nothing, so use [`annotate_measured`] for a sweep.
+pub fn measured_for_fit(
+    fit: &ModelFit,
+    specs: &SystemSpecs,
+) -> Option<crate::benchmarks::MeasuredTps> {
+    let name = fit.model.name.as_str();
+    let layout = fit.serving_layout();
+    crate::share::LocalBenchIndex::load(specs)
+        .and_then(|idx| idx.lookup(name, layout))
+        .or_else(|| {
+            crate::benchmarks::CommunityBenchIndex::for_specs(specs)
+                .and_then(|idx| idx.lookup(name, layout))
+        })
+        .or_else(|| crate::benchmarks::measured_tps_for(specs, name, &fit.best_quant))
+}
+
 /// Calibrate formula estimates from local and community benchmark runs.
 /// CPU and GPU names must match. PCIe widths must match when both exist.
 ///

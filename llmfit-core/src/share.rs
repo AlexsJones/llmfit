@@ -136,8 +136,8 @@ pub enum LayoutSource {
     Planned,
 }
 
-/// What a benchmark result needs beyond the hardware to be interpreted when
-/// it was taken on a cluster.
+/// What a benchmark result carries beyond its single-stream figures: how a
+/// cluster served it, and any load sweep run with it.
 #[derive(Debug, Clone, Default)]
 pub struct BenchContext {
     /// What links the nodes, free text.
@@ -148,6 +148,9 @@ pub struct BenchContext {
     /// `None` entry records no layout, and the result then calibrates no
     /// cluster plan.
     pub layouts: Vec<Option<(crate::benchmarks::ServingLayout, LayoutSource)>>,
+    /// The load-sweep levels measured for each result, in result order.
+    /// Recorded on any hardware, cluster or not.
+    pub loads: Vec<Vec<crate::bench::LoadLevel>>,
 }
 
 #[derive(Serialize)]
@@ -164,6 +167,24 @@ struct ResultPayload {
     avg_output_tokens: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     serving: Option<ServingPayload>,
+    /// Load-sweep levels, when one was run. Never read as the model's
+    /// tok/s: `avgTps` stays the single-stream figure.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    load: Vec<LoadPayload>,
+}
+
+/// One concurrency level of a load sweep.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LoadPayload {
+    concurrency: u32,
+    prompt_tokens: u32,
+    completed: u32,
+    failed: u32,
+    aggregate_tps: f64,
+    per_stream_tps: f64,
+    ttft_p50_ms: Option<f64>,
+    ttft_p95_ms: Option<f64>,
 }
 
 fn os_name() -> &'static str {
@@ -257,6 +278,25 @@ fn build_submission(
                         LayoutSource::Planned => "planned",
                     },
                 }),
+            load: context
+                .loads
+                .get(i)
+                .map(|levels| {
+                    levels
+                        .iter()
+                        .map(|l| LoadPayload {
+                            concurrency: l.concurrency,
+                            prompt_tokens: l.prompt_tokens,
+                            completed: l.completed,
+                            failed: l.failed,
+                            aggregate_tps: round2(l.aggregate_tps),
+                            per_stream_tps: round2(l.per_stream_tps),
+                            ttft_p50_ms: l.ttft_p50_ms.map(round2),
+                            ttft_p95_ms: l.ttft_p95_ms.map(round2),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
         .collect();
 
@@ -540,8 +580,9 @@ pub fn store_local(results: &[BenchResult], specs: &SystemSpecs) -> Result<PathB
     store_local_with_context(results, specs, &BenchContext::default())
 }
 
-/// [`store_local`], recording how a cluster served each result. `context` is
-/// ignored unless `specs` describe a cluster.
+/// [`store_local`], recording how a cluster served each result and any load
+/// sweep. The cluster part of `context` is ignored unless `specs` describe a
+/// cluster.
 pub fn store_local_with_context(
     results: &[BenchResult],
     specs: &SystemSpecs,
@@ -1868,6 +1909,17 @@ mod tests {
             interconnect: Some(" 400GbE RoCE ".to_string()),
             discovery: Some("kubernetes".to_string()),
             layouts: vec![Some((tp(16), LayoutSource::Planned))],
+            loads: vec![vec![crate::bench::LoadLevel {
+                concurrency: 8,
+                prompt_tokens: 1020,
+                completed: 8,
+                failed: 0,
+                aggregate_tps: 512.345,
+                per_stream_tps: 70.0,
+                ttft_p50_ms: Some(180.0),
+                ttft_p95_ms: None,
+                wall_ms: 4000.0,
+            }]],
         };
         let payload = serde_json::to_value(build_submission(
             &[sample_result()],
@@ -1887,6 +1939,14 @@ mod tests {
         assert_eq!(
             payload["results"][0]["serving"],
             serde_json::json!({ "tpSize": 16, "ppSize": 1, "layoutSource": "planned" })
+        );
+        assert_eq!(
+            payload["results"][0]["load"],
+            serde_json::json!([{
+                "concurrency": 8, "promptTokens": 1020, "completed": 8, "failed": 0,
+                "aggregateTps": 512.35, "perStreamTps": 70.0,
+                "ttftP50Ms": 180.0, "ttftP95Ms": null
+            }])
         );
         let schema: Value =
             serde_json::from_str(include_str!("../data/community/schema.json")).unwrap();
@@ -1917,6 +1977,9 @@ mod tests {
         .unwrap();
         assert!(local["hardware"].get("cluster").is_none());
         assert!(local["results"][0].get("serving").is_none());
+        // The load sweep is recorded on any hardware.
+        assert_eq!(local["results"][0]["load"][0]["aggregateTps"], 512.35);
+        assert!(validator.is_valid(&local));
     }
 
     #[test]

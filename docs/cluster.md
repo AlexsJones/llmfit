@@ -525,6 +525,35 @@ vLLM does not report its tensor-parallel or pipeline size, so llmfit cannot read
 
 **How results are used.** A cluster result replaces the estimate only for a plan on the same GPU model, the same GPUs per node and the same TP/PP layout. A result with no layout (the model is not in the catalog and no `--tp` was given) is stored but calibrates nothing. Single-machine results never apply to a cluster, and cluster results never apply to a single machine. `--tp`, `--pp` and `--interconnect` are refused without `--cluster`.
 
+**`info` shows it too.** `llmfit --cluster info <model>` now reports your own and community measured results for the planned layout, as `fit` and the TUI do.
+
+### Load sweep: concurrent streams and long prompts
+
+`--sweep` adds a second phase after the standard runs: for each level it starts that many streams together, each with its own long prompt, and reports the throughput of the whole endpoint and of one stream, and the time to first token.
+
+```
+$ llmfit --cluster bench Qwen/Qwen3-32B --provider vllm --url http://10.0.0.1:8000 --tp 16 --sweep
+
+  === Load sweep (~1024 prompt tokens, 256 output tokens per stream) ===
+  Streams  Total t/s  Stream t/s   TTFT p50   TTFT p95  Failed
+  ───────  ─────────  ──────────  ─────────  ─────────  ──────
+        1       …
+```
+
+The numbers depend on your endpoint, so none are shown here. After the table llmfit prints its own prediction for the same model beside what it measured: how many sessions it expects memory for at that context, and, where it has a prefill estimate for the hardware, the predicted time to first token for that prompt length.
+
+| Flag | Meaning |
+|---|---|
+| `--sweep` | Run the sweep at 1, 2, 4, 8, 16 and 32 streams |
+| `--sweep-levels 1,8,64` | Choose the levels (implies `--sweep`) |
+| `--prompt-tokens N` | Approximate prompt length per stream (default 1024). Raise it to time prefill on long prompts |
+
+- Every stream's prompt starts with a unique tag, so a server-side prefix cache cannot skip the prefill being timed.
+- The sweep stops after the first level in which a stream fails; that level is still reported.
+- It needs an OpenAI-compatible endpoint (vLLM, llama.cpp, MLX, LM Studio, Ferrum) and one model, so it cannot be combined with `--all`. It works without `--cluster` too.
+- Sweep levels are stored with the result under `load`. They are never read as the model's tok/s: the single-stream figure from the standard runs stays the one that replaces estimates.
+- The session prediction is a memory figure at the measured prompt length; the sweep shows whether that many streams actually complete, not whether each could also fill its full context.
+
 `llmfit bench --share` contributes cluster results like any other; the context travels with them.
 
 ## Reference

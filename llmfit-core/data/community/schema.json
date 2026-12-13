@@ -93,6 +93,27 @@
               "ppSize": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
               "layoutSource": { "type": "string", "enum": ["declared", "planned"] }
             }
+          },
+          "load": {
+            "description": "Load-sweep levels: concurrent streams with long prompts. avgTps stays the single-stream figure.",
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["concurrency", "promptTokens", "completed", "failed", "aggregateTps", "perStreamTps"],
+              "properties": {
+                "concurrency": { "type": "integer", "minimum": 1, "maximum": 4096 },
+                "promptTokens": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+                "completed": { "type": "integer", "minimum": 0, "maximum": 4096 },
+                "failed": { "type": "integer", "minimum": 0, "maximum": 4096 },
+                "aggregateTps": { "type": "number", "minimum": 0, "maximum": 10000000 },
+                "perStreamTps": { "type": "number", "minimum": 0, "maximum": 100000 },
+                "ttftP50Ms": { "type": ["number", "null"], "minimum": 0 },
+                "ttftP95Ms": { "type": ["number", "null"], "minimum": 0 }
+              }
+            }
           }
         }
       }

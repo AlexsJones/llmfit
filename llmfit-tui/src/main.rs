@@ -1160,6 +1160,22 @@ AGENT USAGE:
         /// (e.g. "400GbE RoCE")
         #[arg(long, value_name = "TEXT")]
         interconnect: Option<String>,
+
+        /// After the standard runs, sweep concurrent streams (1, 2, 4, ...
+        /// 32) with long prompts: aggregate and per-stream tok/s and time
+        /// to first token at each level. Needs an OpenAI-compatible
+        /// endpoint; benchmarks one model.
+        #[arg(long, conflicts_with = "all")]
+        sweep: bool,
+
+        /// Concurrency levels for the sweep, comma-separated (implies
+        /// --sweep), e.g. 1,8,64
+        #[arg(long, value_name = "LEVELS", value_delimiter = ',', conflicts_with = "all", value_parser = clap::value_parser!(u32).range(1..=4096))]
+        sweep_levels: Vec<u32>,
+
+        /// Approximate prompt length for each sweep stream, in tokens
+        #[arg(long, value_name = "N", default_value = "1024", value_parser = clap::value_parser!(u32).range(1..))]
+        prompt_tokens: u32,
     },
 
     /// Manage remote GPU cluster configuration
@@ -3956,6 +3972,157 @@ fn truncate_str(s: &str, max: usize) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// What llmfit predicts for the model behind a benchmarked provider tag, for
+/// printing beside a load sweep.
+struct SweepPrediction {
+    /// Sessions that fit in memory at `context` tokens each.
+    max_sessions: u32,
+    context: u32,
+    /// Prefill rate, when the estimator has one for this hardware.
+    prefill_tps: Option<f64>,
+}
+
+/// The prediction for the catalog model `model_tag` names, or `None` when it
+/// names none.
+fn sweep_prediction(
+    model_tag: &str,
+    models: &[llmfit_core::models::LlmModel],
+    specs: &SystemSpecs,
+    context: u32,
+) -> Option<SweepPrediction> {
+    use llmfit_core::concurrency;
+    let model = models
+        .iter()
+        .find(|m| llmfit_core::providers::tag_matches_model(model_tag, &m.name))?;
+    let fit = ModelFit::analyze(model, specs);
+    let kv = llmfit_core::models::KvQuant::default();
+    // As `cluster plan` sizes it: a pipeline fit reports one stage's pool.
+    let estimate = match (fit.tp_size, fit.pp_size) {
+        (Some(tp), Some(pp)) if pp > 1 => concurrency::estimate_pipeline_concurrency(
+            &fit.model,
+            fit.memory_available_gb,
+            &fit.best_quant,
+            kv,
+            &[context],
+            None,
+            tp,
+            pp,
+        ),
+        _ => concurrency::estimate_tensor_parallel_concurrency(
+            &fit.model,
+            fit.memory_available_gb,
+            &fit.best_quant,
+            kv,
+            &[context],
+            fit.run_mode,
+            None,
+            fit.tp_size.unwrap_or(1),
+        ),
+    };
+    let slot = estimate.ladder.first()?;
+    Some(SweepPrediction {
+        max_sessions: slot.max_sessions,
+        context: slot.effective_context,
+        prefill_tps: fit.prefill_tps.filter(|tps| *tps > 0.0),
+    })
+}
+
+fn sweep_level_row(level: &bench::LoadLevel) -> String {
+    let ms = |v: Option<f64>| v.map_or_else(|| "n/a".to_string(), |v| format!("{v:.0} ms"));
+    format!(
+        "  {:>7}  {:>9.1}  {:>10.1}  {:>9}  {:>9}  {:>6}",
+        level.concurrency,
+        level.aggregate_tps,
+        level.per_stream_tps,
+        ms(level.ttft_p50_ms),
+        ms(level.ttft_p95_ms),
+        level.failed,
+    )
+}
+
+/// Run the load sweep after the standard runs and print it, with llmfit's
+/// own prediction for comparison. A failed sweep is reported and returns no
+/// levels; the standard result is still stored.
+fn run_load_sweep(
+    target: &bench::BenchTarget,
+    options: &bench::LoadOptions,
+    specs: &SystemSpecs,
+    json: bool,
+) -> Vec<bench::LoadLevel> {
+    if !json {
+        println!();
+        println!(
+            "  === Load sweep (~{} prompt tokens, {} output tokens per stream) ===",
+            options.prompt_tokens, options.max_tokens
+        );
+        println!("  Streams  Total t/s  Stream t/s   TTFT p50   TTFT p95  Failed");
+        println!("  ───────  ─────────  ──────────  ─────────  ─────────  ──────");
+    }
+    let on_level = |level: &bench::LoadLevel| {
+        if !json {
+            println!("{}", sweep_level_row(level));
+        }
+    };
+    let levels = match bench::load_sweep_target(target, options, &on_level) {
+        Ok(levels) => levels,
+        Err(e) => {
+            eprintln!("  Load sweep skipped: {e}");
+            return Vec::new();
+        }
+    };
+    if json {
+        return levels;
+    }
+    if let Some(stopped) = levels.last().filter(|l| l.failed > 0) {
+        println!(
+            "  Stopped at {} streams: {} failed.",
+            stopped.concurrency, stopped.failed
+        );
+    }
+    let (_, _, model_tag) = target_info(target);
+    let measured_prompt = levels.iter().map(|l| l.prompt_tokens).max().unwrap_or(0);
+    let prompt = if measured_prompt > 0 {
+        measured_prompt
+    } else {
+        options.prompt_tokens
+    };
+    let db = ModelDatabase::new();
+    match sweep_prediction(
+        model_tag,
+        db.get_all_models(),
+        specs,
+        prompt + options.max_tokens,
+    ) {
+        Some(p) => {
+            let clean = levels
+                .iter()
+                .filter(|l| l.failed == 0)
+                .map(|l| l.concurrency)
+                .max()
+                .unwrap_or(0);
+            println!(
+                "  llmfit predicts memory for {} session(s) at {} tokens each; {} stream(s) completed cleanly.",
+                p.max_sessions, p.context, clean
+            );
+            if let (Some(prefill), Some(ttft)) =
+                (p.prefill_tps, levels.first().and_then(|l| l.ttft_p50_ms))
+            {
+                println!(
+                    "  Predicted time to first token for {} prompt tokens: {:.0} ms; measured at {} stream(s): {:.0} ms.",
+                    prompt,
+                    prompt as f64 / prefill * 1000.0,
+                    levels[0].concurrency,
+                    ttft
+                );
+            }
+        }
+        None => println!(
+            "  No prediction to compare with: {model_tag} is not a catalog model llmfit can plan."
+        ),
+    }
+    levels
+}
+
 /// What `llmfit --cluster bench` was told about how the endpoint is served.
 #[derive(Debug, Clone, Default)]
 struct ClusterBenchArgs {
@@ -4005,6 +4172,7 @@ fn cluster_bench_context(
                     .map(|layout| (layout, share::LayoutSource::Planned)),
             })
             .collect(),
+        loads: Vec::new(),
     }
 }
 
@@ -4019,6 +4187,7 @@ fn run_bench(
     share_opts: Option<share::ShareOptions>,
     overrides: &HardwareOverrides,
     cluster_args: &ClusterBenchArgs,
+    sweep: Option<&bench::LoadOptions>,
 ) {
     let runs = runs as usize;
 
@@ -4105,7 +4274,13 @@ fn run_bench(
             });
             println!("{}", serde_json::to_string_pretty(&json_out).unwrap());
         }
-        store_bench_results(&results, overrides, share_opts.is_none(), cluster_args);
+        store_bench_results(
+            &results,
+            &detect_specs(overrides),
+            share_opts.is_none(),
+            cluster_args,
+            &[],
+        );
         if let Some(opts) = share_opts {
             share_pending_cli(&opts, share_token);
         }
@@ -4142,17 +4317,26 @@ fn run_bench(
 
     match result {
         Ok(r) => {
-            if json {
-                let json_out = serde_json::json!({ "result": r });
-                println!("{}", serde_json::to_string_pretty(&json_out).unwrap());
-            } else {
+            if !json {
                 r.display();
+            }
+            let specs = detect_specs(overrides);
+            let load = sweep
+                .map(|options| run_load_sweep(&target, options, &specs, json))
+                .unwrap_or_default();
+            if json {
+                let mut json_out = serde_json::json!({ "result": r });
+                if sweep.is_some() {
+                    json_out["load"] = serde_json::json!(load);
+                }
+                println!("{}", serde_json::to_string_pretty(&json_out).unwrap());
             }
             store_bench_results(
                 std::slice::from_ref(&r),
-                overrides,
+                &specs,
                 share_opts.is_none(),
                 cluster_args,
+                std::slice::from_ref(&load),
             );
             if let Some(opts) = share_opts {
                 share_pending_cli(&opts, share_token);
@@ -4169,20 +4353,20 @@ fn run_bench(
 /// the user where they went and how to contribute them later.
 fn store_bench_results(
     results: &[bench::BenchResult],
-    overrides: &HardwareOverrides,
+    specs: &SystemSpecs,
     hint: bool,
     cluster_args: &ClusterBenchArgs,
+    loads: &[Vec<bench::LoadLevel>],
 ) {
     if results.is_empty() {
         return;
     }
-    let specs = detect_specs(overrides);
-    let context = if specs.cluster_mode {
+    let mut context = if specs.cluster_mode {
         let from_kubernetes = ClusterConfig::load()
             .ok()
             .flatten()
             .is_some_and(|cfg| cfg.name.starts_with("kubernetes:"));
-        let context = cluster_bench_context(results, &specs, cluster_args, from_kubernetes);
+        let context = cluster_bench_context(results, specs, cluster_args, from_kubernetes);
         if hint {
             for (r, layout) in results.iter().zip(&context.layouts) {
                 match layout {
@@ -4205,7 +4389,8 @@ fn store_bench_results(
     } else {
         share::BenchContext::default()
     };
-    match share::store_local_with_context(results, &specs, &context) {
+    context.loads = loads.to_vec();
+    match share::store_local_with_context(results, specs, &context) {
         Ok(_) => {
             if hint {
                 let pending = share::pending_benchmarks().len();
@@ -5020,12 +5205,11 @@ fn main() {
                     context_limit,
                     config.as_ref(),
                 );
-                let measured = llmfit_core::benchmarks::measured_tps_for(
-                    &specs,
-                    &fit.model.name,
-                    &fit.best_quant,
-                );
+                // Your own runs, then community runs, then presets, as the
+                // fit table reports them.
+                let measured = llmfit_core::analysis::measured_for_fit(&fit, &specs);
                 fit.set_measured_tps(measured);
+                fit.refresh_estimate_confidence();
                 if cli.json {
                     display::display_json_fits(&specs, &[fit], cli.codes);
                 } else {
@@ -5243,6 +5427,9 @@ fn main() {
                 tp,
                 pp,
                 interconnect,
+                sweep,
+                sweep_levels,
+                prompt_tokens,
             } => {
                 // No model/flags → launch bench TUI view
                 let is_bare = model.is_none()
@@ -5302,6 +5489,18 @@ fn main() {
                             }),
                             interconnect,
                         },
+                        (sweep || !sweep_levels.is_empty())
+                            .then(|| {
+                                let mut options = bench::LoadOptions {
+                                    prompt_tokens,
+                                    ..Default::default()
+                                };
+                                if !sweep_levels.is_empty() {
+                                    options.levels = sweep_levels;
+                                }
+                                options
+                            })
+                            .as_ref(),
                     );
                 }
             }
