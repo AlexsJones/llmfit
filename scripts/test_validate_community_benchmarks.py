@@ -123,6 +123,13 @@ def test_gpus_per_node_must_add_up():
 
     assert_rejected(changed(more_nodes), "lists 3 nodes but nodeCount is 2")
 
+    # The per-machine GPU cap holds for each node, not only for the total.
+    def lopsided(p):
+        p["hardware"]["cluster"]["gpusPerNode"] = [127, 1]
+        p["hardware"]["gpuCount"] = 128
+
+    assert_rejected(changed(lopsided), "a node with 127 GPUs (cap 64 per node)")
+
 
 def test_serving_layout_needs_a_cluster_and_enough_gpus():
     def no_cluster(p):

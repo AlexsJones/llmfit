@@ -380,6 +380,7 @@ Each `load[]` entry:
 | `per_stream_tps` | number | Mean decode rate of one stream after its first token. |
 | `ttft_p50_ms`, `ttft_p95_ms` | number or null | Time to first token. `null` when no stream produced a token. |
 | `wall_ms` | number | Wall time of the level. |
+| `error` | string | Why the first failed stream failed. Absent when none did. |
 
 `--all`:
 

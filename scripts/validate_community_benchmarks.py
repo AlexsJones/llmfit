@@ -113,6 +113,8 @@ def check_file(path: Path, validator: jsonschema.Draft7Validator) -> list[str]:
             nodes = MAX_CLUSTER_NODES
         if len(per_node) > cluster["nodeCount"]:
             bad(f"cluster gpusPerNode lists {len(per_node)} nodes but nodeCount is {cluster['nodeCount']}")
+        if max(per_node) > MAX_GPU_COUNT:
+            bad(f"cluster gpusPerNode has a node with {max(per_node)} GPUs (cap {MAX_GPU_COUNT} per node)")
         if sum(per_node) != hw["gpuCount"]:
             bad(f"cluster gpusPerNode sums to {sum(per_node)} but gpuCount is {hw['gpuCount']}")
     if hw["ramGb"] > MAX_RAM_GB * nodes:

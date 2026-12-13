@@ -1919,6 +1919,7 @@ mod tests {
                 ttft_p50_ms: Some(180.0),
                 ttft_p95_ms: None,
                 wall_ms: 4000.0,
+                error: None,
             }]],
         };
         let payload = serde_json::to_value(build_submission(

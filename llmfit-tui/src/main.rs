@@ -1148,7 +1148,7 @@ AGENT USAGE:
         /// With --cluster: the tensor-parallel size the endpoint was
         /// started with. vLLM does not report it, so without this the
         /// result records the layout llmfit plans for the model.
-        #[arg(long, value_name = "N", conflicts_with = "all", value_parser = clap::value_parser!(u32).range(1..))]
+        #[arg(long, value_name = "N", conflicts_with_all = ["all", "quality", "routing", "tool_calls"], value_parser = clap::value_parser!(u32).range(1..))]
         tp: Option<u32>,
 
         /// With --cluster: the pipeline-parallel size the endpoint was
@@ -1158,19 +1158,19 @@ AGENT USAGE:
 
         /// With --cluster: what links the nodes, recorded with the result
         /// (e.g. "400GbE RoCE")
-        #[arg(long, value_name = "TEXT")]
+        #[arg(long, value_name = "TEXT", conflicts_with_all = ["quality", "routing", "tool_calls"])]
         interconnect: Option<String>,
 
         /// After the standard runs, sweep concurrent streams (1, 2, 4, ...
         /// 32) with long prompts: aggregate and per-stream tok/s and time
         /// to first token at each level. Needs an OpenAI-compatible
         /// endpoint; benchmarks one model.
-        #[arg(long, conflicts_with = "all")]
+        #[arg(long, conflicts_with_all = ["all", "quality", "routing", "tool_calls"])]
         sweep: bool,
 
         /// Concurrency levels for the sweep, comma-separated (implies
         /// --sweep), e.g. 1,8,64
-        #[arg(long, value_name = "LEVELS", value_delimiter = ',', conflicts_with = "all", value_parser = clap::value_parser!(u32).range(1..=4096))]
+        #[arg(long, value_name = "LEVELS", value_delimiter = ',', conflicts_with_all = ["all", "quality", "routing", "tool_calls"], value_parser = clap::value_parser!(u32).range(1..=4096))]
         sweep_levels: Vec<u32>,
 
         /// Approximate prompt length for each sweep stream, in tokens
@@ -4089,8 +4089,13 @@ fn run_load_sweep(
     }
     if let Some(stopped) = levels.last().filter(|l| l.failed > 0) {
         println!(
-            "  Stopped at {} streams: {} failed.",
-            stopped.concurrency, stopped.failed
+            "  Stopped at {} stream(s): {} failed{}",
+            stopped.concurrency,
+            stopped.failed,
+            stopped
+                .error
+                .as_deref()
+                .map_or_else(|| ".".to_string(), |e| format!(" ({e})."))
         );
     }
     let (_, _, model_tag) = target_info(target);
@@ -5452,7 +5457,13 @@ fn main() {
                     && !quality
                     && !routing
                     && !tool_calls
-                    && !share;
+                    && !share
+                    // These describe or extend a benchmark run, which the
+                    // TUI view would drop: bench the auto-detected model.
+                    && tp.is_none()
+                    && interconnect.is_none()
+                    && !sweep
+                    && sweep_levels.is_empty();
                 if is_bare {
                     if let Err(e) = run_tui_bench(&overrides, context_limit, cli.api_key) {
                         eprintln!("Error running bench TUI: {}", e);

@@ -449,6 +449,9 @@ pub struct LoadLevel {
     pub ttft_p95_ms: Option<f64>,
     /// Wall time from the common start until the last stream ended.
     pub wall_ms: f64,
+    /// Why the first failed stream failed, when one did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// One streamed completion.
@@ -484,7 +487,9 @@ fn synthetic_prompt(tokens: u32, tag: &str) -> String {
 
 /// Read an OpenAI-style server-sent event stream to its end. `start` is
 /// when the request was sent. Tokens are the usage the endpoint reports,
-/// or else the number of content chunks.
+/// or else the number of content chunks. A stream that ends before the
+/// endpoint says it is finished (`[DONE]` or a `finish_reason`) is an error:
+/// a cut-off answer must not count as a completed stream.
 fn read_completion_stream(
     reader: impl std::io::BufRead,
     start: Instant,
@@ -492,12 +497,14 @@ fn read_completion_stream(
     let mut ttft_ms = None;
     let mut chunks = 0u32;
     let mut usage: Option<(u32, u32)> = None;
+    let mut finished = false;
     for line in reader.lines() {
         let line = line.map_err(|e| format!("stream read failed: {e}"))?;
         let Some(data) = line.strip_prefix("data:").map(str::trim) else {
             continue;
         };
         if data == "[DONE]" {
+            finished = true;
             break;
         }
         let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
@@ -510,6 +517,9 @@ fn read_completion_stream(
         let has_text = ["content", "reasoning_content", "reasoning"]
             .iter()
             .any(|key| delta[*key].as_str().is_some_and(|text| !text.is_empty()));
+        if !event["choices"][0]["finish_reason"].is_null() {
+            finished = true;
+        }
         if has_text {
             chunks += 1;
             ttft_ms.get_or_insert(start.elapsed().as_secs_f64() * 1000.0);
@@ -521,6 +531,11 @@ fn read_completion_stream(
                 count("completion_tokens").unwrap_or(0),
             ));
         }
+    }
+    if !finished {
+        return Err(format!(
+            "stream ended before the endpoint finished the answer ({chunks} chunk(s) received)"
+        ));
     }
     let (prompt_tokens, reported) = usage.unwrap_or((0, 0));
     Ok(StreamRun {
@@ -620,6 +635,7 @@ fn summarize_level(
         ttft_p50_ms: percentile(&ttfts, 50.0),
         ttft_p95_ms: percentile(&ttfts, 95.0),
         wall_ms: wall_secs * 1000.0,
+        error: runs.iter().find_map(|r| r.as_ref().err().cloned()),
     }
 }
 
@@ -627,7 +643,9 @@ fn summarize_level(
 /// that many streams started together, each with its own long prompt.
 ///
 /// The sweep ends after the first level in which a stream fails, since
-/// higher levels would only fail harder; that level is still returned.
+/// higher levels would only fail harder; that level is still returned, even
+/// when it is the first one. A level whose streams cannot all be started
+/// (thread limit) ends the sweep without being recorded.
 /// `on_level` is called with each level as it finishes.
 pub fn load_sweep_openai_compat(
     base_url: &str,
@@ -643,22 +661,49 @@ pub fn load_sweep_openai_compat(
         .unwrap_or(0);
     let mut levels = Vec::new();
     for &concurrency in options.levels.iter().filter(|c| **c > 0) {
-        let barrier = std::sync::Barrier::new(concurrency as usize + 1);
+        // `Some(true)` starts the streams together, `Some(false)` calls
+        // them off. A barrier would leave the started threads waiting
+        // forever if a later one could not be created.
+        let gate = (
+            std::sync::Mutex::new(None::<bool>),
+            std::sync::Condvar::new(),
+        );
+        let open = |go: bool| {
+            *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(go);
+            gate.1.notify_all();
+        };
         let (runs, wall) = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..concurrency)
-                .map(|stream| {
-                    let prompt = synthetic_prompt(
-                        options.prompt_tokens,
-                        &format!("{nonce:x}-{concurrency}-{stream}"),
-                    );
-                    let (url, barrier) = (&url, &barrier);
-                    scope.spawn(move || {
-                        barrier.wait();
-                        openai_chat_stream(url, api_key, model, &prompt, options.max_tokens)
-                    })
-                })
-                .collect();
-            barrier.wait();
+            let mut handles = Vec::with_capacity(concurrency as usize);
+            for stream in 0..concurrency {
+                let prompt = synthetic_prompt(
+                    options.prompt_tokens,
+                    &format!("{nonce:x}-{concurrency}-{stream}"),
+                );
+                let (url, gate) = (&url, &gate);
+                let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let mut go = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while go.is_none() {
+                        go = gate.1.wait(go).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let start = *go == Some(true);
+                    drop(go);
+                    if !start {
+                        return Err("not started".to_string());
+                    }
+                    openai_chat_stream(url, api_key, model, &prompt, options.max_tokens)
+                });
+                match spawned {
+                    Ok(handle) => handles.push(handle),
+                    Err(e) => {
+                        open(false);
+                        return Err(format!(
+                            "could not start {concurrency} streams (thread {} of {concurrency}: {e})",
+                            stream + 1
+                        ));
+                    }
+                }
+            }
+            open(true);
             let start = Instant::now();
             let runs: Vec<Result<StreamRun, String>> = handles
                 .into_iter()
@@ -667,20 +712,16 @@ pub fn load_sweep_openai_compat(
                         .unwrap_or_else(|_| Err("stream thread panicked".to_string()))
                 })
                 .collect();
-            (runs, start.elapsed())
-        });
-        let level = summarize_level(concurrency, &runs, wall);
-        if level.completed == 0 {
-            let reason = runs
-                .into_iter()
-                .find_map(Result::err)
-                .unwrap_or_else(|| "the endpoint returned no tokens".to_string());
-            if levels.is_empty() {
-                return Err(format!(
-                    "load sweep failed at {concurrency} stream(s): {reason}"
-                ));
-            }
+            Ok((runs, start.elapsed()))
+        })
+        .or_else(|e: String| {
+            // Keep what the lower levels measured.
+            if levels.is_empty() { Err(e) } else { Ok((Vec::new(), Duration::ZERO)) }
+        })?;
+        if runs.is_empty() {
+            break;
         }
+        let level = summarize_level(concurrency, &runs, wall);
         on_level(&level);
         let failed = level.failed > 0;
         levels.push(level);
@@ -1494,6 +1535,20 @@ data: [DONE]\n\n";
         assert!(run.ttft_ms.is_some());
         assert_eq!((run.prompt_tokens, run.output_tokens), (1000, 40));
 
+        // An answer cut off before the endpoint finished it is a failure.
+        let cut = "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n";
+        let err = read_completion_stream(cut.as_bytes(), Instant::now()).unwrap_err();
+        assert!(err.contains("before the endpoint finished"), "{err}");
+        // A finish_reason ends it properly even without [DONE].
+        let finish =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"length\"}]}\n";
+        assert_eq!(
+            read_completion_stream(finish.as_bytes(), Instant::now())
+                .expect("finished")
+                .output_tokens,
+            1
+        );
+
         // Without a usage event, content chunks stand in for tokens.
         let no_usage = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"a\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\ndata: [DONE]\n";
         let run = read_completion_stream(no_usage.as_bytes(), Instant::now()).expect("stream");
@@ -1584,6 +1639,24 @@ data: [DONE]\n\n";
         let request = String::from_utf8(requests.recv().unwrap()).unwrap();
         assert!(request.contains("\"stream\": true"), "{request}");
         assert!(request.contains("include_usage"), "{request}");
+
+        // A first level in which every stream fails is still reported.
+        let dead = "http://127.0.0.1:1";
+        let failed = load_sweep_openai_compat(
+            dead,
+            None,
+            "test-model",
+            &LoadOptions {
+                levels: vec![2, 4],
+                prompt_tokens: 8,
+                max_tokens: 4,
+            },
+            &|_| {},
+        )
+        .expect("the failed level is a result");
+        assert_eq!(failed.len(), 1);
+        assert_eq!((failed[0].completed, failed[0].failed), (0, 2));
+        assert!(failed[0].error.is_some());
 
         let ollama = BenchTarget::Ollama {
             url,

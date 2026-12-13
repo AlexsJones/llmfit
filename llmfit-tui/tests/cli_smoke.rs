@@ -1853,10 +1853,21 @@ fn bench_refuses_cluster_layout_flags_without_cluster() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("llmfit --cluster bench"), "{stderr}");
     }
-    // --pp says nothing without --tp, and a layout is per model.
+    // With no model the flags must not fall through to the bench TUI.
+    let output = Command::cargo_bin("llmfit")
+        .expect("failed to locate llmfit test binary")
+        .args(["bench", "--tp", "4"])
+        .output()
+        .expect("failed to run llmfit");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("llmfit --cluster bench"));
+    // --pp says nothing without --tp, a layout is per model, and neither
+    // the layout nor the sweep applies to the quality or tool-call modes.
     for args in [
         &["bench", "m", "--pp", "2"][..],
         &["bench", "--all", "--tp", "4"][..],
+        &["bench", "m", "--quality", "--sweep"][..],
+        &["bench", "m", "--tool-calls", "--tp", "4"][..],
     ] {
         let output = Command::cargo_bin("llmfit")
             .expect("failed to locate llmfit test binary")
