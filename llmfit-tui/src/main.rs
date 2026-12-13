@@ -1403,10 +1403,7 @@ fn detect_base_specs(overrides: &HardwareOverrides) -> (SystemSpecs, Option<Clus
                         "Cluster config declares GPUs on {} node(s) but gpu_vram_gb is unset (0.0); fit analysis would be meaningless.",
                         unset_vram.len()
                     ),
-                    &format!(
-                        "Pass --memory <per-GPU VRAM>, set gpu_vram_gb per node in {} (Ray reported no VRAM for these nodes), or re-run `llmfit cluster init` interactively.",
-                        shown_path
-                    ),
+                    &cluster_vram_unset_hint(cfg.is_from_kubernetes(), &shown_path),
                 );
             }
             if let Some(warning) = cfg.backend_warning() {
@@ -1571,6 +1568,23 @@ fn apply_hardware_overrides(mut specs: SystemSpecs, overrides: &HardwareOverride
     }
 
     specs
+}
+
+/// What to do about a cluster config whose GPU nodes have no VRAM figure,
+/// worded for where the config came from: Kubernetes discovery reads it
+/// from a node label, Ray discovery from the dashboard's GPU stats.
+fn cluster_vram_unset_hint(from_kubernetes: bool, shown_path: &str) -> String {
+    if from_kubernetes {
+        format!(
+            "Pass --memory <per-GPU VRAM>, or set gpu_vram_gb per node in {} (these nodes carry no nvidia.com/gpu.memory or amd.com/gpu.vram label).",
+            shown_path
+        )
+    } else {
+        format!(
+            "Pass --memory <per-GPU VRAM>, set gpu_vram_gb per node in {} (Ray reported no VRAM for these nodes), or re-run `llmfit cluster init` interactively.",
+            shown_path
+        )
+    }
 }
 
 /// Zero-VRAM GPU nodes that the CLI overrides do not resolve. A parseable
@@ -5540,6 +5554,17 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    /// A Kubernetes-discovered config is not told that Ray reported no
+    /// VRAM (#1365).
+    #[test]
+    fn cluster_vram_unset_hint_names_the_discovery_source() {
+        let kube = super::cluster_vram_unset_hint(true, "cluster.toml");
+        assert!(!kube.contains("Ray"), "{kube}");
+        assert!(kube.contains("nvidia.com/gpu.memory") && kube.contains("--memory"));
+        let ray = super::cluster_vram_unset_hint(false, "cluster.toml");
+        assert!(ray.contains("Ray reported no VRAM"), "{ray}");
+    }
+
     use super::*;
 
     /// A declared layout is recorded for the result as given; nothing is

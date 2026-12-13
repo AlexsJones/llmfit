@@ -14,6 +14,9 @@ use std::path::PathBuf;
 
 use crate::hardware::{GpuBackend, GpuInfo, SystemSpecs, gpu_compute_capability};
 
+/// What the name of a config saved by Kubernetes discovery starts with.
+pub const KUBERNETES_NAME_PREFIX: &str = "kubernetes:";
+
 /// Conservative fraction of total cluster RAM assumed available for inference,
 /// accounting for OS/orchestrator overhead.
 const CLUSTER_AVAILABLE_RAM_FACTOR: f64 = 0.85;
@@ -182,6 +185,12 @@ impl ClusterConfig {
         } else {
             with_gpus
         }
+    }
+
+    /// True when Kubernetes discovery wrote this config, going by the name
+    /// it gives one (`kubernetes:<context> (...)`).
+    pub fn is_from_kubernetes(&self) -> bool {
+        self.name.starts_with(KUBERNETES_NAME_PREFIX)
     }
 
     /// Indices of nodes that declare GPUs but have no per-GPU VRAM recorded.
