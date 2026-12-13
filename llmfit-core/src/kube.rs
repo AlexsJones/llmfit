@@ -322,6 +322,17 @@ pub fn cluster_from_kube(
     pods: Option<&serde_json::Value>,
     context: &str,
 ) -> Result<KubeDiscovery, String> {
+    cluster_from_kube_rerun(nodes, pods, context, "llmfit cluster init --kubernetes")
+}
+
+/// [`cluster_from_kube`], with the command the free-GPU snapshot note tells
+/// the user to re-run.
+fn cluster_from_kube_rerun(
+    nodes: &serde_json::Value,
+    pods: Option<&serde_json::Value>,
+    context: &str,
+    rerun: &str,
+) -> Result<KubeDiscovery, String> {
     let items = list_items(nodes);
     if items.is_empty() {
         return Err("kubectl returned no nodes".to_string());
@@ -445,10 +456,11 @@ pub fn cluster_from_kube(
     let mut notes = Vec::new();
     if pods.is_some() {
         notes.push(format!(
-            "{} of {} allocatable GPUs are free on {}; the saved config is a snapshot of this moment, so re-run `llmfit cluster init --kubeconfig` before relying on it later",
+            "{} of {} allocatable GPUs are free on {}; the saved config is a snapshot of this moment, so re-run `{}` before relying on it later",
             free_total,
             allocatable_total,
             crate::cluster::nodes_label(found.len()),
+            rerun,
         ));
     }
     if !busy.is_empty() {
@@ -483,7 +495,8 @@ pub fn cluster_from_kube(
         cluster: ClusterConfig {
             version: CLUSTER_CONFIG_VERSION,
             name: format!(
-                "kubernetes:{} ({})",
+                "{}{} ({})",
+                crate::cluster::KUBERNETES_NAME_PREFIX,
                 context,
                 if pods.is_some() {
                     "free GPUs at init"
@@ -511,6 +524,102 @@ fn base_args(opts: &KubeOptions) -> Vec<String> {
         args.push(context.clone());
     }
     args
+}
+
+/// The quoting a suggested command needs, by the shell that will read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellStyle {
+    /// sh, bash, zsh, fish: single quotes.
+    Posix,
+    /// Command Prompt and PowerShell: double quotes, which both accept.
+    /// Command Prompt passes single quotes through as part of the argument.
+    Windows,
+}
+
+impl ShellStyle {
+    /// The style of the platform llmfit was built for.
+    fn native() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Posix
+        }
+    }
+}
+
+/// One argument as a shell of `style` would need it typed.
+fn shell_word(arg: &str, style: ShellStyle) -> String {
+    // A backslash is a path separator on Windows and an escape in POSIX
+    // shells. `,` and `@` are operators in PowerShell.
+    let safe = match style {
+        ShellStyle::Posix => "-_./=:,@+~",
+        ShellStyle::Windows => "-_./\\=:+~",
+    };
+    let plain = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || safe.contains(c));
+    if plain {
+        return arg.to_string();
+    }
+    match style {
+        ShellStyle::Posix => format!("'{}'", arg.replace('\'', "'\\''")),
+        ShellStyle::Windows => windows_quoted(arg),
+    }
+}
+
+/// `arg` in double quotes, as the Windows argument parser reads them: a
+/// backslash is literal unless it comes before a double quote, so only the
+/// backslashes before an inner quote or the closing quote are doubled.
+fn windows_quoted(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes + 1));
+                backslashes = 0;
+            }
+            _ => backslashes = 0,
+        }
+        out.push(c);
+    }
+    out.push_str(&"\\".repeat(backslashes));
+    out.push('"');
+    out
+}
+
+/// The `llmfit cluster init` command that repeats this discovery: the
+/// kubeconfig, context and selector in `opts`, or `--kubernetes` when
+/// kubectl's own kubeconfig lookup was used. Quoted for this platform's shell.
+fn init_command(opts: &KubeOptions) -> String {
+    init_command_for(opts, ShellStyle::native())
+}
+
+/// [`init_command`] quoted for a shell of `style`.
+fn init_command_for(opts: &KubeOptions, style: ShellStyle) -> String {
+    let mut words = vec!["llmfit cluster init".to_string()];
+    match &opts.kubeconfig {
+        Some(path) => {
+            words.push("--kubeconfig".to_string());
+            words.push(shell_word(&path.display().to_string(), style));
+        }
+        None => words.push("--kubernetes".to_string()),
+    }
+    if let Some(context) = &opts.context {
+        words.push("--context".to_string());
+        words.push(shell_word(context, style));
+    }
+    if let Some(selector) = opts.selector.as_deref().filter(|s| !s.trim().is_empty()) {
+        words.push("-l".to_string());
+        words.push(shell_word(selector, style));
+    }
+    if opts.total_capacity {
+        words.push("--total-capacity".to_string());
+    }
+    words.join(" ")
 }
 
 /// The arguments for the node listing.
@@ -701,13 +810,100 @@ pub fn discover(opts: &KubeOptions) -> Result<KubeDiscovery, String> {
                 .unwrap_or_else(|| "default".to_string())
         }
     };
-    cluster_from_kube(&nodes, pods.as_ref(), &context)
+    cluster_from_kube_rerun(&nodes, pods.as_ref(), &context, &init_command(opts))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The snapshot note names the flags the discovery was run with, not a
+    /// fixed `--kubeconfig` (#1365).
+    #[test]
+    fn init_command_repeats_the_flags_used() {
+        assert_eq!(
+            init_command(&KubeOptions::default()),
+            "llmfit cluster init --kubernetes"
+        );
+        assert_eq!(
+            init_command(&KubeOptions {
+                context: Some("prod".to_string()),
+                selector: Some("nvidia.com/gpu.product=NVIDIA-B200".to_string()),
+                ..Default::default()
+            }),
+            "llmfit cluster init --kubernetes --context prod -l nvidia.com/gpu.product=NVIDIA-B200"
+        );
+        assert_eq!(
+            init_command_for(
+                &KubeOptions {
+                    kubeconfig: Some(PathBuf::from("/home/me/my kube/config")),
+                    selector: Some("pool in (a, b)".to_string()),
+                    total_capacity: true,
+                    ..Default::default()
+                },
+                ShellStyle::Posix
+            ),
+            "llmfit cluster init --kubeconfig '/home/me/my kube/config' -l 'pool in (a, b)' --total-capacity"
+        );
+
+        let nodes = list(vec![b200_node("b200-1", "10.0.0.1")]);
+        let pods = list(vec![]);
+        let note = |rerun: &str| {
+            cluster_from_kube_rerun(&nodes, Some(&pods), "ctx", rerun)
+                .unwrap()
+                .notes
+                .remove(0)
+        };
+        assert!(
+            note("llmfit cluster init --kubernetes --context prod")
+                .ends_with("re-run `llmfit cluster init --kubernetes --context prod` before relying on it later")
+        );
+        let default_note = cluster_from_kube(&nodes, Some(&pods), "ctx")
+            .unwrap()
+            .notes
+            .remove(0);
+        assert!(!default_note.contains("--kubeconfig"), "{default_note}");
+    }
+
+    /// Command Prompt passes single quotes through to kubectl, so a Windows
+    /// command is quoted with double quotes, and only when it has to be.
+    #[test]
+    fn init_command_quotes_for_windows_shells() {
+        let windows = |kubeconfig: &str, selector: Option<&str>| {
+            init_command_for(
+                &KubeOptions {
+                    kubeconfig: Some(PathBuf::from(kubeconfig)),
+                    selector: selector.map(str::to_string),
+                    ..Default::default()
+                },
+                ShellStyle::Windows,
+            )
+        };
+        assert_eq!(
+            windows(r"C:\Users\me\.kube\config", None),
+            r"llmfit cluster init --kubeconfig C:\Users\me\.kube\config"
+        );
+        assert_eq!(
+            windows(r"C:\Users\Jane Doe\.kube\config", Some("pool in (a, b)")),
+            r#"llmfit cluster init --kubeconfig "C:\Users\Jane Doe\.kube\config" -l "pool in (a, b)""#
+        );
+        // PowerShell reads a bare comma as its array operator.
+        assert_eq!(
+            windows(r"C:\kube\config", Some("pool=a,tier=gpu")),
+            r#"llmfit cluster init --kubeconfig C:\kube\config -l "pool=a,tier=gpu""#
+        );
+
+        assert_eq!(
+            shell_word(r"C:\my dir\", ShellStyle::Windows),
+            r#""C:\my dir\\""#
+        );
+        assert_eq!(shell_word(r#"a "b""#, ShellStyle::Windows), r#""a \"b\"""#);
+        assert_eq!(shell_word("", ShellStyle::Windows), r#""""#);
+        // A POSIX shell would drop an unquoted backslash.
+        assert_eq!(shell_word(r"a\b", ShellStyle::Posix), r"'a\b'");
+        assert_eq!(shell_word("it's", ShellStyle::Posix), r"'it'\''s'");
+    }
 
     /// An NVIDIA GPU node as GPU Feature Discovery labels it.
     fn b200_node(name: &str, ip: &str) -> serde_json::Value {

@@ -51,7 +51,7 @@ Cluster configured: 3 nodes, 0 GB total VRAM
 
 `ray get-auth-token` prints the token Ray uses on the machine you run it on (see Ray's [token authentication guide](https://docs.ray.io/en/latest/ray-security/token-auth.html)), so run it where the cluster's token lives. The token is only sent in the request's `Authorization` header. It is never written to `cluster.toml` or printed. The plain-HTTP warning appears whenever discovery uses `http://` to anything other than localhost.
 
-**What you see.** A `cluster.toml` in your config directory (`~/.config/llmfit/cluster.toml` on Linux):
+**What you see.** A `cluster.toml` in your config directory (`~/.config/llmfit/cluster.toml` on Linux, `~/Library/Application Support/llmfit/cluster.toml` on macOS, `%APPDATA%\llmfit\cluster.toml` on Windows):
 
 ```toml
 version = 1
@@ -356,7 +356,7 @@ Error: Invalid cluster config ~/.config/llmfit/cluster.toml: cluster config vers
 ```
 $ llmfit cluster init --kubeconfig ~/.kube/nscale.yaml
 Cluster configured: 8 nodes, 11460 GB total VRAM
-ℹ️  64 of 64 allocatable GPUs are free on 8 nodes; the saved config is a snapshot of this moment, so re-run `llmfit cluster init --kubeconfig` before relying on it later
+ℹ️  64 of 64 allocatable GPUs are free on 8 nodes; the saved config is a snapshot of this moment, so re-run `llmfit cluster init --kubeconfig ~/.kube/nscale.yaml` before relying on it later
 ```
 
 **What you see.** The same `cluster.toml` as the other sources, one entry per GPU node:
@@ -393,7 +393,7 @@ Where each field comes from:
 ```
 $ llmfit cluster init --kubernetes --context prod -l nvidia.com/gpu.product=NVIDIA-B200
 Cluster configured: 6 nodes, 7879 GB total VRAM
-ℹ️  44 of 64 allocatable GPUs are free on 6 nodes; the saved config is a snapshot of this moment, so re-run `llmfit cluster init --kubeconfig` before relying on it later
+ℹ️  44 of 64 allocatable GPUs are free on 6 nodes; the saved config is a snapshot of this moment, so re-run `llmfit cluster init --kubernetes --context prod -l nvidia.com/gpu.product=NVIDIA-B200` before relying on it later
 ℹ️  Left out 2 nodes with every GPU allocated: b200-7, b200-8
 ℹ️  Nodes have different numbers of free GPUs (8/8/8/8/8/4); pipeline layouts are sized by the node with the fewest
 ```
