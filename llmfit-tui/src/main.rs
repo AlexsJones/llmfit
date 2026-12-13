@@ -4379,7 +4379,7 @@ fn store_bench_results(
         let from_kubernetes = ClusterConfig::load()
             .ok()
             .flatten()
-            .is_some_and(|cfg| cfg.name.starts_with("kubernetes:"));
+            .is_some_and(|cfg| cfg.is_from_kubernetes());
         let context = cluster_bench_context(results, specs, cluster_args, from_kubernetes);
         if hint {
             for (r, layout) in results.iter().zip(&context.layouts) {
