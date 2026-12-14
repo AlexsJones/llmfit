@@ -242,7 +242,8 @@ struct Cli {
     #[arg(long, global = true)]
     codes: bool,
 
-    /// Output results as CSV (for spreadsheet / data analysis)
+    /// Output results as CSV (for spreadsheet / data analysis). Applies to
+    /// fit, recommend and cluster plan; other commands refuse it.
     #[arg(long, global = true)]
     csv: bool,
 
@@ -4811,6 +4812,27 @@ fn opens_tui(cli: &Cli) -> bool {
         || (cli.command.is_none() && !(cli.cli || cli.json || cli.csv))
 }
 
+/// `--csv` prints model rows from `fit`, `recommend`, `cluster plan` and the
+/// classic table with no subcommand. `storage` refuses it with its own
+/// documented error. Every other command would print its usual text and
+/// exit 0, which a script reading CSV cannot tell apart from a result, so it
+/// is an error there.
+fn csv_misuse(cli: &Cli) -> Option<&'static str> {
+    if !cli.csv {
+        return None;
+    }
+    match &cli.command {
+        None
+        | Some(Commands::Fit { .. })
+        | Some(Commands::Recommend { .. })
+        | Some(Commands::Storage(..))
+        | Some(Commands::Cluster {
+            action: cluster_cli::ClusterAction::Plan { .. },
+        }) => None,
+        Some(_) => Some("--csv applies only to fit, recommend and cluster plan"),
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     if let Some(message) = agent_flag_error(&cli) {
@@ -4827,6 +4849,11 @@ fn main() {
             .exit();
     }
     if let Some(message) = codes_misuse(&cli) {
+        <Cli as clap::CommandFactory>::command()
+            .error(clap::error::ErrorKind::ArgumentConflict, message)
+            .exit();
+    }
+    if let Some(message) = csv_misuse(&cli) {
         <Cli as clap::CommandFactory>::command()
             .error(clap::error::ErrorKind::ArgumentConflict, message)
             .exit();

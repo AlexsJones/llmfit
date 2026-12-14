@@ -1437,6 +1437,44 @@ fn codes_flag_is_refused_where_it_would_do_nothing() {
     }
 }
 
+#[test]
+fn csv_flag_is_refused_where_it_would_print_text() {
+    for args in [
+        vec!["--no-dashboard", "--csv", "system"],
+        vec!["--no-dashboard", "--csv", "list"],
+        vec!["--no-dashboard", "--csv", "search", "qwen"],
+        vec!["--no-dashboard", "--csv", "info", "some-model"],
+        vec!["--no-dashboard", "--csv", "diff"],
+        vec![
+            "--no-dashboard",
+            "plan",
+            "some-model",
+            "--context",
+            "4096",
+            "--csv",
+        ],
+        vec!["--no-dashboard", "concurrency", "some-model", "--csv"],
+        vec!["--no-dashboard", "--csv", "cluster", "status"],
+    ] {
+        let out = Command::cargo_bin("llmfit")
+            .expect("llmfit binary")
+            .args(&args)
+            .output()
+            .expect("run llmfit");
+        assert_eq!(out.status.code(), Some(2), "{args:?} must be refused");
+        assert!(
+            out.stdout.is_empty(),
+            "{args:?} printed to stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--csv applies only to fit, recommend and cluster plan"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
 /// Writes a kubectl stand-in serving eight B200 nodes with every GPU free,
 /// saves a cluster from it with `cluster init --kubeconfig`, and returns the
 /// temp HOME and the kubectl path. Every `cluster plan` test starts here.
