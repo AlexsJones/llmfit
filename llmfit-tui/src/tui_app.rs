@@ -1053,6 +1053,43 @@ pub(crate) fn matched_gguf_provider<'a>(
         .map(|gs| gs.provider.as_str())
 }
 
+/// A Cluster Plan setting that Tab can move to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClusterPlanField {
+    Models,
+    Layout,
+    Tp,
+    Precision,
+    Nodes,
+    Fit,
+    Context,
+    Kv,
+    Users,
+}
+
+impl ClusterPlanField {
+    pub const ALL: [ClusterPlanField; 9] = [
+        ClusterPlanField::Models,
+        ClusterPlanField::Layout,
+        ClusterPlanField::Tp,
+        ClusterPlanField::Precision,
+        ClusterPlanField::Nodes,
+        ClusterPlanField::Fit,
+        ClusterPlanField::Context,
+        ClusterPlanField::Kv,
+        ClusterPlanField::Users,
+    ];
+}
+
+/// How a key changes a setting: the letter keys cycle and wrap, the arrow
+/// keys go up or down and stop at the ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Cycle,
+    Up,
+    Down,
+}
+
 pub struct App {
     pub should_quit: bool,
     pub input_mode: InputMode,
@@ -1330,6 +1367,16 @@ pub struct App {
     pub cluster_plan_family: String,
     /// True while `cluster_plan_family` is capturing keystrokes.
     pub cluster_plan_family_active: bool,
+    /// The text before the current edit, which Esc puts back.
+    cluster_plan_family_before: String,
+    /// Catalog family names the picker searches. Filled on the first edit.
+    cluster_plan_names: llmfit_core::family::FamilyIndex,
+    /// Names matching the model being typed, best first.
+    cluster_plan_suggestions: Vec<String>,
+    /// The highlighted suggestion. `None` keeps the text as typed.
+    cluster_plan_suggestion: Option<usize>,
+    /// The setting Tab has moved to; the arrow keys change it.
+    pub cluster_plan_focus: ClusterPlanField,
     /// Loaded once on entry and replaced wholesale by `r` (refresh).
     cluster_plan_config: Option<llmfit_core::cluster::ClusterConfig>,
     /// The pool the last plan was made against: the saved cluster, or its
@@ -1928,6 +1975,11 @@ impl App {
             show_cluster_plan: false,
             cluster_plan_family: String::new(),
             cluster_plan_family_active: false,
+            cluster_plan_family_before: String::new(),
+            cluster_plan_names: llmfit_core::family::FamilyIndex::default(),
+            cluster_plan_suggestions: Vec::new(),
+            cluster_plan_suggestion: None,
+            cluster_plan_focus: ClusterPlanField::Models,
             cluster_plan_config: None,
             cluster_plan_planned: None,
             cluster_plan_variants: Vec::new(),
@@ -3556,24 +3608,91 @@ impl App {
     }
 
     pub fn cluster_plan_move_down(&mut self) {
-        if !self.cluster_plan_variants.is_empty()
-            && self.cluster_plan_cursor < self.cluster_plan_variants.len() - 1
-        {
+        if self.cluster_plan_cursor + 1 < self.cluster_plan_row_count() {
             self.cluster_plan_cursor += 1;
         }
     }
 
+    /// `/`: edit the model text, with a list of matching catalog families.
     pub fn cluster_plan_family_start(&mut self) {
+        self.cluster_plan_family_before = self.cluster_plan_family.clone();
         self.cluster_plan_family_active = true;
+        self.cluster_plan_focus = ClusterPlanField::Models;
+        if self.cluster_plan_names.is_empty() {
+            let db = self.cluster_plan_db.get_or_insert_with(ModelDatabase::new);
+            self.cluster_plan_names = llmfit_core::family::FamilyIndex::new(db.get_all_models());
+        }
+        self.cluster_plan_refresh_suggestions();
     }
 
+    /// `a`: add another model beside the ones already planned, to share the
+    /// same GPUs. The first model keeps the page's precision and replica
+    /// settings by having them written into its text.
+    pub fn cluster_plan_add_model(&mut self) {
+        let before = self.cluster_plan_family.clone();
+        if before.trim().is_empty() {
+            self.cluster_plan_family_start();
+            return;
+        }
+        if !self.cluster_plan_is_several()
+            && let Ok(mut spec) = llmfit_core::family::WorkloadSpec::parse(&before)
+        {
+            spec.precision = spec.precision.or(self.cluster_plan_precision);
+            if self.cluster_plan_replicas {
+                spec.tp = spec.tp.or(self.cluster_plan_tp);
+                if !before.contains("replicas=") {
+                    spec.replicas = llmfit_core::placement::ReplicaRequest::Max;
+                }
+            }
+            self.cluster_plan_family = spec.to_text();
+        }
+        self.cluster_plan_family.push_str(" + ");
+        self.cluster_plan_family_start();
+        self.cluster_plan_family_before = before;
+    }
+
+    /// `x`: take the selected model out. With one model, clear it.
+    pub fn cluster_plan_remove_model(&mut self) {
+        let mut parts = self.cluster_plan_parts();
+        if parts.len() <= 1 {
+            self.cluster_plan_family_clear();
+            return;
+        }
+        let index = self.cluster_plan_cursor.min(parts.len() - 1);
+        parts.remove(index);
+        self.cluster_plan_family = parts.join(" + ");
+        self.recompute_cluster_plan_keeping_cursor();
+    }
+
+    /// Enter: take the highlighted suggestion, if any, and plan.
     pub fn cluster_plan_family_accept(&mut self) {
+        self.cluster_plan_family_complete();
         self.cluster_plan_family_active = false;
+        self.cluster_plan_suggestions.clear();
+        self.cluster_plan_suggestion = None;
+        // A model left unfinished after a `+` is dropped.
+        let parts = self.cluster_plan_parts();
+        self.cluster_plan_family = parts.join(" + ");
         self.recompute_cluster_plan();
+        // Several models: land on the one just typed, the last.
+        if self.cluster_plan_is_several() {
+            self.cluster_plan_cursor = parts.len().saturating_sub(1);
+        }
     }
 
+    /// Esc: leave the edit and put back the text from before it.
+    pub fn cluster_plan_family_cancel(&mut self) {
+        self.cluster_plan_family_active = false;
+        self.cluster_plan_suggestions.clear();
+        self.cluster_plan_suggestion = None;
+        self.cluster_plan_family = std::mem::take(&mut self.cluster_plan_family_before);
+    }
+
+    /// `X`: clear every model.
     pub fn cluster_plan_family_clear(&mut self) {
         self.cluster_plan_family_active = false;
+        self.cluster_plan_suggestions.clear();
+        self.cluster_plan_suggestion = None;
         self.cluster_plan_family.clear();
         self.recompute_cluster_plan();
     }
@@ -3581,11 +3700,156 @@ impl App {
     pub fn cluster_plan_family_input(&mut self, c: char) {
         if c.is_ascii_graphic() || c == ' ' {
             self.cluster_plan_family.push(c);
+            self.cluster_plan_refresh_suggestions();
         }
     }
 
     pub fn cluster_plan_family_backspace(&mut self) {
         self.cluster_plan_family.pop();
+        self.cluster_plan_refresh_suggestions();
+    }
+
+    /// Where the model being typed starts: after the last `+`.
+    fn cluster_plan_typing_start(&self) -> usize {
+        self.cluster_plan_family.rfind('+').map_or(0, |i| i + 1)
+    }
+
+    /// Search the catalog for the model being typed. Once its options are
+    /// being typed (after a comma) the name is settled and the list closes.
+    fn cluster_plan_refresh_suggestions(&mut self) {
+        let typing = &self.cluster_plan_family[self.cluster_plan_typing_start()..];
+        self.cluster_plan_suggestions = if typing.contains(',') {
+            Vec::new()
+        } else {
+            self.cluster_plan_names.search(typing, 8)
+        };
+        self.cluster_plan_suggestion = if self.cluster_plan_suggestions.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+    }
+
+    /// ↓ in the picker. From the typed text it enters the list.
+    pub fn cluster_plan_suggestion_down(&mut self) {
+        let last = self.cluster_plan_suggestions.len().saturating_sub(1);
+        self.cluster_plan_suggestion = match self.cluster_plan_suggestion {
+            _ if self.cluster_plan_suggestions.is_empty() => None,
+            None => Some(0),
+            Some(i) => Some((i + 1).min(last)),
+        };
+    }
+
+    /// ↑ in the picker. Past the first suggestion it returns to the typed
+    /// text, so Enter can plan a name the list does not offer.
+    pub fn cluster_plan_suggestion_up(&mut self) {
+        self.cluster_plan_suggestion = match self.cluster_plan_suggestion {
+            None | Some(0) => None,
+            Some(i) => Some(i - 1),
+        };
+    }
+
+    /// Tab in the picker: write the highlighted suggestion into the text
+    /// and keep editing, to add `,tp=2` or ` + ` and another model.
+    pub fn cluster_plan_family_complete(&mut self) {
+        let Some(name) = self
+            .cluster_plan_suggestion
+            .and_then(|i| self.cluster_plan_suggestions.get(i))
+            .cloned()
+        else {
+            return;
+        };
+        let start = self.cluster_plan_typing_start();
+        self.cluster_plan_family.truncate(start);
+        if start > 0 {
+            self.cluster_plan_family.push(' ');
+        }
+        self.cluster_plan_family.push_str(&name);
+        self.cluster_plan_refresh_suggestions();
+    }
+
+    /// The picker's list and which entry is highlighted.
+    pub fn cluster_plan_suggestions(&self) -> (&[String], Option<usize>) {
+        (&self.cluster_plan_suggestions, self.cluster_plan_suggestion)
+    }
+
+    /// True when several models are typed, joined by `+`.
+    pub fn cluster_plan_is_several(&self) -> bool {
+        self.cluster_plan_family.contains('+')
+    }
+
+    /// Each model's text, in order, without the `+` between them.
+    pub fn cluster_plan_parts(&self) -> Vec<String> {
+        self.cluster_plan_family
+            .split('+')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Rows the cursor can sit on: one per model when several are typed
+    /// (even when they could not be placed), else one per ranked variant.
+    fn cluster_plan_row_count(&self) -> usize {
+        if self.cluster_plan_is_several() {
+            self.cluster_plan_parts().len()
+        } else {
+            self.cluster_plan_variants.len()
+        }
+    }
+
+    /// With several models: which one the cursor is on.
+    pub fn cluster_plan_selected_model(&self) -> usize {
+        self.cluster_plan_cursor
+            .min(self.cluster_plan_parts().len().saturating_sub(1))
+    }
+
+    /// With several models: the selected model's own options.
+    pub fn cluster_plan_selected_spec(&self) -> Option<llmfit_core::family::WorkloadSpec> {
+        let parts = self.cluster_plan_parts();
+        let part = parts.get(self.cluster_plan_selected_model())?;
+        llmfit_core::family::WorkloadSpec::parse(part).ok()
+    }
+
+    /// With several models: change the selected model's options and plan
+    /// again. Text that does not parse is left for the user to fix.
+    fn cluster_plan_edit_selected_model(
+        &mut self,
+        edit: impl FnOnce(&mut llmfit_core::family::WorkloadSpec),
+    ) {
+        let index = self.cluster_plan_selected_model();
+        let mut parts = self.cluster_plan_parts();
+        let Some(mut spec) = parts
+            .get(index)
+            .and_then(|part| llmfit_core::family::WorkloadSpec::parse(part).ok())
+        else {
+            return;
+        };
+        edit(&mut spec);
+        parts[index] = spec.to_text();
+        self.cluster_plan_family = parts.join(" + ");
+        self.recompute_cluster_plan_keeping_cursor();
+    }
+
+    /// Tab: move to the next setting.
+    pub fn cluster_plan_focus_next(&mut self) {
+        self.cluster_plan_focus =
+            Self::step_option(&ClusterPlanField::ALL, self.cluster_plan_focus, Step::Cycle);
+    }
+
+    /// Shift-Tab: move to the previous setting.
+    pub fn cluster_plan_focus_prev(&mut self) {
+        let all = ClusterPlanField::ALL;
+        let at = all
+            .iter()
+            .position(|field| *field == self.cluster_plan_focus)
+            .unwrap_or(0);
+        self.cluster_plan_focus = all[(at + all.len() - 1) % all.len()];
+    }
+
+    /// ←/→: lower or raise the setting Tab is on.
+    pub fn cluster_plan_step_focused(&mut self, step: Step) {
+        self.cluster_plan_step(self.cluster_plan_focus, step);
     }
 
     /// The pool the ranking was made against, for the view to render the GPU
@@ -3594,15 +3858,23 @@ impl App {
         self.cluster_plan_planned.as_ref()
     }
 
-    /// Step `current` to the next entry of `options`, wrapping at the end. A
-    /// value not in the list (a node count from before the cluster changed,
-    /// say) starts again from the first entry.
+    /// Step `current` through `options`. `Cycle` goes to the next entry and
+    /// wraps; `Up` and `Down` stop at the ends. A value not in the list (a
+    /// node count from before the cluster changed, say) goes to the first.
+    fn step_option<T: Copy + PartialEq>(options: &[T], current: T, step: Step) -> T {
+        let last = options.len() - 1;
+        let index = match (options.iter().position(|o| *o == current), step) {
+            (None, _) => 0,
+            (Some(at), Step::Cycle) => (at + 1) % options.len(),
+            (Some(at), Step::Up) => (at + 1).min(last),
+            (Some(at), Step::Down) => at.saturating_sub(1),
+        };
+        options[index]
+    }
+
+    #[cfg(test)]
     fn next_in_cycle<T: Copy + PartialEq>(options: &[T], current: T) -> T {
-        let next = options
-            .iter()
-            .position(|option| *option == current)
-            .map_or(0, |index| index + 1);
-        options[next % options.len()]
+        Self::step_option(options, current, Step::Cycle)
     }
 
     /// Re-rank after a setting changed, keeping the cursor on the same row
@@ -3610,78 +3882,196 @@ impl App {
     fn recompute_cluster_plan_keeping_cursor(&mut self) {
         let cursor = self.cluster_plan_cursor;
         self.recompute_cluster_plan();
-        let last = self.cluster_plan_variants.len().saturating_sub(1);
+        let last = self.cluster_plan_row_count().saturating_sub(1);
         self.cluster_plan_cursor = cursor.min(last);
+    }
+
+    /// Replica group sizes on offer: automatic, then each power of two up
+    /// to the pool's GPU count.
+    fn cluster_plan_tp_options(&self) -> Vec<Option<u32>> {
+        let gpus = self
+            .cluster_plan_planned
+            .as_ref()
+            .or(self.cluster_plan_config.as_ref())
+            .map_or(0, |cluster| cluster.total_gpu_count());
+        let mut options: Vec<Option<u32>> = vec![None];
+        let mut tp = 1u32;
+        while tp as usize <= gpus {
+            options.push(Some(tp));
+            tp = tp.saturating_mul(2);
+        }
+        options
+    }
+
+    /// Change one setting. The letter keys pass `Step::Cycle`; the arrow
+    /// keys pass `Up` or `Down`. With several models typed, layout, TP and
+    /// precision belong to the selected model and are written into its text.
+    pub fn cluster_plan_step(&mut self, field: ClusterPlanField, step: Step) {
+        use llmfit_core::family::ServedPrecision::{EightBit, FourBit, Full};
+        use llmfit_core::placement::ReplicaRequest;
+        const PRECISIONS: [Option<llmfit_core::family::ServedPrecision>; 4] =
+            [None, Some(Full), Some(EightBit), Some(FourBit)];
+        let several = self.cluster_plan_is_several();
+        match field {
+            ClusterPlanField::Models => return,
+            // Several models: the selected model's replica count, 1 up to
+            // one per GPU, then "max" (whatever is left over).
+            ClusterPlanField::Layout if several => {
+                let gpus = self
+                    .cluster_plan_planned
+                    .as_ref()
+                    .or(self.cluster_plan_config.as_ref())
+                    .map_or(1, |cluster| cluster.total_gpu_count().max(1));
+                let mut options: Vec<ReplicaRequest> =
+                    (1..=gpus as u32).map(ReplicaRequest::Exactly).collect();
+                options.push(ReplicaRequest::Max);
+                // ← from "max" goes to one fewer than max placed, so the
+                // first press frees a group of GPUs for another model.
+                let placed = self
+                    .cluster_plan_placement
+                    .as_ref()
+                    .and_then(|p| p.workloads.get(self.cluster_plan_selected_model()))
+                    .map(|w| w.replicas.len() as u32);
+                self.cluster_plan_edit_selected_model(|spec| {
+                    spec.replicas = match (spec.replicas, step, placed) {
+                        (ReplicaRequest::Max, Step::Down, Some(n)) => {
+                            ReplicaRequest::Exactly(n.saturating_sub(1).max(1))
+                        }
+                        (now, _, _) => Self::step_option(&options, now, step),
+                    };
+                });
+                return;
+            }
+            ClusterPlanField::Layout => {
+                self.cluster_plan_replicas =
+                    Self::step_option(&[false, true], self.cluster_plan_replicas, step);
+            }
+            ClusterPlanField::Tp if several => {
+                let options = self.cluster_plan_tp_options();
+                self.cluster_plan_edit_selected_model(|spec| {
+                    spec.tp = Self::step_option(&options, spec.tp, step);
+                });
+                return;
+            }
+            // A TP size only means something for replicas, so the first
+            // press turns them on.
+            ClusterPlanField::Tp if !self.cluster_plan_replicas => {
+                if step != Step::Down {
+                    self.cluster_plan_replicas = true;
+                }
+            }
+            ClusterPlanField::Tp => {
+                let options = self.cluster_plan_tp_options();
+                self.cluster_plan_tp = Self::step_option(&options, self.cluster_plan_tp, step);
+            }
+            ClusterPlanField::Precision if several => {
+                self.cluster_plan_edit_selected_model(|spec| {
+                    spec.precision = Self::step_option(&PRECISIONS, spec.precision, step);
+                });
+                return;
+            }
+            ClusterPlanField::Precision => {
+                self.cluster_plan_precision =
+                    Self::step_option(&PRECISIONS, self.cluster_plan_precision, step);
+            }
+            // The letter key goes all, 1, 2, … and wraps. The arrows count
+            // nodes up and down between 1 and all of them.
+            ClusterPlanField::Nodes => {
+                let gpu_nodes = self
+                    .cluster_plan_config
+                    .as_ref()
+                    .map_or(0, |cluster| cluster.gpu_node_count());
+                if step == Step::Cycle {
+                    let mut options: Vec<Option<usize>> = vec![None];
+                    options.extend((1..=gpu_nodes).map(Some));
+                    self.cluster_plan_nodes =
+                        Self::step_option(&options, self.cluster_plan_nodes, step);
+                } else if gpu_nodes > 0 {
+                    let now = self.cluster_plan_nodes.unwrap_or(gpu_nodes).min(gpu_nodes);
+                    let next = if step == Step::Up {
+                        (now + 1).min(gpu_nodes)
+                    } else {
+                        now.saturating_sub(1).max(1)
+                    };
+                    self.cluster_plan_nodes = (next < gpu_nodes).then_some(next);
+                }
+            }
+            ClusterPlanField::Fit => {
+                use llmfit_core::fit::FitLevel::{Good, Marginal, Perfect};
+                self.cluster_plan_min_fit =
+                    Self::step_option(&[Perfect, Good, Marginal], self.cluster_plan_min_fit, step);
+            }
+            ClusterPlanField::Context => {
+                const OPTIONS: [Option<u32>; 8] = [
+                    None,
+                    Some(4_096),
+                    Some(8_192),
+                    Some(16_384),
+                    Some(32_768),
+                    Some(65_536),
+                    Some(131_072),
+                    Some(262_144),
+                ];
+                self.cluster_plan_context =
+                    Self::step_option(&OPTIONS, self.cluster_plan_context, step);
+            }
+            ClusterPlanField::Kv => {
+                use llmfit_core::models::KvQuant::{Fp8, Fp16, Q4_0, Q8_0, TurboQuant};
+                self.cluster_plan_kv = Self::step_option(
+                    &[Fp16, Fp8, Q8_0, Q4_0, TurboQuant],
+                    self.cluster_plan_kv,
+                    step,
+                );
+            }
+            // Users change only the footer line, so nothing is recomputed.
+            ClusterPlanField::Users => {
+                const OPTIONS: [Option<u32>; 8] = [
+                    None,
+                    Some(1),
+                    Some(2),
+                    Some(4),
+                    Some(8),
+                    Some(16),
+                    Some(32),
+                    Some(64),
+                ];
+                self.cluster_plan_users =
+                    Self::step_option(&OPTIONS, self.cluster_plan_users, step);
+                return;
+            }
+        }
+        self.recompute_cluster_plan_keeping_cursor();
     }
 
     /// `p`: cycle the served precision (any, 16-bit, 8-bit, 4-bit).
     pub fn cluster_plan_cycle_precision(&mut self) {
-        use llmfit_core::family::ServedPrecision::{EightBit, FourBit, Full};
-        const OPTIONS: [Option<llmfit_core::family::ServedPrecision>; 4] =
-            [None, Some(Full), Some(EightBit), Some(FourBit)];
-        self.cluster_plan_precision = Self::next_in_cycle(&OPTIONS, self.cluster_plan_precision);
-        self.recompute_cluster_plan_keeping_cursor();
+        self.cluster_plan_step(ClusterPlanField::Precision, Step::Cycle);
     }
 
     /// `n`: cycle the node count: every GPU node, then 1 up to the number of
     /// GPU nodes the saved cluster has.
     pub fn cluster_plan_cycle_nodes(&mut self) {
-        let gpu_nodes = self
-            .cluster_plan_config
-            .as_ref()
-            .map_or(0, |cluster| cluster.gpu_node_count());
-        let mut options: Vec<Option<usize>> = vec![None];
-        options.extend((1..=gpu_nodes).map(Some));
-        self.cluster_plan_nodes = Self::next_in_cycle(&options, self.cluster_plan_nodes);
-        self.recompute_cluster_plan_keeping_cursor();
+        self.cluster_plan_step(ClusterPlanField::Nodes, Step::Cycle);
     }
 
     /// `f`: cycle the lowest fit level shown.
     pub fn cluster_plan_cycle_min_fit(&mut self) {
-        use llmfit_core::fit::FitLevel::{Good, Marginal, Perfect};
-        const OPTIONS: [llmfit_core::fit::FitLevel; 3] = [Perfect, Good, Marginal];
-        self.cluster_plan_min_fit = Self::next_in_cycle(&OPTIONS, self.cluster_plan_min_fit);
-        self.recompute_cluster_plan_keeping_cursor();
+        self.cluster_plan_step(ClusterPlanField::Fit, Step::Cycle);
     }
 
     /// `c`: cycle the context length: the default ladder, or one length.
     pub fn cluster_plan_cycle_context(&mut self) {
-        const OPTIONS: [Option<u32>; 8] = [
-            None,
-            Some(4_096),
-            Some(8_192),
-            Some(16_384),
-            Some(32_768),
-            Some(65_536),
-            Some(131_072),
-            Some(262_144),
-        ];
-        self.cluster_plan_context = Self::next_in_cycle(&OPTIONS, self.cluster_plan_context);
-        self.recompute_cluster_plan_keeping_cursor();
+        self.cluster_plan_step(ClusterPlanField::Context, Step::Cycle);
     }
 
     /// `v`: cycle the KV cache quantization, as `--kv-quant` takes it.
     pub fn cluster_plan_cycle_kv(&mut self) {
-        use llmfit_core::models::KvQuant::{Fp8, Fp16, Q4_0, Q8_0, TurboQuant};
-        const OPTIONS: [llmfit_core::models::KvQuant; 5] = [Fp16, Fp8, Q8_0, Q4_0, TurboQuant];
-        self.cluster_plan_kv = Self::next_in_cycle(&OPTIONS, self.cluster_plan_kv);
-        self.recompute_cluster_plan_keeping_cursor();
+        self.cluster_plan_step(ClusterPlanField::Kv, Step::Cycle);
     }
 
-    /// `u`: cycle the concurrent-user count shown in the footer. It changes
-    /// only that line, so the ranking is not recomputed.
+    /// `u`: cycle the concurrent-user count shown in the footer.
     pub fn cluster_plan_cycle_users(&mut self) {
-        const OPTIONS: [Option<u32>; 8] = [
-            None,
-            Some(1),
-            Some(2),
-            Some(4),
-            Some(8),
-            Some(16),
-            Some(32),
-            Some(64),
-        ];
-        self.cluster_plan_users = Self::next_in_cycle(&OPTIONS, self.cluster_plan_users);
+        self.cluster_plan_step(ClusterPlanField::Users, Step::Cycle);
     }
 
     /// Tests in other modules set the cluster the page plans against.
@@ -3702,31 +4092,14 @@ impl App {
 
     /// `m`: switch between one copy over the widest split and replicas.
     pub fn cluster_plan_toggle_replicas(&mut self) {
-        self.cluster_plan_replicas = !self.cluster_plan_replicas;
-        self.recompute_cluster_plan_keeping_cursor();
+        self.cluster_plan_step(ClusterPlanField::Layout, Step::Cycle);
     }
 
     /// `t`: cycle the replicas' tensor-parallel size: automatic (the
     /// narrowest group that holds each variant on one node), then each power
     /// of two up to the pool's GPU count. Turns replicas on.
     pub fn cluster_plan_cycle_tp(&mut self) {
-        let gpus = self
-            .cluster_plan_planned
-            .as_ref()
-            .or(self.cluster_plan_config.as_ref())
-            .map_or(0, |cluster| cluster.total_gpu_count());
-        let mut options: Vec<Option<u32>> = vec![None];
-        let mut tp = 1u32;
-        while tp as usize <= gpus {
-            options.push(Some(tp));
-            tp = tp.saturating_mul(2);
-        }
-        if self.cluster_plan_replicas {
-            self.cluster_plan_tp = Self::next_in_cycle(&options, self.cluster_plan_tp);
-        } else {
-            self.cluster_plan_replicas = true;
-        }
-        self.recompute_cluster_plan_keeping_cursor();
+        self.cluster_plan_step(ClusterPlanField::Tp, Step::Cycle);
     }
 
     /// With replicas on: where the selected variant's replicas go, and why
@@ -9326,6 +9699,173 @@ mod tests {
 
     /// Models joined by `+` in the family box are placed together, and a
     /// bad or unplaceable entry is explained on the page.
+    /// The whole flow without typing any syntax: search for a model, add a
+    /// second, change the second's replicas, take it out again.
+    #[test]
+    fn cluster_plan_picks_adds_edits_and_removes_models() {
+        use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+        use llmfit_core::hardware::GpuBackend;
+
+        let node = |host: &str| ClusterNode {
+            hostname: host.to_string(),
+            ip: "10.0.0.1".to_string(),
+            gpu_name: "NVIDIA B200".to_string(),
+            gpu_vram_gb: 179.06,
+            total_ram_gb: 2015.5,
+            cpu_cores: 224,
+            gpu_count: 8,
+            allocatable_gpu_count: Some(8),
+            unified_memory: false,
+            is_head: false,
+            backend: Some(GpuBackend::Cuda),
+        };
+        let mut app = test_app();
+        app.cluster_plan_config = Some(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![node("b200-1"), node("b200-2")],
+        ));
+
+        // Loose typing finds the family; Enter takes the top match.
+        app.cluster_plan_family_start();
+        for c in "glm53".chars() {
+            app.cluster_plan_family_input(c);
+        }
+        let (names, highlighted) = app.cluster_plan_suggestions();
+        assert_eq!(names.first().map(String::as_str), Some("GLM-5.3"));
+        assert_eq!(highlighted, Some(0));
+        app.cluster_plan_family_accept();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3");
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        assert!(!app.cluster_plan_variants.is_empty());
+
+        // Esc puts back what was there.
+        app.cluster_plan_family_start();
+        app.cluster_plan_family_input('z');
+        app.cluster_plan_family_cancel();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3");
+
+        // ↑ past the first suggestion keeps the text as typed.
+        app.cluster_plan_family_start();
+        app.cluster_plan_family_input('-');
+        app.cluster_plan_suggestion_up();
+        assert_eq!(app.cluster_plan_suggestions().1, None);
+        app.cluster_plan_family_cancel();
+
+        // `a` with nothing typed after it changes nothing.
+        app.cluster_plan_add_model();
+        assert!(app.cluster_plan_family_active);
+        app.cluster_plan_family_accept();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3");
+
+        // `a` carries the page's precision into the first model's text.
+        app.cluster_plan_precision = Some(llmfit_core::family::ServedPrecision::EightBit);
+        app.cluster_plan_add_model();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3,precision=8bit + ");
+        for c in "gemma-3-27b-it".chars() {
+            app.cluster_plan_family_input(c);
+        }
+        app.cluster_plan_family_accept();
+        assert_eq!(
+            app.cluster_plan_family,
+            "GLM-5.3,precision=8bit + gemma-3-27b-it"
+        );
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        assert_eq!(app.cluster_plan_cursor, 1, "lands on the model just added");
+
+        // →  on the replicas setting raises the selected model's count.
+        app.cluster_plan_step(ClusterPlanField::Layout, Step::Up);
+        assert_eq!(
+            app.cluster_plan_family,
+            "GLM-5.3,precision=8bit + gemma-3-27b-it,replicas=2"
+        );
+        let placed = app.cluster_plan_placement().expect("placement");
+        assert_eq!(placed.workloads[1].replicas.len(), 2);
+        // The first model's text is untouched, and TP edits the same way.
+        app.cluster_plan_step(ClusterPlanField::Tp, Step::Up);
+        app.cluster_plan_step(ClusterPlanField::Tp, Step::Up);
+        assert!(
+            app.cluster_plan_family
+                .ends_with("gemma-3-27b-it,tp=2,replicas=2"),
+            "{}",
+            app.cluster_plan_family
+        );
+
+        // `x` takes the selected model out; with one left it is no longer
+        // a several-model plan.
+        app.cluster_plan_remove_model();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3,precision=8bit");
+        assert!(app.cluster_plan_placement().is_none());
+        app.cluster_plan_remove_model();
+        assert!(app.cluster_plan_family.is_empty());
+    }
+
+    /// Tab walks every setting and wraps; the arrows count nodes down and up
+    /// between 1 and all, and stop at the ends.
+    #[test]
+    fn cluster_plan_tab_focus_and_arrows_change_settings() {
+        use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+        use llmfit_core::hardware::GpuBackend;
+
+        let node = |host: &str| ClusterNode {
+            hostname: host.to_string(),
+            ip: "10.0.0.1".to_string(),
+            gpu_name: "NVIDIA B200".to_string(),
+            gpu_vram_gb: 179.06,
+            total_ram_gb: 2015.5,
+            cpu_cores: 224,
+            gpu_count: 8,
+            allocatable_gpu_count: Some(8),
+            unified_memory: false,
+            is_head: false,
+            backend: Some(GpuBackend::Cuda),
+        };
+        let mut app = test_app();
+        app.cluster_plan_config = Some(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![node("a"), node("b"), node("c")],
+        ));
+
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Models);
+        app.cluster_plan_focus_prev();
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Users);
+        app.cluster_plan_focus_next();
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Models);
+        for _ in 0..4 {
+            app.cluster_plan_focus_next();
+        }
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Nodes);
+
+        assert_eq!(app.cluster_plan_nodes, None);
+        app.cluster_plan_step_focused(Step::Up);
+        assert_eq!(app.cluster_plan_nodes, None, "already every node");
+        app.cluster_plan_step_focused(Step::Down);
+        assert_eq!(app.cluster_plan_nodes, Some(2));
+        app.cluster_plan_step_focused(Step::Down);
+        app.cluster_plan_step_focused(Step::Down);
+        assert_eq!(app.cluster_plan_nodes, Some(1), "stops at one node");
+        app.cluster_plan_step_focused(Step::Up);
+        app.cluster_plan_step_focused(Step::Up);
+        assert_eq!(app.cluster_plan_nodes, None, "back to every node");
+
+        // Other settings stop at their ends too.
+        app.cluster_plan_step(ClusterPlanField::Users, Step::Down);
+        assert_eq!(app.cluster_plan_users, None);
+        app.cluster_plan_step(ClusterPlanField::Users, Step::Up);
+        assert_eq!(app.cluster_plan_users, Some(1));
+        app.cluster_plan_step(ClusterPlanField::Tp, Step::Down);
+        assert!(!app.cluster_plan_replicas, "← does not turn replicas on");
+        app.cluster_plan_step(ClusterPlanField::Tp, Step::Up);
+        assert!(app.cluster_plan_replicas);
+    }
+
     #[test]
     fn cluster_plan_places_several_models_typed_with_plus() {
         use llmfit_core::cluster::{ClusterConfig, ClusterNode};

@@ -681,6 +681,108 @@ fn trigram_similarity(a: &str, b: &str) -> f64 {
     2.0 * shared / (ta.len() + tb.len()) as f64
 }
 
+/// `name` with only its letters and digits, lowercased, so "glm53" finds
+/// "GLM-5.3".
+fn squashed(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Where the characters of `needle`, taken in order, are all found in
+/// `haystack`: the index just past the last one. `None` when they are not
+/// all there. A smaller end means the match sits nearer the start.
+fn subsequence_end(needle: &str, haystack: &str) -> Option<usize> {
+    let mut rest = haystack.chars().enumerate();
+    let mut end = 0;
+    for c in needle.chars() {
+        end = rest.find(|(_, h)| *h == c)?.0 + 1;
+    }
+    Some(end)
+}
+
+/// The catalog's plain family names, prepared once so a picker can search
+/// them again on every key.
+#[derive(Debug, Clone, Default)]
+pub struct FamilyIndex {
+    /// Each name with its letters-and-digits form.
+    names: Vec<(String, String)>,
+}
+
+impl FamilyIndex {
+    pub fn new(models: &[LlmModel]) -> Self {
+        Self::from_names(candidate_family_names(models))
+    }
+
+    pub fn from_names(names: Vec<String>) -> Self {
+        FamilyIndex {
+            names: names
+                .into_iter()
+                .map(|name| {
+                    let plain = squashed(&name);
+                    (name, plain)
+                })
+                .collect(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// The names that match what has been typed so far, best first.
+    /// Punctuation and case are ignored. An exact name comes first, then
+    /// names that start with the text, names that contain it, and names that
+    /// hold its characters in order (the earlier in the name, the better).
+    /// When those leave room, names that are merely close (a typo after the
+    /// first two characters) fill it. An empty `query` matches nothing.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<String> {
+        let typed = squashed(query);
+        if typed.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let mut scored: Vec<(u8, usize, usize, &String)> = self
+            .names
+            .iter()
+            .filter_map(|(name, plain)| {
+                let (tier, end) = if *plain == typed {
+                    (0, 0)
+                } else if plain.starts_with(&typed) {
+                    (1, 0)
+                } else if plain.contains(&typed) {
+                    (2, 0)
+                } else {
+                    (3, subsequence_end(&typed, plain)?)
+                };
+                Some((tier, end, name.len(), name))
+            })
+            .collect();
+        scored.sort();
+        let mut found: Vec<String> = scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, _, name)| name.clone())
+            .collect();
+        // Typos: compared only against names that begin the same way, so a
+        // key press never scores the whole catalog.
+        if found.len() < limit && typed.chars().count() >= 4 {
+            let head: String = typed.chars().take(2).collect();
+            let mut close: Vec<(f64, &String)> = self
+                .names
+                .iter()
+                .filter(|(name, plain)| plain.starts_with(&head) && !found.contains(name))
+                .map(|(name, _)| (trigram_similarity(name, query.trim()), name))
+                .filter(|(score, _)| *score >= 0.3)
+                .collect();
+            close.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+            let room = limit - found.len();
+            found.extend(close.into_iter().take(room).map(|(_, name)| name.clone()));
+        }
+        found
+    }
+}
+
 /// Catalog family names close to `query`, best first, for when nothing
 /// matched it at all. No new dependency: a local trigram (character 3-gram)
 /// Sørensen–Dice score, the same style of substring/term heuristic already
@@ -1085,6 +1187,32 @@ impl WorkloadSpec {
             }
         }
         Ok(spec)
+    }
+}
+
+impl WorkloadSpec {
+    /// The text [`WorkloadSpec::parse`] reads back to this spec. Options at
+    /// their defaults are left out.
+    pub fn to_text(&self) -> String {
+        use crate::placement::ReplicaRequest;
+        let mut text = self.family.clone();
+        if let Some(precision) = self.precision {
+            text.push_str(match precision {
+                ServedPrecision::Full => ",precision=16bit",
+                ServedPrecision::EightBit => ",precision=8bit",
+                ServedPrecision::FourBit => ",precision=4bit",
+                ServedPrecision::Unstated => "",
+            });
+        }
+        if let Some(tp) = self.tp {
+            text.push_str(&format!(",tp={tp}"));
+        }
+        match self.replicas {
+            ReplicaRequest::Max => text.push_str(",replicas=max"),
+            ReplicaRequest::Exactly(1) => {}
+            ReplicaRequest::Exactly(n) => text.push_str(&format!(",replicas={n}")),
+        }
+        text
     }
 }
 
@@ -1535,6 +1663,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn family_search_narrows_as_text_is_typed_and_ranks_the_closest_first() {
+        let index =
+            |names: &[&str]| FamilyIndex::from_names(names.iter().map(|n| n.to_string()).collect());
+        let names = index(&[
+            "GLM-5.3",
+            "GLM-5.3-Air",
+            "gemma-3-27b-it",
+            "Qwen3-GLM-mix",
+            "Llama-3.3-70B-Instruct",
+        ]);
+        // Nothing typed, nothing offered.
+        assert!(names.search("  ", 8).is_empty());
+        // Start-of-name before contained; shorter first.
+        assert_eq!(
+            names.search("glm", 8),
+            ["GLM-5.3", "GLM-5.3-Air", "Qwen3-GLM-mix"]
+        );
+        // Punctuation and case do not matter, and an exact name leads.
+        assert_eq!(names.search("glm53", 8)[0], "GLM-5.3");
+        assert_eq!(names.search("GLM-5.3-air", 8)[0], "GLM-5.3-Air");
+        // Characters in order ("g327" → gemma-3-27b-it).
+        assert_eq!(names.search("g327", 8), ["gemma-3-27b-it"]);
+        // Of two in-order matches, the one nearer the start of the name wins.
+        let gemmas = index(&["gemma-3-4b-it-eng-32768", "gemma-3-27b-it"]);
+        assert_eq!(gemmas.search("gem327", 8)[0], "gemma-3-27b-it");
+        // A typo still finds its neighbour.
+        assert_eq!(names.search("gemna-3-27b", 8), ["gemma-3-27b-it"]);
+        // The limit holds, and unrelated text finds nothing.
+        assert_eq!(names.search("glm", 1).len(), 1);
+        assert!(names.search("zzzz", 8).is_empty());
+    }
+
+    #[test]
+    fn workload_spec_text_round_trips_through_parse() {
+        for text in [
+            "GLM-5.3",
+            "GLM-5.3,precision=8bit",
+            "GLM-5.3,tp=4,replicas=3",
+            "gemma-3-27b-it,precision=4bit,tp=1,replicas=max",
+        ] {
+            let spec = WorkloadSpec::parse(text).expect("parses");
+            assert_eq!(spec.to_text(), text);
+            assert_eq!(WorkloadSpec::parse(&spec.to_text()).expect("parses"), spec);
+        }
+        // A default written out is dropped.
+        let spec = WorkloadSpec::parse("GLM-5.3, replicas=1").expect("parses");
+        assert_eq!(spec.to_text(), "GLM-5.3");
     }
 
     #[test]

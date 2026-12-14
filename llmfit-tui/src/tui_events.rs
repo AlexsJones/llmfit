@@ -1754,11 +1754,16 @@ fn handle_benchmarks_mode(app: &mut App, key: KeyEvent) {
 }
 
 fn handle_cluster_plan_mode(app: &mut App, key: KeyEvent) {
-    // `/` family box captures keystrokes while active
+    use crate::tui_app::{ClusterPlanField, Step};
+    // The model box captures keystrokes while active. ↑/↓ walk the list of
+    // matching families under it.
     if app.cluster_plan_family_active {
         match key.code {
-            KeyCode::Esc => app.cluster_plan_family_clear(),
+            KeyCode::Esc => app.cluster_plan_family_cancel(),
             KeyCode::Enter => app.cluster_plan_family_accept(),
+            KeyCode::Tab => app.cluster_plan_family_complete(),
+            KeyCode::Up => app.cluster_plan_suggestion_up(),
+            KeyCode::Down => app.cluster_plan_suggestion_down(),
             KeyCode::Backspace => app.cluster_plan_family_backspace(),
             KeyCode::Char(c) if allows_search_text_input(key.modifiers) => {
                 app.cluster_plan_family_input(c)
@@ -1771,10 +1776,22 @@ fn handle_cluster_plan_mode(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => app.close_cluster_plan(),
         KeyCode::Char('/') => app.cluster_plan_family_start(),
+        KeyCode::Enter if app.cluster_plan_focus == ClusterPlanField::Models => {
+            app.cluster_plan_family_start()
+        }
+        // Several models on one cluster: add one, take one out, clear all.
+        KeyCode::Char('a') => app.cluster_plan_add_model(),
+        KeyCode::Char('x') => app.cluster_plan_remove_model(),
+        KeyCode::Char('X') => app.cluster_plan_family_clear(),
         KeyCode::Up | KeyCode::Char('k') => app.cluster_plan_move_up(),
         KeyCode::Down | KeyCode::Char('j') => app.cluster_plan_move_down(),
         KeyCode::Char('r') => app.refresh_cluster_plan(),
-        // Planning settings, one key each, the same knobs as `cluster plan`.
+        // Tab walks the settings; the arrows lower and raise the one it is on.
+        KeyCode::Tab => app.cluster_plan_focus_next(),
+        KeyCode::BackTab => app.cluster_plan_focus_prev(),
+        KeyCode::Left | KeyCode::Char('h') => app.cluster_plan_step_focused(Step::Down),
+        KeyCode::Right | KeyCode::Char('l') => app.cluster_plan_step_focused(Step::Up),
+        // The same settings, one key each, the same knobs as `cluster plan`.
         KeyCode::Char('p') => app.cluster_plan_cycle_precision(),
         KeyCode::Char('n') => app.cluster_plan_cycle_nodes(),
         KeyCode::Char('f') => app.cluster_plan_cycle_min_fit(),
@@ -3615,5 +3632,54 @@ mod tests {
             app.bench_model_done(result(&tests));
             assert_eq!(app.live_bench_scroll, scroll, "{scroll} {row} {detail}");
         }
+    }
+
+    /// Cluster Plan keys: Tab moves between settings, the arrows change the
+    /// one in focus, and the model box takes Tab and the arrows for itself.
+    #[test]
+    fn cluster_plan_keys_move_focus_change_settings_and_drive_the_picker() {
+        use crate::tui_app::ClusterPlanField;
+        let press = |app: &mut App, code: KeyCode| {
+            handle_cluster_plan_mode(app, KeyEvent::new(code, KeyModifiers::NONE))
+        };
+        let mut app = App::with_specs_context_and_config(
+            llmfit_core::cluster::ClusterConfig::from_nodes("10.0.0.1", Vec::new())
+                .to_system_specs(),
+            None,
+            None,
+        );
+        app.input_mode = InputMode::ClusterPlan;
+
+        for _ in 0..8 {
+            press(&mut app, KeyCode::Tab);
+        }
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Users);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.cluster_plan_users, Some(2));
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.cluster_plan_users, Some(1));
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Kv);
+
+        // `/` opens the model box; there Tab and the arrows belong to the
+        // picker, and Esc leaves the box, not the page.
+        press(&mut app, KeyCode::Char('/'));
+        assert!(app.cluster_plan_family_active);
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Models);
+        for c in "glm53".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.cluster_plan_family, "GLM-5.3");
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Models);
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.cluster_plan_family_active);
+        assert!(app.cluster_plan_family.is_empty());
+        assert_eq!(app.input_mode, InputMode::ClusterPlan);
+
+        // Enter on the model line opens the box as well.
+        press(&mut app, KeyCode::Enter);
+        assert!(app.cluster_plan_family_active);
     }
 }
