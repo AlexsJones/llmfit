@@ -49,6 +49,7 @@ pub enum PullEvent {
 // Ollama provider
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct OllamaProvider {
     base_url: String,
     /// Fallback URL to try when `base_url` is unreachable.
@@ -400,10 +401,7 @@ impl ModelProvider for OllamaProvider {
     }
 
     fn start_pull(&self, model_tag: &str) -> Result<PullHandle, String> {
-        let base_url = self
-            .available_base_url(std::time::Duration::from_secs(2))
-            .ok_or_else(|| "No valid Ollama endpoint is available".to_string())?;
-        let url = format!("{}/api/pull", base_url.trim_end_matches('/'));
+        let provider = self.clone();
         let tag = model_tag.to_string();
         let (tx, rx) = std::sync::mpsc::channel();
 
@@ -413,6 +411,14 @@ impl ModelProvider for OllamaProvider {
         });
 
         std::thread::spawn(move || {
+            let Some(base_url) = provider.available_base_url(std::time::Duration::from_secs(2))
+            else {
+                let _ = tx.send(PullEvent::Error(
+                    "No valid Ollama endpoint is available".to_string(),
+                ));
+                return;
+            };
+            let url = format!("{}/api/pull", base_url.trim_end_matches('/'));
             let resp = ureq::post(&url)
                 .config()
                 .timeout_global(Some(std::time::Duration::from_secs(3600)))
@@ -7892,6 +7898,36 @@ mod tests {
         format!("http://{}", addr)
     }
 
+    fn serve_blocked_ollama_tags_fixture() -> (
+        String,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().expect("test listener addr");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept tags request");
+            let mut request = [0u8; 1024];
+            let count = stream.read(&mut request).expect("read tags request");
+            assert!(request[..count].starts_with(b"GET /api/tags "));
+            entered_tx.send(()).expect("signal tags request");
+            release_rx.recv().expect("release tags response");
+            let body = r#"{"models":[]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write tags response");
+        });
+        (format!("http://{}", addr), entered_rx, release_tx)
+    }
+
     const OLLAMA_TAGS_FIXTURE: &str = r#"{"models":[{"name":"qwen3:8b","size":123456789}]}"#;
 
     #[test]
@@ -7932,6 +7968,47 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("receive pull completion");
         assert!(matches!(event, PullEvent::Done));
+    }
+
+    #[test]
+    fn test_ollama_pull_returns_before_tags_probe_finishes() {
+        let (base_url, entered_rx, release_tx) = serve_blocked_ollama_tags_fixture();
+        let provider = OllamaProvider {
+            base_url,
+            fallback_url: None,
+        };
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            handle_tx
+                .send(provider.start_pull("qwen3:8b"))
+                .expect("send pull handle");
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("receive tags request");
+        let result = handle_rx.recv_timeout(std::time::Duration::from_millis(250));
+        release_tx.send(()).expect("release tags response");
+        let _handle = result
+            .expect("pull returned before tags response")
+            .expect("start pull");
+    }
+
+    #[test]
+    fn test_ollama_pull_reports_invalid_endpoints_as_event() {
+        let provider = OllamaProvider {
+            base_url: serve_fixture("<html>not Ollama</html>"),
+            fallback_url: Some(serve_fixture(r#"{"models":null}"#)),
+        };
+
+        let handle = provider.start_pull("qwen3:8b").expect("start pull");
+        let event = handle
+            .receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("receive pull error");
+        assert!(
+            matches!(event, PullEvent::Error(message) if message == "No valid Ollama endpoint is available")
+        );
     }
 
     #[test]
