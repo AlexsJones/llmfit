@@ -166,8 +166,10 @@ recommend models, compare them side-by-side, plan hardware upgrades, download
 GGUF weights, and launch inference — all from a single binary.
 
 GLOBAL FLAGS:
-  --json             Output structured JSON on every subcommand (for tool/agent
-                     integration). Always exits 0 on success, 1 on error.
+  --json             Output structured JSON (for tool/agent integration).
+                     Always exits 0 on success, 1 on error. doctor, download,
+                     hf-search, run, serve and update print text only and
+                     refuse it.
   --codes            With --json on fit, recommend, info or concurrency: print
                      machine codes (good, gpu, mlx) for fit_level, run_mode,
                      runtime and capabilities. The display strings are
@@ -228,7 +230,8 @@ struct Cli {
     #[arg(long)]
     cli: bool,
 
-    /// Output results as JSON (for tool integration). On fit, recommend,
+    /// Output results as JSON (for tool integration). doctor, download,
+    /// hf-search, run, serve and update refuse it. On fit, recommend,
     /// info and concurrency, the display strings in fit_level, run_mode,
     /// runtime and capabilities are deprecated: see --codes.
     #[arg(long, global = true)]
@@ -4833,6 +4836,27 @@ fn csv_misuse(cli: &Cli) -> Option<&'static str> {
     }
 }
 
+/// `doctor`, `download`, `hf-search`, `run`, `serve` and `update` only ever
+/// print text. With `--json` they would print it anyway and exit 0, which a
+/// script parsing JSON cannot tell apart from a result, so it is an error
+/// there.
+fn json_misuse(cli: &Cli) -> Option<&'static str> {
+    if !cli.json {
+        return None;
+    }
+    match &cli.command {
+        Some(Commands::Doctor)
+        | Some(Commands::Download { .. })
+        | Some(Commands::HfSearch { .. })
+        | Some(Commands::Run { .. })
+        | Some(Commands::Serve { .. })
+        | Some(Commands::Update { .. }) => {
+            Some("--json is not supported by doctor, download, hf-search, run, serve or update")
+        }
+        _ => None,
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     if let Some(message) = agent_flag_error(&cli) {
@@ -4854,6 +4878,11 @@ fn main() {
             .exit();
     }
     if let Some(message) = csv_misuse(&cli) {
+        <Cli as clap::CommandFactory>::command()
+            .error(clap::error::ErrorKind::ArgumentConflict, message)
+            .exit();
+    }
+    if let Some(message) = json_misuse(&cli) {
         <Cli as clap::CommandFactory>::command()
             .error(clap::error::ErrorKind::ArgumentConflict, message)
             .exit();

@@ -1475,6 +1475,44 @@ fn csv_flag_is_refused_where_it_would_print_text() {
     }
 }
 
+#[test]
+fn json_flag_is_refused_where_it_would_print_text() {
+    for args in [
+        vec!["--no-dashboard", "--json", "doctor"],
+        vec!["--no-dashboard", "update", "--status", "--json"],
+        vec!["--no-dashboard", "--json", "update", "--clear"],
+        vec!["--no-dashboard", "hf-search", "qwen", "--json"],
+        vec![
+            "--no-dashboard",
+            "--json",
+            "download",
+            "some-model",
+            "--list",
+        ],
+        vec!["--no-dashboard", "--json", "run", "some-model"],
+        vec!["--no-dashboard", "serve", "--json"],
+    ] {
+        let out = Command::cargo_bin("llmfit")
+            .expect("llmfit binary")
+            .args(&args)
+            .output()
+            .expect("run llmfit");
+        assert_eq!(out.status.code(), Some(2), "{args:?} must be refused");
+        assert!(
+            out.stdout.is_empty(),
+            "{args:?} printed to stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(
+                "--json is not supported by doctor, download, hf-search, run, serve or update"
+            ),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
 /// Writes a kubectl stand-in serving eight B200 nodes with every GPU free,
 /// saves a cluster from it with `cluster init --kubeconfig`, and returns the
 /// temp HOME and the kubectl path. Every `cluster plan` test starts here.
