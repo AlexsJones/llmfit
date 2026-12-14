@@ -551,7 +551,7 @@ Each `-w`/`--workload` is `FAMILY[,precision=16bit|8bit|4bit][,tp=N][,replicas=N
 
 1. Each workload is resolved to its best-ranked variant that fits on one node, by the same ranking `cluster plan` uses, at the narrowest tensor-parallel group that holds it unless `tp=` states one.
 2. Workloads with a replica count are placed first, all together, largest groups first, each on the node with the fewest free GPUs that still holds it.
-3. If that runs out of room, every other assignment is tried. So when the command says the replicas do not fit (`cluster_place_infeasible`, exit 1), no assignment exists; it is not that the first attempt was unlucky. The message gives the GPUs needed and how far it got.
+3. If that runs out of room, every other assignment is tried. So when the command says the replicas do not fit (`cluster_place_infeasible`, exit 1), no assignment exists; it is not that the first attempt was unlucky. The message gives the GPUs needed and how far it got. The search has a step limit (2 million) that clusters of a few dozen nodes do not reach. If it is ever reached, the error is `cluster_place_search_limit` instead, which claims nothing about whether an assignment exists.
 4. `replicas=max` workloads then fill what is left, in the order given. The first one takes all it can, so order matters between two `max` workloads.
 
 Every replica sits on a single node and no GPU is used twice. The solver is compared against a brute-force search on every cluster of up to three nodes with up to eight GPUs each, for mixes of two and three group sizes.
@@ -567,7 +567,7 @@ What it does not do:
 
 ![Several models on the Cluster Plan page](../assets/cluster-place-tui.png)
 
-`--nodes`, `--context`, `--kv-quant` and `--min-fit` work as they do for `cluster plan`. `--json` prints `cluster`, `system`, `free`, `free_gpus` and `workloads`, where each workload has `family`, `precision`, `tp`, `requested` (null for `max`), `placed`, `placements` (per replica, `hostname` and `gpus`), `shortfall`, `narrower`, `model` (the fit for one replica) and `concurrency`. Other errors: `workload_invalid`, `family_not_found`, `family_ambiguous`.
+`--nodes`, `--context`, `--kv-quant` and `--min-fit` work as they do for `cluster plan`. `--json` prints `cluster`, `system`, `free`, `free_gpus` and `workloads`, where each workload has `family`, `precision`, `tp`, `requested` (null for `max`), `placed`, `placements` (per replica, `hostname` and `gpus`), `shortfall`, `narrower`, `model` (the fit for one replica) and `concurrency`. Other errors: `workload_invalid`, `family_not_found`, `family_ambiguous`, `cluster_duplicate_hostnames`.
 
 ## 4. Switching cluster mode on and off
 

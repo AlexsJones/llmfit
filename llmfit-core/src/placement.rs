@@ -348,6 +348,7 @@ fn assign_groups(
     items: &[u32],
     out: &mut Vec<usize>,
     steps: &mut u64,
+    limit: u64,
 ) -> Option<bool> {
     let Some((&size, rest)) = items.split_first() else {
         return Some(true);
@@ -369,12 +370,12 @@ fn assign_groups(
         }
         tried.push(free[node]);
         *steps += 1;
-        if *steps > SEARCH_STEP_LIMIT {
+        if *steps > limit {
             return None;
         }
         free[node] -= size;
         out.push(node);
-        match assign_groups(free, rest, out, steps) {
+        match assign_groups(free, rest, out, steps, limit) {
             Some(true) => return Some(true),
             None => return None,
             Some(false) => {}
@@ -399,15 +400,43 @@ fn assign_groups(
 /// span nodes. The same input gives the same output, whatever order the
 /// nodes are in.
 pub fn pack_workloads(nodes: &[NodeGpus], requests: &[WorkloadRequest]) -> MultiPacking {
+    pack_workloads_within(nodes, requests, SEARCH_STEP_LIMIT)
+}
+
+/// [`pack_workloads`] with the search's step limit stated.
+fn pack_workloads_within(
+    nodes: &[NodeGpus],
+    requests: &[WorkloadRequest],
+    step_limit: u64,
+) -> MultiPacking {
     let mut pool = Pool::new(nodes);
     let mut free: Vec<u32> = (0..pool.nodes.len()).map(|i| pool.free(i)).collect();
+    let total: u64 = free.iter().map(|&f| u64::from(f)).sum();
+    // Replica counts are unbounded input. If the exact requests need more
+    // GPUs than exist, or a zero-GPU group, nothing can place them all, and
+    // no list of that size is ever built: each workload is cut to the most
+    // groups the whole cluster could hold.
+    let wanted: u64 = requests
+        .iter()
+        .map(|r| match r.replicas {
+            ReplicaRequest::Exactly(n) => u64::from(n).saturating_mul(u64::from(r.tp)),
+            ReplicaRequest::Max => 0,
+        })
+        .fold(0, u64::saturating_add);
+    let hopeless = wanted > total
+        || requests
+            .iter()
+            .any(|r| r.tp == 0 && matches!(r.replicas, ReplicaRequest::Exactly(n) if n > 0));
 
     // Every exact replica as (group size, workload), largest group first,
     // then request order.
     let mut items: Vec<(u32, usize)> = Vec::new();
     for (w, request) in requests.iter().enumerate() {
-        if let ReplicaRequest::Exactly(n) = request.replicas {
-            items.extend((0..n).map(|_| (request.tp, w)));
+        if let ReplicaRequest::Exactly(n) = request.replicas
+            && request.tp > 0
+        {
+            let most = total / u64::from(request.tp);
+            items.extend((0..u64::from(n).min(most)).map(|_| (request.tp, w)));
         }
     }
     items.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -415,10 +444,10 @@ pub fn pack_workloads(nodes: &[NodeGpus], requests: &[WorkloadRequest]) -> Multi
     let sizes: Vec<u32> = items.iter().map(|i| i.0).collect();
     let mut chosen: Vec<usize> = Vec::new();
     let mut steps = 0u64;
-    let searched = if sizes.contains(&0) {
+    let searched = if hopeless {
         Some(false)
     } else {
-        assign_groups(&mut free, &sizes, &mut chosen, &mut steps)
+        assign_groups(&mut free, &sizes, &mut chosen, &mut steps, step_limit)
     };
     let exact = match searched {
         Some(true) => ExactOutcome::Placed,
@@ -1034,6 +1063,43 @@ mod tests {
         check_multi(&cluster, &requests, &packing);
         assert_eq!(packing.exact, ExactOutcome::Placed);
         assert!(packing.free.is_empty());
+    }
+
+    /// A search cut short says so: `NotFound` is not `Impossible`.
+    #[test]
+    fn a_search_that_hits_its_limit_reports_not_found_not_impossible() {
+        let cluster = nodes(&[10, 10]);
+        let requests = [exactly(5, 1), exactly(4, 2), exactly(3, 1), exactly(2, 2)];
+        // The assignment exists (see the test above) but needs backtracking.
+        let cut = pack_workloads_within(&cluster, &requests, 3);
+        check_multi(&cluster, &requests, &cut);
+        assert_eq!(cut.exact, ExactOutcome::NotFound);
+        // What it shows is still a valid partial placement.
+        assert!(cut.workloads.iter().any(|w| w.shortfall.is_some()));
+        // Something that truly cannot fit is `Impossible` at any limit.
+        let none = pack_workloads_within(&cluster, &[exactly(6, 4)], 3);
+        assert_eq!(none.exact, ExactOutcome::Impossible);
+    }
+
+    /// Replica counts far beyond the cluster are refused without building a
+    /// list that long, and what fits is still placed.
+    #[test]
+    fn enormous_replica_counts_are_refused_without_being_expanded() {
+        let cluster = nodes(&[8, 8]);
+        let requests = [
+            exactly(8, u32::MAX),
+            exactly(4, 4_000_000_000),
+            exactly(0, u32::MAX),
+        ];
+        let packing = pack_workloads(&cluster, &requests);
+        check_multi(&cluster, &requests, &packing);
+        assert_eq!(packing.exact, ExactOutcome::Impossible);
+        assert_eq!(packing.workloads[0].replicas.len(), 2);
+        assert!(packing.workloads[1].replicas.is_empty());
+        assert_eq!(
+            packing.workloads[2].shortfall.as_deref(),
+            Some("a replica needs at least one GPU")
+        );
     }
 
     #[test]

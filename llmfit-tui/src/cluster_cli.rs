@@ -1382,6 +1382,16 @@ fn workload_paint(index: usize, text: &str, block: bool) -> colored::ColoredStri
     }
 }
 
+/// The error kind for exact replica counts that were not all placed. A
+/// search that stopped at its limit proves nothing, so it has its own kind:
+/// `cluster_place_infeasible` always means no assignment exists.
+fn place_failure_kind(outcome: llmfit_core::placement::ExactOutcome) -> &'static str {
+    match outcome {
+        llmfit_core::placement::ExactOutcome::NotFound => "cluster_place_search_limit",
+        _ => "cluster_place_infeasible",
+    }
+}
+
 /// Place several models on the saved cluster (`cluster place`).
 #[allow(clippy::too_many_arguments)]
 fn run_cluster_place(
@@ -1483,7 +1493,7 @@ fn run_cluster_place(
             },
             short.join("; ")
         );
-        fail(json, "cluster_place_infeasible", &message);
+        fail(json, place_failure_kind(plan.packing.exact), &message);
     }
 
     let free_gpus: usize = plan.packing.free.iter().map(|g| g.gpus.len()).sum();
@@ -1950,6 +1960,20 @@ fn interactive_init() -> Result<ClusterConfig, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a completed search may claim that nothing fits.
+    #[test]
+    fn a_search_cut_short_is_not_reported_as_infeasible() {
+        use llmfit_core::placement::ExactOutcome;
+        assert_eq!(
+            place_failure_kind(ExactOutcome::Impossible),
+            "cluster_place_infeasible"
+        );
+        assert_eq!(
+            place_failure_kind(ExactOutcome::NotFound),
+            "cluster_place_search_limit"
+        );
+    }
 
     fn node(hostname: &str, gpu_count: u32, is_head: bool) -> ClusterNode {
         ClusterNode {

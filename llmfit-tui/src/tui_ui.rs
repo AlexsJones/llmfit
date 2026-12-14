@@ -6235,7 +6235,7 @@ fn draw_cluster_placement_grid(
     area: Rect,
     tc: &ThemeColors,
 ) {
-    let mut lines: Vec<Line> = vec![Line::from("")];
+    let mut grid: Vec<Line> = Vec::new();
     for (hostname, cells) in cluster_placement_rows(cluster, placement) {
         let name: String = hostname.chars().take(14).collect();
         let mut spans = vec![Span::styled(
@@ -6257,11 +6257,10 @@ fn draw_cluster_placement_grid(
             });
             spans.push(Span::raw(" "));
         }
-        lines.push(Line::from(spans));
-        // A blank row between nodes, so each node reads as its own band.
-        lines.push(Line::from(""));
+        grid.push(Line::from(spans));
     }
 
+    let mut lines: Vec<Line> = Vec::new();
     let replicas: usize = placement.workloads.iter().map(|w| w.replicas.len()).sum();
     let free: usize = placement.free.iter().map(|g| g.gpus.len()).sum();
     let plural = |n: usize| if n == 1 { "" } else { "s" };
@@ -6313,6 +6312,46 @@ fn draw_cluster_placement_grid(
         ) {
             lines.push(Line::from(Span::styled(
                 format!(" {}: {why}", placement_letter(index)),
+                Style::default().fg(tc.muted),
+            )));
+        }
+    }
+
+    // Lay out by the room there is. With enough rows each node gets a blank
+    // row under it and the summary sits below the grid. With fewer, the
+    // blank rows go. With fewer still, the summary and any refusal come
+    // first, so they stay on screen and it is node rows that are cut.
+    let rows = area.height.saturating_sub(1) as usize;
+    let summary = lines;
+    // Long summary lines wrap, so count the rows they take, not the lines.
+    let summary_rows: usize = summary
+        .iter()
+        .map(|line| line.width().max(1).div_ceil(area.width.max(1) as usize))
+        .sum();
+    let mut lines: Vec<Line> = Vec::new();
+    if 1 + grid.len() * 2 + summary_rows <= rows {
+        lines.push(Line::from(""));
+        for row in grid {
+            lines.push(row);
+            lines.push(Line::from(""));
+        }
+        lines.extend(summary);
+    } else if grid.len() + 1 + summary_rows <= rows {
+        lines.extend(grid);
+        lines.push(Line::from(""));
+        lines.extend(summary);
+    } else {
+        let shown = rows.saturating_sub(summary_rows + 2).min(grid.len());
+        let hidden = grid.len() - shown;
+        lines.extend(summary);
+        lines.push(Line::from(""));
+        lines.extend(grid.into_iter().take(shown));
+        if hidden > 0 {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    " … {hidden} more node{} (enlarge the terminal, or `llmfit cluster place` prints them all)",
+                    if hidden == 1 { "" } else { "s" }
+                ),
                 Style::default().fg(tc.muted),
             )));
         }
@@ -8012,6 +8051,56 @@ mod cluster_plan_grid_tests {
         assert!(screen.contains("[m] layout replicas"), "{screen}");
         assert!(screen.contains("[u] users off"), "{screen}");
         assert!(screen.contains("Occupancy unknown"), "{screen}");
+    }
+
+    /// On a small terminal the summary and the refusal stay on screen; node
+    /// rows are what gets cut, and the page says how many.
+    #[test]
+    fn placement_summary_stays_visible_on_a_small_terminal() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = crate::tui_app::App::with_specs_context_and_config(
+            ClusterConfig::from_nodes("10.0.0.1", Vec::new()).to_system_specs(),
+            None,
+            None,
+        );
+        app.set_cluster_plan_config_for_test(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            (1..=12)
+                .map(|i| node(&format!("b200-{i:02}"), 8, Some(8)))
+                .collect(),
+        ));
+        app.show_cluster_plan = true;
+        app.input_mode = InputMode::ClusterPlan;
+        // Thirteen whole-node replicas on twelve nodes: a refusal to show.
+        app.cluster_plan_family = "GLM-5.3,precision=8bit,replicas=13 + gemma-3-27b-it".to_string();
+        app.refresh_cluster_plan_for_test();
+
+        let mut screen_at = |width, height| -> String {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+            terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect()
+        };
+        // 80x24 leaves seven rows for the body: the summary and the
+        // refusal come first, ahead of any node row.
+        let small = screen_at(80, 24);
+        assert!(small.contains("2 models"), "{small}");
+        assert!(small.contains("do not all fit"), "{small}");
+        // A little more room: some nodes, and a count of the rest.
+        let medium = screen_at(120, 30);
+        assert!(medium.contains("do not all fit"), "{medium}");
+        assert!(medium.contains("b200-01"), "{medium}");
+        assert!(medium.contains("more node"), "{medium}");
+        // Enough room: every node, nothing cut.
+        let large = screen_at(170, 50);
+        assert!(large.contains("b200-12"), "{large}");
+        assert!(!large.contains("more node"), "{large}");
     }
 
     #[test]
