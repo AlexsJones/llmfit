@@ -49,7 +49,7 @@ Launches the interactive terminal UI. Your system specs (CPU, RAM, GPU name, VRA
 
 ### Mouse navigation
 
-Click a model row to select it; double-click to open details. Use the mouse wheel or scrollbar to scroll without changing selection. Keyboard navigation brings the selected row back into view. Click a column header to sort; click again to reverse direction. Search/filter boxes, hotkey hints, checkbox options and editable fields also accept clicks.
+Click a model row to select it; double-click to open details. Use the mouse wheel or scrollbar to scroll without changing selection. Keyboard navigation brings the selected row back into view. Click a column header to sort; click again to reverse direction. Search/filter boxes, hotkey hints, checkbox options and editable fields also accept clicks. Clicking outside a filter popup dismisses it; clicking another filter box closes the current popup first, and a second click opens the new one.
 
 ### Vim-like modes
 

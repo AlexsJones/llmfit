@@ -4568,6 +4568,26 @@ impl App {
         self.input_mode = InputMode::Normal;
     }
 
+    /// Close the active filter popup, if one is open.
+    ///
+    /// Used when a click lands outside the popup: like any modal dialog, the
+    /// popup should dismiss without changing the filter it edits. Keyboard
+    /// handling is unchanged, so `P`/`U`/`C` remain provider-search characters
+    /// while the provider popup is open.
+    pub fn close_selection_popup(&mut self) {
+        match self.input_mode {
+            InputMode::ProviderPopup => self.close_provider_popup(),
+            InputMode::UseCasePopup => self.close_use_case_popup(),
+            InputMode::CapabilityPopup => self.close_capability_popup(),
+            InputMode::QuantPopup => self.close_quant_popup(),
+            InputMode::RunModePopup => self.close_run_mode_popup(),
+            InputMode::ParamsBucketPopup => self.close_params_bucket_popup(),
+            InputMode::LicensePopup => self.close_license_popup(),
+            InputMode::RuntimePopup => self.close_runtime_popup(),
+            _ => {}
+        }
+    }
+
     pub fn runtime_popup_up(&mut self) {
         if self.runtime_cursor > 0 {
             self.runtime_cursor -= 1;
