@@ -1590,6 +1590,101 @@ fn cluster_plan_layout_refusals_are_structured() {
     let _ = fs::remove_dir_all(&home);
 }
 
+/// `cluster place` puts different models on one cluster: an exact count is
+/// placed first, a `max` workload fills the rest, and no GPU is used twice.
+#[cfg(unix)]
+#[test]
+fn cluster_place_packs_two_different_models_without_sharing_gpus() {
+    let (home, kubectl) = saved_b200_cluster("place-two");
+    let json = json_stdout(llmfit_with_home(&home, &kubectl).args([
+        "--json",
+        "cluster",
+        "place",
+        "-w",
+        "DeepSeek-V4-Flash,replicas=max",
+        "-w",
+        "GLM-5.3,precision=8bit,replicas=2",
+        "--nodes",
+        "3",
+    ]));
+    let _ = fs::remove_dir_all(&home);
+
+    let workloads = json["workloads"].as_array().expect("workloads");
+    assert_eq!(workloads.len(), 2);
+    // The exact request is met although it was given second.
+    assert_eq!(workloads[1]["family"], "GLM-5.3");
+    assert_eq!(workloads[1]["precision"], "8-bit");
+    assert_eq!(workloads[1]["tp"], 8);
+    assert_eq!(workloads[1]["placed"], 2);
+    assert!(workloads[1]["shortfall"].is_null());
+    // The other model fills the third node with narrower groups.
+    let flash_tp = workloads[0]["tp"].as_u64().expect("tp");
+    assert!(flash_tp < 8);
+    assert_eq!(workloads[0]["placed"].as_u64(), Some(8 / flash_tp));
+    assert!(workloads[0]["requested"].is_null());
+    assert!(workloads[0]["model"]["name"].is_string());
+    assert_eq!(json["free_gpus"].as_u64(), Some(8 % flash_tp));
+
+    let mut seen = std::collections::BTreeSet::new();
+    for w in workloads {
+        for replica in w["placements"].as_array().expect("placements") {
+            for gpu in replica["gpus"].as_array().expect("gpus") {
+                assert!(
+                    seen.insert((replica["hostname"].to_string(), gpu.as_u64())),
+                    "a GPU is used twice"
+                );
+            }
+        }
+    }
+    assert_eq!(seen.len() as u64, 16 + 8 - 8 % flash_tp);
+}
+
+/// `cluster place` refusals: exit 1 with a stable kind.
+#[cfg(unix)]
+#[test]
+fn cluster_place_refusals_are_structured() {
+    let (home, kubectl) = saved_b200_cluster("place-errors");
+    let kind = |args: &[&str]| {
+        let out = llmfit_with_home(&home, &kubectl)
+            .args(["--json", "cluster", "place"])
+            .args(args)
+            .output()
+            .expect("run llmfit");
+        assert_eq!(out.status.code(), Some(1), "{args:?} must exit 1");
+        let v: Value = serde_json::from_slice(&out.stdout).expect("error JSON on stdout");
+        (
+            v["error"]["kind"].as_str().unwrap_or_default().to_string(),
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        )
+    };
+    // Nine whole-node replicas on eight nodes.
+    let (k, message) = kind(&["-w", "GLM-5.3,precision=8bit,replicas=9"]);
+    assert_eq!(k, "cluster_place_infeasible");
+    assert!(
+        message.contains("no assignment exists") && message.contains("places 8 of 9"),
+        "{message}"
+    );
+    // Full precision needs more than one node.
+    assert_eq!(
+        kind(&["-w", "GLM-5.3,precision=16bit"]).0,
+        "cluster_place_no_node_local_variant"
+    );
+    assert_eq!(kind(&["-w", "Glm-53"]).0, "family_not_found");
+    assert_eq!(kind(&["-w", "Qwen3"]).0, "family_ambiguous");
+    assert_eq!(kind(&["-w", "GLM-5.3,gpus=4"]).0, "workload_invalid");
+    assert_eq!(kind(&["-w", "GLM-5.3,replicas=0"]).0, "replicas_invalid");
+    // No workload at all is a clap rejection.
+    let out = llmfit_with_home(&home, &kubectl)
+        .args(["cluster", "place"])
+        .output()
+        .expect("run llmfit");
+    assert_eq!(out.status.code(), Some(2));
+    let _ = fs::remove_dir_all(&home);
+}
+
 /// `--precision` keeps only variants served at that precision.
 #[cfg(unix)]
 #[test]

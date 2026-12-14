@@ -528,6 +528,44 @@ A layout is only offered if the fit accepts it: the split must be one vLLM takes
 
 With `--json`, the document gains a top-level `layout` (`tp`, `pp`, `replicas` as asked) and each model gains `replicas`: `tp`, `pp`, `gpus_per_replica`, `requested` (null for `max`), `placed`, `cross_node_tp`, `placements` (per replica, `groups` of `hostname` and `gpus` indices: one group for a node-local replica, one per stage for a pipeline, one per node for a spanning group), `free` (same shape), `free_gpus`, `shortfall` and `narrower` (why the next narrower split was not used). GPU indices count a node's GPUs from 0; they are not device IDs, and llmfit does not know which GPUs are in use.
 
+### Several different models on one cluster
+
+`cluster plan` lays out one family. `cluster place` takes several models and packs them onto the same cluster, so you can see whether a mix fits before you start anything.
+
+```sh
+$ llmfit cluster place \
+    -w GLM-5.3,precision=8bit,replicas=2 \
+    -w DeepSeek-V4-Flash,replicas=3 \
+    -w Qwen3-Coder-480B,replicas=max
+```
+
+![cluster place: three different models packed onto one cluster](../assets/cluster-place.png)
+
+The cluster is the demo pool in `assets/cluster-demo.toml`: six nodes with 8 free B200 GPUs, one with 4 free and one with none. The 8-bit GLM-5.3 needs a whole node per replica; the other two fit in 4 GPUs. The two GLM-5.3 replicas take two nodes, the three DeepSeek replicas take a node and the half-free one, and Qwen3-Coder fills the three nodes that are left. The table has one line per model: the repo chosen, its group size, replicas placed, and what one replica gives. In the map each cell is one GPU, marked with the model's letter and the number of the replica it belongs to.
+
+With every GPU free on the same eight nodes, seven models of different sizes share the fleet, and smaller ones share nodes:
+
+![cluster place: seven models sharing an eight-node B200 fleet](../assets/cluster-place-fleet.png)
+
+Each `-w`/`--workload` is `FAMILY[,precision=16bit|8bit|4bit][,tp=N][,replicas=N|max]`. Replicas default to 1. The steps are fixed, so the same cluster and workloads always give the same answer:
+
+1. Each workload is resolved to its best-ranked variant that fits on one node, by the same ranking `cluster plan` uses, at the narrowest tensor-parallel group that holds it unless `tp=` states one.
+2. Workloads with a replica count are placed first, all together, largest groups first, each on the node with the fewest free GPUs that still holds it.
+3. If that runs out of room, every other assignment is tried. So when the command says the replicas do not fit (`cluster_place_infeasible`, exit 1), no assignment exists; it is not that the first attempt was unlucky. The message gives the GPUs needed and how far it got.
+4. `replicas=max` workloads then fill what is left, in the order given. The first one takes all it can, so order matters between two `max` workloads.
+
+Every replica sits on a single node and no GPU is used twice. The solver is compared against a brute-force search on every cluster of up to three nodes with up to eight GPUs each, for mixes of two and three group sizes.
+
+What it does not do:
+
+- It does not span nodes or build pipelines. A model that only fits across nodes fails with `cluster_place_no_node_local_variant`; use `cluster plan --tp` for that model on its own.
+- It does not choose the mix for you or weigh one model against another. You state the counts, and `max` only fills leftovers.
+- When an exact count is met, the choice among valid assignments is the first one found, which is not tuned to leave the most room for the `max` workloads.
+- Like `cluster plan`, it treats every GPU of the chosen nodes as free at the count saved by `cluster init`.
+- It is a CLI command; the TUI page lays out one family at a time.
+
+`--nodes`, `--context`, `--kv-quant` and `--min-fit` work as they do for `cluster plan`. `--json` prints `cluster`, `system`, `free`, `free_gpus` and `workloads`, where each workload has `family`, `precision`, `tp`, `requested` (null for `max`), `placed`, `placements` (per replica, `hostname` and `gpus`), `shortfall`, `narrower`, `model` (the fit for one replica) and `concurrency`. Other errors: `workload_invalid`, `replicas_invalid`, `family_not_found`, `family_ambiguous`.
+
 ## 4. Switching cluster mode on and off
 
 Cluster mode is opt-in. A saved config never changes the results for the machine you're on until you pass `--cluster`:
@@ -554,6 +592,7 @@ Cluster config removed.
 | `LLMFIT_KUBECTL` | The binary to run instead of `kubectl` on `PATH` (for example `oc`). |
 | `recommend --family <name>` | Ranks one model family's vLLM-servable repos, each sized at the precision its name declares, highest precision that fits first. Needs CUDA or ROCm GPUs, so it is normally used with `--cluster`. Cannot be combined with `--use-case`, `--force-runtime`, `--capability` or `--output-llamacpp`. |
 | `llmfit cluster plan <family>` | Ranks a family's vLLM-servable repos against the saved cluster, like `recommend --family`, and adds a concurrent-session estimate per variant. Flags: `--nodes N` (first N GPU-bearing nodes) or `--nodes a,b` (named nodes), `--tp N`, `--pp N` and `--replicas N\|max` (lay out replicas), `--precision 16bit\|8bit\|4bit`, `--context`, `--kv-quant`, `--users`, `--min-fit`, `-n`/`--limit`, `--csv`. `--json` prints `cluster`, `system` and `models`. Errors include `cluster_not_configured` and `family_not_found` (with close names). |
+| `llmfit cluster place -w <spec> ...` | Packs several different models onto the saved cluster, every replica on one node. Each `-w` is `FAMILY[,precision=..][,tp=N][,replicas=N\|max]`. Flags: `--nodes`, `--context`, `--kv-quant`, `--min-fit`. `--json` prints `cluster`, `system`, `workloads`, `free` and `free_gpus`. Errors include `cluster_place_infeasible` and `cluster_place_no_node_local_variant`. |
 | `llmfit cluster status` | Prints the saved cluster. Add `--json` for machine-readable output. |
 | `llmfit cluster clear` | Deletes the saved cluster config. |
 | `--cluster` / `--no-cluster` | Score against the saved cluster, or skip it and hide the hint. |
@@ -579,8 +618,8 @@ How llmfit sizes a cluster:
 - **One pipeline shape.** Pipelines are one stage per node with an even layer split. TP groups that span nodes inside a pipeline, more stages than nodes, and uneven or memory-weighted splits (`VLLM_PP_LAYER_PARTITION`) aren't modelled; a model that would need one shows as `… needs a layout llmfit does not model`. Mixed nodes are sized by the fewest GPUs per node and the smallest card.
 - **Speed is a ceiling.** Multi-node tok/s uses a flat interconnect factor and, for pipelines, an uncalibrated per-hop placeholder (#1227). Neither has been measured. Treat it as an upper bound.
 - **Memory is optimistic.** Per-GPU runtime overhead and per-architecture KV-cache layouts aren't counted yet. KV replication is counted for standard attention; MLA models (DeepSeek V2/V3, Kimi K2) aren't adjusted.
-- **Planned, not here yet:** measured pipeline hop costs (#1227), placing several different models on one cluster (#1377), and an `--emit vllm` launch command.
+- **Planned, not here yet:** measured pipeline hop costs (#1227), placing models that span nodes beside others (#1377), and an `--emit vllm` launch command.
 - **Kubernetes free capacity is a snapshot.** The free-GPU count is taken once, at `cluster init`, and goes stale as pods start and stop. It counts whole-GPU requests for `nvidia.com/gpu` and `amd.com/gpu` only: GPUs handed out through DRA claims, time-slicing or MPS replicas, and renamed resources are not understood. RAM and CPU are node capacity, not what is free. Taints and quotas are not checked.
 - **Family ranking reads names.** Precision and "modified weights" come from the repo name, so a repo that names neither is sized at the catalog's label. Repacked 4-bit repos keep the catalog's parameter count, which for some is the packed tensor count, so their memory can be understated.
-- **One big split unless you ask for replicas.** On a cluster with room to spare, plain `cluster plan`, `--cluster` and the TUI's default layout still spread one copy over the largest valid TP (TP=64 above). `cluster plan --replicas`, `--tp` and `--pp`, or `m` on the TUI page, lay out replicas of one model instead. Nothing yet places several different models on one cluster, and nothing reads which GPUs are busy: the layout assumes every GPU of the chosen nodes is free.
+- **One big split unless you ask for replicas.** On a cluster with room to spare, plain `cluster plan`, `--cluster` and the TUI's default layout still spread one copy over the largest valid TP (TP=64 above). `cluster plan --replicas`, `--tp` and `--pp`, or `m` on the TUI page, lay out replicas of one model instead. `cluster place` packs several different models, with every replica on one node. Nothing reads which GPUs are busy: the layout assumes every GPU of the chosen nodes is free.
 - **No orchestration, ever.** llmfit reads Ray or Kubernetes once, at setup. It never launches, schedules or changes anything on the cluster.

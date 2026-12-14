@@ -291,6 +291,232 @@ pub fn pack(nodes: &[NodeGpus], shape: ReplicaShape, request: ReplicaRequest) ->
     }
 }
 
+/// One workload to place beside others: replicas that each take `tp` GPUs
+/// on a single node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkloadRequest {
+    /// GPUs per replica, all on one node.
+    pub tp: u32,
+    pub replicas: ReplicaRequest,
+}
+
+/// Where one workload's replicas went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkloadPlacement {
+    pub tp: u32,
+    /// `None` for [`ReplicaRequest::Max`].
+    pub requested: Option<u32>,
+    /// One entry per replica: its node and GPU indices.
+    pub replicas: Vec<NodeAllocation>,
+    /// Why one more replica does not fit. `None` when an exact request was
+    /// met in full.
+    pub shortfall: Option<String>,
+}
+
+/// Whether every exact replica count was placed, and how sure that is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExactOutcome {
+    /// Every exact count is placed.
+    Placed,
+    /// No assignment of the exact counts exists: every one was tried.
+    Impossible,
+    /// None was found within [`SEARCH_STEP_LIMIT`] steps; one may exist.
+    NotFound,
+}
+
+/// Several workloads placed on one cluster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MultiPacking {
+    /// One per request, in request order.
+    pub workloads: Vec<WorkloadPlacement>,
+    /// GPUs nothing uses, by node. Nodes with none are left out.
+    pub free: Vec<NodeAllocation>,
+    pub exact: ExactOutcome,
+}
+
+/// Steps the exact search may take before it gives up. Far above what a
+/// cluster of a few dozen 8-GPU nodes needs; it bounds the worst case.
+pub const SEARCH_STEP_LIMIT: u64 = 2_000_000;
+
+/// Assign every group size in `items` (largest first) to a node with that
+/// much free, or prove none exists. `free` is updated on success. Depth-first
+/// with best-fit ordering, so the first answer is the best-fit-decreasing one
+/// whenever that works.
+fn assign_groups(
+    free: &mut [u32],
+    items: &[u32],
+    out: &mut Vec<usize>,
+    steps: &mut u64,
+) -> Option<bool> {
+    let Some((&size, rest)) = items.split_first() else {
+        return Some(true);
+    };
+    // Whole groups cannot use what is left over on a node, but a quick
+    // total check prunes hopeless branches early.
+    if items.iter().map(|&i| u64::from(i)).sum::<u64>()
+        > free.iter().map(|&f| u64::from(f)).sum::<u64>()
+    {
+        return Some(false);
+    }
+    let mut order: Vec<usize> = (0..free.len()).filter(|&i| free[i] >= size).collect();
+    order.sort_by_key(|&i| free[i]);
+    let mut tried: Vec<u32> = Vec::new();
+    for node in order {
+        // Two nodes with the same free count are interchangeable here.
+        if tried.contains(&free[node]) {
+            continue;
+        }
+        tried.push(free[node]);
+        *steps += 1;
+        if *steps > SEARCH_STEP_LIMIT {
+            return None;
+        }
+        free[node] -= size;
+        out.push(node);
+        match assign_groups(free, rest, out, steps) {
+            Some(true) => return Some(true),
+            None => return None,
+            Some(false) => {}
+        }
+        out.pop();
+        free[node] += size;
+    }
+    Some(false)
+}
+
+/// Place several workloads on `nodes`, every replica on a single node.
+///
+/// 1. Workloads with an exact replica count go first, all together: their
+///    groups are assigned largest first, each to the fullest node that holds
+///    it. If that runs out of room, every other assignment is tried, so
+///    "does not fit" means no assignment exists ([`ExactOutcome::Impossible`]).
+/// 2. If the exact counts cannot all be placed, as many groups as fit are
+///    placed, largest first, and each workload says what it is short of.
+/// 3. Workloads asking for `Max` then fill what is left, in request order.
+///
+/// A group wider than every node is never placed: this function does not
+/// span nodes. The same input gives the same output, whatever order the
+/// nodes are in.
+pub fn pack_workloads(nodes: &[NodeGpus], requests: &[WorkloadRequest]) -> MultiPacking {
+    let mut pool = Pool::new(nodes);
+    let mut free: Vec<u32> = (0..pool.nodes.len()).map(|i| pool.free(i)).collect();
+
+    // Every exact replica as (group size, workload), largest group first,
+    // then request order.
+    let mut items: Vec<(u32, usize)> = Vec::new();
+    for (w, request) in requests.iter().enumerate() {
+        if let ReplicaRequest::Exactly(n) = request.replicas {
+            items.extend((0..n).map(|_| (request.tp, w)));
+        }
+    }
+    items.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+
+    let sizes: Vec<u32> = items.iter().map(|i| i.0).collect();
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut steps = 0u64;
+    let searched = if sizes.contains(&0) {
+        Some(false)
+    } else {
+        assign_groups(&mut free, &sizes, &mut chosen, &mut steps)
+    };
+    let exact = match searched {
+        Some(true) => ExactOutcome::Placed,
+        Some(false) => ExactOutcome::Impossible,
+        None => ExactOutcome::NotFound,
+    };
+    // (workload, node) for every group placed, in placement order.
+    let mut placed: Vec<(usize, usize, u32)> = Vec::new();
+    if exact == ExactOutcome::Placed {
+        placed.extend(
+            items
+                .iter()
+                .zip(&chosen)
+                .map(|(&(tp, w), &node)| (w, node, tp)),
+        );
+    } else {
+        // Best effort: largest first, each on the fullest node that holds it.
+        free = (0..pool.nodes.len()).map(|i| pool.free(i)).collect();
+        for &(tp, w) in &items {
+            let node = (0..free.len())
+                .filter(|&i| tp > 0 && free[i] >= tp)
+                .min_by_key(|&i| free[i]);
+            if let Some(node) = node {
+                free[node] -= tp;
+                placed.push((w, node, tp));
+            }
+        }
+    }
+    for (w, request) in requests.iter().enumerate() {
+        if request.replicas != ReplicaRequest::Max || request.tp == 0 {
+            continue;
+        }
+        while let Some(node) = (0..free.len())
+            .filter(|&i| free[i] >= request.tp)
+            .min_by_key(|&i| free[i])
+        {
+            free[node] -= request.tp;
+            placed.push((w, node, request.tp));
+        }
+    }
+
+    // GPU indices are handed out in workload order, so a workload's replicas
+    // sit together on a node and the lowest indices go to the first request.
+    let mut replicas: Vec<Vec<NodeAllocation>> = vec![Vec::new(); requests.len()];
+    placed.sort_by_key(|&(w, node, _)| (w, node));
+    for (w, node, tp) in placed {
+        replicas[w].push(pool.take(node, tp));
+    }
+    let widest = nodes.iter().map(|n| n.gpus).max().unwrap_or(0);
+    let workloads = requests
+        .iter()
+        .zip(replicas)
+        .map(|(request, replicas)| {
+            let requested = match request.replicas {
+                ReplicaRequest::Max => None,
+                ReplicaRequest::Exactly(n) => Some(n),
+            };
+            let short = requested.is_none_or(|n| (replicas.len() as u64) < u64::from(n));
+            let shortfall = short.then(|| {
+                let next = replicas.len() + 1;
+                let s = if request.tp == 1 { "" } else { "s" };
+                if request.tp == 0 {
+                    "a replica needs at least one GPU".to_string()
+                } else if request.tp > widest {
+                    format!(
+                        "a replica needs {} GPU{s} on one node; the largest node has {widest}",
+                        request.tp
+                    )
+                } else {
+                    match pool.largest() {
+                        Some((hostname, most)) => format!(
+                            "replica {next} needs {} free GPU{s} on one node; the most free on any node is {most} ({hostname})",
+                            request.tp
+                        ),
+                        None => format!("replica {next} needs {} GPU{s}; there are no GPU nodes", request.tp),
+                    }
+                }
+            });
+            WorkloadPlacement {
+                tp: request.tp,
+                requested,
+                replicas,
+                shortfall,
+            }
+        })
+        .collect();
+    MultiPacking {
+        workloads,
+        free: pool
+            .nodes
+            .into_iter()
+            .filter(|(_, gpus)| !gpus.is_empty())
+            .map(|(hostname, gpus)| NodeAllocation { hostname, gpus })
+            .collect(),
+        exact,
+    }
+}
+
 /// `0-7`, `0-2,5`, or `3` for a list of GPU indices in ascending order.
 pub fn gpu_ranges(gpus: &[u32]) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -652,6 +878,253 @@ mod tests {
             pack(&cluster, shape(4, 1), ReplicaRequest::Exactly(0))
                 .shortfall
                 .is_none()
+        );
+    }
+
+    fn exactly(tp: u32, n: u32) -> WorkloadRequest {
+        WorkloadRequest {
+            tp,
+            replicas: ReplicaRequest::Exactly(n),
+        }
+    }
+
+    /// Every rule `pack_workloads` promises, checked on one result.
+    fn check_multi(nodes: &[NodeGpus], requests: &[WorkloadRequest], packing: &MultiPacking) {
+        let capacity: BTreeMap<&str, u32> = nodes
+            .iter()
+            .map(|n| (n.hostname.as_str(), n.gpus))
+            .collect();
+        let mut used: BTreeSet<(&str, u32)> = BTreeSet::new();
+        assert_eq!(packing.workloads.len(), requests.len());
+        for (request, placed) in requests.iter().zip(&packing.workloads) {
+            assert_eq!(placed.tp, request.tp);
+            for replica in &placed.replicas {
+                assert_eq!(replica.gpus.len() as u32, request.tp, "one node, tp GPUs");
+                assert!(replica.gpus.windows(2).all(|w| w[0] < w[1]));
+                for &gpu in &replica.gpus {
+                    assert!(gpu < capacity[replica.hostname.as_str()]);
+                    assert!(
+                        used.insert((replica.hostname.as_str(), gpu)),
+                        "no GPU used twice"
+                    );
+                }
+            }
+            match request.replicas {
+                ReplicaRequest::Exactly(n) => {
+                    assert!(placed.replicas.len() as u32 <= n);
+                    assert_eq!(
+                        placed.shortfall.is_some(),
+                        (placed.replicas.len() as u32) < n
+                    );
+                }
+                ReplicaRequest::Max => assert!(placed.shortfall.is_some()),
+            }
+        }
+        let free: usize = packing.free.iter().map(|g| g.gpus.len()).sum();
+        let all: u32 = nodes.iter().map(|n| n.gpus).sum();
+        assert_eq!(
+            (used.len() + free) as u32,
+            all,
+            "every GPU is placed or free"
+        );
+        for group in &packing.free {
+            for &gpu in &group.gpus {
+                assert!(!used.contains(&(group.hostname.as_str(), gpu)));
+            }
+        }
+        let all_exact_met =
+            requests
+                .iter()
+                .zip(&packing.workloads)
+                .all(|(r, p)| match r.replicas {
+                    ReplicaRequest::Exactly(n) => p.replicas.len() as u32 == n,
+                    ReplicaRequest::Max => true,
+                });
+        assert_eq!(packing.exact == ExactOutcome::Placed, all_exact_met);
+        // After everything, no `Max` workload has room for one more.
+        for (request, _) in requests.iter().zip(&packing.workloads) {
+            if request.replicas == ReplicaRequest::Max && request.tp > 0 {
+                assert!(
+                    packing
+                        .free
+                        .iter()
+                        .all(|g| (g.gpus.len() as u32) < request.tp)
+                );
+            }
+        }
+    }
+
+    /// Whether the group sizes can all be given a node, by trying every
+    /// assignment with no ordering or pruning: the reference the solver's
+    /// search is compared against.
+    fn brute_force_fits(free: &mut Vec<u32>, items: &[u32]) -> bool {
+        let Some((&size, rest)) = items.split_first() else {
+            return true;
+        };
+        for i in 0..free.len() {
+            if free[i] >= size {
+                free[i] -= size;
+                let ok = brute_force_fits(free, rest);
+                free[i] += size;
+                if ok {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Two and three workloads of different group sizes on every cluster of
+    /// up to 3 nodes: the solver places all exact counts exactly when some
+    /// assignment exists, and never reports `NotFound`.
+    #[test]
+    fn mixed_exact_workloads_are_placed_exactly_when_an_assignment_exists() {
+        let clusters: Vec<Vec<u32>> = every_small_cluster()
+            .into_iter()
+            .filter(|c| c.len() <= 3)
+            .collect();
+        let mut feasible = 0u32;
+        let mut infeasible = 0u32;
+        for counts in &clusters {
+            let cluster = nodes(counts);
+            for (a, b, c) in [(8, 4, 2), (5, 3, 2), (4, 3, 1), (7, 2, 2), (6, 4, 3)] {
+                for (na, nb, nc) in [
+                    (1, 1, 0),
+                    (1, 2, 1),
+                    (2, 1, 3),
+                    (0, 3, 2),
+                    (1, 0, 4),
+                    (2, 2, 2),
+                ] {
+                    let requests = [exactly(a, na), exactly(b, nb), exactly(c, nc)];
+                    let packing = pack_workloads(&cluster, &requests);
+                    check_multi(&cluster, &requests, &packing);
+                    let mut items: Vec<u32> = Vec::new();
+                    for r in &requests {
+                        if let ReplicaRequest::Exactly(n) = r.replicas {
+                            items.extend((0..n).map(|_| r.tp));
+                        }
+                    }
+                    let fits = brute_force_fits(&mut counts.clone(), &items);
+                    let expected = if fits {
+                        feasible += 1;
+                        ExactOutcome::Placed
+                    } else {
+                        infeasible += 1;
+                        ExactOutcome::Impossible
+                    };
+                    assert_eq!(packing.exact, expected, "{counts:?} {requests:?}");
+                }
+            }
+        }
+        // Both answers are exercised, not just one.
+        assert!(
+            feasible > 1000 && infeasible > 1000,
+            "{feasible} {infeasible}"
+        );
+    }
+
+    /// Largest-first best-fit alone fails here: 5+4 and 4+3+2 strand the
+    /// last 2. The search finds 5+3+2 and 4+4+2.
+    #[test]
+    fn search_finds_an_assignment_the_greedy_pass_misses() {
+        let cluster = nodes(&[10, 10]);
+        let requests = [exactly(5, 1), exactly(4, 2), exactly(3, 1), exactly(2, 2)];
+        let packing = pack_workloads(&cluster, &requests);
+        check_multi(&cluster, &requests, &packing);
+        assert_eq!(packing.exact, ExactOutcome::Placed);
+        assert!(packing.free.is_empty());
+    }
+
+    #[test]
+    fn max_workloads_fill_what_exact_ones_leave_in_request_order() {
+        // Two different models on 8 + 8 + 4: one TP=8 replica, then as many
+        // TP=4 as fit, then TP=1 takes nothing because nothing is left.
+        let cluster = nodes(&[8, 8, 4]);
+        let requests = [
+            WorkloadRequest {
+                tp: 4,
+                replicas: ReplicaRequest::Max,
+            },
+            exactly(8, 1),
+            WorkloadRequest {
+                tp: 1,
+                replicas: ReplicaRequest::Max,
+            },
+        ];
+        let packing = pack_workloads(&cluster, &requests);
+        check_multi(&cluster, &requests, &packing);
+        assert_eq!(packing.exact, ExactOutcome::Placed);
+        assert_eq!(packing.workloads[1].replicas.len(), 1);
+        assert_eq!(packing.workloads[0].replicas.len(), 3);
+        assert!(packing.workloads[2].replicas.is_empty());
+        assert!(packing.free.is_empty());
+        // The exact TP=8 replica took a whole node, not the 4-GPU one.
+        assert_eq!(packing.workloads[1].replicas[0].gpus.len(), 8);
+    }
+
+    #[test]
+    fn an_impossible_exact_request_places_what_fits_and_says_what_is_short() {
+        let cluster = vec![
+            NodeGpus {
+                hostname: "b200-1".into(),
+                gpus: 8,
+            },
+            NodeGpus {
+                hostname: "b200-2".into(),
+                gpus: 7,
+            },
+        ];
+        let requests = [exactly(8, 2), exactly(4, 1)];
+        let packing = pack_workloads(&cluster, &requests);
+        check_multi(&cluster, &requests, &packing);
+        assert_eq!(packing.exact, ExactOutcome::Impossible);
+        assert_eq!(packing.workloads[0].replicas.len(), 1);
+        assert_eq!(packing.workloads[1].replicas.len(), 1);
+        assert_eq!(
+            packing.workloads[0].shortfall.as_deref(),
+            Some(
+                "replica 2 needs 8 free GPUs on one node; the most free on any node is 3 (b200-2)"
+            )
+        );
+        // Wider than any node is refused outright: this never spans nodes.
+        let wide = pack_workloads(&cluster, &[exactly(16, 1)]);
+        assert_eq!(wide.exact, ExactOutcome::Impossible);
+        assert_eq!(
+            wide.workloads[0].shortfall.as_deref(),
+            Some("a replica needs 16 GPUs on one node; the largest node has 8")
+        );
+    }
+
+    #[test]
+    fn multi_packing_does_not_depend_on_input_node_order() {
+        let forward = vec![
+            NodeGpus {
+                hostname: "c".into(),
+                gpus: 4,
+            },
+            NodeGpus {
+                hostname: "a".into(),
+                gpus: 8,
+            },
+            NodeGpus {
+                hostname: "b".into(),
+                gpus: 7,
+            },
+        ];
+        let mut backward = forward.clone();
+        backward.reverse();
+        let requests = [
+            exactly(4, 2),
+            WorkloadRequest {
+                tp: 2,
+                replicas: ReplicaRequest::Max,
+            },
+            exactly(3, 1),
+        ];
+        assert_eq!(
+            pack_workloads(&forward, &requests),
+            pack_workloads(&backward, &requests)
         );
     }
 

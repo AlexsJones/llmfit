@@ -21,6 +21,12 @@ trap 'rm -rf "$WORK"' EXIT
 cp assets/cluster.tape assets/cluster-demo.toml "$WORK/"
 (cd "$WORK" && vhs cluster.tape)
 
+# The `cluster place` screenshots: plain CLI runs, same fixture. Only the
+# screenshots are kept; VHS needs a GIF output to run at all.
+cp assets/cluster-place.tape "$WORK/"
+(cd "$WORK" && vhs cluster-place.tape)
+cp "$WORK/cluster-place.png" "$WORK/cluster-place-fleet.png" assets/
+
 cp "$WORK/cluster.gif" "$WORK"/cluster-plan.png "$WORK"/cluster-plan-empty.png \
   "$WORK"/cluster-replicas.png "$WORK"/cluster-replicas-4bit.png assets/
 ls -la assets/cluster.gif assets/cluster-plan.png assets/cluster-plan-empty.png \
