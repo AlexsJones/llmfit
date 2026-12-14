@@ -8044,12 +8044,37 @@ mod tests {
         let addr = listener.local_addr().expect("test listener addr");
         std::thread::spawn(move || {
             while let Ok((mut stream, _)) = listener.accept() {
-                let mut request = [0u8; 1024];
-                let count = stream.read(&mut request).expect("read test request");
-                let body = if request[..count].starts_with(b"GET /api/tags ") {
+                // Read the whole request, body included. Closing a socket
+                // with unread bytes makes Windows reset the connection, and
+                // the client then sees an error instead of the response.
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let count = stream.read(&mut chunk).expect("read test request");
+                    request.extend_from_slice(&chunk[..count]);
+                    let text = String::from_utf8_lossy(&request);
+                    let Some(head_end) = text.find("\r\n\r\n") else {
+                        if count == 0 {
+                            break;
+                        }
+                        continue;
+                    };
+                    let body_len = text[..head_end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if count == 0 || request.len() >= head_end + 4 + body_len {
+                        break;
+                    }
+                }
+                let body = if request.starts_with(b"GET /api/tags ") {
                     r#"{"models":[]}"#
                 } else {
-                    assert!(request[..count].starts_with(b"POST /api/pull "));
+                    assert!(request.starts_with(b"POST /api/pull "));
                     "{\"status\":\"success\"}\n"
                 };
                 let response = format!(
