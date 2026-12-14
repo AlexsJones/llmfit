@@ -562,9 +562,12 @@ What it does not do:
 - It does not choose the mix for you or weigh one model against another. You state the counts, and `max` only fills leftovers.
 - When an exact count is met, the choice among valid assignments is the first one found, which is not tuned to leave the most room for the `max` workloads.
 - Like `cluster plan`, it treats every GPU of the chosen nodes as free at the count saved by `cluster init`.
-- It is a CLI command; the TUI page lays out one family at a time.
 
-`--nodes`, `--context`, `--kv-quant` and `--min-fit` work as they do for `cluster plan`. `--json` prints `cluster`, `system`, `free`, `free_gpus` and `workloads`, where each workload has `family`, `precision`, `tp`, `requested` (null for `max`), `placed`, `placements` (per replica, `hostname` and `gpus`), `shortfall`, `narrower`, `model` (the fit for one replica) and `concurrency`. Other errors: `workload_invalid`, `replicas_invalid`, `family_not_found`, `family_ambiguous`.
+**In the TUI.** On the Cluster Plan page (`K`), press `/` and type the models joined by `+`, each written as a `-w` value: `GLM-5.3,precision=8bit,replicas=2 + DeepSeek-V4-Flash,replicas=3 + gemma-3-27b-it,replicas=max`. The list shows one row per model with its letter, and every GPU in the grid carries its model's letter and replica number. The footer gives the selected model's sessions per replica and across its replicas. `n`, `f`, `c` and `v` still apply; layout, TP and precision come from each model's own options.
+
+![Several models on the Cluster Plan page](../assets/cluster-place-tui.png)
+
+`--nodes`, `--context`, `--kv-quant` and `--min-fit` work as they do for `cluster plan`. `--json` prints `cluster`, `system`, `free`, `free_gpus` and `workloads`, where each workload has `family`, `precision`, `tp`, `requested` (null for `max`), `placed`, `placements` (per replica, `hostname` and `gpus`), `shortfall`, `narrower`, `model` (the fit for one replica) and `concurrency`. Other errors: `workload_invalid`, `family_not_found`, `family_ambiguous`.
 
 ## 4. Switching cluster mode on and off
 

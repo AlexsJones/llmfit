@@ -807,11 +807,8 @@ fn parse_replicas(raw: &str, json: bool) -> llmfit_core::placement::ReplicaReque
 }
 
 /// One `--workload`: `FAMILY[,precision=8bit][,tp=4][,replicas=2|max]`.
-/// Replicas default to 1.
 fn parse_workload(raw: &str, json: bool) -> llmfit_core::family::WorkloadSpec {
-    let mut parts = raw.split(',').map(str::trim);
-    let family = parts.next().unwrap_or_default().to_string();
-    let bad = |why: &str| -> ! {
+    llmfit_core::family::WorkloadSpec::parse(raw).unwrap_or_else(|why| {
         fail(
             json,
             "workload_invalid",
@@ -819,28 +816,7 @@ fn parse_workload(raw: &str, json: bool) -> llmfit_core::family::WorkloadSpec {
                 "--workload '{raw}': {why}. Write FAMILY[,precision=16bit|8bit|4bit][,tp=N][,replicas=N|max]."
             ),
         )
-    };
-    if family.is_empty() || family.contains('=') {
-        bad("the family name comes first");
-    }
-    let mut spec = llmfit_core::family::WorkloadSpec {
-        family,
-        precision: None,
-        tp: None,
-        replicas: llmfit_core::placement::ReplicaRequest::Exactly(1),
-    };
-    for part in parts.filter(|p| !p.is_empty()) {
-        match part.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
-            Some(("precision", v)) => spec.precision = Some(parse_precision_pin(v, json)),
-            Some(("tp", v)) => match v.parse::<u32>() {
-                Ok(n) if n > 0 => spec.tp = Some(n),
-                _ => bad("tp takes a number above 0"),
-            },
-            Some(("replicas", v)) => spec.replicas = parse_replicas(v, json),
-            _ => bad(&format!("'{part}' is not precision=, tp= or replicas=")),
-        }
-    }
-    spec
+    })
 }
 
 /// `cluster plan <family>`: rank a family against the saved cluster (or the

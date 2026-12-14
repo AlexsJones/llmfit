@@ -1675,7 +1675,7 @@ fn cluster_place_refusals_are_structured() {
     assert_eq!(kind(&["-w", "Glm-53"]).0, "family_not_found");
     assert_eq!(kind(&["-w", "Qwen3"]).0, "family_ambiguous");
     assert_eq!(kind(&["-w", "GLM-5.3,gpus=4"]).0, "workload_invalid");
-    assert_eq!(kind(&["-w", "GLM-5.3,replicas=0"]).0, "replicas_invalid");
+    assert_eq!(kind(&["-w", "GLM-5.3,replicas=0"]).0, "workload_invalid");
     // No workload at all is a clap rejection.
     let out = llmfit_with_home(&home, &kubectl)
         .args(["cluster", "place"])

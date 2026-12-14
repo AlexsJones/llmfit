@@ -1034,6 +1034,50 @@ pub struct WorkloadSpec {
     pub replicas: crate::placement::ReplicaRequest,
 }
 
+impl WorkloadSpec {
+    /// Parse `FAMILY[,precision=16bit|8bit|4bit][,tp=N][,replicas=N|max]`.
+    /// Replicas default to 1. `Err` says what is wrong with the text.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        use crate::placement::ReplicaRequest;
+        let mut parts = raw.split(',').map(str::trim);
+        let family = parts.next().unwrap_or_default().to_string();
+        if family.is_empty() || family.contains('=') {
+            return Err("the family name comes first".to_string());
+        }
+        let mut spec = WorkloadSpec {
+            family,
+            precision: None,
+            tp: None,
+            replicas: ReplicaRequest::Exactly(1),
+        };
+        for part in parts.filter(|p| !p.is_empty()) {
+            match part.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
+                Some(("precision", v)) => {
+                    spec.precision = Some(match v.to_lowercase().as_str() {
+                        "16bit" | "bf16" | "fp16" | "full" => ServedPrecision::Full,
+                        "8bit" | "fp8" => ServedPrecision::EightBit,
+                        "4bit" | "int4" => ServedPrecision::FourBit,
+                        _ => return Err(format!("precision '{v}' is not 16bit, 8bit or 4bit")),
+                    })
+                }
+                Some(("tp", v)) => match v.parse::<u32>() {
+                    Ok(n) if n > 0 => spec.tp = Some(n),
+                    _ => return Err("tp takes a number above 0".to_string()),
+                },
+                Some(("replicas", v)) if v.eq_ignore_ascii_case("max") => {
+                    spec.replicas = ReplicaRequest::Max
+                }
+                Some(("replicas", v)) => match v.parse::<u32>() {
+                    Ok(n) if n > 0 => spec.replicas = ReplicaRequest::Exactly(n),
+                    _ => return Err("replicas takes a number above 0 or max".to_string()),
+                },
+                _ => return Err(format!("'{part}' is not precision=, tp= or replicas=")),
+            }
+        }
+        Ok(spec)
+    }
+}
+
 /// Why a workload could not be turned into something to place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkloadError {
@@ -1476,6 +1520,30 @@ mod tests {
                     assert!(seen.insert((r.hostname.clone(), *g)));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn workload_spec_parses_its_options_and_says_what_is_wrong() {
+        use crate::placement::ReplicaRequest;
+        let spec = WorkloadSpec::parse(" GLM-5.3 , precision=FP8, tp=4 ,replicas=max").unwrap();
+        assert_eq!(spec.family, "GLM-5.3");
+        assert_eq!(spec.precision, Some(ServedPrecision::EightBit));
+        assert_eq!(spec.tp, Some(4));
+        assert_eq!(spec.replicas, ReplicaRequest::Max);
+        assert_eq!(
+            WorkloadSpec::parse("Qwen3").unwrap().replicas,
+            ReplicaRequest::Exactly(1)
+        );
+        for bad in [
+            "",
+            "tp=4",
+            "GLM-5.3,gpus=4",
+            "GLM-5.3,tp=0",
+            "GLM-5.3,replicas=0",
+            "GLM-5.3,precision=2bit",
+        ] {
+            assert!(WorkloadSpec::parse(bad).is_err(), "{bad}");
         }
     }
 
