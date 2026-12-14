@@ -432,6 +432,20 @@ pub struct MeasuredTps {
     pub match_grade: Option<HardwareMatch>,
 }
 
+pub fn gpu_matches_hardware_name(gpu_name: &str, hardware_name: &str) -> bool {
+    let haystack = gpu_name.to_lowercase();
+    let needle = hardware_name.to_lowercase();
+    contains_token(&haystack, &needle)
+}
+
+fn contains_token(haystack: &str, needle: &str) -> bool {
+    haystack.match_indices(needle).any(|(i, m)| {
+        let before = haystack[..i].chars().next_back();
+        let after = haystack[i + m.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
+}
+
 /// Find the embedded-cache hardware preset matching the detected GPU.
 pub fn cached_preset_for_specs(specs: &SystemSpecs) -> Option<&'static HardwarePreset> {
     // The Apple presets were measured on macOS (Metal). Under Asahi Linux,
@@ -439,10 +453,10 @@ pub fn cached_preset_for_specs(specs: &SystemSpecs) -> Option<&'static HardwareP
     if specs.is_apple_gpu_on_vulkan() {
         return None;
     }
-    let gpu = specs.gpu_name.as_deref()?.to_lowercase();
+    let gpu = specs.gpu_name.as_deref()?;
     HardwarePreset::all().iter().find(|p| {
         p.hardware_name
-            .is_some_and(|hw| gpu.contains(&hw.to_lowercase()))
+            .is_some_and(|hw| gpu_matches_hardware_name(gpu, hw))
     })
 }
 
@@ -1446,5 +1460,59 @@ mod tests {
             r#"{"id":"1","tokSOut":900.0,"batchSize":16,"model":{"hfId":"a/b"},"engine":{"engineName":"vllm","quantization":"FP8"}}"#,
         )];
         assert!(MeasuredTpsIndex::from_rows(&rows, "A100 (80 GB)").is_none());
+    }
+
+    fn preset_label(gpu: &str) -> Option<&'static str> {
+        cached_preset_for_specs(&specs("x", Some(gpu))).map(|p| p.label)
+    }
+
+    #[test]
+    fn preset_match_is_not_a_bare_substring() {
+        assert_eq!(preset_label("NVIDIA RTX A1000 6GB Laptop GPU"), None);
+        assert_eq!(preset_label("NVIDIA T400 4GB"), None);
+        assert_eq!(preset_label("NVIDIA T4G"), None);
+        assert_eq!(preset_label("NVIDIA GA100"), None);
+        assert_eq!(preset_label("Tesla T4"), Some("T4 (16 GB)"));
+    }
+
+    #[test]
+    fn preset_match_accepts_token_boundaries() {
+        assert_eq!(preset_label("A100"), Some("A100 (80 GB)"));
+        assert_eq!(preset_label("NVIDIA A100"), Some("A100 (80 GB)"));
+        assert_eq!(preset_label("A100 80GB PCIe"), Some("A100 (80 GB)"));
+        assert_eq!(preset_label("NVIDIA A100-SXM4-80GB"), Some("A100 (80 GB)"));
+        assert_eq!(preset_label("Tesla T4-16GB"), Some("T4 (16 GB)"));
+        assert_eq!(preset_label("t4"), Some("T4 (16 GB)"));
+        assert_eq!(
+            preset_label("NVIDIA-GeForce RTX 4090"),
+            Some("RTX 4090 (24 GB)")
+        );
+        assert_eq!(preset_label("Tesla/T4"), Some("T4 (16 GB)"));
+        assert_eq!(
+            preset_label("NVIDIA GeForce RTX 4090 (x2)"),
+            Some("RTX 4090 (24 GB)")
+        );
+    }
+
+    #[test]
+    fn preset_match_is_case_insensitive() {
+        assert_eq!(preset_label("nvidia a100-sxm4-80gb"), Some("A100 (80 GB)"));
+        assert_eq!(preset_label("TESLA t4"), Some("T4 (16 GB)"));
+        assert_eq!(
+            preset_label("nvidia geforce rtx 4090"),
+            Some("RTX 4090 (24 GB)")
+        );
+    }
+
+    #[test]
+    fn preset_match_keeps_regular_gpu_names() {
+        assert_eq!(
+            preset_label("NVIDIA GeForce RTX 4090"),
+            Some("RTX 4090 (24 GB)")
+        );
+        assert_eq!(
+            preset_label("NVIDIA GeForce RTX 3090"),
+            Some("RTX 3090 (24 GB)")
+        );
     }
 }

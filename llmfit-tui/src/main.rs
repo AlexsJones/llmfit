@@ -650,11 +650,25 @@ session adds one KV cache at the chosen context, so:
 The KV term is GQA- and layout-aware. This is a memory-capacity ceiling
 (sessions resident), not a throughput figure under concurrent load.
 
+INSTANCES MODE (--instances):
+  Counts separate instances instead, each with its own weights, runtime
+  overhead and KV cache, for setups that run one process per user or tenant.
+  One row per quantization llmfit considers for the model, or only --quant,
+  at --context (4k when omitted). On discrete GPUs instances pack per card,
+  against each card's free VRAM when every card reports it and its capacity
+  otherwise; an instance that fits no single card falls back to the pooled
+  VRAM and is flagged. In cluster mode each instance stays on one GPU, with
+  no pooled fallback. Unified memory is one pool per machine; without a GPU,
+  and for bitnet.cpp, the pool is available RAM. Every pool keeps the 2%
+  headroom fit keeps. --users does not apply.
+
 JSON OUTPUT (--json):
   fit_level and run_mode carry Rust variant names (TooTight, Gpu), which are
   deprecated. Add --codes for the machine codes (too_tight, gpu), with the
   display text under fit_label and run_mode_label; the next major release
-  makes them the default.
+  makes them the default. With --instances the document carries the rows
+  under the instances key, without fit_level or run_mode, so --codes is
+  refused there.
 
 PRECONDITIONS:
   Requires hardware detection. Use --memory / --profile to model other hardware.
@@ -669,7 +683,8 @@ EXIT CODES:
 AGENT USAGE:
   llmfit concurrency qwen2.5-32b --json
   llmfit concurrency llama-3.1-8b --context 32768
-  llmfit concurrency mistral-7b --users 16")]
+  llmfit concurrency mistral-7b --users 16
+  llmfit concurrency qwen2.5-32b --instances --context 8192 --json")]
     Concurrency {
         /// Model selector (name or unique partial name)
         model: String,
@@ -685,6 +700,10 @@ AGENT USAGE:
         /// Also report the largest context that fits this many concurrent sessions.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
         users: Option<u32>,
+        /// Count separate instances, each with its own weights and KV cache,
+        /// per quantization instead of sessions sharing one copy (issue #542).
+        #[arg(long, conflicts_with = "users")]
+        instances: bool,
     },
 
     /// Plan hardware requirements for a specific model configuration
@@ -794,6 +813,7 @@ AGENT USAGE:
   llmfit recommend --force-runtime llamacpp  # get llama.cpp results on Apple Silicon
   llmfit recommend --license apache-2.0,mit
   llmfit recommend --output-llamacpp  # include llama.cpp commands in output
+  llmfit --cluster recommend --family GLM-5.3  # best GLM-5.3 variant for the cluster
 
   JSON output is the default. Fields: { system: {...}, models: [{ name,
   provider, parameter_count, fit_level, run_mode, score, score_components
@@ -842,6 +862,14 @@ AGENT USAGE:
         /// Include suggested llama.cpp commands in output for llama.cpp-compatible models
         #[arg(long)]
         output_llamacpp: bool,
+
+        /// Rank the variants of one model family for vLLM serving instead
+        /// of the whole catalog, e.g. `--family GLM-5.3`. Each repo is sized
+        /// at the precision its name declares (BF16, FP8, 4-bit) and the
+        /// highest-fidelity variant that fits comes first. Formats vLLM does
+        /// not serve (EXL, GGUF, MLX) are left out. Best with `--cluster`
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["use_case", "force_runtime", "output_llamacpp"])]
+        family: Option<String>,
     },
 
     /// Download a GGUF model from HuggingFace for use with llama.cpp
@@ -1343,10 +1371,7 @@ fn detect_base_specs(overrides: &HardwareOverrides) -> (SystemSpecs, Option<Clus
                         "Cluster config declares GPUs on {} node(s) but gpu_vram_gb is unset (0.0); fit analysis would be meaningless.",
                         unset_vram.len()
                     ),
-                    &format!(
-                        "Pass --memory <per-GPU VRAM>, set gpu_vram_gb per node in {} (Ray reported no VRAM for these nodes), or re-run `llmfit cluster init` interactively.",
-                        shown_path
-                    ),
+                    &cluster_vram_unset_hint(cfg.is_from_kubernetes(), &shown_path),
                 );
             }
             if let Some(warning) = cfg.backend_warning() {
@@ -1511,6 +1536,23 @@ fn apply_hardware_overrides(mut specs: SystemSpecs, overrides: &HardwareOverride
     }
 
     specs
+}
+
+/// What to do about a cluster config whose GPU nodes have no VRAM figure,
+/// worded for where the config came from: Kubernetes discovery reads it
+/// from a node label, Ray discovery from the dashboard's GPU stats.
+fn cluster_vram_unset_hint(from_kubernetes: bool, shown_path: &str) -> String {
+    if from_kubernetes {
+        format!(
+            "Pass --memory <per-GPU VRAM>, or set gpu_vram_gb per node in {} (these nodes carry no nvidia.com/gpu.memory or amd.com/gpu.vram label).",
+            shown_path
+        )
+    } else {
+        format!(
+            "Pass --memory <per-GPU VRAM>, set gpu_vram_gb per node in {} (Ray reported no VRAM for these nodes), or re-run `llmfit cluster init` interactively.",
+            shown_path
+        )
+    }
 }
 
 /// Zero-VRAM GPU nodes that the CLI overrides do not resolve. A parseable
@@ -2462,6 +2504,13 @@ fn run_tui_inner(
     // Create app state (provider detection runs in background threads)
     let (specs, config) = detect_specs_and_config(overrides);
     let mut app = tui_app::App::with_specs_context_and_config(specs, context_limit, config);
+    // `--memory` gives the Cluster Plan page a per-GPU VRAM figure, as it
+    // does for `cluster plan`.
+    app.cluster_plan_gpu_memory_gb = overrides
+        .memory
+        .as_deref()
+        .and_then(llmfit_core::hardware::parse_memory_size)
+        .filter(|gb| *gb > 0.0);
     if api_key.is_some() {
         app.bench_api_key = api_key;
     }
@@ -2568,11 +2617,42 @@ fn run_recommend(
     codes: bool,
     csv: bool,
     output_llamacpp: bool,
+    family: Option<String>,
     overrides: &HardwareOverrides,
     context_limit: Option<u32>,
 ) {
     let (specs, config) = detect_specs_and_config(overrides);
     let db = ModelDatabase::new();
+
+    if let Some(family) = family {
+        // The family ranking sizes every repo for vLLM and takes no profile
+        // config, so refuse the pair rather than print default-config numbers
+        // under a profile's name (the same rule as --force-runtime below).
+        if config.is_some() {
+            let message = "--profile cannot be combined with --family yet";
+            if json && !csv {
+                display::display_json_error("family_profile_unsupported", message);
+            } else {
+                eprintln!("Error: {}", message);
+            }
+            std::process::exit(1);
+        }
+        run_recommend_family(
+            &family,
+            limit,
+            &min_fit,
+            &runtime_filter,
+            capability.as_deref(),
+            license.as_deref(),
+            json,
+            codes,
+            csv,
+            &specs,
+            &db,
+            context_limit,
+        );
+        return;
+    }
 
     // Parse --force-runtime into an InferenceRuntime if provided
     let forced_rt = force_runtime
@@ -2737,6 +2817,142 @@ fn run_recommend(
         } else {
             display::display_json_fits(&specs, &fits, codes);
         }
+    } else {
+        if !fits.is_empty() {
+            specs.display();
+        }
+        display::display_model_fits(&fits);
+    }
+}
+
+/// `recommend --family`: rank one model family's variants for vLLM serving
+/// on `specs`, highest served precision first.
+#[allow(clippy::too_many_arguments)]
+fn run_recommend_family(
+    family: &str,
+    limit: usize,
+    min_fit: &str,
+    runtime_filter: &str,
+    capability: Option<&str>,
+    license: Option<&str>,
+    json: bool,
+    codes: bool,
+    csv: bool,
+    specs: &SystemSpecs,
+    db: &ModelDatabase,
+    context_limit: Option<u32>,
+) {
+    let fail = |kind: &str, message: &str| -> ! {
+        if json && !csv {
+            display::display_json_error(kind, message);
+        } else {
+            eprintln!("Error: {}", message);
+        }
+        std::process::exit(1);
+    };
+    if family.trim().is_empty() {
+        fail(
+            "family_invalid",
+            "--family needs a model family name, e.g. GLM-5.3",
+        );
+    }
+    // The ranking sizes safetensors repos the way vLLM serves them, which
+    // describes nothing on a backend vLLM does not run on.
+    if !matches!(
+        specs.backend,
+        llmfit_core::hardware::GpuBackend::Cuda | llmfit_core::hardware::GpuBackend::Rocm
+    ) || !specs.has_gpu
+    {
+        fail(
+            "family_needs_vllm_hardware",
+            "--family ranks variants for vLLM serving, which needs NVIDIA (CUDA) or AMD (ROCm) GPUs; use it with --cluster, or on a machine with such a GPU",
+        );
+    }
+    if !matches!(runtime_filter.to_lowercase().as_str(), "any" | "vllm") {
+        fail(
+            "family_runtime_unsupported",
+            "--family ranks variants for vLLM serving; drop --runtime or pass --runtime vllm",
+        );
+    }
+    if capability.is_some() {
+        fail(
+            "family_filter_unsupported",
+            "--family cannot be combined with --capability: every variant of a family shares the base model's capabilities",
+        );
+    }
+    let min_level = match min_fit.to_lowercase().as_str() {
+        "perfect" => llmfit_core::fit::FitLevel::Perfect,
+        "good" => llmfit_core::fit::FitLevel::Good,
+        "marginal" => llmfit_core::fit::FitLevel::Marginal,
+        other => fail(
+            "min_fit_invalid",
+            &format!(
+                "Unknown --min-fit '{}'. Valid options: perfect, good, marginal",
+                other
+            ),
+        ),
+    };
+
+    let mut ranking = llmfit_core::family::rank_family(
+        db.get_all_models(),
+        family,
+        specs,
+        context_limit,
+        min_level,
+    );
+    if !ranking.ambiguous.is_empty() {
+        fail(
+            "family_ambiguous",
+            &format!(
+                "'{}' names several different models, so there is no one family to rank. Name one, for example: {}.",
+                family.trim(),
+                ranking.ambiguous.join(", ")
+            ),
+        );
+    }
+    if ranking.analysed == 0 && ranking.skipped.is_empty() {
+        fail(
+            "family_not_found",
+            &format!(
+                "No catalog model is named '{}'. Try `llmfit search {}` to see what the catalog calls it.",
+                family.trim(),
+                family.trim()
+            ),
+        );
+    }
+    if let Some(lic) = license {
+        ranking
+            .fits
+            .retain(|f| llmfit_core::models::matches_license_filter(&f.model.license, lic));
+    }
+
+    // What the ranking covered, on stderr so stdout stays one document.
+    let fitting = ranking.fits.len();
+    eprintln!(
+        "Family {}: {} vLLM-servable variant{} in the catalog, {} fit{}{}",
+        family.trim(),
+        ranking.analysed,
+        if ranking.analysed == 1 { "" } else { "s" },
+        fitting,
+        if fitting == 1 { "s" } else { "" },
+        ranking
+            .selection_reference
+            .as_deref()
+            .map_or(String::new(), |r| format!("; base repo {r}")),
+    );
+    for reason in llmfit_core::family::SkipReason::ALL {
+        let n = ranking.skipped.iter().filter(|(_, r)| *r == reason).count();
+        if n > 0 {
+            eprintln!("  left out {}: {}", n, reason.label());
+        }
+    }
+
+    let mut fits = ranking.fits;
+    fits.truncate(limit);
+    if csv {
+        display::display_csv_fits(&fits);
+    } else if json {
+        display::display_json_fits(specs, &fits, codes);
     } else {
         if !fits.is_empty() {
             specs.display();
@@ -3336,7 +3552,7 @@ fn run_plan(
     Ok(())
 }
 
-fn fmt_context_short(tokens: u32) -> String {
+pub(crate) fn fmt_context_short(tokens: u32) -> String {
     if tokens % 1024 == 0 {
         format!("{}k", tokens / 1024)
     } else {
@@ -3348,7 +3564,7 @@ fn fmt_context_short(tokens: u32) -> String {
 /// decimals at or above 0.01 GB, and MiB below that, so a sub-10-MiB KV cache
 /// (tiny models or short contexts) does not render as "0.00 GB" beside a large
 /// session count.
-fn fmt_gb_per_session(gb: f64) -> String {
+pub(crate) fn fmt_gb_per_session(gb: f64) -> String {
     if gb >= 0.01 {
         format!("{gb:.2} GB")
     } else {
@@ -3363,6 +3579,7 @@ fn run_concurrency(
     kv_quant: Option<String>,
     context: Option<u32>,
     users: Option<u32>,
+    instances: bool,
     json: bool,
     codes: bool,
     overrides: &HardwareOverrides,
@@ -3390,6 +3607,9 @@ fn run_concurrency(
     };
 
     let fit = ModelFit::analyze_with_context_limit(model, &specs, context_limit);
+    if instances {
+        return run_instances(&fit, &specs, quant, kv, context, json, context_limit);
+    }
     let quant = quant.unwrap_or_else(|| fit.best_quant.clone());
     let pool = fit.memory_available_gb;
 
@@ -3496,6 +3716,178 @@ fn run_concurrency(
     }
     println!();
     println!("  Memory-capacity ceiling (sessions resident), not a throughput figure under load.");
+
+    Ok(())
+}
+
+/// `concurrency --instances` (issue #542): separate instances, each with its
+/// own weights and KV cache, one row per quantization.
+fn run_instances(
+    fit: &ModelFit,
+    specs: &SystemSpecs,
+    quant: Option<String>,
+    kv: llmfit_core::models::KvQuant,
+    context: Option<u32>,
+    json: bool,
+    context_limit: Option<u32>,
+) -> Result<(), String> {
+    use llmfit_core::concurrency::{self, InstancePoolBasis, InstancePoolKind};
+
+    let quants = match quant {
+        Some(q) => vec![q],
+        None => concurrency::instance_quants(&fit.model, fit.runtime, specs.cluster_mode),
+    };
+    let requested = context.unwrap_or(concurrency::DEFAULT_INSTANCES_CONTEXT);
+    let pools = concurrency::instance_pools_at(
+        &fit.model,
+        specs,
+        concurrency::instances_context(&fit.model, requested, context_limit),
+    );
+    let est =
+        concurrency::estimate_instances(&fit.model, &pools, &quants, kv, requested, context_limit);
+
+    if json {
+        let payload = serde_json::json!({
+            "model": fit.model.name,
+            "mode": "instances",
+            "instances": est,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    let gb_list = |pools: &[f64]| {
+        pools
+            .iter()
+            .map(|gb| format!("{gb:.1}"))
+            .collect::<Vec<_>>()
+            .join(" / ")
+    };
+    let pool_line = match est.pool_kind {
+        InstancePoolKind::GpuCards => format!(
+            "{} GPU card{}, {} {} GB",
+            est.pools_gb.len(),
+            if est.pools_gb.len() == 1 { "" } else { "s" },
+            match est.pool_basis {
+                InstancePoolBasis::Free => "free VRAM",
+                InstancePoolBasis::Capacity => "VRAM capacity",
+            },
+            gb_list(&est.pools_gb)
+        ),
+        InstancePoolKind::UnifiedMemory => {
+            format!("unified memory {} GB", gb_list(&est.pools_gb))
+        }
+        InstancePoolKind::SystemRam => {
+            format!("system RAM, {} GB available", gb_list(&est.pools_gb))
+        }
+    };
+    let context_label = if est.clamped {
+        format!(
+            "{} (clamped from {})",
+            fmt_context_short(est.effective_context),
+            fmt_context_short(est.requested_context)
+        )
+    } else {
+        fmt_context_short(est.effective_context)
+    };
+    // Several pools: GPU cards, or the machines of a unified-memory cluster.
+    let show_pools = est.pools_gb.len() > 1;
+    let pool_word = if est.pool_kind == InstancePoolKind::GpuCards {
+        "card"
+    } else {
+        "pool"
+    };
+    let pool_header = format!("per {pool_word}");
+    let placement = |row: &concurrency::InstanceRow| {
+        if row.pooled {
+            "pooled".to_string()
+        } else {
+            row.per_pool
+                .iter()
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join("+")
+        }
+    };
+    let pool_width = est
+        .rows
+        .iter()
+        .map(|r| placement(r).len())
+        .max()
+        .unwrap_or(0)
+        .max(pool_header.len());
+    let quant_width = est
+        .rows
+        .iter()
+        .map(|r| r.quant.len())
+        .max()
+        .unwrap_or(0)
+        .max("quant".len());
+
+    specs.display();
+    println!();
+    println!("Separate-instance capacity - {}", fit.model.name);
+    println!(
+        "  context {} | KV {} | {}",
+        context_label,
+        est.kv_quant.label(),
+        pool_line
+    );
+    println!();
+    if show_pools {
+        println!(
+            "  {:<quant_width$}  {:>12}  {:>9}  {:<pool_width$}  {:>10}",
+            "quant", "per instance", "instances", pool_header, "left over"
+        );
+    } else {
+        println!(
+            "  {:<quant_width$}  {:>12}  {:>9}  {:>10}",
+            "quant", "per instance", "instances", "left over"
+        );
+    }
+    for row in &est.rows {
+        let left = format!("{:.2} GB", row.left_over_gb);
+        if show_pools {
+            println!(
+                "  {:<quant_width$}  {:>12}  {:>9}  {:<pool_width$}  {:>10}",
+                row.quant,
+                fmt_gb_per_session(row.per_instance_gb),
+                row.instances,
+                placement(row),
+                left
+            );
+        } else {
+            println!(
+                "  {:<quant_width$}  {:>12}  {:>9}  {:>10}",
+                row.quant,
+                fmt_gb_per_session(row.per_instance_gb),
+                row.instances,
+                left
+            );
+        }
+    }
+    println!();
+    if est.rows.iter().any(|r| r.pooled) {
+        println!(
+            "  pooled: no single {pool_word} holds one instance, so it is split across them, as fit assumes."
+        );
+    }
+    if est.pool_kind == InstancePoolKind::SystemRam && specs.has_gpu && !specs.cluster_mode {
+        println!(
+            "  system RAM: fit runs this model on the CPU here, so instances are placed in RAM."
+        );
+    }
+    if show_pools && !est.pooled_fallback {
+        println!(
+            "  cluster: each instance stays on one GPU; a split would need a tensor-parallel layout."
+        );
+    }
+    println!(
+        "  Memory-capacity ceiling: each instance holds its own weights, runtime overhead and KV cache."
+    );
 
     Ok(())
 }
@@ -3832,10 +4224,9 @@ fn resolve_bench_target(
             }
         }
         "vllm" => {
-            let url = url_override.clone().unwrap_or_else(|| {
-                let port = std::env::var("VLLM_PORT").unwrap_or_else(|_| "8000".to_string());
-                format!("http://localhost:{}", port)
-            });
+            let url = url_override
+                .clone()
+                .unwrap_or_else(llmfit_core::providers::vllm_url);
             match bench::detect_vllm_model(&url, model.as_deref()) {
                 Ok(model_name) => bench::BenchTarget::VLlm {
                     url,
@@ -4270,6 +4661,10 @@ fn codes_misuse(cli: &Cli) -> Option<&'static str> {
         return None;
     }
     let json = match &cli.command {
+        // The instances document has no fit_level or run_mode to recode.
+        Some(Commands::Concurrency {
+            instances: true, ..
+        }) => return Some("--codes does not apply to concurrency --instances"),
         None
         | Some(Commands::Fit { .. })
         | Some(Commands::Info { .. })
@@ -4562,6 +4957,7 @@ fn main() {
                 kv_quant,
                 context,
                 users,
+                instances,
             } => {
                 if let Err(err) = run_concurrency(
                     &model,
@@ -4569,6 +4965,7 @@ fn main() {
                     kv_quant,
                     context,
                     users,
+                    instances,
                     cli.json,
                     cli.codes,
                     &overrides,
@@ -4623,6 +5020,7 @@ fn main() {
                 license,
                 json,
                 output_llamacpp,
+                family,
             } => {
                 run_recommend(
                     limit,
@@ -4636,6 +5034,7 @@ fn main() {
                     cli.codes,
                     cli.csv,
                     output_llamacpp,
+                    family,
                     &overrides,
                     context_limit,
                 );
@@ -4789,7 +5188,9 @@ fn main() {
                 }
             }
 
-            Commands::Cluster { action } => cluster_cli::run(action, cli.json),
+            Commands::Cluster { action } => {
+                cluster_cli::run(action, cli.json, &overrides, context_limit)
+            }
         }
         return;
     }
@@ -4822,6 +5223,17 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    /// A Kubernetes-discovered config is not told that Ray reported no
+    /// VRAM (#1365).
+    #[test]
+    fn cluster_vram_unset_hint_names_the_discovery_source() {
+        let kube = super::cluster_vram_unset_hint(true, "cluster.toml");
+        assert!(!kube.contains("Ray"), "{kube}");
+        assert!(kube.contains("nvidia.com/gpu.memory") && kube.contains("--memory"));
+        let ray = super::cluster_vram_unset_hint(false, "cluster.toml");
+        assert!(ray.contains("Ray reported no VRAM"), "{ray}");
+    }
+
     use super::*;
     use llmfit_core::fit::{FitLevel, InferenceRuntime, RunMode, ScoreComponents};
     use llmfit_core::models::LlmModel;
@@ -4939,6 +5351,7 @@ mod tests {
                 total_ram_gb: 512.0,
                 cpu_cores: 64,
                 gpu_count: 4,
+                allocatable_gpu_count: Some(4),
                 unified_memory: false,
                 is_head,
                 backend: Some(llmfit_core::hardware::GpuBackend::Cuda),
@@ -4980,6 +5393,7 @@ mod tests {
             total_ram_gb: 384.0,
             cpu_cores: 60,
             gpu_count: 3,
+            allocatable_gpu_count: Some(3),
             unified_memory: true,
             is_head: true,
             backend: Some(llmfit_core::hardware::GpuBackend::Cuda),
@@ -5214,6 +5628,41 @@ mod tests {
         use clap::Parser;
         assert!(Cli::try_parse_from(["llmfit", "--profile", "x", "--cluster"]).is_err());
         assert!(Cli::try_parse_from(["llmfit", "--profile", "x", "--no-cluster"]).is_ok());
+    }
+
+    /// `--users` asks for sessions sharing one copy of the weights, which
+    /// `--instances` does not count (issue #542).
+    #[test]
+    fn concurrency_instances_rejects_users() {
+        use clap::Parser;
+        let ok = Cli::try_parse_from([
+            "llmfit",
+            "concurrency",
+            "qwen",
+            "--instances",
+            "--context",
+            "8192",
+        ])
+        .expect("--instances parses");
+        assert!(matches!(
+            ok.command,
+            Some(Commands::Concurrency {
+                instances: true,
+                context: Some(8192),
+                ..
+            })
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "llmfit",
+                "concurrency",
+                "qwen",
+                "--instances",
+                "--users",
+                "4"
+            ])
+            .is_err()
+        );
     }
 
     fn mock_fit(name: &str, fit_level: FitLevel) -> ModelFit {
