@@ -3662,6 +3662,12 @@ impl App {
         let index = self.cluster_plan_cursor.min(parts.len() - 1);
         parts.remove(index);
         self.cluster_plan_family = parts.join(" + ");
+        // Back to one model: the page's settings become that model's own.
+        if let [only] = parts.as_slice()
+            && let Ok(spec) = llmfit_core::family::WorkloadSpec::parse(only)
+        {
+            self.cluster_plan_apply_single_model(spec);
+        }
         self.recompute_cluster_plan_keeping_cursor();
     }
 
@@ -3795,16 +3801,17 @@ impl App {
         let Ok(spec) = llmfit_core::family::WorkloadSpec::parse(&self.cluster_plan_family) else {
             return;
         };
-        if spec.precision.is_some() {
-            self.cluster_plan_precision = spec.precision;
-        }
-        if spec.tp.is_some() {
-            self.cluster_plan_tp = spec.tp;
-        }
-        if spec.tp.is_some() || spec.replicas != llmfit_core::placement::ReplicaRequest::Exactly(1)
-        {
-            self.cluster_plan_replicas = true;
-        }
+        self.cluster_plan_apply_single_model(spec);
+    }
+
+    /// Make `spec` the one model the page plans. Precision, TP and replicas
+    /// all come from it, defaults included, so nothing is left over from a
+    /// model that was there before.
+    fn cluster_plan_apply_single_model(&mut self, spec: llmfit_core::family::WorkloadSpec) {
+        self.cluster_plan_precision = spec.precision;
+        self.cluster_plan_tp = spec.tp;
+        self.cluster_plan_replicas = spec.tp.is_some()
+            || spec.replicas != llmfit_core::placement::ReplicaRequest::Exactly(1);
         self.cluster_plan_family = spec.family;
     }
 
@@ -9851,6 +9858,22 @@ mod tests {
             app.cluster_plan_error
         );
         assert!(!app.cluster_plan_variants.is_empty());
+
+        // Removing the first of two leaves the second with its own
+        // settings, not the first one's.
+        app.cluster_plan_family = "GLM-5.3,precision=8bit,tp=8 + gemma-3-27b-it".to_string();
+        app.recompute_cluster_plan();
+        app.cluster_plan_cursor = 0;
+        app.cluster_plan_remove_model();
+        assert_eq!(app.cluster_plan_family, "gemma-3-27b-it");
+        assert_eq!(app.cluster_plan_precision, None);
+        assert_eq!(app.cluster_plan_tp, None);
+        assert!(!app.cluster_plan_replicas);
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
 
         // Options typed for one model are lifted the same way.
         app.cluster_plan_family = "GLM-5.3,precision=4bit,tp=4,replicas=max".to_string();
