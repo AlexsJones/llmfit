@@ -764,6 +764,26 @@ def test_gguf_probe_budget_goes_to_sourceless_popular_models_first():
     assert len(probes.probed) == 3
 
 
+def test_published_checkpoints_never_take_gguf_sources():
+    # ggml-org/Ergo-GGUF exists, and the 2026-12-14 run attached it to
+    # Amazon-FMR/Ergo. A non-empty gguf_sources makes the Rust side read the
+    # MXFP4 checkpoint as a GGUF master (is_prequantized() false), which
+    # failed hf_models_include_amazon_ergo. That run also left the hit in the
+    # restored probe cache, so the cached path must skip these repos too.
+    hit = [{"repo": "ggml-org/Ergo-GGUF", "provider": "ggml-org"}]
+    fresh = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    cache = {"Amazon-FMR/Ergo": {"sources": hit, "checked": fresh}}
+    models = [{"name": name, "format": fmt, "hf_downloads": 1}
+              for name, (fmt, _quant) in shm.PUBLISHED_QUANT.items()]
+    models.append({"name": "org/ordinary", "format": "gguf", "hf_downloads": 1})
+    with _FakeGgufProbes(cache) as probes:
+        assert shm.enrich_gguf_sources(models, threads=1) == 1
+    assert probes.probed == ["org/ordinary"]
+    for model in models[:-1]:
+        assert "gguf_sources" not in model, model["name"]
+    assert models[-1]["gguf_sources"], "ordinary models still enrich"
+
+
 def test_deferred_model_falls_back_to_its_expired_cache_entry():
     stale = {"org/model": {
         "sources": [{"repo": "unsloth/model-GGUF", "provider": "unsloth"}],
@@ -1422,6 +1442,7 @@ if __name__ == "__main__":
         test_unquantized_in_the_name_is_not_prequantized,
         test_gguf_probe_budget_goes_to_sourceless_popular_models_first,
         test_deferred_model_falls_back_to_its_expired_cache_entry,
+        test_published_checkpoints_never_take_gguf_sources,
         test_gguf_cache_is_saved_during_the_run_not_only_at_the_end,
         test_negative_gguf_probe_budget_probes_nothing,
         test_list_valued_expert_counts_do_not_crash_or_leak,
