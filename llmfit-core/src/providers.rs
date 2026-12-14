@@ -49,6 +49,7 @@ pub enum PullEvent {
 // Ollama provider
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct OllamaProvider {
     base_url: String,
     /// Fallback URL to try when `base_url` is unreachable.
@@ -166,6 +167,30 @@ impl OllamaProvider {
         format!("{}/api/{}", self.base_url.trim_end_matches('/'), path)
     }
 
+    fn fetch_tags(base_url: &str, timeout: std::time::Duration) -> Option<TagsResponse> {
+        let url = format!("{}/api/tags", base_url.trim_end_matches('/'));
+        let resp = ureq::get(&url)
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
+            .call()
+            .ok()?;
+        let tags: TagsResponse = resp.into_body().read_json().ok()?;
+        tags.models
+            .iter()
+            .all(|model| !model.name.trim().is_empty())
+            .then_some(tags)
+    }
+
+    fn available_base_url(&self, timeout: std::time::Duration) -> Option<&str> {
+        if Self::fetch_tags(&self.base_url, timeout).is_some() {
+            return Some(&self.base_url);
+        }
+        self.fallback_url
+            .as_deref()
+            .filter(|url| Self::fetch_tags(url, timeout).is_some())
+    }
+
     /// Delete a model from Ollama via its API.
     pub fn delete_model(&self, model_tag: &str) -> Result<(), String> {
         // Ollama DELETE /api/delete requires a JSON body.
@@ -193,45 +218,24 @@ impl OllamaProvider {
         }
     }
 
-    /// Single-pass startup probe to avoid duplicate `/api/tags` calls.
-    /// Returns `(available, installed_models)`.
-    /// When the primary URL (`localhost`) fails and a fallback (`127.0.0.1`)
-    /// is configured, the fallback is tried and—if successful—adopted as the
-    /// provider's base URL for all subsequent requests (pull, show, …).
+    /// Probe each `/api/tags` endpoint once during startup.
+    /// Returns `(available, installed_models, count)`.
+    /// Try the fallback when the primary endpoint has no valid model list.
+    /// Save the fallback URL only after it returns a valid model list.
     pub fn detect_with_installed(&mut self) -> (bool, HashSet<String>, usize) {
-        let set = HashSet::new();
-
-        let primary_ok = ureq::get(&self.api_url("tags"))
-            .config()
-            .timeout_global(Some(std::time::Duration::from_millis(800)))
-            .build()
-            .call();
-
-        let resp = match primary_ok {
-            Ok(r) => r,
-            Err(_) => {
-                // Primary URL failed — try the fallback if one is set.
-                let Some(ref fallback) = self.fallback_url.clone() else {
-                    return (false, set, 0);
-                };
-                let fallback_url = format!("{}/api/tags", fallback.trim_end_matches('/'));
-                let Ok(r) = ureq::get(&fallback_url)
-                    .config()
-                    .timeout_global(Some(std::time::Duration::from_millis(800)))
-                    .build()
-                    .call()
-                else {
-                    return (false, set, 0);
-                };
-                // Fallback worked: adopt it so that pull/show use 127.0.0.1.
-                self.base_url = fallback.clone();
-                self.fallback_url = None;
-                r
-            }
-        };
-
-        let Ok(tags): Result<TagsResponse, _> = resp.into_body().read_json() else {
-            return (true, set, 0);
+        let timeout = std::time::Duration::from_millis(800);
+        let tags = if let Some(tags) = Self::fetch_tags(&self.base_url, timeout) {
+            tags
+        } else {
+            let Some(fallback) = self.fallback_url.as_deref() else {
+                return (false, HashSet::new(), 0);
+            };
+            let Some(tags) = Self::fetch_tags(fallback, timeout) else {
+                return (false, HashSet::new(), 0);
+            };
+            self.base_url = fallback.to_string();
+            self.fallback_url = None;
+            tags
         };
         let (set, count) = build_installed_set(tags.models);
         (true, set, count)
@@ -241,15 +245,13 @@ impl OllamaProvider {
     /// The HashSet may have fewer entries than 2*count due to family-name deduplication,
     /// so `len() / 2` is unreliable for counting models.
     pub fn installed_models_counted(&self) -> (HashSet<String>, usize) {
-        let Ok(resp) = ureq::get(&self.api_url("tags"))
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(5)))
-            .build()
-            .call()
-        else {
-            return (HashSet::new(), 0);
-        };
-        let Ok(tags): Result<TagsResponse, _> = resp.into_body().read_json() else {
+        let timeout = std::time::Duration::from_secs(5);
+        let tags = Self::fetch_tags(&self.base_url, timeout).or_else(|| {
+            self.fallback_url
+                .as_deref()
+                .and_then(|url| Self::fetch_tags(url, timeout))
+        });
+        let Some(tags) = tags else {
             return (HashSet::new(), 0);
         };
         build_installed_set(tags.models)
@@ -389,12 +391,8 @@ impl ModelProvider for OllamaProvider {
     }
 
     fn is_available(&self) -> bool {
-        ureq::get(&self.api_url("tags"))
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(2)))
-            .build()
-            .call()
-            .is_ok()
+        let timeout = std::time::Duration::from_secs(2);
+        self.available_base_url(timeout).is_some()
     }
 
     fn installed_models(&self) -> HashSet<String> {
@@ -403,7 +401,7 @@ impl ModelProvider for OllamaProvider {
     }
 
     fn start_pull(&self, model_tag: &str) -> Result<PullHandle, String> {
-        let url = self.api_url("pull");
+        let provider = self.clone();
         let tag = model_tag.to_string();
         let (tx, rx) = std::sync::mpsc::channel();
 
@@ -413,6 +411,14 @@ impl ModelProvider for OllamaProvider {
         });
 
         std::thread::spawn(move || {
+            let Some(base_url) = provider.available_base_url(std::time::Duration::from_secs(2))
+            else {
+                let _ = tx.send(PullEvent::Error(
+                    "No valid Ollama endpoint is available".to_string(),
+                ));
+                return;
+            };
+            let url = format!("{}/api/pull", base_url.trim_end_matches('/'));
             let resp = ureq::post(&url)
                 .config()
                 .timeout_global(Some(std::time::Duration::from_secs(3600)))
@@ -7863,6 +7869,212 @@ mod tests {
             }
         });
         format!("http://{}", addr)
+    }
+
+    fn serve_ollama_pull_fixture() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().expect("test listener addr");
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 1024];
+                let count = stream.read(&mut request).expect("read test request");
+                let body = if request[..count].starts_with(b"GET /api/tags ") {
+                    r#"{"models":[]}"#
+                } else {
+                    assert!(request[..count].starts_with(b"POST /api/pull "));
+                    "{\"status\":\"success\"}\n"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write test response");
+            }
+        });
+        format!("http://{}", addr)
+    }
+
+    fn serve_blocked_ollama_tags_fixture() -> (
+        String,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().expect("test listener addr");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept tags request");
+            let mut request = [0u8; 1024];
+            let count = stream.read(&mut request).expect("read tags request");
+            assert!(request[..count].starts_with(b"GET /api/tags "));
+            entered_tx.send(()).expect("signal tags request");
+            release_rx.recv().expect("release tags response");
+            let body = r#"{"models":[]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write tags response");
+        });
+        (format!("http://{}", addr), entered_rx, release_tx)
+    }
+
+    const OLLAMA_TAGS_FIXTURE: &str = r#"{"models":[{"name":"qwen3:8b","size":123456789}]}"#;
+
+    #[test]
+    fn test_ollama_uses_valid_fallback_after_malformed_primary() {
+        let primary = serve_fixture("<html>not Ollama</html>");
+        let fallback = serve_fixture(OLLAMA_TAGS_FIXTURE);
+        let mut provider = OllamaProvider {
+            base_url: primary,
+            fallback_url: Some(fallback.clone()),
+        };
+
+        assert!(provider.is_available());
+        assert_eq!(provider.installed_models_counted().1, 1);
+        let (available, installed, count) = provider.detect_with_installed();
+        assert!(available);
+        assert_eq!(count, 1);
+        assert!(installed.contains("qwen3:8b"));
+        assert_eq!(provider.base_url, fallback);
+        assert_eq!(provider.fallback_url, None);
+    }
+
+    #[test]
+    fn test_ollama_pull_uses_available_fallback() {
+        let provider = OllamaProvider {
+            base_url: serve_fixture("<html>not Ollama</html>"),
+            fallback_url: Some(serve_ollama_pull_fixture()),
+        };
+
+        assert!(provider.is_available());
+        let handle = provider.start_pull("qwen3:8b").expect("start pull");
+        let event = handle
+            .receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("receive pull event");
+        assert!(matches!(event, PullEvent::Progress { .. }));
+        let event = handle
+            .receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("receive pull completion");
+        assert!(matches!(event, PullEvent::Done));
+    }
+
+    #[test]
+    fn test_ollama_pull_returns_before_tags_probe_finishes() {
+        let (base_url, entered_rx, release_tx) = serve_blocked_ollama_tags_fixture();
+        let provider = OllamaProvider {
+            base_url,
+            fallback_url: None,
+        };
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            handle_tx
+                .send(provider.start_pull("qwen3:8b"))
+                .expect("send pull handle");
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("receive tags request");
+        let result = handle_rx.recv_timeout(std::time::Duration::from_millis(250));
+        release_tx.send(()).expect("release tags response");
+        let _handle = result
+            .expect("pull returned before tags response")
+            .expect("start pull");
+    }
+
+    #[test]
+    fn test_ollama_pull_reports_invalid_endpoints_as_event() {
+        let provider = OllamaProvider {
+            base_url: serve_fixture("<html>not Ollama</html>"),
+            fallback_url: Some(serve_fixture(r#"{"models":null}"#)),
+        };
+
+        let handle = provider.start_pull("qwen3:8b").expect("start pull");
+        let event = handle
+            .receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("receive pull error");
+        assert!(
+            matches!(event, PullEvent::Error(message) if message == "No valid Ollama endpoint is available")
+        );
+    }
+
+    #[test]
+    fn test_ollama_rejects_malformed_fallback_without_changing_urls() {
+        let primary = "http://127.0.0.1:0".to_string();
+        let fallback = serve_fixture("<html>not Ollama</html>");
+        let mut provider = OllamaProvider {
+            base_url: primary.clone(),
+            fallback_url: Some(fallback.clone()),
+        };
+
+        assert!(!provider.is_available());
+        assert_eq!(provider.installed_models_counted(), (HashSet::new(), 0));
+        assert_eq!(provider.detect_with_installed(), (false, HashSet::new(), 0));
+        assert_eq!(provider.base_url, primary);
+        assert_eq!(provider.fallback_url.as_deref(), Some(fallback.as_str()));
+    }
+
+    #[test]
+    fn test_ollama_rejects_invalid_tag_shapes() {
+        for body in [
+            "<html>not Ollama</html>",
+            "{invalid json",
+            r#"{}"#,
+            r#"{"models":null}"#,
+            r#"{"models":[{}]}"#,
+            r#"{"models":[{"name":""}]}"#,
+            r#"{"models":[{"name":"  "}]}"#,
+        ] {
+            let base_url = serve_fixture(body);
+            let mut provider = OllamaProvider {
+                base_url,
+                fallback_url: None,
+            };
+            assert!(!provider.is_available(), "{body}");
+            assert_eq!(provider.installed_models_counted(), (HashSet::new(), 0));
+            assert_eq!(provider.detect_with_installed(), (false, HashSet::new(), 0));
+        }
+    }
+
+    #[test]
+    fn test_ollama_keeps_valid_primary_url() {
+        let primary = serve_fixture(OLLAMA_TAGS_FIXTURE);
+        let fallback = serve_fixture("<html>not Ollama</html>");
+        let mut provider = OllamaProvider {
+            base_url: primary.clone(),
+            fallback_url: Some(fallback.clone()),
+        };
+
+        assert_eq!(provider.detect_with_installed().2, 1);
+        assert_eq!(provider.base_url, primary);
+        assert_eq!(provider.fallback_url.as_deref(), Some(fallback.as_str()));
+    }
+
+    #[test]
+    fn test_ollama_accepts_empty_model_list() {
+        let primary = serve_fixture(r#"{"models":[]}"#);
+        let mut provider = OllamaProvider {
+            base_url: primary.clone(),
+            fallback_url: None,
+        };
+
+        assert!(provider.is_available());
+        assert_eq!(provider.installed_models_counted(), (HashSet::new(), 0));
+        assert_eq!(provider.detect_with_installed(), (true, HashSet::new(), 0));
+        assert_eq!(provider.base_url, primary);
     }
 
     #[test]
