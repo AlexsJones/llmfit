@@ -51,7 +51,7 @@ Cluster configured: 3 nodes, 0 GB total VRAM
 
 `ray get-auth-token` prints the token Ray uses on the machine you run it on (see Ray's [token authentication guide](https://docs.ray.io/en/latest/ray-security/token-auth.html)), so run it where the cluster's token lives. The token is only sent in the request's `Authorization` header. It is never written to `cluster.toml` or printed. The plain-HTTP warning appears whenever discovery uses `http://` to anything other than localhost.
 
-**What you see.** A `cluster.toml` in your config directory (`~/.config/llmfit/cluster.toml` on Linux):
+**What you see.** A `cluster.toml` in your config directory (`~/.config/llmfit/cluster.toml` on Linux, `~/Library/Application Support/llmfit/cluster.toml` on macOS, `%APPDATA%\llmfit\cluster.toml` on Windows):
 
 ```toml
 version = 1
@@ -356,7 +356,7 @@ Error: Invalid cluster config ~/.config/llmfit/cluster.toml: cluster config vers
 ```
 $ llmfit cluster init --kubeconfig ~/.kube/nscale.yaml
 Cluster configured: 8 nodes, 11460 GB total VRAM
-ℹ️  64 of 64 allocatable GPUs are free on 8 nodes; the saved config is a snapshot of this moment, so re-run `llmfit cluster init --kubeconfig` before relying on it later
+ℹ️  64 of 64 allocatable GPUs are free on 8 nodes; the saved config is a snapshot of this moment, so re-run `llmfit cluster init --kubeconfig ~/.kube/nscale.yaml` before relying on it later
 ```
 
 **What you see.** The same `cluster.toml` as the other sources, one entry per GPU node:
@@ -393,7 +393,7 @@ Where each field comes from:
 ```
 $ llmfit cluster init --kubernetes --context prod -l nvidia.com/gpu.product=NVIDIA-B200
 Cluster configured: 6 nodes, 7879 GB total VRAM
-ℹ️  44 of 64 allocatable GPUs are free on 6 nodes; the saved config is a snapshot of this moment, so re-run `llmfit cluster init --kubeconfig` before relying on it later
+ℹ️  44 of 64 allocatable GPUs are free on 6 nodes; the saved config is a snapshot of this moment, so re-run `llmfit cluster init --kubernetes --context prod -l nvidia.com/gpu.product=NVIDIA-B200` before relying on it later
 ℹ️  Left out 2 nodes with every GPU allocated: b200-7, b200-8
 ℹ️  Nodes have different numbers of free GPUs (8/8/8/8/8/4); pipeline layouts are sized by the node with the fewest
 ```
@@ -448,7 +448,7 @@ On a single 8-GPU node (1,432 GB) the 16-bit weights no longer fit, so the first
 
 ![The Cluster Plan page, with the selected layout highlighted in the GPU grid](../assets/cluster-plan.png)
 
-**What you run.** `cluster plan` ranks a family the same way `recommend --family` does, but reads the saved `cluster.toml` itself, so there is no `--cluster` flag to remember. It also estimates how many concurrent sessions the chosen pool holds for each variant, and takes two planning overrides: `--nodes N` plans against the first N GPU-bearing nodes in the saved order, and `--precision` keeps only one served precision (`16bit`/`bf16`, `8bit`/`fp8` or `4bit`/`int4`).
+**What you run.** `cluster plan` ranks a family the same way `recommend --family` does, but reads the saved `cluster.toml` itself, so there is no `--cluster` flag to remember. It also estimates how many concurrent sessions the chosen pool holds for each variant, and takes two planning overrides: `--nodes` plans against the first N GPU-bearing nodes in the saved order (`--nodes 2`) or against named ones (`--nodes b200-1,b200-3`), and `--precision` keeps only one served precision (`16bit`/`bf16`, `8bit`/`fp8` or `4bit`/`int4`).
 
 ```
 $ llmfit cluster plan GLM-5.3 --nodes 1 --precision 8bit -n 2
@@ -477,11 +477,56 @@ Concurrent-session capacity - destr8803/GLM-5.3-224E-FP8-MAN (8-bit)
 
 **What you see.** The table and the summary are the ones `recommend --family` prints. `--nodes 1` shrinks the pool to 1,432 GB, so the 16-bit repos drop out and the 8-bit repos rank first. The concurrency ladder is for the top variant only; the other variants get a one-line summary. The pool is the memory the variant's TP/PP shard spans, not the whole cluster, so a variant that shards over fewer GPUs reports a smaller pool.
 
-**What the overrides do not do** (CLI and TUI alike). `--nodes` restricts the pool; it does not pack replicas, so one copy still spreads over the largest valid TP. `--precision` filters the ranked list and does not re-rank it. A family name that matches nothing in the catalog fails with close names (`family_not_found`). A name that is only a prefix of several different models (`Llama-3.1`, `Qwen3`) is refused with model names to choose from (`family_ambiguous`), and a name never matches part of a version number, so `MiniMax-M2` does not take in `MiniMax-M2.7`. `--profile` cannot be combined with `--family` (`family_profile_unsupported`). Beyond that, a family whose repos are all left out (GGUF only, say) is not an error and prints the "left out" lines with no variants. A saved cluster with no `gpu_vram_gb` is refused (`cluster_vram_unset`) unless `--memory <per-GPU VRAM>` supplies it, and one that mixes GPU backends is refused (`cluster_mixed_backends`), as with `--cluster`. A pipeline-parallel variant's session count is sized stage by stage, and its concurrency pool is the total over all stages; a tensor-parallel group wider than the model's KV heads pays for its extra KV copies in the session count. The global `--max-context` caps the fit as it does for `recommend --family`, with or without `--context`; the ladder keeps the requested length and marks it clamped. `--users N` adds `max_context_for_target` to each model in the JSON and cannot be combined with `--csv`. On the TUI page, `--memory` at launch supplies the per-GPU VRAM the same way. Lastly, `--json` prints one document with `cluster`, `system` and `models`, where each model carries its `precision` and `concurrency`.
+**What the overrides do not do** (CLI and TUI alike). `--nodes` restricts the pool; on its own it does not pack replicas, so one copy still spreads over the largest valid TP (see [Replicas and a stated layout](#replicas-and-a-stated-layout) for `--tp`, `--pp` and `--replicas`). A hostname that is not a GPU-bearing node of the saved cluster fails with `cluster_plan_unknown_nodes`. `--precision` filters the ranked list and does not re-rank it. A family name that matches nothing in the catalog fails with close names (`family_not_found`). A name that is only a prefix of several different models (`Llama-3.1`, `Qwen3`) is refused with model names to choose from (`family_ambiguous`), and a name never matches part of a version number, so `MiniMax-M2` does not take in `MiniMax-M2.7`. `--profile` cannot be combined with `--family` (`family_profile_unsupported`). Beyond that, a family whose repos are all left out (GGUF only, say) is not an error and prints the "left out" lines with no variants. A saved cluster with no `gpu_vram_gb` is refused (`cluster_vram_unset`) unless `--memory <per-GPU VRAM>` supplies it, and one that mixes GPU backends is refused (`cluster_mixed_backends`), as with `--cluster`. A pipeline-parallel variant's session count is sized stage by stage, and its concurrency pool is the total over all stages; a tensor-parallel group wider than the model's KV heads pays for its extra KV copies in the session count. The global `--max-context` caps the fit as it does for `recommend --family`, with or without `--context`; the ladder keeps the requested length and marks it clamped. `--users N` adds `max_context_for_target` to each model in the JSON and cannot be combined with `--csv`. On the TUI page, `--memory` at launch supplies the per-GPU VRAM the same way. Lastly, `--json` prints one document with `cluster`, `system` and `models`, where each model carries its `precision` and `concurrency`.
 
-**In the TUI.** Press `K` for the Cluster Plan page: the ranked variants on the left, one row per node on the right with each GPU drawn as a block. Blocks held by the selected variant's shard are highlighted, so moving through the list shows where each layout lands. `/` types a different family, and `r` reloads the saved cluster, so a `cluster init` run in another terminal shows up without restarting llmfit. The page takes the same planning settings as the CLI, each on one key that steps through its values: `p` precision (any, 16-bit, 8-bit, 4-bit), `n` nodes (all, then 1 up to the GPU-node count), `f` min fit (perfect, good, marginal), `c` context (ladder, or one length), `v` KV quantization, and `u` users, which adds how far the context goes with that many sessions at once. The settings line under the family shows the current values.
+**In the TUI.** Press `K` for the Cluster Plan page: the ranked variants on the left, one row per node on the right with each GPU drawn as a block. Blocks held by the selected variant's shard are highlighted, so moving through the list shows where each layout lands. `/` types a different family, and `r` reloads the saved cluster, so a `cluster init` run in another terminal shows up without restarting llmfit. The page takes the same planning settings as the CLI, each on one key that steps through its values: `p` precision (any, 16-bit, 8-bit, 4-bit), `n` nodes (all, then 1 up to the GPU-node count), `f` min fit (perfect, good, marginal), `c` context (ladder, or one length), `v` KV quantization, and `u` users, which adds how far the context goes with that many sessions at once. `m` switches between one copy and replicas, and `t` steps the replicas' TP size (see [Replicas and a stated layout](#replicas-and-a-stated-layout)). The settings line under the family shows the current values.
 
 ---
+
+### Replicas and a stated layout
+
+Plain `cluster plan` sizes one copy over the widest split that fits. Three flags lay out replicas instead:
+
+- `--replicas N|max` places N replicas, or as many as fit. Without `--tp`, each variant uses the narrowest tensor-parallel group that holds it on one node, which places the most replicas.
+- `--tp N` states the group size. If no node has N GPUs, the group spans nodes, and llmfit warns that every token then crosses the interconnect, which the speed estimate does not model.
+- `--pp N` (with `--tp`) states a pipeline: N stages, one per node, each a `--tp` group.
+
+```sh
+$ llmfit cluster plan GLM-5.3 --precision 8bit --replicas max -n 1
+...
+Replicas - JANGQ-AI/GLM-5.3-FP8 (8-bit) at TP=8, 8 GPUs each
+  placed: 1 (the most that fit)
+  replica 1: b200-1 GPUs 0-7
+  free: b200-2 GPUs 0-6 (7 GPUs)
+  not placed: replica 2 needs 8 free GPUs on one node; the most free on any node is 7 (b200-2)
+  TP=4 needs 196 GB per GPU; each GPU has 179 GB
+  per replica: pool 1432.0 GB | weights+overhead 753.8 GB resident | 678.2 GB for KV | quant FP8 | KV fp16
+         4k       14.62 GB        46 sessions per replica        46 across 1 replica
+```
+
+![Replicas on the Cluster Plan page: each replica numbered on its own GPUs](../assets/cluster-replicas.png)
+
+**In the TUI.** On the Cluster Plan page (`K`), `m` switches the layout between one copy and replicas, which is `--replicas max`. `t` steps the TP size: `auto` (the narrowest group that holds each variant on one node), then 1, 2, 4 and so on up to the pool's GPU count, which is `--tp`. The ranking's last column becomes the replica count. In the grid every replica's GPUs carry its number on its own colour, free GPUs are light and GPUs held by other pods are dim. Under the grid are the count placed, the reason the next replica does not fit, and why a narrower group was not used. The footer gives sessions per replica and across all replicas. A 4-bit repo that fits 4 GPUs packs more replicas onto the same nodes:
+
+![A 4-bit variant at TP=4: more replicas on the same nodes](../assets/cluster-replicas-4bit.png)
+
+The page has no key for `--pp` or for an exact replica count; use the CLI for those.
+
+The CLI example above is a cluster of one 8-GPU and one 7-GPU B200 node. The table rows, the memory figures and the session ladder all describe one replica's GPUs, not the whole cluster. Every GPU on a node is given the smallest per-GPU VRAM in the cluster, as the rest of cluster mode does.
+
+The placement is a fixed procedure, so the same cluster and flags always give the same answer, whatever order the nodes are saved in:
+
+1. Nodes are taken in hostname order; a replica takes the lowest free GPU indices on its node.
+2. A node-local replica goes on the node with the fewest free GPUs that still holds it, so emptier nodes stay whole.
+3. A pipeline replica takes one stage on each of the nodes with the most free GPUs.
+4. A group wider than any node fills from the nodes with the most free GPUs, so it spans as few as possible.
+5. No GPU is used twice. Placement stops when the request is met or the next replica does not fit, and the reason is printed with its numbers.
+
+For node-local and pipeline layouts, `--replicas max` is the most replicas any assignment could place. The solver (`llmfit-core/src/placement.rs`) is tested against every cluster of up to four nodes with up to eight GPUs each.
+
+A layout is only offered if the fit accepts it: the split must be one vLLM takes for the model (the attention heads must divide by it) and the replica's GPUs must hold the weights. If no variant runs at a stated layout, the command fails with `cluster_plan_layout_unfit`. If `--replicas N` cannot be met by any variant, it fails with `cluster_plan_replicas_infeasible` and says how many fit and why the next does not; `--replicas max` never fails for that reason. `--csv` cannot be combined with these flags (`layout_needs_table_or_json`).
+
+With `--json`, the document gains a top-level `layout` (`tp`, `pp`, `replicas` as asked) and each model gains `replicas`: `tp`, `pp`, `gpus_per_replica`, `requested` (null for `max`), `placed`, `cross_node_tp`, `placements` (per replica, `groups` of `hostname` and `gpus` indices: one group for a node-local replica, one per stage for a pipeline, one per node for a spanning group), `free` (same shape), `free_gpus`, `shortfall` and `narrower` (why the next narrower split was not used). GPU indices count a node's GPUs from 0; they are not device IDs, and llmfit does not know which GPUs are in use.
 
 ## 4. Switching cluster mode on and off
 
@@ -508,7 +553,7 @@ Cluster config removed.
 | `llmfit cluster init --kubeconfig <path>` | Non-interactive discovery of GPU nodes through `kubectl`, recording the GPUs no unfinished pod has requested. `--kubernetes` (alias `--k8s`) uses kubectl's own kubeconfig lookup. `--context <name>` picks a context, `--selector`/`-l <labels>` limits the nodes read, and `--total-capacity` counts every allocatable GPU without listing pods. Cordoned, `NotReady`, fully allocated and CPU-only nodes are left out. Writes `cluster.toml`. |
 | `LLMFIT_KUBECTL` | The binary to run instead of `kubectl` on `PATH` (for example `oc`). |
 | `recommend --family <name>` | Ranks one model family's vLLM-servable repos, each sized at the precision its name declares, highest precision that fits first. Needs CUDA or ROCm GPUs, so it is normally used with `--cluster`. Cannot be combined with `--use-case`, `--force-runtime`, `--capability` or `--output-llamacpp`. |
-| `llmfit cluster plan <family>` | Ranks a family's vLLM-servable repos against the saved cluster, like `recommend --family`, and adds a concurrent-session estimate per variant. Flags: `--nodes N` (first N GPU-bearing nodes), `--precision 16bit\|8bit\|4bit`, `--context`, `--kv-quant`, `--users`, `--min-fit`, `-n`/`--limit`, `--csv`. `--json` prints `cluster`, `system` and `models`. Errors include `cluster_not_configured` and `family_not_found` (with close names). |
+| `llmfit cluster plan <family>` | Ranks a family's vLLM-servable repos against the saved cluster, like `recommend --family`, and adds a concurrent-session estimate per variant. Flags: `--nodes N` (first N GPU-bearing nodes) or `--nodes a,b` (named nodes), `--tp N`, `--pp N` and `--replicas N\|max` (lay out replicas), `--precision 16bit\|8bit\|4bit`, `--context`, `--kv-quant`, `--users`, `--min-fit`, `-n`/`--limit`, `--csv`. `--json` prints `cluster`, `system` and `models`. Errors include `cluster_not_configured` and `family_not_found` (with close names). |
 | `llmfit cluster status` | Prints the saved cluster. Add `--json` for machine-readable output. |
 | `llmfit cluster clear` | Deletes the saved cluster config. |
 | `--cluster` / `--no-cluster` | Score against the saved cluster, or skip it and hide the hint. |
@@ -534,8 +579,8 @@ How llmfit sizes a cluster:
 - **One pipeline shape.** Pipelines are one stage per node with an even layer split. TP groups that span nodes inside a pipeline, more stages than nodes, and uneven or memory-weighted splits (`VLLM_PP_LAYER_PARTITION`) aren't modelled; a model that would need one shows as `… needs a layout llmfit does not model`. Mixed nodes are sized by the fewest GPUs per node and the smallest card.
 - **Speed is a ceiling.** Multi-node tok/s uses a flat interconnect factor and, for pipelines, an uncalibrated per-hop placeholder (#1227). Neither has been measured. Treat it as an upper bound.
 - **Memory is optimistic.** Per-GPU runtime overhead and per-architecture KV-cache layouts aren't counted yet. KV replication is counted for standard attention; MLA models (DeepSeek V2/V3, Kimi K2) aren't adjusted.
-- **Planned, not here yet:** measured pipeline hop costs (#1227), replica counts per cluster, and an `--emit vllm` launch command.
+- **Planned, not here yet:** measured pipeline hop costs (#1227), placing several different models on one cluster (#1377), and an `--emit vllm` launch command.
 - **Kubernetes free capacity is a snapshot.** The free-GPU count is taken once, at `cluster init`, and goes stale as pods start and stop. It counts whole-GPU requests for `nvidia.com/gpu` and `amd.com/gpu` only: GPUs handed out through DRA claims, time-slicing or MPS replicas, and renamed resources are not understood. RAM and CPU are node capacity, not what is free. Taints and quotas are not checked.
 - **Family ranking reads names.** Precision and "modified weights" come from the repo name, so a repo that names neither is sized at the catalog's label. Repacked 4-bit repos keep the catalog's parameter count, which for some is the packed tensor count, so their memory can be understated.
-- **One big split, not replicas.** On a cluster with room to spare, the planner still spreads one copy over the largest valid TP (TP=64 above) and does not yet prefer the fewest nodes per copy or count replicas. `cluster plan --nodes N` narrows the pool the same way, but it does not pack replicas either.
+- **One big split unless you ask for replicas.** On a cluster with room to spare, plain `cluster plan`, `--cluster` and the TUI's default layout still spread one copy over the largest valid TP (TP=64 above). `cluster plan --replicas`, `--tp` and `--pp`, or `m` on the TUI page, lay out replicas of one model instead. Nothing yet places several different models on one cluster, and nothing reads which GPUs are busy: the layout assumes every GPU of the chosen nodes is free.
 - **No orchestration, ever.** llmfit reads Ray or Kubernetes once, at setup. It never launches, schedules or changes anything on the cluster.

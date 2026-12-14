@@ -3831,6 +3831,21 @@ pub fn gpu_memory_bandwidth_gbps(name: &str) -> Option<f64> {
     }
 
     // ── NVIDIA Data Center / Professional ──────────────────────────
+    // Blackwell. GB200/GB300 are the Grace superchips, which report the
+    // B200/B300 GPU on them; matching the shorter name covers both.
+    // B300 (Blackwell Ultra): 288 GB HBM3e, ~9.6 TB/s.
+    if lower.contains("b300") {
+        return Some(9600.0);
+    }
+    // B200 and B100: 192 GB HBM3e, 8 TB/s.
+    if lower.contains("b200") || lower.contains("b100") {
+        return Some(8000.0);
+    }
+    // GB10 (DGX Spark): 128 GB unified LPDDR5X, 273 GB/s. After B100, so
+    // "GB100" is not read as a GB10.
+    if lower.contains("gb10") {
+        return Some(273.0);
+    }
     if lower.contains("h100 sxm") {
         return Some(3350.0);
     }
@@ -6822,6 +6837,33 @@ deviceName         = Apple M1 Max (G13C C0)
         );
         assert_eq!(super::gpu_memory_bandwidth_gbps("NVIDIA L40S"), Some(864.0));
         assert_eq!(super::gpu_memory_bandwidth_gbps("NVIDIA L4"), Some(300.0));
+    }
+
+    // ── bandwidth: NVIDIA Blackwell data center (#1365) ──────────────
+
+    #[test]
+    fn test_bandwidth_nvidia_blackwell_datacenter() {
+        // Names as nvidia-smi, GPU Feature Discovery and Ray spell them.
+        for name in ["NVIDIA B200", "B200", "NVIDIA GB200", "NVIDIA B100"] {
+            assert_eq!(
+                super::gpu_memory_bandwidth_gbps(name),
+                Some(8000.0),
+                "{name}"
+            );
+        }
+        for name in ["NVIDIA B300", "GB300"] {
+            assert_eq!(
+                super::gpu_memory_bandwidth_gbps(name),
+                Some(9600.0),
+                "{name}"
+            );
+        }
+        assert_eq!(super::gpu_memory_bandwidth_gbps("NVIDIA GB10"), Some(273.0));
+        // Neighbouring names keep their own figures.
+        assert_eq!(
+            super::gpu_memory_bandwidth_gbps("NVIDIA H200"),
+            Some(4800.0)
+        );
     }
 
     // ── bandwidth: Apple Silicon all variants ────────────────────────

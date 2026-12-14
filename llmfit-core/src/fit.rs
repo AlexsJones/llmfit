@@ -508,27 +508,60 @@ pub(crate) fn pipeline_layout(
         (1..=per_node)
             .rev()
             .filter(|tp| per_node % tp == 0)
-            .find_map(|tp| {
-                if tensor_parallel_layout(model, tp) != TpLayout::Valid {
-                    return None;
-                }
-                let stage = pipeline_busiest_stage(
-                    model,
-                    model.quantization.as_str(),
-                    ctx,
-                    KvQuant::Fp16,
-                    tp,
-                    pp,
-                );
-                let stage_pool = per_gpu * f64::from(tp);
-                (stage.gb <= quant_budget(stage_pool)).then_some(PipelineChoice {
-                    tp,
-                    pp,
-                    stage,
-                    stage_pool,
-                })
-            })
+            .find_map(|tp| pipeline_choice(model, ctx, per_gpu, tp, pp))
     })
+}
+
+/// The pipeline layout `tp` x `pp`, if vLLM accepts a `tp`-way split of this
+/// model and the busiest stage fits its GPUs.
+fn pipeline_choice(
+    model: &LlmModel,
+    ctx: u32,
+    per_gpu: f64,
+    tp: u32,
+    pp: u32,
+) -> Option<PipelineChoice> {
+    if tensor_parallel_layout(model, tp) != TpLayout::Valid {
+        return None;
+    }
+    let stage = pipeline_busiest_stage(
+        model,
+        model.quantization.as_str(),
+        ctx,
+        KvQuant::Fp16,
+        tp,
+        pp,
+    );
+    let stage_pool = per_gpu * f64::from(tp);
+    (stage.gb <= quant_budget(stage_pool)).then_some(PipelineChoice {
+        tp,
+        pp,
+        stage,
+        stage_pool,
+    })
+}
+
+/// [`pipeline_layout`] for one stated layout instead of a search: `pp`
+/// stages (at least 2, no more than the GPU nodes or the layers), each `tp`
+/// GPUs that one node can supply.
+pub(crate) fn pinned_pipeline_layout(
+    model: &LlmModel,
+    system: &SystemSpecs,
+    ctx: u32,
+    per_gpu: f64,
+    tp: u32,
+    pp: u32,
+) -> Option<PipelineChoice> {
+    let per_node = system.cluster_min_gpus_per_node()?;
+    let gpu_nodes = system.cluster_node_gpu_counts.len() as u32;
+    let layers_ok = model
+        .num_hidden_layers
+        .filter(|&l| l > 0)
+        .is_none_or(|layers| pp <= layers);
+    if pp < 2 || pp > gpu_nodes || tp == 0 || tp > per_node || !layers_ok {
+        return None;
+    }
+    pipeline_choice(model, ctx, per_gpu, tp, pp)
 }
 
 /// Memory fit -- does the model fit in the available memory pool?
@@ -770,7 +803,7 @@ impl ModelFit {
         system: &SystemSpecs,
         context_limit: Option<u32>,
     ) -> Self {
-        Self::analyze_inner(model, system, context_limit, None, None)
+        Self::analyze_inner(model, system, context_limit, None, None, None)
     }
 
     /// Analyze with an optional runtime override. When `force_runtime` is
@@ -784,7 +817,7 @@ impl ModelFit {
         context_limit: Option<u32>,
         force_runtime: Option<InferenceRuntime>,
     ) -> Self {
-        Self::analyze_inner(model, system, context_limit, force_runtime, None)
+        Self::analyze_inner(model, system, context_limit, force_runtime, None, None)
     }
 
     /// Analyze with a custom calculation configuration.
@@ -794,7 +827,30 @@ impl ModelFit {
     pub fn analyze_with_config(model: &LlmModel, system: &SystemSpecs, config: CalcConfig) -> Self {
         // Merge config context_cap with a default if not set
         let context_limit = config.context_cap;
-        Self::analyze_inner(model, system, context_limit, None, Some(config))
+        Self::analyze_inner(model, system, context_limit, None, Some(config), None)
+    }
+
+    /// Analyze for vLLM on a cluster, sized only as the pipeline-parallel
+    /// layout `tp` x `pp`: `pp` stages, one per node, each a `tp`-way
+    /// tensor-parallel group. The automatic choice prefers a single-stage
+    /// split whenever one fits, so a caller that wants the figures for a
+    /// pipeline it has decided on asks here. The result has
+    /// `pp_size == Some(pp)` only when that layout is valid and fits.
+    pub fn analyze_for_pipeline(
+        model: &LlmModel,
+        system: &SystemSpecs,
+        context_limit: Option<u32>,
+        tp: u32,
+        pp: u32,
+    ) -> Self {
+        Self::analyze_inner(
+            model,
+            system,
+            context_limit,
+            Some(InferenceRuntime::Vllm),
+            None,
+            Some((tp, pp)),
+        )
     }
 
     fn analyze_inner(
@@ -803,6 +859,8 @@ impl ModelFit {
         context_limit: Option<u32>,
         force_runtime: Option<InferenceRuntime>,
         config: Option<CalcConfig>,
+        // Cluster mode: size this pipeline layout (TP, PP) and nothing else.
+        pipeline_pin: Option<(u32, u32)>,
     ) -> Self {
         let config = config.unwrap_or_default();
         let mut notes = Vec::new();
@@ -919,6 +977,20 @@ impl ModelFit {
                     ));
                     None
                 }
+                // llama.cpp and vLLM cannot load MLX weights. Pre-quantized
+                // MLX repos already default to vLLM, so forcing it changes
+                // nothing there.
+                Some(rt)
+                    if rt != InferenceRuntime::Mlx
+                        && model.is_mlx_model()
+                        && !(rt == InferenceRuntime::Vllm && model.is_prequantized()) =>
+                {
+                    notes.push(format!(
+                        "Ignoring force_runtime={}: it cannot load MLX weights",
+                        rt.label()
+                    ));
+                    None
+                }
                 other => other,
             };
             if let Some(rt) = forced {
@@ -1005,7 +1077,7 @@ impl ModelFit {
                 .map(|(q, mem)| (q, mem + full_extra))
             };
             let chosen = (1..=gpus.max(1)).rev().find_map(|tp| {
-                if tensor_parallel_layout(model, tp) != TpLayout::Valid {
+                if pipeline_pin.is_some() || tensor_parallel_layout(model, tp) != TpLayout::Valid {
                     return None;
                 }
                 let tp_pool = per_gpu * tp as f64;
@@ -1024,7 +1096,9 @@ impl ModelFit {
             // stage per node, each stage a TP group inside its node. Not
             // tried when the unchecked full split already fits, so that
             // result is unchanged.
-            let pipelined = if chosen.is_none()
+            let pipelined = if let Some((tp, pp)) = pipeline_pin {
+                pinned_pipeline_layout(model, system, estimation_ctx, per_gpu, tp, pp)
+            } else if chosen.is_none()
                 && !(full_layout == TpLayout::Unverified && choose_full().is_some())
             {
                 pipeline_layout(model, system, estimation_ctx, per_gpu)
@@ -3328,6 +3402,27 @@ mod tests {
             assert!(
                 fit.notes.iter().any(|n| n.starts_with("Ignoring force_runtime=")
                     && n.contains("cluster mode")),
+                "notes: {:?}",
+                fit.notes
+            );
+        }
+    }
+
+    #[test]
+    fn forced_runtime_that_cannot_load_mlx_weights_is_ignored() {
+        let mut model = test_model("7B", 8.0, Some(8.0));
+        model.name = "mlx-community/test-model-4bit".to_string();
+        let mut system = test_system(32.0, true, Some(32.0));
+        system.backend = GpuBackend::Metal;
+        system.unified_memory = true;
+
+        for rt in [InferenceRuntime::LlamaCpp, InferenceRuntime::Vllm] {
+            let fit = ModelFit::analyze_with_forced_runtime(&model, &system, None, Some(rt));
+            assert_eq!(fit.runtime, InferenceRuntime::Mlx);
+            assert!(
+                fit.notes
+                    .iter()
+                    .any(|n| n.starts_with("Ignoring force_runtime=") && n.contains("MLX weights")),
                 "notes: {:?}",
                 fit.notes
             );

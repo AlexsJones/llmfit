@@ -21,5 +21,7 @@ trap 'rm -rf "$WORK"' EXIT
 cp assets/cluster.tape assets/cluster-demo.toml "$WORK/"
 (cd "$WORK" && vhs cluster.tape)
 
-cp "$WORK/cluster.gif" "$WORK/cluster-plan.png" "$WORK/cluster-plan-empty.png" assets/
-ls -la assets/cluster.gif assets/cluster-plan.png assets/cluster-plan-empty.png
+cp "$WORK/cluster.gif" "$WORK"/cluster-plan.png "$WORK"/cluster-plan-empty.png \
+  "$WORK"/cluster-replicas.png "$WORK"/cluster-replicas-4bit.png assets/
+ls -la assets/cluster.gif assets/cluster-plan.png assets/cluster-plan-empty.png \
+  assets/cluster-replicas.png assets/cluster-replicas-4bit.png

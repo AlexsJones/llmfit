@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.24](https://github.com/AlexsJones/llmfit/compare/v1.1.23...v1.1.24) (2026-12-13)
+
+
+### Bug Fixes
+
+* **cluster:** Blackwell bandwidth, Kubernetes wording in VRAM refusal and snapshot note ([#1366](https://github.com/AlexsJones/llmfit/issues/1366)) ([7cd0b5f](https://github.com/AlexsJones/llmfit/commit/7cd0b5fb6ee259cff2d7a3787a0d5ee6e7b8086e))
+
 ## [1.1.23](https://github.com/AlexsJones/llmfit/compare/v1.1.22...v1.1.23) (2026-12-12)
 
 

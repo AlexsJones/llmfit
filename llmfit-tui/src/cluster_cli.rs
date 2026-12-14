@@ -87,6 +87,8 @@ SIDE EFFECTS:
 EXAMPLES:
   llmfit cluster plan GLM-5.3
   llmfit cluster plan GLM-5.3 --nodes 4 --precision 8bit --users 8
+  llmfit cluster plan GLM-5.3 --precision 8bit --replicas max
+  llmfit cluster plan GLM-5.3 --tp 4 --replicas 2 --nodes b200-1,b200-2
   llmfit cluster plan GLM-5.3 --json")]
     Plan {
         /// Model family to rank, e.g. GLM-5.3
@@ -103,9 +105,24 @@ EXAMPLES:
         /// Keep only one served precision: 16bit|bf16|fp16|full, 8bit|fp8, or 4bit|int4
         #[arg(long, value_name = "PRECISION")]
         precision: Option<String>,
-        /// Plan against only the first N GPU-bearing nodes of the saved cluster
-        #[arg(long, value_name = "N")]
-        nodes: Option<usize>,
+        /// Plan against only some GPU-bearing nodes of the saved cluster:
+        /// a number N for the first N, or a comma-separated list of
+        /// hostnames
+        #[arg(long, value_name = "N|HOSTS")]
+        nodes: Option<String>,
+        /// Lay out replicas with this tensor-parallel size each, instead of
+        /// one copy over the widest valid split. A size no single node can
+        /// supply spans nodes (with a warning)
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        tp: Option<u32>,
+        /// Pipeline stages per replica, one per node, each a --tp group
+        #[arg(long, value_name = "N", requires = "tp", value_parser = clap::value_parser!(u32).range(1..))]
+        pp: Option<u32>,
+        /// Replicas to place: a number, or `max` for as many as fit. Without
+        /// --tp, each variant uses the narrowest group that holds it on one
+        /// node. Reports which GPUs each replica takes and which stay free
+        #[arg(long, value_name = "N|max")]
+        replicas: Option<String>,
         /// Minimum fit level to keep: perfect, good, or marginal (default)
         #[arg(long, default_value = "marginal")]
         min_fit: String,
@@ -348,6 +365,9 @@ pub(crate) fn run(
             users,
             precision,
             nodes,
+            tp,
+            pp,
+            replicas,
             min_fit,
             limit,
             csv,
@@ -358,6 +378,7 @@ pub(crate) fn run(
             users,
             precision,
             nodes,
+            LayoutFlags { tp, pp, replicas },
             &min_fit,
             limit,
             csv,
@@ -473,6 +494,118 @@ fn parse_precision_pin(raw: &str, json: bool) -> llmfit_core::family::ServedPrec
     }
 }
 
+/// What `--nodes` was given: a count of leading GPU nodes, or hostnames.
+#[derive(Debug, PartialEq, Eq)]
+enum NodesFlag {
+    First(usize),
+    Named(Vec<String>),
+}
+
+fn parse_nodes_flag(raw: &str) -> NodesFlag {
+    match raw.trim().parse::<usize>() {
+        Ok(n) => NodesFlag::First(n),
+        Err(_) => NodesFlag::Named(
+            raw.split(',')
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .map(str::to_string)
+                .collect(),
+        ),
+    }
+}
+
+/// `cluster plan`'s layout flags as given.
+struct LayoutFlags {
+    tp: Option<u32>,
+    pp: Option<u32>,
+    replicas: Option<String>,
+}
+
+impl LayoutFlags {
+    /// The layout to plan, or `None` when no layout flag was given and the
+    /// plan stays one copy over the widest valid split.
+    fn request(&self, json: bool) -> Option<llmfit_core::family::LayoutRequest> {
+        use llmfit_core::placement::ReplicaRequest;
+        if self.tp.is_none() && self.pp.is_none() && self.replicas.is_none() {
+            return None;
+        }
+        let replicas = match self.replicas.as_deref().map(str::trim) {
+            None => ReplicaRequest::Max,
+            Some(r) if r.eq_ignore_ascii_case("max") => ReplicaRequest::Max,
+            Some(r) => match r.parse::<u32>() {
+                Ok(n) if n > 0 => ReplicaRequest::Exactly(n),
+                _ => fail(
+                    json,
+                    "replicas_invalid",
+                    &format!("--replicas takes a number above 0 or `max`, not '{r}'."),
+                ),
+            },
+        };
+        Some(llmfit_core::family::LayoutRequest {
+            tp: self.tp,
+            pp: self.pp,
+            replicas,
+        })
+    }
+}
+
+/// A placement names GPUs by hostname and index, so two GPU nodes with one
+/// hostname cannot be told apart in it.
+fn refuse_duplicate_hostnames(json: bool, cluster: &ClusterConfig) {
+    let repeated = cluster.duplicate_gpu_hostnames();
+    if !repeated.is_empty() {
+        fail(
+            json,
+            "cluster_duplicate_hostnames",
+            &format!(
+                "More than one GPU node in the cluster config is named {}, so a placement could not say which node a GPU is on. Give each node its own hostname in cluster.toml.",
+                repeated.join(", ")
+            ),
+        );
+    }
+}
+
+/// Fail for a family name that is ambiguous or matched nothing at all. A
+/// family whose repos were all left out did match, and is not an error.
+fn refuse_unresolved_family(
+    json: bool,
+    family: &str,
+    ambiguous: &[String],
+    nothing_matched: bool,
+    suggestions: &[String],
+) {
+    if !ambiguous.is_empty() {
+        fail(
+            json,
+            "family_ambiguous",
+            &format!(
+                "'{}' names several different models, so there is no one family to rank. Name one, for example: {}.",
+                family.trim(),
+                ambiguous.join(", ")
+            ),
+        );
+    }
+    // Not found only when no catalog name matched. A family whose repos were
+    // all left out (GGUF only, say) did match, and the summary below says why
+    // none of them is servable.
+    if nothing_matched {
+        let message = if suggestions.is_empty() {
+            format!(
+                "No catalog model is named '{}'. Try `llmfit search {}` to see what the catalog calls it.",
+                family.trim(),
+                family.trim()
+            )
+        } else {
+            format!(
+                "No catalog model is named '{}'. Close catalog names: {}.",
+                family.trim(),
+                suggestions.join(", ")
+            )
+        };
+        fail(json, "family_not_found", &message);
+    }
+}
+
 /// `cluster plan <family>`: rank a family against the saved cluster (or the
 /// first `--nodes N` of it), optionally pinned to one served precision, with
 /// a concurrency estimate attached to each surviving variant.
@@ -483,7 +616,8 @@ fn run_cluster_plan(
     kv_quant: Option<String>,
     users: Option<u32>,
     precision: Option<String>,
-    nodes: Option<usize>,
+    nodes: Option<String>,
+    layout: LayoutFlags,
     min_fit: &str,
     limit: usize,
     csv: bool,
@@ -491,6 +625,14 @@ fn run_cluster_plan(
     overrides: &crate::HardwareOverrides,
     context_limit: Option<u32>,
 ) {
+    let layout = layout.request(json);
+    if csv && layout.is_some() {
+        fail(
+            json,
+            "layout_needs_table_or_json",
+            "--tp, --pp and --replicas cannot be combined with --csv; use the table or --json",
+        );
+    }
     // CSV rows are the fit table and have no column for the answer.
     if csv && users.is_some() {
         fail(
@@ -509,14 +651,44 @@ fn run_cluster_plan(
         Err(e) => fail(json, "cluster_config_invalid", &e),
     };
 
-    let sub_cluster = match nodes {
+    let sub_cluster = match nodes.as_deref().map(parse_nodes_flag) {
         None => cluster.clone(),
-        Some(0) => fail(
+        Some(NodesFlag::Named(hostnames)) => {
+            cluster
+                .gpu_nodes_named(&hostnames)
+                .unwrap_or_else(|unknown| {
+                    let known: Vec<&str> = cluster
+                        .nodes
+                        .iter()
+                        .filter(|n| n.gpu_count > 0)
+                        .map(|n| n.hostname.as_str())
+                        .collect();
+                    fail(
+                        json,
+                        "cluster_plan_unknown_nodes",
+                        &format!(
+                            "--nodes names {}, which {} of the saved cluster. GPU nodes: {}.",
+                            if unknown.is_empty() {
+                                "no hostnames".to_string()
+                            } else {
+                                unknown.join(", ")
+                            },
+                            if unknown.len() == 1 {
+                                "is not a GPU-bearing node"
+                            } else {
+                                "are not GPU-bearing nodes"
+                            },
+                            known.join(", ")
+                        ),
+                    )
+                })
+        }
+        Some(NodesFlag::First(0)) => fail(
             json,
             "cluster_plan_not_enough_nodes",
             "--nodes must be at least 1.",
         ),
-        Some(n) => {
+        Some(NodesFlag::First(n)) => {
             let available = cluster.gpu_node_count();
             cluster.first_gpu_nodes(n).unwrap_or_else(|| {
                 fail(
@@ -610,53 +782,64 @@ fn run_cluster_plan(
     };
 
     let db = llmfit_core::models::ModelDatabase::new();
+    // `--context` sizes the fit at that length, and the global
+    // `--max-context` (or OLLAMA_CONTEXT_LENGTH) caps it either way, as
+    // it does for `recommend --family`. The ladder keeps the requested
+    // length and marks it clamped.
+    let fit_context = match (context, context_limit) {
+        (Some(c), Some(cap)) => Some(c.min(cap)),
+        (c, cap) => c.or(cap),
+    };
+    if let Some(request) = layout {
+        refuse_duplicate_hostnames(json, &sub_cluster);
+        let plan = llmfit_core::family::plan_family_layout(
+            db.get_all_models(),
+            family,
+            &sub_cluster,
+            &|pool| crate::apply_hardware_overrides(pool.to_system_specs(), overrides),
+            fit_context,
+            min_level,
+            precision_pin,
+            &contexts,
+            kv,
+            request,
+        );
+        refuse_unresolved_family(
+            json,
+            family,
+            &plan.ambiguous,
+            plan.analysed == 0 && plan.skipped.is_empty(),
+            &plan.suggestions,
+        );
+        print_layout_plan(
+            family,
+            plan,
+            request,
+            &sub_cluster,
+            &specs,
+            users,
+            limit,
+            json,
+        );
+        return;
+    }
     let plan = llmfit_core::family::plan_family(
         db.get_all_models(),
         family,
         &specs,
-        // `--context` sizes the fit at that length, and the global
-        // `--max-context` (or OLLAMA_CONTEXT_LENGTH) caps it either way, as
-        // it does for `recommend --family`. The ladder keeps the requested
-        // length and marks it clamped.
-        match (context, context_limit) {
-            (Some(c), Some(cap)) => Some(c.min(cap)),
-            (c, cap) => c.or(cap),
-        },
+        fit_context,
         min_level,
         precision_pin,
         &contexts,
         kv,
     );
-    if !plan.ambiguous.is_empty() {
-        fail(
-            json,
-            "family_ambiguous",
-            &format!(
-                "'{}' names several different models, so there is no one family to rank. Name one, for example: {}.",
-                family.trim(),
-                plan.ambiguous.join(", ")
-            ),
-        );
-    }
-    // Not found only when no catalog name matched. A family whose repos were
-    // all left out (GGUF only, say) did match, and the summary below says why
-    // none of them is servable.
-    if plan.analysed == 0 && plan.skipped.is_empty() {
-        let message = if plan.suggestions.is_empty() {
-            format!(
-                "No catalog model is named '{}'. Try `llmfit search {}` to see what the catalog calls it.",
-                family.trim(),
-                family.trim()
-            )
-        } else {
-            format!(
-                "No catalog model is named '{}'. Close catalog names: {}.",
-                family.trim(),
-                plan.suggestions.join(", ")
-            )
-        };
-        fail(json, "family_not_found", &message);
-    }
+    refuse_unresolved_family(
+        json,
+        family,
+        &plan.ambiguous,
+        plan.analysed == 0 && plan.skipped.is_empty(),
+        &plan.suggestions,
+    );
 
     let fitting = plan.variants.len();
     eprintln!(
@@ -772,6 +955,304 @@ fn run_cluster_plan(
                 );
             }
         }
+    }
+}
+
+/// `b200-1 GPUs 0-7`, or `stage 1 b200-1 GPUs 0-3 | stage 2 b200-2 GPUs 0-3`
+/// for a pipeline, or the nodes joined with `+` for a group that spans them.
+fn replica_line(
+    replica: &llmfit_core::placement::ReplicaPlacement,
+    shape: llmfit_core::placement::ReplicaShape,
+) -> String {
+    let group = |g: &llmfit_core::placement::NodeAllocation| {
+        format!(
+            "{} GPU{} {}",
+            g.hostname,
+            if g.gpus.len() == 1 { "" } else { "s" },
+            llmfit_core::placement::gpu_ranges(&g.gpus)
+        )
+    };
+    if shape.pp > 1 {
+        replica
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| format!("stage {} {}", i + 1, group(g)))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    } else {
+        replica
+            .groups
+            .iter()
+            .map(group)
+            .collect::<Vec<_>>()
+            .join(" + ")
+    }
+}
+
+/// `1 of 2 requested`, or `1 (max)`.
+fn placed_label(packing: &llmfit_core::placement::Packing) -> String {
+    match packing.requested {
+        Some(n) => format!("{} of {} requested", packing.replicas.len(), n),
+        None => format!("{} (the most that fit)", packing.replicas.len()),
+    }
+}
+
+fn free_gpu_count(packing: &llmfit_core::placement::Packing) -> usize {
+    packing.free.iter().map(|g| g.gpus.len()).sum()
+}
+
+fn layout_json(v: &llmfit_core::family::LayoutVariant) -> serde_json::Value {
+    serde_json::json!({
+        "tp": v.packing.shape.tp,
+        "pp": v.packing.shape.pp,
+        "gpus_per_replica": v.packing.shape.gpus(),
+        "requested": v.packing.requested,
+        "placed": v.packing.replicas.len(),
+        "cross_node_tp": v.packing.cross_node_tp,
+        "placements": v.packing.replicas,
+        "free": v.packing.free,
+        "free_gpus": free_gpu_count(&v.packing),
+        "shortfall": v.packing.shortfall,
+        "narrower": v.narrower,
+    })
+}
+
+/// Print a family laid out as replicas (`cluster plan --tp/--pp/--replicas`).
+/// Each variant's fit and session estimate describe one replica.
+#[allow(clippy::too_many_arguments)]
+fn print_layout_plan(
+    family: &str,
+    plan: llmfit_core::family::LayoutPlan,
+    request: llmfit_core::family::LayoutRequest,
+    cluster: &ClusterConfig,
+    specs: &llmfit_core::hardware::SystemSpecs,
+    users: Option<u32>,
+    limit: usize,
+    json: bool,
+) {
+    let stated = request.tp.map(|tp| llmfit_core::placement::ReplicaShape {
+        tp,
+        pp: request.pp.unwrap_or(1),
+    });
+    if plan.variants.is_empty() && plan.analysed > 0 {
+        let message = match stated {
+            Some(shape) => format!(
+                "No {} variant runs as {} on this cluster: the split is not one vLLM accepts for the model, the cluster cannot supply the GPUs, or a replica's GPUs do not hold it. Run `llmfit cluster plan {}` to see the layout llmfit picks.",
+                family.trim(),
+                shape.label(),
+                family.trim()
+            ),
+            None => format!(
+                "No {} variant fits on a single node of this cluster, so there is no node-local replica to place. Pass --tp N to state a wider group (it will span nodes), or run `llmfit cluster plan {}` for one copy over the whole cluster.",
+                family.trim(),
+                family.trim()
+            ),
+        };
+        fail(json, "cluster_plan_layout_unfit", &message);
+    }
+    // An exact replica count nobody can meet is a refusal, with the numbers
+    // for the best-ranked variant.
+    if let Some(best) = plan.variants.first()
+        && plan.variants.iter().all(|v| v.packing.is_short())
+    {
+        let mut message = format!(
+            "{} replicas of {} do not fit: {} at {} places {}",
+            best.packing.requested.unwrap_or(0),
+            family.trim(),
+            best.variant.fit.model.name,
+            best.packing.shape.label(),
+            best.packing.replicas.len()
+        );
+        if let Some(why) = &best.packing.shortfall {
+            message.push_str(&format!("; {why}"));
+        }
+        if let Some(narrower) = &best.narrower {
+            message.push_str(&format!(". {narrower}"));
+        }
+        message.push('.');
+        fail(json, "cluster_plan_replicas_infeasible", &message);
+    }
+
+    let fitting = plan.variants.len();
+    let mut variants = plan.variants;
+    // With an exact count, variants that meet it come first (each group in
+    // ranking order), so `-n` cannot hide every working choice behind a
+    // higher-ranked variant that places fewer.
+    variants.sort_by_key(|v| v.packing.is_short());
+    eprintln!(
+        "Family {}: {} vLLM-servable variant{} in the catalog, {} fit{} a replica's GPUs on {}, {} GPUs{}",
+        family.trim(),
+        plan.analysed,
+        if plan.analysed == 1 { "" } else { "s" },
+        fitting,
+        if fitting == 1 { "s" } else { "" },
+        llmfit_core::cluster::nodes_label(cluster.node_count()),
+        cluster.total_gpu_count(),
+        plan.selection_reference
+            .as_deref()
+            .map_or(String::new(), |r| format!("; base repo {r}")),
+    );
+    for reason in llmfit_core::family::SkipReason::ALL {
+        let n = plan.skipped.iter().filter(|(_, r)| *r == reason).count();
+        if n > 0 {
+            eprintln!("  left out {}: {}", n, reason.label());
+        }
+    }
+    variants.truncate(limit);
+    if let Some(v) = variants.iter().find(|v| v.packing.cross_node_tp) {
+        eprintln!(
+            "⚠️  {} is wider than any node, so each replica's tensor-parallel group spans nodes: every token crosses the interconnect, which the speed estimate does not model.",
+            v.packing.shape.label()
+        );
+    }
+
+    if json {
+        let mut doc = serde_json::json!({
+            "cluster": cluster_json_fragment(cluster),
+            "system": crate::serve_shared::system_json(specs),
+            "layout": {
+                "tp": request.tp,
+                "pp": request.pp,
+                "replicas": match request.replicas {
+                    llmfit_core::placement::ReplicaRequest::Max => serde_json::json!("max"),
+                    llmfit_core::placement::ReplicaRequest::Exactly(n) => serde_json::json!(n),
+                },
+            },
+        });
+        let models: Vec<serde_json::Value> = variants
+            .iter()
+            .map(|v| {
+                let mut m = crate::serve_shared::fit_to_json(&v.variant.fit);
+                if let Some(obj) = m.as_object_mut() {
+                    obj.insert(
+                        "precision".to_string(),
+                        serde_json::json!(v.variant.precision.label()),
+                    );
+                    obj.insert(
+                        "concurrency".to_string(),
+                        serde_json::json!(v.variant.concurrency),
+                    );
+                    obj.insert(
+                        "max_context_for_target".to_string(),
+                        serde_json::json!(
+                            users.and_then(|u| v.variant.concurrency.max_context_for(u))
+                        ),
+                    );
+                    obj.insert("replicas".to_string(), layout_json(v));
+                }
+                m
+            })
+            .collect();
+        doc["models"] = serde_json::json!(models);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&doc).expect("JSON serialization failed")
+        );
+        return;
+    }
+
+    let fits: Vec<llmfit_core::fit::ModelFit> =
+        variants.iter().map(|v| v.variant.fit.clone()).collect();
+    if !fits.is_empty() {
+        specs.display();
+        println!("Each row is one replica: its memory and speed are for that replica's GPUs.");
+    }
+    crate::display::display_model_fits(&fits);
+    let Some(top) = variants.first() else {
+        return;
+    };
+    let shape = top.packing.shape;
+    println!();
+    println!(
+        "Replicas - {} ({}) at {}, {} GPU{} each",
+        top.variant.fit.model.name,
+        top.variant.precision.label(),
+        shape.label(),
+        shape.gpus(),
+        if shape.gpus() == 1 { "" } else { "s" }
+    );
+    println!("  placed: {}", placed_label(&top.packing));
+    for (i, replica) in top.packing.replicas.iter().enumerate() {
+        println!("  replica {}: {}", i + 1, replica_line(replica, shape));
+    }
+    if top.packing.free.is_empty() {
+        println!("  free: none");
+    } else {
+        println!(
+            "  free: {} ({} GPU{})",
+            top.packing
+                .free
+                .iter()
+                .map(|g| format!(
+                    "{} GPU{} {}",
+                    g.hostname,
+                    if g.gpus.len() == 1 { "" } else { "s" },
+                    llmfit_core::placement::gpu_ranges(&g.gpus)
+                ))
+                .collect::<Vec<_>>()
+                .join(", "),
+            free_gpu_count(&top.packing),
+            if free_gpu_count(&top.packing) == 1 {
+                ""
+            } else {
+                "s"
+            }
+        );
+    }
+    if let Some(why) = &top.packing.shortfall {
+        println!("  not placed: {why}");
+    }
+    if let Some(narrower) = &top.narrower {
+        println!("  {narrower}");
+    }
+    let placed = top.packing.replicas.len() as u64;
+    println!(
+        "  per replica: pool {:.1} GB | weights+overhead {:.1} GB resident | {:.1} GB for KV | quant {} | KV {}",
+        top.variant.concurrency.pool_gb,
+        top.variant.concurrency.weights_resident_gb,
+        top.variant.concurrency.kv_budget_gb,
+        top.variant.concurrency.quant,
+        top.variant.concurrency.kv_quant.label()
+    );
+    for slot in &top.variant.concurrency.ladder {
+        println!(
+            "  {:>9}  {:>13}  {:>8} sessions per replica  {:>8} across {} replica{}",
+            crate::fmt_context_short(slot.effective_context),
+            crate::fmt_gb_per_session(slot.per_session_kv_gb),
+            slot.max_sessions,
+            u64::from(slot.max_sessions) * placed,
+            placed,
+            if placed == 1 { "" } else { "s" }
+        );
+    }
+    if let Some(u) = users {
+        match top.variant.concurrency.max_context_for(u) {
+            Some(c) => println!(
+                "  {} concurrent sessions per replica fit up to a {} context.",
+                u,
+                crate::fmt_context_short(c)
+            ),
+            None => println!(
+                "  {} concurrent sessions per replica do not fit at any listed context.",
+                u
+            ),
+        }
+    }
+    for other in variants.iter().skip(1) {
+        println!(
+            "  {} ({}): {}, placed {}, {} GPU{} free",
+            other.variant.fit.model.name,
+            other.variant.precision.label(),
+            other.packing.shape.label(),
+            placed_label(&other.packing),
+            free_gpu_count(&other.packing),
+            if free_gpu_count(&other.packing) == 1 {
+                ""
+            } else {
+                "s"
+            }
+        );
     }
 }
 

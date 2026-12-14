@@ -58,6 +58,16 @@ fn parse_percent(value: &str) -> Result<f64, String> {
     Ok(parsed)
 }
 
+fn parse_budget_gb(value: &str) -> Result<f64, String> {
+    let parsed = value
+        .parse::<f64>()
+        .map_err(|_| format!("invalid memory budget: {value}"))?;
+    if !(parsed.is_finite() && parsed > 0.0) {
+        return Err("memory budget must be a finite number of GB greater than 0".to_string());
+    }
+    Ok(parsed)
+}
+
 const DEFAULT_DASHBOARD_HOST: &str = "127.0.0.1";
 const DEFAULT_DASHBOARD_PORT: u16 = 8787;
 
@@ -910,7 +920,7 @@ AGENT USAGE:
         quant: Option<String>,
 
         /// Maximum memory budget in GB for quantization selection
-        #[arg(long, value_name = "GB")]
+        #[arg(long, value_name = "GB", value_parser = parse_budget_gb)]
         budget: Option<f64>,
 
         /// List available GGUF files in the repo without downloading
@@ -1371,10 +1381,7 @@ fn detect_base_specs(overrides: &HardwareOverrides) -> (SystemSpecs, Option<Clus
                         "Cluster config declares GPUs on {} node(s) but gpu_vram_gb is unset (0.0); fit analysis would be meaningless.",
                         unset_vram.len()
                     ),
-                    &format!(
-                        "Pass --memory <per-GPU VRAM>, set gpu_vram_gb per node in {} (Ray reported no VRAM for these nodes), or re-run `llmfit cluster init` interactively.",
-                        shown_path
-                    ),
+                    &cluster_vram_unset_hint(cfg.is_from_kubernetes(), &shown_path),
                 );
             }
             if let Some(warning) = cfg.backend_warning() {
@@ -1539,6 +1546,23 @@ fn apply_hardware_overrides(mut specs: SystemSpecs, overrides: &HardwareOverride
     }
 
     specs
+}
+
+/// What to do about a cluster config whose GPU nodes have no VRAM figure,
+/// worded for where the config came from: Kubernetes discovery reads it
+/// from a node label, Ray discovery from the dashboard's GPU stats.
+fn cluster_vram_unset_hint(from_kubernetes: bool, shown_path: &str) -> String {
+    if from_kubernetes {
+        format!(
+            "Pass --memory <per-GPU VRAM>, or set gpu_vram_gb per node in {} (these nodes carry no nvidia.com/gpu.memory or amd.com/gpu.vram label).",
+            shown_path
+        )
+    } else {
+        format!(
+            "Pass --memory <per-GPU VRAM>, set gpu_vram_gb per node in {} (Ray reported no VRAM for these nodes), or re-run `llmfit cluster init` interactively.",
+            shown_path
+        )
+    }
 }
 
 /// Zero-VRAM GPU nodes that the CLI overrides do not resolve. A parseable
@@ -5209,6 +5233,17 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    /// A Kubernetes-discovered config is not told that Ray reported no
+    /// VRAM (#1365).
+    #[test]
+    fn cluster_vram_unset_hint_names_the_discovery_source() {
+        let kube = super::cluster_vram_unset_hint(true, "cluster.toml");
+        assert!(!kube.contains("Ray"), "{kube}");
+        assert!(kube.contains("nvidia.com/gpu.memory") && kube.contains("--memory"));
+        let ray = super::cluster_vram_unset_hint(false, "cluster.toml");
+        assert!(ray.contains("Ray reported no VRAM"), "{ray}");
+    }
+
     use super::*;
     use llmfit_core::fit::{FitLevel, InferenceRuntime, RunMode, ScoreComponents};
     use llmfit_core::models::LlmModel;
