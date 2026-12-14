@@ -1460,6 +1460,136 @@ fn cluster_plan_nodes_override_restricts_the_pool() {
     assert_eq!(json["models"][0]["precision"], "8-bit");
 }
 
+/// `--replicas max` packs node-local replicas: on eight 8-GPU B200 nodes the
+/// 8-bit repo needs a whole node each, so eight replicas and nothing free.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_replicas_reports_where_each_replica_goes() {
+    let (home, kubectl) = saved_b200_cluster("plan-replicas");
+    let json = json_stdout(llmfit_with_home(&home, &kubectl).args([
+        "--json",
+        "cluster",
+        "plan",
+        "GLM-5.3",
+        "--precision",
+        "8bit",
+        "--replicas",
+        "max",
+        "-n",
+        "1",
+    ]));
+    // Two named nodes hold two replicas; the cluster identity is kept.
+    let named = json_stdout(llmfit_with_home(&home, &kubectl).args([
+        "--json",
+        "cluster",
+        "plan",
+        "GLM-5.3",
+        "--precision",
+        "8bit",
+        "--replicas",
+        "2",
+        "--nodes",
+        "b200-3,b200-1",
+        "-n",
+        "1",
+    ]));
+    // A group wider than a node spans nodes and says so.
+    let wide = json_stdout(llmfit_with_home(&home, &kubectl).args([
+        "--json",
+        "cluster",
+        "plan",
+        "GLM-5.3",
+        "--precision",
+        "8bit",
+        "--tp",
+        "16",
+        "-n",
+        "1",
+    ]));
+    let _ = fs::remove_dir_all(&home);
+
+    assert_eq!(json["layout"]["replicas"], "max");
+    let replicas = &json["models"][0]["replicas"];
+    assert_eq!(replicas["tp"], 8);
+    assert_eq!(replicas["pp"], 1);
+    assert_eq!(replicas["placed"], 8);
+    assert_eq!(replicas["free_gpus"], 0);
+    assert_eq!(replicas["cross_node_tp"], false);
+    assert_eq!(replicas["placements"][0]["groups"][0]["hostname"], "b200-1");
+    assert_eq!(
+        replicas["placements"][0]["groups"][0]["gpus"],
+        serde_json::json!([0, 1, 2, 3, 4, 5, 6, 7])
+    );
+    // The fit is one replica's GPUs, not the 64-GPU cluster.
+    assert_eq!(json["models"][0]["tp_size"], 8);
+
+    assert_eq!(named["cluster"]["node_count"], 2);
+    assert_eq!(named["models"][0]["replicas"]["requested"], 2);
+    assert_eq!(named["models"][0]["replicas"]["placed"], 2);
+    assert!(named["models"][0]["replicas"]["shortfall"].is_null());
+
+    assert_eq!(wide["models"][0]["replicas"]["tp"], 16);
+    assert_eq!(wide["models"][0]["replicas"]["cross_node_tp"], true);
+    assert_eq!(wide["models"][0]["replicas"]["placed"], 4);
+    assert_eq!(
+        wide["models"][0]["replicas"]["placements"][0]["groups"]
+            .as_array()
+            .expect("groups")
+            .len(),
+        2
+    );
+}
+
+/// Layout requests that cannot be met fail with exit 1 and a stable kind;
+/// malformed flags are clap rejections (exit 2).
+#[cfg(unix)]
+#[test]
+fn cluster_plan_layout_refusals_are_structured() {
+    let (home, kubectl) = saved_b200_cluster("plan-layout-errors");
+    let kind = |args: &[&str]| {
+        let out = llmfit_with_home(&home, &kubectl)
+            .args(["--json", "cluster", "plan", "GLM-5.3"])
+            .args(args)
+            .output()
+            .expect("run llmfit");
+        assert_eq!(out.status.code(), Some(1), "{args:?} must exit 1");
+        let v: Value = serde_json::from_slice(&out.stdout).expect("error JSON on stdout");
+        (
+            v["error"]["kind"].as_str().unwrap_or_default().to_string(),
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        )
+    };
+    let (k, message) = kind(&["--precision", "8bit", "--replicas", "9"]);
+    assert_eq!(k, "cluster_plan_replicas_infeasible");
+    assert!(
+        message.contains("places 8") && message.contains("replica 9 needs 8 free GPUs on one node"),
+        "{message}"
+    );
+    assert_eq!(
+        kind(&["--nodes", "b200-1,nope", "--replicas", "max"]).0,
+        "cluster_plan_unknown_nodes"
+    );
+    assert_eq!(kind(&["--replicas", "lots"]).0, "replicas_invalid");
+    assert_eq!(
+        kind(&["--tp", "8", "--csv"]).0,
+        "layout_needs_table_or_json"
+    );
+    // 128 GPUs do not exist on this cluster.
+    assert_eq!(kind(&["--tp", "128"]).0, "cluster_plan_layout_unfit");
+    for args in [&["--pp", "2"][..], &["--tp", "0"][..]] {
+        let out = llmfit_with_home(&home, &kubectl)
+            .args(["cluster", "plan", "GLM-5.3"])
+            .args(args)
+            .output()
+            .expect("run llmfit");
+        assert_eq!(out.status.code(), Some(2), "{args:?} is a clap rejection");
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
 /// `--precision` keeps only variants served at that precision.
 #[cfg(unix)]
 #[test]

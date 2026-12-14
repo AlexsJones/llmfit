@@ -567,6 +567,20 @@ pub fn rank_family(
     context_limit: Option<u32>,
     min_fit: FitLevel,
 ) -> FamilyRanking {
+    rank_family_with(models, family, system, context_limit, min_fit, None)
+}
+
+/// [`rank_family`], sizing every variant as the pipeline layout
+/// `pipeline_pin` (TP, PP) when one is given instead of letting the fit
+/// choose a layout.
+fn rank_family_with(
+    models: &[LlmModel],
+    family: &str,
+    system: &SystemSpecs,
+    context_limit: Option<u32>,
+    min_fit: FitLevel,
+    pipeline_pin: Option<(u32, u32)>,
+) -> FamilyRanking {
     let selection = select_family_on(models, family, Some(system));
     let reference_org = selection.reference.as_deref().map(org);
     let analysed = selection.members.len();
@@ -575,12 +589,17 @@ pub fn rank_family(
         .members
         .iter()
         .map(|member| {
-            let mut fit = ModelFit::analyze_with_forced_runtime(
-                &member.model,
-                system,
-                context_limit,
-                Some(InferenceRuntime::Vllm),
-            );
+            let mut fit = match pipeline_pin {
+                Some((tp, pp)) => {
+                    ModelFit::analyze_for_pipeline(&member.model, system, context_limit, tp, pp)
+                }
+                None => ModelFit::analyze_with_forced_runtime(
+                    &member.model,
+                    system,
+                    context_limit,
+                    Some(InferenceRuntime::Vllm),
+                ),
+            };
             fit.notes.push(format!(
                 "Family {}: served at {} precision ({})",
                 family.trim(),
@@ -728,7 +747,32 @@ pub fn plan_family(
     contexts: &[u32],
     kv: crate::models::KvQuant,
 ) -> ClusterPlan {
-    let ranking = rank_family(models, family, system, context_limit, min_fit);
+    plan_family_with(
+        models,
+        family,
+        system,
+        context_limit,
+        min_fit,
+        precision_pin,
+        contexts,
+        kv,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_family_with(
+    models: &[LlmModel],
+    family: &str,
+    system: &SystemSpecs,
+    context_limit: Option<u32>,
+    min_fit: FitLevel,
+    precision_pin: Option<ServedPrecision>,
+    contexts: &[u32],
+    kv: crate::models::KvQuant,
+    pipeline_pin: Option<(u32, u32)>,
+) -> ClusterPlan {
+    let ranking = rank_family_with(models, family, system, context_limit, min_fit, pipeline_pin);
     // Suggest other names only when nothing in the catalog matched. A family
     // whose repos were all skipped (GGUF only, say) did match.
     let suggestions =
@@ -787,6 +831,194 @@ pub fn plan_family(
         skipped: ranking.skipped,
         suggestions,
         ambiguous: ranking.ambiguous,
+    }
+}
+
+/// What `cluster plan` was asked to lay out, beyond ranking the family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayoutRequest {
+    /// GPUs in each replica's tensor-parallel group. `None` picks, for each
+    /// variant, the narrowest group that holds it on one node, which places
+    /// the most replicas.
+    pub tp: Option<u32>,
+    /// Pipeline stages per replica. Needs `tp`. `None` is one stage.
+    pub pp: Option<u32>,
+    pub replicas: crate::placement::ReplicaRequest,
+}
+
+/// One variant laid out as replicas.
+pub struct LayoutVariant {
+    /// The variant sized for one replica's GPUs, not the whole cluster.
+    pub variant: PlannedVariant,
+    /// Where its replicas go.
+    pub packing: crate::placement::Packing,
+    /// Why a narrower tensor-parallel group was not used, with the numbers.
+    pub narrower: Option<String>,
+}
+
+/// A family laid out as replicas on a cluster.
+pub struct LayoutPlan {
+    pub selection_reference: Option<String>,
+    /// Variants that fit one replica's GPUs, ranked as [`rank_family`] ranks
+    /// them on the widest single node.
+    pub variants: Vec<LayoutVariant>,
+    pub analysed: usize,
+    pub skipped: Vec<(String, SkipReason)>,
+    pub suggestions: Vec<String>,
+    pub ambiguous: Vec<String>,
+}
+
+/// Lay a family's variants out as replicas on `cluster`.
+///
+/// Each candidate layout is sized against the GPUs one replica would use
+/// ([`ClusterConfig::replica_pool`]), with the same fit the ranking uses, so
+/// a variant is offered only at a layout vLLM accepts and whose memory fits.
+/// `specs_for` turns a cluster into the specs to fit against; callers apply
+/// their hardware overrides there. Replicas are then placed by
+/// [`crate::placement::pack`].
+#[allow(clippy::too_many_arguments)]
+pub fn plan_family_layout(
+    models: &[LlmModel],
+    family: &str,
+    cluster: &crate::cluster::ClusterConfig,
+    specs_for: &dyn Fn(&crate::cluster::ClusterConfig) -> SystemSpecs,
+    context_limit: Option<u32>,
+    min_fit: FitLevel,
+    precision_pin: Option<ServedPrecision>,
+    contexts: &[u32],
+    kv: crate::models::KvQuant,
+    request: LayoutRequest,
+) -> LayoutPlan {
+    use crate::placement::{NodeGpus, ReplicaShape, pack};
+
+    let nodes: Vec<NodeGpus> = cluster
+        .nodes
+        .iter()
+        .filter(|n| n.gpu_count > 0)
+        .map(|n| NodeGpus {
+            hostname: n.hostname.clone(),
+            gpus: n.gpu_count,
+        })
+        .collect();
+    let widest = nodes.iter().map(|n| n.gpus).max().unwrap_or(0);
+    let plan_shape = |shape: ReplicaShape| {
+        cluster.replica_pool(shape.tp, shape.pp).map(|pool| {
+            plan_family_with(
+                models,
+                family,
+                &specs_for(&pool),
+                context_limit,
+                min_fit,
+                precision_pin,
+                contexts,
+                kv,
+                (shape.pp > 1).then_some((shape.tp, shape.pp)),
+            )
+        })
+    };
+    // A variant counts at a shape only when the fit settled on exactly that
+    // layout: a narrower split means the stated one is invalid for the
+    // model or does not fit.
+    let at_shape = |fit: &ModelFit, shape: ReplicaShape| {
+        fit.tp_size == Some(shape.tp) && fit.pp_size == Some(shape.pp)
+    };
+    let shapes: Vec<ReplicaShape> = match request.tp {
+        Some(tp) => vec![ReplicaShape {
+            tp,
+            pp: request.pp.unwrap_or(1),
+        }],
+        None => (1..=widest).map(|tp| ReplicaShape { tp, pp: 1 }).collect(),
+    };
+
+    let mut meta: Option<ClusterPlan> = None;
+    // Variant name -> (shape, variant), at the first (narrowest) shape that
+    // holds it. `order` is the ranking on the last shape planned, which for
+    // the automatic search is the widest node and so holds every variant
+    // that fits anywhere.
+    let mut chosen: Vec<(ReplicaShape, PlannedVariant)> = Vec::new();
+    let mut order: Vec<String> = Vec::new();
+    for &shape in &shapes {
+        let Some(mut plan) = plan_shape(shape) else {
+            continue;
+        };
+        order = plan
+            .variants
+            .iter()
+            .map(|v| v.fit.model.name.clone())
+            .collect();
+        for variant in std::mem::take(&mut plan.variants) {
+            if at_shape(&variant.fit, shape)
+                && !chosen
+                    .iter()
+                    .any(|(_, v)| v.fit.model.name == variant.fit.model.name)
+            {
+                chosen.push((shape, variant));
+            }
+        }
+        meta = Some(plan);
+    }
+    let rank = |name: &str| order.iter().position(|n| n == name).unwrap_or(usize::MAX);
+    chosen.sort_by(|a, b| {
+        rank(&a.1.fit.model.name)
+            .cmp(&rank(&b.1.fit.model.name))
+            .then_with(|| a.1.fit.model.name.cmp(&b.1.fit.model.name))
+    });
+
+    let per_gpu = specs_for(cluster).gpu_vram_gb.unwrap_or(0.0);
+    let variants = chosen
+        .into_iter()
+        .map(|(shape, variant)| {
+            // The next narrower split vLLM would accept, and what it needs.
+            let narrower = (request.tp.is_none() && shape.tp > 1)
+                .then(|| {
+                    (1..shape.tp)
+                        .rev()
+                        .find(|&tp| {
+                            crate::fit::tensor_parallel_layout(&variant.fit.model, tp)
+                                == crate::fit::TpLayout::Valid
+                        })
+                        .and_then(|tp| {
+                            let pool = cluster.replica_pool(tp, 1)?;
+                            let fit = ModelFit::analyze_with_forced_runtime(
+                                &variant.fit.model,
+                                &specs_for(&pool),
+                                context_limit,
+                                Some(InferenceRuntime::Vllm),
+                            );
+                            (fit.memory_required_gb > 0.0).then(|| {
+                                format!(
+                                    "TP={} needs {:.0} GB per GPU; each GPU has {:.0} GB",
+                                    tp,
+                                    fit.memory_required_gb / f64::from(tp),
+                                    per_gpu
+                                )
+                            })
+                        })
+                })
+                .flatten();
+            LayoutVariant {
+                packing: pack(&nodes, shape, request.replicas),
+                variant,
+                narrower,
+            }
+        })
+        .collect();
+
+    let meta = meta.unwrap_or(ClusterPlan {
+        selection_reference: None,
+        variants: Vec::new(),
+        analysed: 0,
+        skipped: Vec::new(),
+        suggestions: Vec::new(),
+        ambiguous: Vec::new(),
+    });
+    LayoutPlan {
+        selection_reference: meta.selection_reference,
+        variants,
+        analysed: meta.analysed,
+        skipped: meta.skipped,
+        suggestions: meta.suggestions,
+        ambiguous: meta.ambiguous,
     }
 }
 
@@ -858,6 +1090,201 @@ mod tests {
     }
 
     /// `nodes` × 8 B200-class GPUs.
+    /// B200 nodes with these GPU counts, as a saved cluster.
+    fn b200_config(gpus: &[u32]) -> ClusterConfig {
+        ClusterConfig::from_nodes(
+            "10.0.0.1",
+            gpus.iter()
+                .enumerate()
+                .map(|(i, &gpu_count)| ClusterNode {
+                    hostname: format!("b200-{}", i + 1),
+                    ip: format!("10.0.0.{}", i + 1),
+                    gpu_name: "NVIDIA B200".to_string(),
+                    gpu_vram_gb: 179.0,
+                    total_ram_gb: 2015.0,
+                    cpu_cores: 224,
+                    gpu_count,
+                    allocatable_gpu_count: Some(8),
+                    unified_memory: false,
+                    is_head: false,
+                    backend: Some(GpuBackend::Cuda),
+                })
+                .collect(),
+        )
+    }
+
+    fn layout(gpus: &[u32], tp: Option<u32>, pp: Option<u32>) -> LayoutPlan {
+        plan_family_layout(
+            &catalog(),
+            "GLM-5.3",
+            &b200_config(gpus),
+            &|c| c.to_system_specs(),
+            None,
+            FitLevel::Marginal,
+            None,
+            &[8192],
+            crate::models::KvQuant::Fp16,
+            LayoutRequest {
+                tp,
+                pp,
+                replicas: crate::placement::ReplicaRequest::Max,
+            },
+        )
+    }
+
+    fn names(plan: &LayoutPlan) -> Vec<&str> {
+        plan.variants
+            .iter()
+            .map(|v| v.variant.fit.model.name.as_str())
+            .collect()
+    }
+
+    /// With no layout stated, each variant gets the narrowest node-local
+    /// group that holds it: FP8 needs a whole 8-GPU node, the 4-bit repos
+    /// fit in 4 GPUs and so place more replicas (#1376).
+    #[test]
+    fn layout_picks_the_narrowest_group_that_fits_each_variant() {
+        let plan = layout(&[8, 7], None, None);
+        let fp8 = &plan.variants[0];
+        assert_eq!(fp8.variant.fit.model.name, "zai-org/GLM-5.3-FP8");
+        assert_eq!(fp8.packing.shape.label(), "TP=8");
+        assert_eq!(fp8.packing.replicas.len(), 1);
+        assert_eq!(fp8.packing.replicas[0].groups[0].hostname, "b200-1");
+        assert_eq!(fp8.packing.free[0].hostname, "b200-2");
+        assert_eq!(fp8.packing.free[0].gpus.len(), 7);
+        assert_eq!(
+            fp8.packing.shortfall.as_deref(),
+            Some(
+                "replica 2 needs 8 free GPUs on one node; the most free on any node is 7 (b200-2)"
+            )
+        );
+        assert_eq!(
+            fp8.narrower.as_deref(),
+            Some("TP=4 needs 200 GB per GPU; each GPU has 179 GB")
+        );
+        // The fit describes one replica's GPUs, not the whole cluster.
+        assert_eq!(fp8.variant.fit.memory_available_gb, 8.0 * 179.0);
+
+        let four_bit = plan
+            .variants
+            .iter()
+            .find(|v| v.variant.fit.model.name == "nvidia/GLM-5.3-NVFP4")
+            .expect("the 4-bit repo fits");
+        assert_eq!(four_bit.packing.shape.label(), "TP=4");
+        assert_eq!(four_bit.packing.replicas.len(), 3);
+        // Full precision needs more than one node, so it is not offered
+        // as a node-local replica.
+        assert!(!names(&plan).contains(&"zai-org/GLM-5.3"));
+    }
+
+    #[test]
+    fn layout_honours_a_stated_tensor_parallel_size() {
+        // TP=4 holds only the 4-bit repos.
+        let fours = layout(&[8, 7], Some(4), None);
+        assert!(!fours.variants.is_empty());
+        assert!(fours.variants.iter().all(|v| {
+            v.packing.shape.label() == "TP=4"
+                && v.variant.fit.tp_size == Some(4)
+                && v.packing.replicas.len() == 3
+                && v.narrower.is_none()
+        }));
+        assert!(!names(&fours).contains(&"zai-org/GLM-5.3-FP8"));
+        // 64 attention heads do not split 3 ways.
+        assert!(layout(&[8, 7], Some(3), None).variants.is_empty());
+        // 15 GPUs cannot supply a 16-wide group; 16 can, across both nodes.
+        assert!(layout(&[8, 7], Some(16), None).variants.is_empty());
+        let spanning = layout(&[8, 8], Some(16), None);
+        assert!(names(&spanning).contains(&"zai-org/GLM-5.3"));
+        assert!(spanning.variants.iter().all(|v| {
+            v.packing.cross_node_tp
+                && v.packing.replicas.len() == 1
+                && v.packing.replicas[0].groups.len() == 2
+                && v.packing.free.is_empty()
+        }));
+    }
+
+    #[test]
+    fn layout_sizes_a_stated_pipeline_even_when_one_stage_would_fit() {
+        // FP8 fits a single TP=8 stage, so the automatic choice never
+        // reports it as a pipeline; a stated TP=4 PP=2 still gets figures.
+        let plan = layout(&[8, 7], Some(4), Some(2));
+        let fp8 = plan
+            .variants
+            .iter()
+            .find(|v| v.variant.fit.model.name == "zai-org/GLM-5.3-FP8")
+            .expect("FP8 runs as TP=4 PP=2");
+        assert_eq!(
+            (fp8.variant.fit.tp_size, fp8.variant.fit.pp_size),
+            (Some(4), Some(2))
+        );
+        assert_eq!(fp8.packing.shape.label(), "TP=4 PP=2");
+        assert_eq!(fp8.packing.replicas.len(), 1);
+        let hosts: Vec<&str> = fp8.packing.replicas[0]
+            .groups
+            .iter()
+            .map(|g| g.hostname.as_str())
+            .collect();
+        assert_eq!(hosts, ["b200-1", "b200-2"]);
+        // More stages than nodes: sized, but nowhere to put it.
+        let wide = layout(&[8, 7], Some(8), Some(2));
+        assert!(wide.variants.iter().all(|v| v.packing.replicas.is_empty()));
+    }
+
+    #[test]
+    fn layout_is_the_same_whatever_order_the_nodes_are_saved_in() {
+        let mut reversed = b200_config(&[8, 7, 4]);
+        reversed.nodes.reverse();
+        let request = LayoutRequest {
+            tp: None,
+            pp: None,
+            replicas: crate::placement::ReplicaRequest::Max,
+        };
+        let run = |cluster: &ClusterConfig| {
+            plan_family_layout(
+                &catalog(),
+                "GLM-5.3",
+                cluster,
+                &|c| c.to_system_specs(),
+                None,
+                FitLevel::Marginal,
+                None,
+                &[8192],
+                crate::models::KvQuant::Fp16,
+                request,
+            )
+            .variants
+            .into_iter()
+            .map(|v| (v.variant.fit.model.name, v.packing, v.narrower))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(run(&b200_config(&[8, 7, 4])), run(&reversed));
+    }
+
+    #[test]
+    fn layout_reports_an_ambiguous_or_unknown_family_like_the_ranking() {
+        let run = |family: &str| {
+            plan_family_layout(
+                &catalog(),
+                family,
+                &b200_config(&[8, 7]),
+                &|c| c.to_system_specs(),
+                None,
+                FitLevel::Marginal,
+                None,
+                &[8192],
+                crate::models::KvQuant::Fp16,
+                LayoutRequest {
+                    tp: None,
+                    pp: None,
+                    replicas: crate::placement::ReplicaRequest::Max,
+                },
+            )
+        };
+        let unknown = run("No-Such-Model-9");
+        assert!(unknown.variants.is_empty());
+        assert_eq!(unknown.analysed, 0);
+    }
+
     fn b200_cluster(nodes: usize) -> SystemSpecs {
         ClusterConfig::from_nodes(
             "10.0.0.1",

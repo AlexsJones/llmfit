@@ -534,6 +534,83 @@ impl ClusterConfig {
     /// The first `n` GPU-bearing nodes, in saved order, as a sub-cluster.
     /// `None` when `n` is zero or the cluster has fewer than `n` such nodes.
     /// Shared by `cluster plan --nodes` and the TUI's Cluster Plan page.
+    /// The GPU-bearing nodes with these hostnames, in the saved order. `Err`
+    /// names the hostnames that are not GPU nodes of this cluster.
+    pub fn gpu_nodes_named(&self, hostnames: &[String]) -> Result<Self, Vec<String>> {
+        let unknown: Vec<String> = hostnames
+            .iter()
+            .filter(|h| {
+                !self
+                    .nodes
+                    .iter()
+                    .any(|n| n.gpu_count > 0 && &n.hostname == *h)
+            })
+            .cloned()
+            .collect();
+        if !unknown.is_empty() || hostnames.is_empty() {
+            return Err(unknown);
+        }
+        let mut sub = self.clone();
+        sub.nodes
+            .retain(|n| n.gpu_count > 0 && hostnames.contains(&n.hostname));
+        Ok(sub)
+    }
+
+    /// The pool one replica of a `tp` x `pp` layout runs on, as a cluster of
+    /// its own, so the fit sizes that replica and not the whole cluster.
+    ///
+    /// - `pp` > 1: `pp` nodes of `tp` GPUs, one per pipeline stage.
+    /// - `pp` == 1 and some node has `tp` GPUs: one node of `tp` GPUs.
+    /// - otherwise the group spans nodes: the nodes with the most GPUs, as
+    ///   many as it takes to supply `tp`.
+    ///
+    /// Every GPU is given the smallest per-GPU VRAM of any GPU node, as
+    /// [`Self::to_system_specs`] does, since a replica may land on any node.
+    /// `None` when the cluster has no GPU nodes or `tp` or `pp` is 0.
+    pub fn replica_pool(&self, tp: u32, pp: u32) -> Option<Self> {
+        if tp == 0 || pp == 0 {
+            return None;
+        }
+        let gpu_nodes: Vec<&ClusterNode> = self.nodes.iter().filter(|n| n.gpu_count > 0).collect();
+        let smallest = gpu_nodes
+            .iter()
+            .copied()
+            .min_by(|a, b| a.gpu_vram_gb.total_cmp(&b.gpu_vram_gb))?;
+        let node = |source: &ClusterNode, gpus: u32| ClusterNode {
+            gpu_count: gpus,
+            gpu_vram_gb: smallest.gpu_vram_gb,
+            allocatable_gpu_count: None,
+            ..source.clone()
+        };
+        let widest = gpu_nodes.iter().map(|n| n.gpu_count).max().unwrap_or(0);
+        let nodes: Vec<ClusterNode> = if pp > 1 {
+            (0..pp).map(|_| node(smallest, tp)).collect()
+        } else if tp <= widest {
+            vec![node(smallest, tp)]
+        } else {
+            let mut by_size = gpu_nodes.clone();
+            by_size.sort_by(|a, b| {
+                b.gpu_count
+                    .cmp(&a.gpu_count)
+                    .then_with(|| a.hostname.cmp(&b.hostname))
+            });
+            let mut need = tp;
+            let mut spanned = Vec::new();
+            for n in by_size {
+                if need == 0 {
+                    break;
+                }
+                let take = n.gpu_count.min(need);
+                spanned.push(node(n, take));
+                need -= take;
+            }
+            spanned
+        };
+        let mut pool = self.clone();
+        pool.nodes = nodes;
+        Some(pool)
+    }
+
     pub fn first_gpu_nodes(&self, n: usize) -> Option<Self> {
         if n == 0 || self.gpu_node_count() < n {
             return None;
@@ -1039,6 +1116,85 @@ pub(crate) fn derive_cluster_backend(nodes: &[&ClusterNode]) -> GpuBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pool_node(hostname: &str, gpu_count: u32, gpu_vram_gb: f64) -> ClusterNode {
+        ClusterNode {
+            hostname: hostname.to_string(),
+            ip: hostname.to_string(),
+            gpu_name: "NVIDIA B200".to_string(),
+            gpu_vram_gb,
+            total_ram_gb: 512.0,
+            cpu_cores: 64,
+            gpu_count,
+            allocatable_gpu_count: Some(8),
+            unified_memory: false,
+            is_head: false,
+            backend: Some(GpuBackend::Cuda),
+        }
+    }
+
+    /// A replica's pool is just the GPUs that replica would use, each at
+    /// the smallest per-GPU VRAM in the cluster.
+    #[test]
+    fn replica_pool_is_shaped_like_one_replica() {
+        let cluster = ClusterConfig::from_nodes(
+            "h",
+            vec![
+                pool_node("head", 0, 0.0),
+                pool_node("a", 8, 179.0),
+                pool_node("b", 7, 160.0),
+            ],
+        );
+        let shape = |tp, pp| {
+            cluster
+                .replica_pool(tp, pp)
+                .expect("pool")
+                .nodes
+                .iter()
+                .map(|n| (n.gpu_count, n.gpu_vram_gb))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shape(4, 1), vec![(4, 160.0)]);
+        assert_eq!(shape(4, 2), vec![(4, 160.0), (4, 160.0)]);
+        // Wider than any node: the largest nodes, trimmed to the group.
+        assert_eq!(shape(12, 1), vec![(8, 160.0), (4, 160.0)]);
+        let specs = cluster.replica_pool(4, 2).unwrap().to_system_specs();
+        assert_eq!(
+            (specs.gpu_count, specs.cluster_node_gpu_counts.clone()),
+            (8, vec![4, 4])
+        );
+        assert!(cluster.replica_pool(0, 1).is_none());
+        assert!(
+            ClusterConfig::from_nodes("h", vec![pool_node("head", 0, 0.0)])
+                .replica_pool(1, 1)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn gpu_nodes_named_keeps_saved_order_and_names_strangers() {
+        let cluster = ClusterConfig::from_nodes(
+            "h",
+            vec![
+                pool_node("head", 0, 0.0),
+                pool_node("a", 8, 179.0),
+                pool_node("b", 7, 179.0),
+            ],
+        );
+        let picked = cluster
+            .gpu_nodes_named(&["b".to_string(), "a".to_string()])
+            .expect("both are GPU nodes");
+        let hosts: Vec<&str> = picked.nodes.iter().map(|n| n.hostname.as_str()).collect();
+        assert_eq!(hosts, ["a", "b"]);
+        // A CPU-only node and an unknown name are both refused, by name.
+        assert_eq!(
+            cluster
+                .gpu_nodes_named(&["a".to_string(), "head".to_string(), "zz".to_string()])
+                .unwrap_err(),
+            vec!["head".to_string(), "zz".to_string()]
+        );
+        assert!(cluster.gpu_nodes_named(&[]).is_err());
+    }
 
     // ─────────────────────────────────────────────────────────────────────────
     // ClusterConfig — totals and spec conversion
