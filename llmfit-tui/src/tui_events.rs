@@ -648,7 +648,7 @@ fn handle_popup_mouse(app: &mut App, mouse: MouseEvent, area: Rect) -> bool {
     let popup = match app.input_mode {
         InputMode::Simulation => centered_popup(area, 48, 14),
         InputMode::AdvancedConfig => centered_popup(area, 52, 17),
-        InputMode::FilterPopup => centered_popup(area, 56, 21),
+        InputMode::FilterPopup => centered_popup(area, 56, 24),
         InputMode::DownloadProviderPopup => centered_popup(area, 44, 8),
         InputMode::HelpPopup => centered_popup(area, 52, 32),
         InputMode::BenchOffer => centered_popup(area, 64, 14),
@@ -685,7 +685,7 @@ fn handle_popup_mouse(app: &mut App, mouse: MouseEvent, area: Rect) -> bool {
             "  Enter:apply  Ctrl-R:reset  Esc:close",
         )),
         InputMode::AdvancedConfig => Some((10, "  Enter:apply  Ctrl-R:reset  Esc:close")),
-        InputMode::FilterPopup => Some((17, "  Space:toggle  Ctrl-U:clear  Esc:cancel")),
+        InputMode::FilterPopup => Some((20, "  Space:toggle  Ctrl-U:clear  Esc:cancel")),
         _ => None,
     };
     if let Some((y, text)) = footer
@@ -757,6 +757,7 @@ fn handle_popup_mouse(app: &mut App, mouse: MouseEvent, area: Rect) -> bool {
                 9 => (FilterPopupField::SortDirection, 0),
                 12 => (FilterPopupField::FitFilter, 0),
                 15 => (FilterPopupField::Availability, 0),
+                18 => (FilterPopupField::Uncensored, 0),
                 _ => return false,
             };
             app.filter_field = field;
@@ -766,6 +767,7 @@ fn handle_popup_mouse(app: &mut App, mouse: MouseEvent, area: Rect) -> bool {
                 FilterPopupField::SortDirection
                     | FilterPopupField::FitFilter
                     | FilterPopupField::Availability
+                    | FilterPopupField::Uncensored
             ) {
                 handle_key(app, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
             }
@@ -1657,6 +1659,7 @@ fn handle_filter_popup_mode(app: &mut App, key: KeyEvent) {
                 crate::tui_app::FilterPopupField::SortDirection
                     | crate::tui_app::FilterPopupField::FitFilter
                     | crate::tui_app::FilterPopupField::Availability
+                    | crate::tui_app::FilterPopupField::Uncensored
             ) {
                 return;
             }
@@ -1680,6 +1683,11 @@ fn handle_filter_popup_mode(app: &mut App, key: KeyEvent) {
             if app.filter_field == crate::tui_app::FilterPopupField::Availability =>
         {
             app.cycle_filter_availability()
+        }
+
+        // Uncensored filter cycling (All / Only / Hide)
+        KeyCode::Char(' ') if app.filter_field == crate::tui_app::FilterPopupField::Uncensored => {
+            app.cycle_filter_uncensored()
         }
 
         // Numeric input
