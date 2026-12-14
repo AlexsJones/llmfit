@@ -21,6 +21,21 @@ trap 'rm -rf "$WORK"' EXIT
 cp assets/cluster.tape assets/cluster-demo.toml "$WORK/"
 (cd "$WORK" && vhs cluster.tape)
 
+# The `cluster place` screenshots: plain CLI runs, same fixture. Only the
+# screenshots are kept; VHS needs a GIF output to run at all.
+cp assets/cluster-place.tape "$WORK/"
+(cd "$WORK" && vhs cluster-place.tape)
+cp "$WORK/cluster-place.png" "$WORK/cluster-place-fleet.png" assets/
+
+# Several models on the TUI page.
+cp assets/cluster-place-tui.tape "$WORK/"
+(cd "$WORK" && vhs cluster-place-tui.tape)
+# Cropped to the Cluster Plan panel: the bar above it shows the recording
+# machine's own hardware, which says nothing about the cluster. ffmpeg is
+# already there, since VHS needs it.
+ffmpeg -loglevel error -y -i "$WORK/cluster-place-tui.png" \
+  -vf "crop=1520:700:20:95" assets/cluster-place-tui.png
+
 cp "$WORK/cluster.gif" "$WORK"/cluster-plan.png "$WORK"/cluster-plan-empty.png \
   "$WORK"/cluster-replicas.png "$WORK"/cluster-replicas-4bit.png assets/
 ls -la assets/cluster.gif assets/cluster-plan.png assets/cluster-plan-empty.png \

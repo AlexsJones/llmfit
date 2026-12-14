@@ -5625,7 +5625,10 @@ fn replica_color(index: usize) -> Color {
         Color::Yellow,
         Color::Blue,
         Color::LightRed,
-    ][index % 5]
+        Color::Green,
+        Color::LightBlue,
+        Color::LightMagenta,
+    ][index % 8]
 }
 
 /// Cluster Plan page: family input and cluster summary on top, the ranked
@@ -5642,7 +5645,7 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
 
     // Header: family being planned, and the saved cluster's totals.
     let family_text = if app.cluster_plan_family.is_empty() {
-        "(press / to type a family name)".to_string()
+        "(press / to type a family name, or several joined by +)".to_string()
     } else {
         app.cluster_plan_family.clone()
     };
@@ -5689,11 +5692,16 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
     };
     // Planning settings, each with the key that changes it. These are the
     // same knobs `llmfit cluster plan` takes as flags.
+    // Several models typed: layout, TP and precision come from each model's
+    // own options, not from these keys.
+    let several = app.cluster_plan_family.contains('+');
     let settings: [(&str, &str, String); 8] = [
         (
             "m",
             "layout",
-            if app.cluster_plan_replicas {
+            if several {
+                "several models".to_string()
+            } else if app.cluster_plan_replicas {
                 "replicas".to_string()
             } else {
                 "one copy".to_string()
@@ -5703,6 +5711,7 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
             "t",
             "tp",
             match (app.cluster_plan_replicas, app.cluster_plan_tp) {
+                _ if several => "per model".to_string(),
                 (false, _) => "widest".to_string(),
                 (true, None) => "auto".to_string(),
                 (true, Some(tp)) => tp.to_string(),
@@ -5711,8 +5720,12 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
         (
             "p",
             "precision",
-            app.cluster_plan_precision
-                .map_or("any".to_string(), |p| p.label().to_string()),
+            if several {
+                "per model".to_string()
+            } else {
+                app.cluster_plan_precision
+                    .map_or("any".to_string(), |p| p.label().to_string())
+            },
         ),
         (
             "n",
@@ -5824,15 +5837,24 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
             };
             // `--users N` in the CLI: how far the context can go with N
             // sessions running at once on this variant.
-            let (per, across) = match app.cluster_plan_selected_packing() {
-                Some((packing, _)) => (
+            // Replicas of the selected row, when replicas are laid out.
+            let replicas = app
+                .cluster_plan_selected_packing()
+                .map(|(packing, _)| packing.replicas.len())
+                .or_else(|| {
+                    app.cluster_plan_placement()
+                        .and_then(|p| p.workloads.get(app.cluster_plan_cursor))
+                        .map(|w| w.replicas.len())
+                });
+            let (per, across) = match replicas {
+                Some(count) => (
                     " per replica",
                     conc.ladder.first().map_or(String::new(), |slot| {
                         format!(
                             " · {} across {} replica{}",
-                            u64::from(slot.max_sessions) * packing.replicas.len() as u64,
-                            packing.replicas.len(),
-                            if packing.replicas.len() == 1 { "" } else { "s" }
+                            u64::from(slot.max_sessions) * count as u64,
+                            count,
+                            if count == 1 { "" } else { "s" }
                         )
                     }),
                 ),
@@ -5877,13 +5899,19 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
 /// Ranked variants of the planned family, one row per served precision.
 fn draw_cluster_ranking(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
     let packings = app.cluster_plan_packings();
-    let last_column = if packings.is_empty() {
+    let placement = app.cluster_plan_placement();
+    let last_column = if packings.is_empty() && placement.is_none() {
         "Memory"
     } else {
         "Replicas"
     };
+    let first_column = if placement.is_some() {
+        "Served"
+    } else {
+        "Precision"
+    };
     let header = Row::new(
-        ["Precision", "Repo", "Fit", "Layout", last_column]
+        [first_column, "Repo", "Fit", "Layout", last_column]
             .into_iter()
             .map(|h| {
                 Cell::from(h).style(
@@ -5901,9 +5929,27 @@ fn draw_cluster_ranking(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColo
         .map(|(row, variant)| {
             let fit = &variant.fit;
             // One copy: the memory it needs. Replicas: how many fit.
-            let last = match packings.get(row) {
-                Some((packing, _)) => format!("× {}", packing.replicas.len()),
-                None => format!("{:.0} GB", fit.memory_required_gb),
+            let placed = placement.and_then(|p| p.workloads.get(row));
+            let last = match (placed, packings.get(row)) {
+                (Some(w), _) => match w.requested {
+                    Some(n) => format!("{} of {}", w.replicas.len(), n),
+                    None => format!("{} (max)", w.replicas.len()),
+                },
+                (None, Some((packing, _))) => format!("× {}", packing.replicas.len()),
+                (None, None) => format!("{:.0} GB", fit.memory_required_gb),
+            };
+            // Several models: each row carries its letter in its colour.
+            let first = match placed {
+                Some(_) => Cell::from(Line::from(vec![
+                    Span::styled(
+                        format!("{} ", placement_letter(row)),
+                        Style::default()
+                            .fg(replica_color(row))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(variant.precision.label()),
+                ])),
+                None => Cell::from(variant.precision.label()),
             };
             let layout = match (fit.tp_size, fit.pp_size) {
                 (Some(tp), Some(pp)) if pp > 1 => format!("TP{} PP{}", tp, pp),
@@ -5911,7 +5957,7 @@ fn draw_cluster_ranking(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColo
                 _ => "-".to_string(),
             };
             Row::new(vec![
-                Cell::from(variant.precision.label()),
+                first,
                 Cell::from(fit.model.name.clone()),
                 Cell::from(fit.fit_text().to_string())
                     .style(Style::default().fg(fit_color(fit.fit_level, tc))),
@@ -5939,7 +5985,11 @@ fn draw_cluster_ranking(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColo
             Block::default()
                 .borders(Borders::RIGHT)
                 .border_style(Style::default().fg(tc.border))
-                .title(" Ranked variants "),
+                .title(if placement.is_some() {
+                    " Models "
+                } else {
+                    " Ranked variants "
+                }),
         )
         .row_highlight_style(
             Style::default()
@@ -5961,6 +6011,10 @@ fn draw_cluster_gpu_grid(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeCol
     let Some(cluster) = app.cluster_plan_cluster() else {
         return;
     };
+    if let Some(placement) = app.cluster_plan_placement() {
+        draw_cluster_placement_grid(frame, cluster, placement, area, tc);
+        return;
+    }
     if let Some((packing, narrower)) = app.cluster_plan_selected_packing() {
         draw_cluster_replica_grid(frame, cluster, packing, narrower.as_deref(), area, tc);
         return;
@@ -6120,6 +6174,198 @@ fn draw_cluster_replica_grid(
     let block = Block::default()
         .borders(Borders::NONE)
         .title(format!(" GPUs · replicas at {} ", shape.label()))
+        .title_style(Style::default().fg(tc.muted));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+/// The letter a model is drawn with when several are placed: A, B, C, ...
+fn placement_letter(index: usize) -> char {
+    char::from(b'A' + (index % 26) as u8)
+}
+
+/// Per-node GPU cells when several models are placed: `(model, replica)`
+/// for a used GPU (both counted from 0). Pure, like [`cluster_grid_rows`].
+#[allow(clippy::type_complexity)]
+fn cluster_placement_rows(
+    cluster: &llmfit_core::cluster::ClusterConfig,
+    placement: &llmfit_core::placement::MultiPacking,
+) -> Vec<(String, Vec<Result<(usize, usize), ReplicaCell>>)> {
+    cluster
+        .nodes
+        .iter()
+        .map(|node| {
+            let total = node.allocatable_gpu_count.unwrap_or(node.gpu_count);
+            let mut cells: Vec<Result<(usize, usize), ReplicaCell>> = (0..total)
+                .map(|i| {
+                    Err(if i < node.gpu_count {
+                        ReplicaCell::Free
+                    } else {
+                        ReplicaCell::OccupiedElsewhere
+                    })
+                })
+                .collect();
+            for (model, workload) in placement.workloads.iter().enumerate() {
+                for (replica, group) in workload.replicas.iter().enumerate() {
+                    if group.hostname != node.hostname {
+                        continue;
+                    }
+                    for &gpu in &group.gpus {
+                        if let Some(cell) = cells.get_mut(gpu as usize) {
+                            *cell = Ok((model, replica));
+                        }
+                    }
+                }
+            }
+            (node.hostname.clone(), cells)
+        })
+        .collect()
+}
+
+/// The GPU grid with several models placed: each GPU carries its model's
+/// letter and replica number on the model's colour.
+fn draw_cluster_placement_grid(
+    frame: &mut Frame,
+    cluster: &llmfit_core::cluster::ClusterConfig,
+    placement: &llmfit_core::placement::MultiPacking,
+    area: Rect,
+    tc: &ThemeColors,
+) {
+    let mut grid: Vec<Line> = Vec::new();
+    for (hostname, cells) in cluster_placement_rows(cluster, placement) {
+        let name: String = hostname.chars().take(14).collect();
+        let mut spans = vec![Span::styled(
+            format!(" {:<14} ", name),
+            Style::default().fg(tc.fg),
+        )];
+        for cell in cells {
+            spans.push(match cell {
+                Ok((model, replica)) => Span::styled(
+                    format!(" {}{:<2}", placement_letter(model), replica + 1),
+                    Style::default()
+                        .fg(replica_color(model))
+                        .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+                ),
+                Err(ReplicaCell::OccupiedElsewhere) => {
+                    Span::styled(" ▒▒ ", Style::default().fg(tc.muted))
+                }
+                Err(_) => Span::styled(" ░░ ", Style::default().fg(tc.good)),
+            });
+            spans.push(Span::raw(" "));
+        }
+        grid.push(Line::from(spans));
+    }
+
+    let mut lines: Vec<Line> = Vec::new();
+    let replicas: usize = placement.workloads.iter().map(|w| w.replicas.len()).sum();
+    let free: usize = placement.free.iter().map(|g| g.gpus.len()).sum();
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(
+                " {} model{} · {} replica{} placed",
+                placement.workloads.len(),
+                plural(placement.workloads.len()),
+                replicas,
+                plural(replicas)
+            ),
+            Style::default().fg(tc.fg).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" · {} GPU{} free", free, plural(free)),
+            Style::default().fg(tc.fg),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled(
+            " A1 ",
+            Style::default()
+                .fg(replica_color(0))
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+        ),
+        Span::styled(" model and replica   ", Style::default().fg(tc.muted)),
+        Span::styled("░░", Style::default().fg(tc.good)),
+        Span::styled(" free   ", Style::default().fg(tc.muted)),
+        Span::styled("▒▒", Style::default().fg(tc.muted)),
+        Span::styled(" held by other pods", Style::default().fg(tc.muted)),
+    ]));
+    if occupancy_unknown(cluster) {
+        lines.push(Line::from(Span::styled(
+            format!(" {OCCUPANCY_UNKNOWN}"),
+            Style::default().fg(tc.warning),
+        )));
+    }
+    if placement.exact != llmfit_core::placement::ExactOutcome::Placed {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            match placement.exact {
+                llmfit_core::placement::ExactOutcome::Impossible => {
+                    " The requested replicas do not all fit: no assignment exists (every one was tried). Shown: the largest groups placed first."
+                }
+                _ => " The requested replicas were not all placed within the search limit. Shown: the largest groups placed first.",
+            },
+            Style::default().fg(tc.warning),
+        )));
+    }
+    for (index, workload) in placement.workloads.iter().enumerate() {
+        if let (Some(why), true) = (
+            &workload.shortfall,
+            free > 0 || workload.requested.is_some(),
+        ) {
+            lines.push(Line::from(Span::styled(
+                format!(" {}: {why}", placement_letter(index)),
+                Style::default().fg(tc.muted),
+            )));
+        }
+    }
+
+    // Lay out by the room there is. With enough rows each node gets a blank
+    // row under it and the summary sits below the grid. With fewer, the
+    // blank rows go. With fewer still, the summary and any refusal come
+    // first, so they stay on screen and it is node rows that are cut.
+    let rows = area.height.saturating_sub(1) as usize;
+    let summary = lines;
+    // Long summary lines wrap, so count the rows they take, not the lines.
+    let summary_rows: usize = summary
+        .iter()
+        .map(|line| line.width().max(1).div_ceil(area.width.max(1) as usize))
+        .sum();
+    let mut lines: Vec<Line> = Vec::new();
+    if 1 + grid.len() * 2 + summary_rows <= rows {
+        lines.push(Line::from(""));
+        for row in grid {
+            lines.push(row);
+            lines.push(Line::from(""));
+        }
+        lines.extend(summary);
+    } else if grid.len() + 1 + summary_rows <= rows {
+        lines.extend(grid);
+        lines.push(Line::from(""));
+        lines.extend(summary);
+    } else {
+        let shown = rows.saturating_sub(summary_rows + 2).min(grid.len());
+        let hidden = grid.len() - shown;
+        lines.extend(summary);
+        lines.push(Line::from(""));
+        lines.extend(grid.into_iter().take(shown));
+        if hidden > 0 {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    " … {hidden} more node{} (enlarge the terminal, or `llmfit cluster place` prints them all)",
+                    if hidden == 1 { "" } else { "s" }
+                ),
+                Style::default().fg(tc.muted),
+            )));
+        }
+    }
+
+    let block = Block::default()
+        .borders(Borders::NONE)
+        .title(" GPUs · several models, every replica on one node ")
         .title_style(Style::default().fg(tc.muted));
     frame.render_widget(
         Paragraph::new(lines)
@@ -7718,6 +7964,65 @@ mod cluster_plan_grid_tests {
         assert_eq!(rows, vec!["22223333", "1111FFOO"]);
     }
 
+    /// Several models joined by `+` are drawn with a letter per model and a
+    /// replica number per GPU.
+    #[test]
+    fn cluster_plan_page_draws_several_models_on_one_grid() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = crate::tui_app::App::with_specs_context_and_config(
+            ClusterConfig::from_nodes("10.0.0.1", Vec::new()).to_system_specs(),
+            None,
+            None,
+        );
+        app.set_cluster_plan_config_for_test(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![node("b200-1", 8, Some(8)), node("b200-2", 6, Some(8))],
+        ));
+        app.show_cluster_plan = true;
+        app.input_mode = InputMode::ClusterPlan;
+        app.cluster_plan_family =
+            "GLM-5.3,precision=8bit + gemma-3-27b-it,replicas=max".to_string();
+        app.refresh_cluster_plan_for_test();
+
+        let placement = app.cluster_plan_placement().expect("placement");
+        let rows: Vec<String> =
+            cluster_placement_rows(app.cluster_plan_cluster().expect("cluster"), placement)
+                .iter()
+                .map(|(_, cells)| {
+                    cells
+                        .iter()
+                        .map(|c| match c {
+                            Ok((model, _)) => placement_letter(*model),
+                            Err(ReplicaCell::OccupiedElsewhere) => 'o',
+                            Err(_) => '.',
+                        })
+                        .collect()
+                })
+                .collect();
+        assert_eq!(rows, vec!["AAAAAAAA", "BBBBBBoo"]);
+
+        let mut terminal = Terminal::new(TestBackend::new(170, 40)).expect("terminal");
+        terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("layout several models"), "{screen}");
+        assert!(screen.contains("2 models · 7 replicas placed"), "{screen}");
+        assert!(
+            screen.contains(" A1 ") && screen.contains(" B6 "),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("1 of 1") && screen.contains("6 (max)"),
+            "{screen}"
+        );
+    }
+
     /// On a 120-column terminal the settings wrap, so the last one (`u`)
     /// is still on screen; and a cluster source with no allocatable count
     /// keeps its occupancy warning in the replica view.
@@ -7752,6 +8057,70 @@ mod cluster_plan_grid_tests {
         assert!(screen.contains("[m] layout replicas"), "{screen}");
         assert!(screen.contains("[u] users off"), "{screen}");
         assert!(screen.contains("Occupancy unknown"), "{screen}");
+
+        // The several-models grid carries the same warning.
+        app.cluster_plan_family = "GLM-5.3,precision=8bit + gemma-3-27b-it".to_string();
+        app.refresh_cluster_plan_for_test();
+        terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("2 models"), "{screen}");
+        assert!(screen.contains("Occupancy unknown"), "{screen}");
+    }
+
+    /// On a small terminal the summary and the refusal stay on screen; node
+    /// rows are what gets cut, and the page says how many.
+    #[test]
+    fn placement_summary_stays_visible_on_a_small_terminal() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = crate::tui_app::App::with_specs_context_and_config(
+            ClusterConfig::from_nodes("10.0.0.1", Vec::new()).to_system_specs(),
+            None,
+            None,
+        );
+        app.set_cluster_plan_config_for_test(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            (1..=12)
+                .map(|i| node(&format!("b200-{i:02}"), 8, Some(8)))
+                .collect(),
+        ));
+        app.show_cluster_plan = true;
+        app.input_mode = InputMode::ClusterPlan;
+        // Thirteen whole-node replicas on twelve nodes: a refusal to show.
+        app.cluster_plan_family = "GLM-5.3,precision=8bit,replicas=13 + gemma-3-27b-it".to_string();
+        app.refresh_cluster_plan_for_test();
+
+        let mut screen_at = |width, height| -> String {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+            terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect()
+        };
+        // 80x24 leaves seven rows for the body: the summary and the
+        // refusal come first, ahead of any node row.
+        let small = screen_at(80, 24);
+        assert!(small.contains("2 models"), "{small}");
+        assert!(small.contains("do not all fit"), "{small}");
+        // A little more room: some nodes, and a count of the rest.
+        let medium = screen_at(120, 30);
+        assert!(medium.contains("do not all fit"), "{medium}");
+        assert!(medium.contains("b200-01"), "{medium}");
+        assert!(medium.contains("more node"), "{medium}");
+        // Enough room: every node, nothing cut.
+        let large = screen_at(170, 50);
+        assert!(large.contains("b200-12"), "{large}");
+        assert!(!large.contains("more node"), "{large}");
     }
 
     #[test]

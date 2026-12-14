@@ -1370,6 +1370,10 @@ pub struct App {
     /// With `cluster_plan_replicas`: each variant's placement, in the order
     /// of `cluster_plan_variants`, and why a narrower group was not used.
     cluster_plan_packings: Vec<(llmfit_core::placement::Packing, Option<String>)>,
+    /// Set when the family box names several models joined by `+`: where
+    /// they all go (`cluster place`). `cluster_plan_variants` then holds one
+    /// entry per model, in the order typed.
+    cluster_plan_placement: Option<llmfit_core::placement::MultiPacking>,
 
     // Background provider detection
     provider_detection_rx: mpsc::Receiver<ProviderDetectionMsg>,
@@ -1940,6 +1944,7 @@ impl App {
             cluster_plan_replicas: false,
             cluster_plan_tp: None,
             cluster_plan_packings: Vec::new(),
+            cluster_plan_placement: None,
             provider_detection_rx,
             providers_loading: true,
         };
@@ -3258,6 +3263,7 @@ impl App {
     fn recompute_cluster_plan(&mut self) {
         self.cluster_plan_variants.clear();
         self.cluster_plan_packings.clear();
+        self.cluster_plan_placement = None;
         self.cluster_plan_cursor = 0;
         self.cluster_plan_planned = None;
         let Some(saved) = self.cluster_plan_config.clone() else {
@@ -3334,11 +3340,73 @@ impl App {
             (Some(c), Some(cap)) => Some(c.min(cap)),
             (c, cap) => c.or(cap),
         };
-        if self.cluster_plan_replicas && !planned.duplicate_gpu_hostnames().is_empty() {
+        if (self.cluster_plan_replicas || self.cluster_plan_family.contains('+'))
+            && !planned.duplicate_gpu_hostnames().is_empty()
+        {
             self.cluster_plan_error = Some(format!(
                 "More than one GPU node in cluster.toml is named {}, so a placement could not say which node a GPU is on. Give each node its own hostname, then press r.",
                 planned.duplicate_gpu_hostnames().join(", ")
             ));
+            return;
+        }
+        // Several models joined by `+`: `cluster place`, one row per model.
+        if self.cluster_plan_family.contains('+') {
+            use llmfit_core::family::{WorkloadError, WorkloadSpec};
+            let mut workloads = Vec::new();
+            for part in self.cluster_plan_family.split('+') {
+                match WorkloadSpec::parse(part) {
+                    Ok(spec) => workloads.push(spec),
+                    Err(why) => {
+                        self.cluster_plan_error = Some(format!(
+                            "'{}': {why}. Write each model as FAMILY[,precision=8bit][,tp=N][,replicas=N|max], joined by +.",
+                            part.trim()
+                        ));
+                        return;
+                    }
+                }
+            }
+            let memory = self.cluster_plan_gpu_memory_gb;
+            match llmfit_core::family::place_workloads(
+                db.get_all_models(),
+                &planned,
+                &|pool| {
+                    let specs = pool.to_system_specs();
+                    match memory {
+                        Some(gb) => specs.with_gpu_memory_override(gb),
+                        None => specs,
+                    }
+                },
+                fit_context,
+                self.cluster_plan_min_fit,
+                &contexts,
+                self.cluster_plan_kv,
+                &workloads,
+            ) {
+                Ok(plan) => {
+                    self.cluster_plan_variants =
+                        plan.workloads.into_iter().map(|w| w.variant).collect();
+                    self.cluster_plan_placement = Some(plan.packing);
+                }
+                Err((index, error)) => {
+                    let family = workloads[index].family.trim();
+                    self.cluster_plan_error = Some(match error {
+                        WorkloadError::Ambiguous(names) => format!(
+                            "'{family}' names several different models. Name one, for example: {}.",
+                            names.join(", ")
+                        ),
+                        WorkloadError::NotFound(close) if close.is_empty() => {
+                            format!("No catalog model is named '{family}'.")
+                        }
+                        WorkloadError::NotFound(close) => format!(
+                            "No catalog model is named '{family}'. Close names: {}.",
+                            close.join(", ")
+                        ),
+                        WorkloadError::NoNodeLocalVariant => format!(
+                            "No {family} variant runs on a single node of this pool, and placing several models keeps every replica on one node. Try another precision or tp=."
+                        ),
+                    });
+                }
+            }
             return;
         }
         let plan = if self.cluster_plan_replicas {
@@ -3625,6 +3693,13 @@ impl App {
         self.cluster_plan_config = Some(cluster);
     }
 
+    /// Tests in other modules recompute the page without reloading the
+    /// saved cluster from disk.
+    #[cfg(test)]
+    pub(crate) fn refresh_cluster_plan_for_test(&mut self) {
+        self.recompute_cluster_plan();
+    }
+
     /// `m`: switch between one copy over the widest split and replicas.
     pub fn cluster_plan_toggle_replicas(&mut self) {
         self.cluster_plan_replicas = !self.cluster_plan_replicas;
@@ -3660,6 +3735,12 @@ impl App {
         &self,
     ) -> Option<&(llmfit_core::placement::Packing, Option<String>)> {
         self.cluster_plan_packings.get(self.cluster_plan_cursor)
+    }
+
+    /// With several models typed: where they all go. Entry `i` of its
+    /// `workloads` belongs to row `i` of the list.
+    pub fn cluster_plan_placement(&self) -> Option<&llmfit_core::placement::MultiPacking> {
+        self.cluster_plan_placement.as_ref()
     }
 
     /// With replicas on: every variant's placement, in ranking order.
@@ -9241,6 +9322,71 @@ mod tests {
         assert!(app.cluster_plan_replicas);
         assert_eq!(app.cluster_plan_tp, None);
         assert!(!app.cluster_plan_packings().is_empty());
+    }
+
+    /// Models joined by `+` in the family box are placed together, and a
+    /// bad or unplaceable entry is explained on the page.
+    #[test]
+    fn cluster_plan_places_several_models_typed_with_plus() {
+        use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+        use llmfit_core::hardware::GpuBackend;
+        use llmfit_core::placement::ExactOutcome;
+
+        let node = |host: &str| ClusterNode {
+            hostname: host.to_string(),
+            ip: "10.0.0.1".to_string(),
+            gpu_name: "NVIDIA B200".to_string(),
+            gpu_vram_gb: 179.06,
+            total_ram_gb: 2015.5,
+            cpu_cores: 224,
+            gpu_count: 8,
+            allocatable_gpu_count: Some(8),
+            unified_memory: false,
+            is_head: false,
+            backend: Some(GpuBackend::Cuda),
+        };
+        let mut app = test_app();
+        app.cluster_plan_config = Some(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![node("b200-1"), node("b200-2")],
+        ));
+        app.cluster_plan_family =
+            "GLM-5.3,precision=8bit + gemma-3-27b-it,replicas=max".to_string();
+        app.recompute_cluster_plan();
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        let placement = app.cluster_plan_placement().expect("placement");
+        assert_eq!(placement.exact, ExactOutcome::Placed);
+        assert_eq!(placement.workloads.len(), 2);
+        assert_eq!(app.cluster_plan_variants().len(), 2, "one row per model");
+        assert_eq!(placement.workloads[0].replicas.len(), 1);
+        assert_eq!(placement.workloads[1].replicas.len(), 8);
+        app.cluster_plan_move_down();
+        assert_eq!(app.cluster_plan_cursor, 1);
+
+        // Three whole-node replicas on two nodes: shown, and marked short.
+        app.cluster_plan_family = "GLM-5.3,precision=8bit,replicas=3 + gemma-3-27b-it".to_string();
+        app.recompute_cluster_plan();
+        let placement = app.cluster_plan_placement().expect("placement");
+        assert_eq!(placement.exact, ExactOutcome::Impossible);
+
+        app.cluster_plan_family = "GLM-5.3,gpus=2 + gemma-3-27b-it".to_string();
+        app.recompute_cluster_plan();
+        assert!(app.cluster_plan_placement().is_none());
+        let error = app.cluster_plan_error.clone().expect("bad option");
+        assert!(
+            error.contains("gpus=2") && error.contains("joined by +"),
+            "{error}"
+        );
+
+        // One family again: back to the ranking.
+        app.cluster_plan_family = "GLM-5.3".to_string();
+        app.recompute_cluster_plan();
+        assert!(app.cluster_plan_placement().is_none());
+        assert!(app.cluster_plan_variants().len() > 2);
     }
 
     #[test]

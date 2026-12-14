@@ -1032,6 +1032,174 @@ pub fn plan_family_layout(
     }
 }
 
+/// One model to place beside others on a cluster (`cluster place`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkloadSpec {
+    pub family: String,
+    /// Keep only variants served at this precision.
+    pub precision: Option<ServedPrecision>,
+    /// GPUs per replica. `None` picks the narrowest group that holds the
+    /// chosen variant on one node.
+    pub tp: Option<u32>,
+    pub replicas: crate::placement::ReplicaRequest,
+}
+
+impl WorkloadSpec {
+    /// Parse `FAMILY[,precision=16bit|8bit|4bit][,tp=N][,replicas=N|max]`.
+    /// Replicas default to 1. `Err` says what is wrong with the text.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        use crate::placement::ReplicaRequest;
+        let mut parts = raw.split(',').map(str::trim);
+        let family = parts.next().unwrap_or_default().to_string();
+        if family.is_empty() || family.contains('=') {
+            return Err("the family name comes first".to_string());
+        }
+        let mut spec = WorkloadSpec {
+            family,
+            precision: None,
+            tp: None,
+            replicas: ReplicaRequest::Exactly(1),
+        };
+        for part in parts.filter(|p| !p.is_empty()) {
+            match part.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
+                Some(("precision", v)) => {
+                    spec.precision = Some(match v.to_lowercase().as_str() {
+                        "16bit" | "bf16" | "fp16" | "full" => ServedPrecision::Full,
+                        "8bit" | "fp8" => ServedPrecision::EightBit,
+                        "4bit" | "int4" => ServedPrecision::FourBit,
+                        _ => return Err(format!("precision '{v}' is not 16bit, 8bit or 4bit")),
+                    })
+                }
+                Some(("tp", v)) => match v.parse::<u32>() {
+                    Ok(n) if n > 0 => spec.tp = Some(n),
+                    _ => return Err("tp takes a number above 0".to_string()),
+                },
+                Some(("replicas", v)) if v.eq_ignore_ascii_case("max") => {
+                    spec.replicas = ReplicaRequest::Max
+                }
+                Some(("replicas", v)) => match v.parse::<u32>() {
+                    Ok(n) if n > 0 => spec.replicas = ReplicaRequest::Exactly(n),
+                    _ => return Err("replicas takes a number above 0 or max".to_string()),
+                },
+                _ => return Err(format!("'{part}' is not precision=, tp= or replicas=")),
+            }
+        }
+        Ok(spec)
+    }
+}
+
+/// Why a workload could not be turned into something to place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkloadError {
+    /// The name is a prefix of several different models; these are some.
+    Ambiguous(Vec<String>),
+    /// No catalog model has this name; these are close.
+    NotFound(Vec<String>),
+    /// The family matched, but no variant runs as a replica on one node
+    /// with these settings.
+    NoNodeLocalVariant,
+}
+
+/// A workload resolved to one variant and a group size.
+pub struct PlannedWorkload {
+    pub spec: WorkloadSpec,
+    /// The best-ranked variant that runs on one node, sized for one replica.
+    pub variant: PlannedVariant,
+    /// GPUs per replica.
+    pub tp: u32,
+    /// Why a narrower group was not used.
+    pub narrower: Option<String>,
+}
+
+/// Several models placed on one cluster.
+pub struct PlacePlan {
+    /// One per workload, in the order given.
+    pub workloads: Vec<PlannedWorkload>,
+    /// `packing.workloads[i]` is where `workloads[i]` went.
+    pub packing: crate::placement::MultiPacking,
+}
+
+/// Resolve each workload to its best-ranked variant that fits on one node,
+/// then place them all with [`crate::placement::pack_workloads`]. `Err`
+/// names the first workload (by index) that could not be resolved.
+///
+/// Every replica sits on a single node: a model that only fits across nodes
+/// is [`WorkloadError::NoNodeLocalVariant`] here, and `cluster plan --tp`
+/// is the tool for it.
+#[allow(clippy::too_many_arguments)]
+pub fn place_workloads(
+    models: &[LlmModel],
+    cluster: &crate::cluster::ClusterConfig,
+    specs_for: &dyn Fn(&crate::cluster::ClusterConfig) -> SystemSpecs,
+    context_limit: Option<u32>,
+    min_fit: FitLevel,
+    contexts: &[u32],
+    kv: crate::models::KvQuant,
+    specs: &[WorkloadSpec],
+) -> Result<PlacePlan, (usize, WorkloadError)> {
+    use crate::placement::{NodeGpus, ReplicaRequest, WorkloadRequest, pack_workloads};
+
+    let nodes: Vec<NodeGpus> = cluster
+        .nodes
+        .iter()
+        .filter(|n| n.gpu_count > 0)
+        .map(|n| NodeGpus {
+            hostname: n.hostname.clone(),
+            gpus: n.gpu_count,
+        })
+        .collect();
+    let widest = nodes.iter().map(|n| n.gpus).max().unwrap_or(0);
+    let mut workloads = Vec::new();
+    for (index, spec) in specs.iter().enumerate() {
+        let plan = plan_family_layout(
+            models,
+            &spec.family,
+            cluster,
+            specs_for,
+            context_limit,
+            min_fit,
+            spec.precision,
+            contexts,
+            kv,
+            LayoutRequest {
+                tp: spec.tp,
+                pp: None,
+                replicas: ReplicaRequest::Max,
+            },
+        );
+        if !plan.ambiguous.is_empty() {
+            return Err((index, WorkloadError::Ambiguous(plan.ambiguous)));
+        }
+        if plan.analysed == 0 && plan.skipped.is_empty() {
+            return Err((index, WorkloadError::NotFound(plan.suggestions)));
+        }
+        let Some(best) = plan
+            .variants
+            .into_iter()
+            .find(|v| v.packing.shape.pp == 1 && v.packing.shape.tp <= widest)
+        else {
+            return Err((index, WorkloadError::NoNodeLocalVariant));
+        };
+        workloads.push(PlannedWorkload {
+            spec: spec.clone(),
+            tp: best.packing.shape.tp,
+            variant: best.variant,
+            narrower: best.narrower,
+        });
+    }
+    let requests: Vec<WorkloadRequest> = workloads
+        .iter()
+        .map(|w| WorkloadRequest {
+            tp: w.tp,
+            replicas: w.spec.replicas,
+        })
+        .collect();
+    Ok(PlacePlan {
+        packing: pack_workloads(&nodes, &requests),
+        workloads,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1297,6 +1465,133 @@ mod tests {
         let unknown = run("No-Such-Model-9");
         assert!(unknown.variants.is_empty());
         assert_eq!(unknown.analysed, 0);
+    }
+
+    fn workload(family: &str, precision: Option<ServedPrecision>, replicas: u32) -> WorkloadSpec {
+        WorkloadSpec {
+            family: family.to_string(),
+            precision,
+            tp: None,
+            replicas: if replicas == 0 {
+                crate::placement::ReplicaRequest::Max
+            } else {
+                crate::placement::ReplicaRequest::Exactly(replicas)
+            },
+        }
+    }
+
+    fn place(gpus: &[u32], specs: &[WorkloadSpec]) -> Result<PlacePlan, (usize, WorkloadError)> {
+        place_workloads(
+            &catalog(),
+            &b200_config(gpus),
+            &|c| c.to_system_specs(),
+            None,
+            FitLevel::Marginal,
+            &[8192],
+            crate::models::KvQuant::Fp16,
+            specs,
+        )
+    }
+
+    /// Two models of different size on one cluster: the 8-bit 750B model
+    /// needs a whole 8-GPU node, and the smaller Flash model fills the rest.
+    #[test]
+    fn place_puts_two_different_models_on_one_cluster() {
+        let plan = place(
+            &[8, 8, 4],
+            &[
+                workload("GLM-5.3", Some(ServedPrecision::EightBit), 1),
+                workload("GLM-5.3-Flash", None, 0),
+            ],
+        )
+        .ok()
+        .expect("both resolve");
+        assert_eq!(
+            plan.workloads[0].variant.fit.model.name,
+            "zai-org/GLM-5.3-FP8"
+        );
+        assert_eq!(plan.workloads[0].tp, 8);
+        assert_eq!(
+            plan.workloads[1].variant.fit.model.name,
+            "zai-org/GLM-5.3-Flash"
+        );
+        let flash_tp = plan.workloads[1].tp;
+        assert!(flash_tp < 8, "the smaller model takes a narrower group");
+        assert_eq!(plan.packing.exact, crate::placement::ExactOutcome::Placed);
+        let big = &plan.packing.workloads[0];
+        assert_eq!(big.replicas.len(), 1);
+        assert_eq!(big.replicas[0].gpus.len(), 8);
+        // Flash takes every group left on the other 12 GPUs.
+        assert_eq!(
+            plan.packing.workloads[1].replicas.len() as u32,
+            8 / flash_tp + 4 / flash_tp
+        );
+        // No GPU is shared between the two models.
+        let mut seen = std::collections::BTreeSet::new();
+        for w in &plan.packing.workloads {
+            for r in &w.replicas {
+                for g in &r.gpus {
+                    assert!(seen.insert((r.hostname.clone(), *g)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn workload_spec_parses_its_options_and_says_what_is_wrong() {
+        use crate::placement::ReplicaRequest;
+        let spec = WorkloadSpec::parse(" GLM-5.3 , precision=FP8, tp=4 ,replicas=max").unwrap();
+        assert_eq!(spec.family, "GLM-5.3");
+        assert_eq!(spec.precision, Some(ServedPrecision::EightBit));
+        assert_eq!(spec.tp, Some(4));
+        assert_eq!(spec.replicas, ReplicaRequest::Max);
+        assert_eq!(
+            WorkloadSpec::parse("Qwen3").unwrap().replicas,
+            ReplicaRequest::Exactly(1)
+        );
+        for bad in [
+            "",
+            "tp=4",
+            "GLM-5.3,gpus=4",
+            "GLM-5.3,tp=0",
+            "GLM-5.3,replicas=0",
+            "GLM-5.3,precision=2bit",
+        ] {
+            assert!(WorkloadSpec::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn place_names_the_workload_it_cannot_resolve() {
+        let unknown = place(
+            &[8, 8],
+            &[
+                workload("GLM-5.3-Flash", None, 1),
+                workload("No-Such-Model-9", None, 1),
+            ],
+        );
+        assert!(matches!(unknown, Err((1, WorkloadError::NotFound(_)))));
+        // Full precision GLM-5.3 does not fit one node.
+        let too_big = place(
+            &[8, 8],
+            &[workload("GLM-5.3", Some(ServedPrecision::Full), 1)],
+        );
+        assert!(matches!(
+            too_big,
+            Err((0, WorkloadError::NoNodeLocalVariant))
+        ));
+        // Two 8-bit replicas and one more do not fit 8 + 7.
+        let short = place(
+            &[8, 7],
+            &[workload("GLM-5.3", Some(ServedPrecision::EightBit), 2)],
+        )
+        .ok()
+        .expect("resolves");
+        assert_eq!(
+            short.packing.exact,
+            crate::placement::ExactOutcome::Impossible
+        );
+        assert_eq!(short.packing.workloads[0].replicas.len(), 1);
     }
 
     fn b200_cluster(nodes: usize) -> SystemSpecs {
