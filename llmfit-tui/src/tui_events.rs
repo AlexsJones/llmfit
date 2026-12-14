@@ -648,7 +648,7 @@ fn handle_popup_mouse(app: &mut App, mouse: MouseEvent, area: Rect) -> bool {
     let popup = match app.input_mode {
         InputMode::Simulation => centered_popup(area, 48, 14),
         InputMode::AdvancedConfig => centered_popup(area, 52, 17),
-        InputMode::FilterPopup => centered_popup(area, 56, 24),
+        InputMode::FilterPopup => centered_popup(area, 56, 21),
         InputMode::DownloadProviderPopup => centered_popup(area, 44, 8),
         InputMode::HelpPopup => centered_popup(area, 52, 32),
         InputMode::BenchOffer => centered_popup(area, 64, 14),
@@ -685,7 +685,7 @@ fn handle_popup_mouse(app: &mut App, mouse: MouseEvent, area: Rect) -> bool {
             "  Enter:apply  Ctrl-R:reset  Esc:close",
         )),
         InputMode::AdvancedConfig => Some((10, "  Enter:apply  Ctrl-R:reset  Esc:close")),
-        InputMode::FilterPopup => Some((20, "  Space:toggle  Ctrl-U:clear  Esc:cancel")),
+        InputMode::FilterPopup => Some((17, "  Space:toggle  Ctrl-U:clear  Esc:cancel")),
         _ => None,
     };
     if let Some((y, text)) = footer
@@ -757,7 +757,7 @@ fn handle_popup_mouse(app: &mut App, mouse: MouseEvent, area: Rect) -> bool {
                 9 => (FilterPopupField::SortDirection, 0),
                 12 => (FilterPopupField::FitFilter, 0),
                 15 => (FilterPopupField::Availability, 0),
-                18 => (FilterPopupField::Uncensored, 0),
+                16 => (FilterPopupField::Uncensored, 0),
                 _ => return false,
             };
             app.filter_field = field;
@@ -2248,6 +2248,27 @@ mod tests {
         click_label(&mut app, area, "[s]");
         assert_eq!(app.input_mode, InputMode::Normal);
         assert_eq!(app.search_query, "keep");
+    }
+
+    #[test]
+    fn uncensored_filter_row_is_visible_and_clickable_on_80x24() {
+        let area = Rect::new(0, 0, 80, 24);
+        let mut app = normal_mode_app();
+        app.uncensored_filter = crate::tui_app::UncensoredFilter::All;
+        app.open_filter_popup();
+        click_label(&mut app, area, "Uncensored:");
+        assert_eq!(
+            app.filter_field,
+            crate::tui_app::FilterPopupField::Uncensored
+        );
+        assert_eq!(
+            app.uncensored_filter,
+            crate::tui_app::UncensoredFilter::Only
+        );
+        rendered_position(&mut app, area, "Only");
+        click_label(&mut app, area, "Esc:cancel");
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.uncensored_filter, crate::tui_app::UncensoredFilter::All);
     }
 
     #[test]

@@ -2542,6 +2542,7 @@ impl App {
         let has_params_bucket_filter = !self.selected_params_buckets.iter().all(|&s| s);
         let has_license_filter = !self.selected_licenses.iter().all(|&s| s);
         let has_runtime_filter = !self.selected_runtimes.iter().all(|&s| s);
+        let has_uncensored_filter = self.uncensored_filter != UncensoredFilter::All;
         has_range
             || has_search
             || has_provider_filter
@@ -2552,10 +2553,11 @@ impl App {
             || has_params_bucket_filter
             || has_license_filter
             || has_runtime_filter
+            || has_uncensored_filter
     }
 
-    /// Human-readable labels for the active advanced range filters from the
-    /// `F` popup, e.g. `["≤2B", "mem≥50%"]`. Empty when no range is set.
+    /// Human-readable labels for the active advanced filters from the `F`
+    /// popup, e.g. `["≤2B", "mem≥50%", "uncens"]`. Empty when none is set.
     /// These constrain every fit category, so the UI shows them explicitly
     /// rather than as a cryptic marker.
     pub fn advanced_range_labels(&self) -> Vec<String> {
@@ -2580,6 +2582,11 @@ impl App {
                 "mem",
                 "%",
             ),
+            match self.uncensored_filter {
+                UncensoredFilter::All => None,
+                UncensoredFilter::Only => Some("uncens".to_string()),
+                UncensoredFilter::Hide => Some("−uncens".to_string()),
+            },
         ]
         .into_iter()
         .flatten()
@@ -7259,6 +7266,20 @@ mod tests {
 
         app.cycle_filter_uncensored();
         assert_eq!(app.uncensored_filter, UncensoredFilter::All);
+    }
+
+    #[test]
+    fn uncensored_filter_counts_as_active_and_is_spelled_out() {
+        let mut app = test_app();
+        clear_persisted_filters(&mut app);
+        assert!(!app.has_advanced_filters_active());
+        assert!(!app.main_list_is_narrowed());
+        app.uncensored_filter = UncensoredFilter::Only;
+        assert!(app.has_advanced_filters_active());
+        assert!(app.main_list_is_narrowed());
+        assert_eq!(app.advanced_range_labels(), vec!["uncens"]);
+        app.uncensored_filter = UncensoredFilter::Hide;
+        assert_eq!(app.advanced_range_labels(), vec!["−uncens"]);
     }
 
     #[test]

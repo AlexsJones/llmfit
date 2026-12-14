@@ -1328,7 +1328,7 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
         let ranges = app.advanced_range_labels();
         let hint = if !ranges.is_empty() {
             format!(
-                "No models match current filters — active range filter: {}. Press F to adjust, / to check search.",
+                "No models match current filters — active filter: {}. Press F to adjust, / to check search.",
                 ranges.join(", ")
             )
         } else if app.has_advanced_filters_active() {
@@ -6564,7 +6564,7 @@ fn draw_filter_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
 
     let area = frame.area();
     let popup_width = 56u16.min(area.width.saturating_sub(4));
-    let popup_height = 24u16.min(area.height.saturating_sub(4));
+    let popup_height = 21u16.min(area.height.saturating_sub(4));
     let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
     let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
     let popup_area = Rect::new(x, y, popup_width, popup_height);
@@ -6742,14 +6742,8 @@ fn draw_filter_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         ),
     ]));
 
-    lines.push(Line::from(""));
-
-    // Uncensored Filter (abliterated / Heretic / "uncensored" repos)
-    lines.push(Line::from(Span::styled(
-        "  Uncensored:",
-        Style::default().fg(tc.accent).bold(),
-    )));
-
+    // Uncensored Filter (abliterated / Heretic / "uncensored" repos). It shares
+    // the Availability section so the popup still fits an 80x24 terminal.
     let is_unc = app.filter_field == FilterPopupField::Uncensored;
     let unc_color = match app.uncensored_filter {
         UncensoredFilter::All => tc.fg,
@@ -6762,15 +6756,14 @@ fn draw_filter_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         Style::default().fg(unc_color)
     };
     lines.push(Line::from(vec![
-        Span::styled("    Show:", label_style(is_unc)),
+        Span::styled("    Uncensored:", label_style(is_unc)),
         Span::styled(
-            format!(" {:>12}", app.uncensored_filter.label()),
+            format!(" {:>6}", app.uncensored_filter.label()),
             unc_val_style,
         ),
     ]));
 
     // Footer
-    lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         "  Space:toggle  Ctrl-U:clear  Esc:cancel",
         Style::default().fg(tc.muted),
@@ -6785,8 +6778,8 @@ fn draw_filter_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
     //  4: "Memory Usage (%):"  5: Min  6: Max  7: (blank)
     //  8: "Sort:"              9: Direction     10: (blank)
     // 11: "Fit Filter:"       12: Fit           13: (blank)
-    // 14: "Availability:"     15: Show          16: (blank)
-    // 17: "Uncensored:"       18: Show
+    // 14: "Availability:"     15: Show          16: Uncensored
+    // 17: footer
     let field_row: u16 = match app.filter_field {
         FilterPopupField::ParamsMin => 1,
         FilterPopupField::ParamsMax => 2,
@@ -6795,7 +6788,7 @@ fn draw_filter_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         FilterPopupField::SortDirection => 9,
         FilterPopupField::FitFilter => 12,
         FilterPopupField::Availability => 15,
-        FilterPopupField::Uncensored => 18,
+        FilterPopupField::Uncensored => 16,
     };
 
     // "    Min: " / "    Max: " = 9 chars label
