@@ -1022,12 +1022,27 @@ fn concurrency_honors_global_context_cap() {
 #[cfg(unix)]
 #[test]
 fn list_into_a_closed_pipe_exits_without_a_panic() {
+    assert_quiet_on_closed_pipe(&["list"]);
+}
+
+/// With no subcommand, `--cli`, `--json` and `--csv` print the fit table
+/// instead of opening the TUI, so they must end quietly on a closed pipe too.
+#[cfg(unix)]
+#[test]
+fn classic_table_into_a_closed_pipe_exits_without_a_panic() {
+    for flag in ["--cli", "--json", "--csv"] {
+        assert_quiet_on_closed_pipe(&["--no-dashboard", flag]);
+    }
+}
+
+#[cfg(unix)]
+fn assert_quiet_on_closed_pipe(args: &[&str]) {
     use std::io::{BufRead, BufReader};
     use std::os::unix::process::ExitStatusExt;
     use std::process::Stdio;
 
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_llmfit"))
-        .arg("list")
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1040,8 +1055,11 @@ fn list_into_a_closed_pipe_exits_without_a_panic() {
     let output = child.wait_with_output().expect("failed to wait for llmfit");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!stderr.contains("panicked"), "llmfit panicked: {stderr}");
-    assert_eq!(output.status.signal(), Some(libc::SIGPIPE));
+    assert!(
+        !stderr.contains("panicked"),
+        "{args:?}: llmfit panicked: {stderr}"
+    );
+    assert_eq!(output.status.signal(), Some(libc::SIGPIPE), "{args:?}");
 }
 
 /// `--cluster` with `--json` (or under `recommend`, which prints JSON by

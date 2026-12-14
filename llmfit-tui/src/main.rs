@@ -4706,7 +4706,12 @@ fn main() {
             .error(clap::error::ErrorKind::ArgumentConflict, message)
             .exit();
     }
-    if !cli.tui && cli.command.as_ref().is_some_and(is_readonly_subcommand) {
+    let prints_only = match &cli.command {
+        Some(command) => is_readonly_subcommand(command),
+        // With no subcommand, --cli, --json and --csv print the fit table.
+        None => cli.cli || cli.json || cli.csv,
+    };
+    if !cli.tui && prints_only {
         restore_default_sigpipe();
     }
     configure_llama_cpp_path(cli.llama_cpp_path.as_deref());
