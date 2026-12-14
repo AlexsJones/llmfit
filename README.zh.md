@@ -25,8 +25,6 @@
 
 **📊 新功能：基准测试与共享 — 来自你机器的真实数据，让所有人的估算更准确。** 下载模型、运行服务并在你的硬件上实测真实 tok/s — 然后直接从 TUI 将结果以 PR 形式贡献回项目。无需 `gh` CLI，也无需第三方账号。每次测试都会先保存在本地，你自己的实测数据会替换适配表中的估算值，每条合并的提交都会随下一个版本发布：相同硬件的用户无需自己运行基准测试，就能获得实测 `✓` 数据。[按步骤查看基准测试指南 →](docs/benchmarking.md)
 
-**🖥️ 新功能：集群模式（Ray / 多节点，预览）。** 在启动 vLLM 之前，先检查多台机器能否运行选定模型。[查看集群指南 →](docs/cluster.md)
-
 ![llmfit demo: searching for a model, simulating different hardware, and planning a deployment](assets/demo.gif)
 
 ## 功能特性
@@ -61,7 +59,7 @@
 |  |  |
 |---|---|
 | **入门指南** | [安装](#安装) · [使用](#使用) · [工作原理](#工作原理) |
-| **功能指南** | [TUI 指南](docs/tui.md) · [基准测试分步指南](docs/benchmarking.md) · [CLI 与自动化](docs/cli.md) · [集群模式（Ray / 多节点）](docs/cluster.md) · [运行时提供商](docs/providers.md) · [OpenClaw 集成](docs/openclaw.md) |
+| **功能指南** | [TUI 指南](docs/tui.md) · [基准测试分步指南](docs/benchmarking.md) · [CLI 与自动化](docs/cli.md) · [运行时提供商](docs/providers.md) · [OpenClaw 集成](docs/openclaw.md) |
 | **技术参考** | [完整工作原理](docs/how-it-works.md) · [平台与 GPU 支持](docs/platform-support.md) · [JSON 输出约定](docs/json-output.md) · [自定义模型](docs/custom-models.md) · [开发指南](docs/development.md) |
 | **项目信息** | [参与贡献](#参与贡献) · [其他替代方案](#其他替代方案) · [代码签名](#代码签名) · [开源许可证](#开源许可证) |
 
@@ -236,20 +234,6 @@ llmfit serve                  # 启动 API 与 Web 用户界面
 ```
 
 完整参考：[CLI 与自动化](docs/cli.md)。
-
-### 集群模式（Ray / 多节点）
-
-> **预览：** 目前仅使用模拟的 Ray Dashboard 进行过测试。
-
-在多台配置了 Ray 和 vLLM 的机器上部署模型之前，可以先用 llmfit 检查模型是否放得下，以及能否按 vLLM 支持的方式拆分。Ray 自动发现会生成一份便于审阅的 `cluster.toml`。llmfit 只读取 Ray Dashboard，不会启动或调度任务。
-
-```sh
-llmfit cluster init --ray-url http://<head>:8265   # 也可手动编写 cluster.toml
-llmfit cluster status
-llmfit --cluster fit
-```
-
-配置步骤、Ray 令牌用法和当前限制见[集群指南](docs/cluster.md)。
 
 ---
 
