@@ -3651,9 +3651,9 @@ pub(crate) fn status_keys_and_mode(app: &App) -> (String, String) {
         ),
         InputMode::ClusterPlan => (
             if app.cluster_plan_family_active {
-                " type:family  Enter:rank  Esc:clear".to_string()
+                " type:search  ↑/↓:choose  Tab:complete  Enter:plan  Esc:cancel".to_string()
             } else {
-                " ↑/k:up  ↓/j:down  /:family  m/t:replicas  p/n/f/c/v/u:settings  r:refresh  q/Esc:close"
+                " /:model  a:add model  x:remove  ↑/↓:row  Tab:setting  ←/→:change  r:refresh  q/Esc:close"
                     .to_string()
             },
             "CLUSTER PLAN".to_string(),
@@ -5631,6 +5631,76 @@ fn replica_color(index: usize) -> Color {
     ][index % 8]
 }
 
+/// The list of catalog families matching the model being typed, drawn
+/// over the page just under the model line. ↑/↓ move through it.
+fn draw_cluster_model_picker(frame: &mut Frame, app: &App, inner: Rect, tc: &ThemeColors) {
+    if !app.cluster_plan_family_active {
+        return;
+    }
+    let (names, highlighted) = app.cluster_plan_suggestions();
+    let typing = app
+        .cluster_plan_family
+        .rsplit('+')
+        .next()
+        .unwrap_or_default();
+    // Nothing typed yet, or the name is settled and options are being typed.
+    if typing.trim().is_empty() || typing.contains(',') {
+        return;
+    }
+    let lines: Vec<Line> = if names.is_empty() {
+        vec![Line::from(Span::styled(
+            " no catalog model matches; Enter plans the text as typed ",
+            Style::default().fg(tc.muted),
+        ))]
+    } else {
+        names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                if Some(index) == highlighted {
+                    Line::from(Span::styled(
+                        format!(" ▶ {name} "),
+                        Style::default()
+                            .fg(tc.accent)
+                            .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                    ))
+                } else {
+                    Line::from(Span::styled(
+                        format!("   {name} "),
+                        Style::default().fg(tc.fg),
+                    ))
+                }
+            })
+            .collect()
+    };
+    let title = " ↑/↓ choose · Tab complete · Enter plan ";
+    let width = lines
+        .iter()
+        .map(Line::width)
+        .max()
+        .unwrap_or(0)
+        .max(title.chars().count())
+        .saturating_add(2)
+        .min(inner.width as usize) as u16;
+    let height = (lines.len() as u16 + 2).min(inner.height.saturating_sub(1));
+    if width < 3 || height < 3 {
+        return;
+    }
+    let x = inner.x + 8u16.min(inner.width - width);
+    let popup = Rect::new(x, inner.y + 1, width, height);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(tc.accent_secondary))
+                .title(title)
+                .title_style(Style::default().fg(tc.muted)),
+        ),
+        popup,
+    );
+}
+
 /// Cluster Plan page: family input and cluster summary on top, the ranked
 /// variants beside the per-node GPU grid, and the selected variant's
 /// concurrency summary underneath.
@@ -5643,17 +5713,80 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    // Header: family being planned, and the saved cluster's totals.
-    let family_text = if app.cluster_plan_family.is_empty() {
-        "(press / to type a family name, or several joined by +)".to_string()
+    // Header: the model or models being planned, and the cluster's totals.
+    let several = app.cluster_plan_is_several();
+    let models_focused = app.cluster_plan_focus == crate::tui_app::ClusterPlanField::Models;
+    let hint = Style::default().fg(tc.muted);
+    let key = Style::default().fg(tc.accent_secondary);
+    let mut family_spans = vec![Span::styled(
+        if several { "Models: " } else { "Model:  " },
+        if models_focused && !app.cluster_plan_family_active {
+            Style::default().fg(tc.accent).add_modifier(Modifier::BOLD)
+        } else {
+            hint
+        },
+    )];
+    if app.cluster_plan_family_active {
+        // Editing: the text as typed, with a cursor. Text wider than the
+        // line shows its end, where the typing is.
+        let room = (inner.width as usize).saturating_sub(10);
+        let length = app.cluster_plan_family.chars().count();
+        let shown = if length > room {
+            let tail: String = app
+                .cluster_plan_family
+                .chars()
+                .skip(length - room.saturating_sub(1))
+                .collect();
+            format!("…{tail}")
+        } else {
+            app.cluster_plan_family.clone()
+        };
+        family_spans.push(Span::styled(
+            shown,
+            Style::default().fg(tc.accent_secondary),
+        ));
+        family_spans.push(Span::styled("▏", Style::default().fg(tc.accent_secondary)));
+    } else if app.cluster_plan_family.is_empty() {
+        family_spans.push(Span::styled("[/]", key));
+        family_spans.push(Span::styled(" search the catalog for a model", hint));
+    } else if several {
+        // One lettered tag per model, coloured as in the GPU grid. The
+        // selected model is the one the per-model settings change.
+        let selected = app.cluster_plan_selected_model();
+        for (index, part) in app.cluster_plan_parts().iter().enumerate() {
+            family_spans.push(Span::styled(
+                format!(" {} ", placement_letter(index)),
+                Style::default()
+                    .fg(replica_color(index))
+                    .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+            ));
+            let name = part.split(',').next().unwrap_or(part).trim();
+            family_spans.push(Span::styled(
+                format!(" {name}  "),
+                if index == selected {
+                    Style::default().fg(tc.fg).add_modifier(Modifier::BOLD)
+                } else {
+                    hint
+                },
+            ));
+        }
+        family_spans.push(Span::styled("[a]", key));
+        family_spans.push(Span::styled(" add  ", hint));
+        family_spans.push(Span::styled("[x]", key));
+        family_spans.push(Span::styled(" remove selected", hint));
     } else {
-        app.cluster_plan_family.clone()
-    };
-    let family_style = if app.cluster_plan_family_active {
-        Style::default().fg(tc.accent_secondary)
-    } else {
-        Style::default().fg(tc.fg)
-    };
+        family_spans.push(Span::styled(
+            app.cluster_plan_family.clone(),
+            Style::default().fg(tc.fg),
+        ));
+        family_spans.push(Span::styled("   [a]", key));
+        family_spans.push(Span::styled(
+            " add another model to share these GPUs  ",
+            hint,
+        ));
+        family_spans.push(Span::styled("[/]", key));
+        family_spans.push(Span::styled(" change", hint));
+    }
     let cluster_line = match app.cluster_plan_cluster() {
         // The warning `cluster plan` prints: some nodes name no backend, so
         // the plan assumes CUDA for them.
@@ -5692,62 +5825,99 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
     };
     // Planning settings, each with the key that changes it. These are the
     // same knobs `llmfit cluster plan` takes as flags.
-    // Several models typed: layout, TP and precision come from each model's
-    // own options, not from these keys.
-    let several = app.cluster_plan_family.contains('+');
-    let settings: [(&str, &str, String); 8] = [
+    // Several models typed: replicas, TP and precision belong to the
+    // selected model, so those three show its values, tagged with its letter.
+    use crate::tui_app::ClusterPlanField as Field;
+    let spec = if several {
+        app.cluster_plan_selected_spec()
+    } else {
+        None
+    };
+    let tag = placement_letter(app.cluster_plan_selected_model());
+    let per_model = |label: &str| format!("{tag} {label}");
+    let settings: [(Field, &str, String, String); 8] = [
         (
+            Field::Layout,
             "m",
-            "layout",
             if several {
-                "several models".to_string()
-            } else if app.cluster_plan_replicas {
-                "replicas".to_string()
+                per_model("replicas")
             } else {
-                "one copy".to_string()
+                "layout".to_string()
+            },
+            match &spec {
+                Some(spec) => match spec.replicas {
+                    llmfit_core::placement::ReplicaRequest::Max => "max".to_string(),
+                    llmfit_core::placement::ReplicaRequest::Exactly(n) => n.to_string(),
+                },
+                None if several => "?".to_string(),
+                None if app.cluster_plan_replicas => "replicas".to_string(),
+                None => "one copy".to_string(),
             },
         ),
         (
+            Field::Tp,
             "t",
-            "tp",
-            match (app.cluster_plan_replicas, app.cluster_plan_tp) {
-                _ if several => "per model".to_string(),
-                (false, _) => "widest".to_string(),
-                (true, None) => "auto".to_string(),
-                (true, Some(tp)) => tp.to_string(),
-            },
-        ),
-        (
-            "p",
-            "precision",
             if several {
-                "per model".to_string()
+                per_model("tp")
             } else {
-                app.cluster_plan_precision
-                    .map_or("any".to_string(), |p| p.label().to_string())
+                "tp".to_string()
+            },
+            match (&spec, app.cluster_plan_replicas, app.cluster_plan_tp) {
+                (Some(spec), _, _) => spec.tp.map_or("auto".to_string(), |tp| tp.to_string()),
+                _ if several => "?".to_string(),
+                (None, false, _) => "widest".to_string(),
+                (None, true, None) => "auto".to_string(),
+                (None, true, Some(tp)) => tp.to_string(),
             },
         ),
         (
+            Field::Precision,
+            "p",
+            if several {
+                per_model("precision")
+            } else {
+                "precision".to_string()
+            },
+            match &spec {
+                Some(spec) => spec
+                    .precision
+                    .map_or("any".to_string(), |p| p.label().to_string()),
+                None if several => "?".to_string(),
+                None => app
+                    .cluster_plan_precision
+                    .map_or("any".to_string(), |p| p.label().to_string()),
+            },
+        ),
+        (
+            Field::Nodes,
             "n",
-            "nodes",
+            "nodes".to_string(),
             app.cluster_plan_nodes
                 .map_or("all".to_string(), |n| n.to_string()),
         ),
         (
+            Field::Fit,
             "f",
-            "fit",
+            "fit".to_string(),
             format!("{:?}", app.cluster_plan_min_fit).to_lowercase(),
         ),
         (
+            Field::Context,
             "c",
-            "context",
+            "context".to_string(),
             app.cluster_plan_context
                 .map_or("ladder".to_string(), crate::fmt_context_short),
         ),
-        ("v", "kv", app.cluster_plan_kv.label().to_string()),
         (
+            Field::Kv,
+            "v",
+            "kv".to_string(),
+            app.cluster_plan_kv.label().to_string(),
+        ),
+        (
+            Field::Users,
             "u",
-            "users",
+            "users".to_string(),
             app.cluster_plan_users
                 .map_or("off".to_string(), |u| u.to_string()),
         ),
@@ -5756,10 +5926,17 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
     // wrap between items, so every current value stays on screen.
     let mut settings_lines: Vec<Vec<Span>> = vec![Vec::new()];
     let mut line_width = 0usize;
-    for (key, label, value) in settings {
+    for (field, key, label, value) in settings {
+        // The setting Tab is on shows ‹ › around its value: ←/→ change it.
+        let focused = field == app.cluster_plan_focus && !app.cluster_plan_family_active;
         let key = format!("[{key}] ");
-        let text = format!("{label} {value}  ");
-        let width = key.chars().count() + text.chars().count();
+        let label = format!("{label} ");
+        let value = if focused {
+            format!("‹ {value} ›")
+        } else {
+            value
+        };
+        let width = key.chars().count() + label.chars().count() + value.chars().count() + 2;
         if line_width > 0 && line_width + width > inner.width as usize {
             settings_lines.push(Vec::new());
             line_width = 0;
@@ -5767,7 +5944,18 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
         line_width += width;
         if let Some(line) = settings_lines.last_mut() {
             line.push(Span::styled(key, Style::default().fg(tc.accent_secondary)));
-            line.push(Span::styled(text, Style::default().fg(tc.fg)));
+            line.push(Span::styled(label, Style::default().fg(tc.fg)));
+            line.push(Span::styled(
+                value,
+                if focused {
+                    Style::default()
+                        .fg(tc.accent)
+                        .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                } else {
+                    Style::default().fg(tc.fg)
+                },
+            ));
+            line.push(Span::raw("  "));
         }
     }
 
@@ -5781,13 +5969,7 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
         ])
         .split(inner);
 
-    let mut header_lines = vec![
-        Line::from(vec![
-            Span::styled("Family: ", Style::default().fg(tc.muted)),
-            Span::styled(family_text, family_style),
-        ]),
-        cluster_line,
-    ];
+    let mut header_lines = vec![Line::from(family_spans), cluster_line];
     header_lines.extend(settings_lines.into_iter().map(Line::from));
     let header = Paragraph::new(header_lines).block(
         Block::default()
@@ -5809,7 +5991,7 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
     } else if app.cluster_plan_variants().is_empty() {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "  Type a family name and press Enter to rank its variants against the cluster.",
+                "  Press / and type a model name to rank its variants against the cluster.",
                 Style::default().fg(tc.muted),
             ))),
             rows[1],
@@ -5822,6 +6004,8 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
         draw_cluster_ranking(frame, app, body[0], tc);
         draw_cluster_gpu_grid(frame, app, body[1], tc);
     }
+
+    draw_cluster_model_picker(frame, app, inner, tc);
 
     // Footer: the selected variant's memory pool and session capacity.
     let footer_line = match app.cluster_plan_selected() {
@@ -5884,7 +6068,7 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
             ))
         }
         None => Line::from(Span::styled(
-            "  ↑/k ↓/j move · / family · r refresh · q/Esc close",
+            "  / search for a model · a add another to share the GPUs · Tab, then ←/→, change a setting",
             Style::default().fg(tc.muted),
         )),
     };
@@ -8011,8 +8195,61 @@ mod cluster_plan_grid_tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(screen.contains("layout several models"), "{screen}");
+        // The header tags each model, and the per-model settings show the
+        // selected model's values.
+        assert!(screen.contains(" A  GLM-5.3 "), "{screen}");
+        assert!(screen.contains(" B  gemma-3-27b-it "), "{screen}");
+        assert!(screen.contains("[m] A replicas 1"), "{screen}");
+        assert!(screen.contains("[p] A precision 8-bit"), "{screen}");
         assert!(screen.contains("2 models · 7 replicas placed"), "{screen}");
+
+        // Select model B, Tab to its replicas, and lower them from max.
+        app.cluster_plan_move_down();
+        app.cluster_plan_focus_next();
+        app.cluster_plan_step_focused(crate::tui_app::Step::Down);
+        let mut terminal = Terminal::new(TestBackend::new(170, 40)).expect("terminal");
+        terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let after: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        // It placed 6 at max, so one step down asks for 5.
+        assert!(after.contains("[m] B replicas ‹ 5 ›"), "{after}");
+        assert!(after.contains("1 GPU free"), "{after}");
+
+        // The picker lists matching families under the model line.
+        app.cluster_plan_add_model();
+        for c in "glm53".chars() {
+            app.cluster_plan_family_input(c);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(170, 40)).expect("terminal");
+        terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let picking: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(picking.contains("▶ GLM-5.3 "), "{picking}");
+
+        // On a narrow terminal the end of the text, where the typing is,
+        // stays on screen.
+        let mut terminal = Terminal::new(TestBackend::new(60, 30)).expect("terminal");
+        terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let narrow: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(narrow.contains("glm53▏"), "{narrow}");
+        assert!(narrow.contains("Models: …"), "{narrow}");
+        assert!(picking.contains("Tab complete"), "{picking}");
         assert!(
             screen.contains(" A1 ") && screen.contains(" B6 "),
             "{screen}"

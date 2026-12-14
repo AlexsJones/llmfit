@@ -36,7 +36,13 @@ cp assets/cluster-place-tui.tape "$WORK/"
 ffmpeg -loglevel error -y -i "$WORK/cluster-place-tui.png" \
   -vf "crop=1520:700:20:95" assets/cluster-place-tui.png
 
-cp "$WORK/cluster.gif" "$WORK"/cluster-plan.png "$WORK"/cluster-plan-empty.png \
-  "$WORK"/cluster-replicas.png "$WORK"/cluster-replicas-4bit.png assets/
-ls -la assets/cluster.gif assets/cluster-plan.png assets/cluster-plan-empty.png \
-  assets/cluster-replicas.png assets/cluster-replicas-4bit.png
+# The page recordings are cropped the same way, keeping the key bar under
+# the panel.
+CROP="crop=1520:750:20:95"
+for shot in cluster-plan cluster-plan-empty cluster-plan-picker cluster-plan-several \
+  cluster-replicas cluster-replicas-4bit; do
+  ffmpeg -loglevel error -y -i "$WORK/$shot.png" -vf "$CROP" "assets/$shot.png"
+done
+ffmpeg -loglevel error -y -i "$WORK/cluster.gif" \
+  -vf "$CROP,split[a][b];[a]palettegen[p];[b][p]paletteuse" assets/cluster.gif
+ls -la assets/cluster.gif assets/cluster-plan*.png assets/cluster-replicas*.png
