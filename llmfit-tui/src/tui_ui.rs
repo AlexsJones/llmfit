@@ -5554,6 +5554,18 @@ fn cluster_grid_rows(
         .collect()
 }
 
+/// Shown under the grid when the cluster source does not say how many GPUs
+/// other workloads hold, so "free" only means "not used by this plan".
+const OCCUPANCY_UNKNOWN: &str =
+    "Occupancy unknown for this cluster source (no allocatable GPU count).";
+
+fn occupancy_unknown(cluster: &llmfit_core::cluster::ClusterConfig) -> bool {
+    cluster
+        .nodes
+        .iter()
+        .any(|n| n.gpu_count > 0 && n.allocatable_gpu_count.is_none())
+}
+
 /// One GPU slot on the Cluster Plan grid when replicas are laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReplicaCell {
@@ -5627,15 +5639,6 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
         .title_style(Style::default().fg(tc.accent).add_modifier(Modifier::BOLD));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(4),
-            Constraint::Min(0),
-            Constraint::Length(3),
-        ])
-        .split(inner);
 
     // Header: family being planned, and the saved cluster's totals.
     let family_text = if app.cluster_plan_family.is_empty() {
@@ -5736,27 +5739,44 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
                 .map_or("off".to_string(), |u| u.to_string()),
         ),
     ];
-    let mut settings_spans = Vec::new();
+    // One line when the terminal is wide enough; otherwise the settings
+    // wrap between items, so every current value stays on screen.
+    let mut settings_lines: Vec<Vec<Span>> = vec![Vec::new()];
+    let mut line_width = 0usize;
     for (key, label, value) in settings {
-        settings_spans.push(Span::styled(
-            format!("[{key}] "),
-            Style::default().fg(tc.accent_secondary),
-        ));
-        settings_spans.push(Span::styled(
-            format!("{label} {value}  "),
-            Style::default().fg(tc.fg),
-        ));
+        let key = format!("[{key}] ");
+        let text = format!("{label} {value}  ");
+        let width = key.chars().count() + text.chars().count();
+        if line_width > 0 && line_width + width > inner.width as usize {
+            settings_lines.push(Vec::new());
+            line_width = 0;
+        }
+        line_width += width;
+        if let Some(line) = settings_lines.last_mut() {
+            line.push(Span::styled(key, Style::default().fg(tc.accent_secondary)));
+            line.push(Span::styled(text, Style::default().fg(tc.fg)));
+        }
     }
 
-    let header = Paragraph::new(vec![
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            // Family, cluster, the settings lines, and the border.
+            Constraint::Length(3 + settings_lines.len() as u16),
+            Constraint::Min(0),
+            Constraint::Length(3),
+        ])
+        .split(inner);
+
+    let mut header_lines = vec![
         Line::from(vec![
             Span::styled("Family: ", Style::default().fg(tc.muted)),
             Span::styled(family_text, family_style),
         ]),
         cluster_line,
-        Line::from(settings_spans),
-    ])
-    .block(
+    ];
+    header_lines.extend(settings_lines.into_iter().map(Line::from));
+    let header = Paragraph::new(header_lines).block(
         Block::default()
             .borders(Borders::BOTTOM)
             .border_style(Style::default().fg(tc.border)),
@@ -5972,14 +5992,10 @@ fn draw_cluster_gpu_grid(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeCol
         })
         .collect();
 
-    let occupancy_unknown = cluster
-        .nodes
-        .iter()
-        .any(|n| n.gpu_count > 0 && n.allocatable_gpu_count.is_none());
-    if occupancy_unknown {
+    if occupancy_unknown(cluster) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Occupancy unknown for this cluster source (no allocatable GPU count).",
+            OCCUPANCY_UNKNOWN,
             Style::default().fg(tc.muted),
         )));
     }
@@ -6079,6 +6095,12 @@ fn draw_cluster_replica_grid(
                 " {} is wider than any node: each replica spans nodes, and the speed estimate does not model the interconnect.",
                 shape.label()
             ),
+            Style::default().fg(tc.warning),
+        )));
+    }
+    if occupancy_unknown(cluster) {
+        lines.push(Line::from(Span::styled(
+            format!(" {OCCUPANCY_UNKNOWN}"),
             Style::default().fg(tc.warning),
         )));
     }
@@ -7694,6 +7716,42 @@ mod cluster_plan_grid_tests {
             .collect();
         // The fuller node (b, 6 free) is used first, then a twice.
         assert_eq!(rows, vec!["22223333", "1111FFOO"]);
+    }
+
+    /// On a 120-column terminal the settings wrap, so the last one (`u`)
+    /// is still on screen; and a cluster source with no allocatable count
+    /// keeps its occupancy warning in the replica view.
+    #[test]
+    fn cluster_plan_page_keeps_every_setting_and_the_occupancy_warning() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = crate::tui_app::App::with_specs_context_and_config(
+            ClusterConfig::from_nodes("10.0.0.1", Vec::new()).to_system_specs(),
+            None,
+            None,
+        );
+        app.set_cluster_plan_config_for_test(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![node("b200-1", 8, None), node("b200-2", 7, None)],
+        ));
+        app.show_cluster_plan = true;
+        app.input_mode = InputMode::ClusterPlan;
+        app.cluster_plan_family = "GLM-5.3".to_string();
+        app.cluster_plan_precision = Some(llmfit_core::family::ServedPrecision::EightBit);
+        app.cluster_plan_toggle_replicas();
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("terminal");
+        terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("[m] layout replicas"), "{screen}");
+        assert!(screen.contains("[u] users off"), "{screen}");
+        assert!(screen.contains("Occupancy unknown"), "{screen}");
     }
 
     #[test]

@@ -3334,6 +3334,13 @@ impl App {
             (Some(c), Some(cap)) => Some(c.min(cap)),
             (c, cap) => c.or(cap),
         };
+        if self.cluster_plan_replicas && !planned.duplicate_gpu_hostnames().is_empty() {
+            self.cluster_plan_error = Some(format!(
+                "More than one GPU node in cluster.toml is named {}, so a placement could not say which node a GPU is on. Give each node its own hostname, then press r.",
+                planned.duplicate_gpu_hostnames().join(", ")
+            ));
+            return;
+        }
         let plan = if self.cluster_plan_replicas {
             // `cluster plan --replicas max [--tp N]`: each variant sized for
             // one replica's GPUs, then packed onto the nodes.

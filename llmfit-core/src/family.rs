@@ -1004,13 +1004,23 @@ pub fn plan_family_layout(
         })
         .collect();
 
-    let meta = meta.unwrap_or(ClusterPlan {
-        selection_reference: None,
-        variants: Vec::new(),
-        analysed: 0,
-        skipped: Vec::new(),
-        suggestions: Vec::new(),
-        ambiguous: Vec::new(),
+    // No layout could even be sized (more stages than nodes, say). The
+    // family may still be a real one, so resolve its name against the whole
+    // cluster: "this layout does not run" is not "no such model".
+    let meta = meta.unwrap_or_else(|| {
+        let mut plan = plan_family_with(
+            models,
+            family,
+            &specs_for(cluster),
+            context_limit,
+            min_fit,
+            precision_pin,
+            contexts,
+            kv,
+            None,
+        );
+        plan.variants.clear();
+        plan
     });
     LayoutPlan {
         selection_reference: meta.selection_reference,
@@ -1225,9 +1235,13 @@ mod tests {
             .map(|g| g.hostname.as_str())
             .collect();
         assert_eq!(hosts, ["b200-1", "b200-2"]);
-        // More stages than nodes: sized, but nowhere to put it.
+        // Two stages of 8 on 8 + 7: sized, but nowhere to put it.
         let wide = layout(&[8, 7], Some(8), Some(2));
         assert!(wide.variants.iter().all(|v| v.packing.replicas.is_empty()));
+        // More stages than nodes: nothing to size, but the family is known.
+        let deep = layout(&[8, 7], Some(1), Some(1_000_000_000));
+        assert!(deep.variants.is_empty());
+        assert!(deep.analysed > 0);
     }
 
     #[test]
