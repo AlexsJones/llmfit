@@ -708,15 +708,38 @@ fn subsequence_end(needle: &str, haystack: &str) -> Option<usize> {
 pub struct FamilyIndex {
     /// Each name with its letters-and-digits form.
     names: Vec<(String, String)>,
+    /// Every catalog repo basename, lowercased: names the list does not
+    /// offer (a repo that states its precision, say) but that can be planned
+    /// as typed.
+    repos: std::collections::HashSet<String>,
 }
 
 impl FamilyIndex {
+    /// Only formats vLLM serves are offered, so every suggestion can lead
+    /// to a plan.
     pub fn new(models: &[LlmModel]) -> Self {
-        Self::from_names(candidate_family_names(models))
+        let servable: Vec<LlmModel> = models
+            .iter()
+            .filter(|model| !is_not_vllm_format(model))
+            .cloned()
+            .collect();
+        let mut index = Self::from_names(candidate_family_names(&servable));
+        index.repos = servable
+            .iter()
+            .map(|model| basename(&model.name).to_lowercase())
+            .collect();
+        index
+    }
+
+    /// True when `text` is itself a catalog repo's name, with or without
+    /// its organisation. Such text is planned as typed.
+    pub fn is_repo_name(&self, text: &str) -> bool {
+        self.repos.contains(&basename(text.trim()).to_lowercase())
     }
 
     pub fn from_names(names: Vec<String>) -> Self {
         FamilyIndex {
+            repos: names.iter().map(|name| name.to_lowercase()).collect(),
             names: names
                 .into_iter()
                 .map(|name| {

@@ -569,7 +569,7 @@ What it does not do:
 
 **In the TUI.** On the Cluster Plan page (`K`), plan one model, then press `a` to add another beside it: the model box opens again with the same search list, and `Enter` places both. Repeat for more. The first model keeps the page's precision, and if replicas were on it keeps its TP and takes `replicas=max`. The header tags each model with a letter (`A`, `B`, …) in the colour its GPUs have in the grid.
 
-`↑`/`↓` select a model. The first three settings then belong to that model and carry its letter: `Tab` to `B replicas`, `B tp` or `B precision` and press `←`/`→` (or `m`, `t`, `p`). `←` from `max` asks for one fewer than were placed, which frees a group of GPUs for the next model. `x` takes the selected model out and `X` clears them all. `n`, `f`, `c` and `v` apply to every model.
+`↑`/`↓` select a model. The first three settings then belong to that model and carry its letter: `Tab` to `B replicas`, `B tp` or `B precision` and press `←`/`→` (or `m`, `t`, `p`). `←` from `max` asks for one fewer than were placed, which frees a group of GPUs for the next model. `x` takes the selected model out and `X` clears them all. When one model is left, its options move back to the settings line. The list offers only models in a format vLLM serves, and a repo's own name such as `GLM-5.3-FP8` is planned as typed. `n`, `f`, `c` and `v` apply to every model.
 
 ![Three models added one at a time, with the third model's replicas in focus](../assets/cluster-plan-several.png)
 

@@ -5727,9 +5727,22 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
         },
     )];
     if app.cluster_plan_family_active {
-        // Editing: the text as typed, with a cursor.
+        // Editing: the text as typed, with a cursor. Text wider than the
+        // line shows its end, where the typing is.
+        let room = (inner.width as usize).saturating_sub(10);
+        let length = app.cluster_plan_family.chars().count();
+        let shown = if length > room {
+            let tail: String = app
+                .cluster_plan_family
+                .chars()
+                .skip(length - room.saturating_sub(1))
+                .collect();
+            format!("…{tail}")
+        } else {
+            app.cluster_plan_family.clone()
+        };
         family_spans.push(Span::styled(
-            app.cluster_plan_family.clone(),
+            shown,
             Style::default().fg(tc.accent_secondary),
         ));
         family_spans.push(Span::styled("▏", Style::default().fg(tc.accent_secondary)));
@@ -8222,6 +8235,20 @@ mod cluster_plan_grid_tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(picking.contains("▶ GLM-5.3 "), "{picking}");
+
+        // On a narrow terminal the end of the text, where the typing is,
+        // stays on screen.
+        let mut terminal = Terminal::new(TestBackend::new(60, 30)).expect("terminal");
+        terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let narrow: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(narrow.contains("glm53▏"), "{narrow}");
+        assert!(narrow.contains("Models: …"), "{narrow}");
         assert!(picking.contains("Tab complete"), "{picking}");
         assert!(
             screen.contains(" A1 ") && screen.contains(" B6 "),

@@ -3313,6 +3313,7 @@ impl App {
     /// family typed yet — those are blank states the view renders as such,
     /// not failures.
     fn recompute_cluster_plan(&mut self) {
+        self.cluster_plan_lift_single_model_options();
         self.cluster_plan_variants.clear();
         self.cluster_plan_packings.clear();
         self.cluster_plan_placement = None;
@@ -3723,7 +3724,16 @@ impl App {
         } else {
             self.cluster_plan_names.search(typing, 8)
         };
-        self.cluster_plan_suggestion = if self.cluster_plan_suggestions.is_empty() {
+        // The top match is highlighted, so Enter takes it. Text that is
+        // already a catalog repo's own name (`GLM-5.3-FP8`) is kept unless
+        // the user moves into the list.
+        let typed_is_repo = self.cluster_plan_names.is_repo_name(typing)
+            && self
+                .cluster_plan_suggestions
+                .first()
+                .is_none_or(|top| !top.eq_ignore_ascii_case(typing.trim()));
+        self.cluster_plan_suggestion = if self.cluster_plan_suggestions.is_empty() || typed_is_repo
+        {
             None
         } else {
             Some(0)
@@ -3771,6 +3781,31 @@ impl App {
     /// The picker's list and which entry is highlighted.
     pub fn cluster_plan_suggestions(&self) -> (&[String], Option<usize>) {
         (&self.cluster_plan_suggestions, self.cluster_plan_suggestion)
+    }
+
+    /// One model written with options (`GLM-5.3,precision=8bit`, typed, or
+    /// left when the others were removed) is planned by the single-model
+    /// view, whose settings line holds those options. Move them there and
+    /// keep only the family name. A replica count above one turns replicas
+    /// on; that view places as many as fit.
+    fn cluster_plan_lift_single_model_options(&mut self) {
+        if self.cluster_plan_is_several() || !self.cluster_plan_family.contains(',') {
+            return;
+        }
+        let Ok(spec) = llmfit_core::family::WorkloadSpec::parse(&self.cluster_plan_family) else {
+            return;
+        };
+        if spec.precision.is_some() {
+            self.cluster_plan_precision = spec.precision;
+        }
+        if spec.tp.is_some() {
+            self.cluster_plan_tp = spec.tp;
+        }
+        if spec.tp.is_some() || spec.replicas != llmfit_core::placement::ReplicaRequest::Exactly(1)
+        {
+            self.cluster_plan_replicas = true;
+        }
+        self.cluster_plan_family = spec.family;
     }
 
     /// True when several models are typed, joined by `+`.
@@ -9800,9 +9835,69 @@ mod tests {
 
         // `x` takes the selected model out; with one left it is no longer
         // a several-model plan.
+        // The model left is planned by the single-model view, with its
+        // options moved to the settings line.
+        app.cluster_plan_precision = None;
         app.cluster_plan_remove_model();
-        assert_eq!(app.cluster_plan_family, "GLM-5.3,precision=8bit");
+        assert_eq!(app.cluster_plan_family, "GLM-5.3");
+        assert_eq!(
+            app.cluster_plan_precision,
+            Some(llmfit_core::family::ServedPrecision::EightBit)
+        );
         assert!(app.cluster_plan_placement().is_none());
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        assert!(!app.cluster_plan_variants.is_empty());
+
+        // Options typed for one model are lifted the same way.
+        app.cluster_plan_family = "GLM-5.3,precision=4bit,tp=4,replicas=max".to_string();
+        app.recompute_cluster_plan();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3");
+        assert_eq!(app.cluster_plan_tp, Some(4));
+        assert!(app.cluster_plan_replicas);
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        app.cluster_plan_tp = None;
+        app.cluster_plan_replicas = false;
+        app.cluster_plan_precision = None;
+
+        // A repo's own name is planned as typed, not swapped for the top
+        // match; a GGUF-only name is never offered.
+        app.cluster_plan_family_start();
+        app.cluster_plan_family.clear();
+        for c in "GLM-5.3-FP8".chars() {
+            app.cluster_plan_family_input(c);
+        }
+        assert_eq!(app.cluster_plan_suggestions().1, None);
+        app.cluster_plan_family_accept();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3-FP8");
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        app.cluster_plan_family_start();
+        app.cluster_plan_family.clear();
+        for c in "gguf".chars() {
+            app.cluster_plan_family_input(c);
+        }
+        assert!(
+            app.cluster_plan_suggestions()
+                .0
+                .iter()
+                .all(|name| !name.to_lowercase().contains("gguf")),
+            "{:?}",
+            app.cluster_plan_suggestions().0
+        );
+        app.cluster_plan_family_cancel();
+        app.cluster_plan_family = "GLM-5.3".to_string();
+        app.recompute_cluster_plan();
         app.cluster_plan_remove_model();
         assert!(app.cluster_plan_family.is_empty());
     }
