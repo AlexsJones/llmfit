@@ -394957,6 +394957,47 @@
     "_discovered": true
   },
   {
+    "name": "dphn/Dolphin3.0-Llama3.1-8B",
+    "provider": "dphn",
+    "parameter_count": "8.0B",
+    "parameters_raw": 8030277632,
+    "min_ram_gb": 4.5,
+    "recommended_ram_gb": 7.5,
+    "min_vram_gb": 4.1,
+    "quantization": "Q4_K_M",
+    "format": "gguf",
+    "context_length": 131072,
+    "use_case": "General purpose",
+    "capabilities": [],
+    "languages": [
+      "en"
+    ],
+    "pipeline_tag": "unknown",
+    "architecture": "llama",
+    "hf_downloads": 4215,
+    "hf_likes": 437,
+    "release_date": "2024-12-29",
+    "num_hidden_layers": 32,
+    "num_attention_heads": 32,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "hidden_size": 4096,
+    "vocab_size": 128258,
+    "moe_intermediate_size": 14336,
+    "shared_expert_intermediate_size": null,
+    "license": "llama3.1",
+    "gguf_sources": [
+      {
+        "repo": "bartowski/Dolphin3.0-Llama3.1-8B-GGUF",
+        "provider": "bartowski"
+      },
+      {
+        "repo": "mradermacher/Dolphin3.0-Llama3.1-8B-GGUF",
+        "provider": "mradermacher"
+      }
+    ]
+  },
+  {
     "name": "RavichandranJ/Dolphin3-Cyber-8B-GGUF",
     "provider": "ravichandranj",
     "parameter_count": "8.0B",
@@ -481732,6 +481773,43 @@
     "num_experts": 90,
     "active_experts": 8,
     "active_parameters": 1849871678
+  },
+  {
+    "name": "tvall43/Qwen3.6-14B-A3B-FableVibes",
+    "provider": "tvall43",
+    "parameter_count": "13.8B",
+    "parameters_raw": 13759378048,
+    "min_ram_gb": 7.7,
+    "recommended_ram_gb": 12.8,
+    "min_vram_gb": 7.0,
+    "quantization": "Q4_K_M",
+    "format": "gguf",
+    "context_length": 262144,
+    "use_case": "General purpose",
+    "capabilities": [
+      "tool_use"
+    ],
+    "languages": [
+      "en"
+    ],
+    "pipeline_tag": "unknown",
+    "architecture": "qwen3_5_moe_text",
+    "hf_downloads": 535,
+    "hf_likes": 27,
+    "release_date": "2026-06-14",
+    "num_hidden_layers": 40,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 2,
+    "head_dim": 256,
+    "hidden_size": 2048,
+    "vocab_size": 248320,
+    "moe_intermediate_size": 512,
+    "shared_expert_intermediate_size": 512,
+    "license": "apache-2.0",
+    "is_moe": true,
+    "num_experts": 90,
+    "active_experts": 8,
+    "active_parameters": 3000000000
   },
   {
     "name": "arcee-ai/Trinity-Mini-NVFP4",
