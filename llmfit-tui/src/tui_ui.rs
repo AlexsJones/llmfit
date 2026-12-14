@@ -6293,6 +6293,12 @@ fn draw_cluster_placement_grid(
         Span::styled("▒▒", Style::default().fg(tc.muted)),
         Span::styled(" held by other pods", Style::default().fg(tc.muted)),
     ]));
+    if occupancy_unknown(cluster) {
+        lines.push(Line::from(Span::styled(
+            format!(" {OCCUPANCY_UNKNOWN}"),
+            Style::default().fg(tc.warning),
+        )));
+    }
     if placement.exact != llmfit_core::placement::ExactOutcome::Placed {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -8050,6 +8056,20 @@ mod cluster_plan_grid_tests {
             .collect();
         assert!(screen.contains("[m] layout replicas"), "{screen}");
         assert!(screen.contains("[u] users off"), "{screen}");
+        assert!(screen.contains("Occupancy unknown"), "{screen}");
+
+        // The several-models grid carries the same warning.
+        app.cluster_plan_family = "GLM-5.3,precision=8bit + gemma-3-27b-it".to_string();
+        app.refresh_cluster_plan_for_test();
+        terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("2 models"), "{screen}");
         assert!(screen.contains("Occupancy unknown"), "{screen}");
     }
 
