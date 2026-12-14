@@ -181,6 +181,15 @@ impl OllamaProvider {
             .then_some(tags)
     }
 
+    fn available_base_url(&self, timeout: std::time::Duration) -> Option<&str> {
+        if Self::fetch_tags(&self.base_url, timeout).is_some() {
+            return Some(&self.base_url);
+        }
+        self.fallback_url
+            .as_deref()
+            .filter(|url| Self::fetch_tags(url, timeout).is_some())
+    }
+
     /// Delete a model from Ollama via its API.
     pub fn delete_model(&self, model_tag: &str) -> Result<(), String> {
         // Ollama DELETE /api/delete requires a JSON body.
@@ -382,11 +391,7 @@ impl ModelProvider for OllamaProvider {
 
     fn is_available(&self) -> bool {
         let timeout = std::time::Duration::from_secs(2);
-        Self::fetch_tags(&self.base_url, timeout).is_some()
-            || self
-                .fallback_url
-                .as_deref()
-                .is_some_and(|url| Self::fetch_tags(url, timeout).is_some())
+        self.available_base_url(timeout).is_some()
     }
 
     fn installed_models(&self) -> HashSet<String> {
@@ -395,7 +400,10 @@ impl ModelProvider for OllamaProvider {
     }
 
     fn start_pull(&self, model_tag: &str) -> Result<PullHandle, String> {
-        let url = self.api_url("pull");
+        let base_url = self
+            .available_base_url(std::time::Duration::from_secs(2))
+            .ok_or_else(|| "No valid Ollama endpoint is available".to_string())?;
+        let url = format!("{}/api/pull", base_url.trim_end_matches('/'));
         let tag = model_tag.to_string();
         let (tx, rx) = std::sync::mpsc::channel();
 
@@ -7857,6 +7865,33 @@ mod tests {
         format!("http://{}", addr)
     }
 
+    fn serve_ollama_pull_fixture() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().expect("test listener addr");
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 1024];
+                let count = stream.read(&mut request).expect("read test request");
+                let body = if request[..count].starts_with(b"GET /api/tags ") {
+                    r#"{"models":[]}"#
+                } else {
+                    assert!(request[..count].starts_with(b"POST /api/pull "));
+                    "{\"status\":\"success\"}\n"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write test response");
+            }
+        });
+        format!("http://{}", addr)
+    }
+
     const OLLAMA_TAGS_FIXTURE: &str = r#"{"models":[{"name":"qwen3:8b","size":123456789}]}"#;
 
     #[test]
@@ -7876,6 +7911,27 @@ mod tests {
         assert!(installed.contains("qwen3:8b"));
         assert_eq!(provider.base_url, fallback);
         assert_eq!(provider.fallback_url, None);
+    }
+
+    #[test]
+    fn test_ollama_pull_uses_available_fallback() {
+        let provider = OllamaProvider {
+            base_url: serve_fixture("<html>not Ollama</html>"),
+            fallback_url: Some(serve_ollama_pull_fixture()),
+        };
+
+        assert!(provider.is_available());
+        let handle = provider.start_pull("qwen3:8b").expect("start pull");
+        let event = handle
+            .receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("receive pull event");
+        assert!(matches!(event, PullEvent::Progress { .. }));
+        let event = handle
+            .receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("receive pull completion");
+        assert!(matches!(event, PullEvent::Done));
     }
 
     #[test]
