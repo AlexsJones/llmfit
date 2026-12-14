@@ -1361,6 +1361,15 @@ pub struct App {
     pub cluster_plan_kv: llmfit_core::models::KvQuant,
     /// `None` shows no concurrency-for-users line (`--users`).
     pub cluster_plan_users: Option<u32>,
+    /// True lays the family out as replicas (`cluster plan --replicas max`);
+    /// false sizes one copy over the widest split that fits.
+    pub cluster_plan_replicas: bool,
+    /// The replicas' tensor-parallel size (`--tp`). `None` gives each
+    /// variant the narrowest group that holds it on one node.
+    pub cluster_plan_tp: Option<u32>,
+    /// With `cluster_plan_replicas`: each variant's placement, in the order
+    /// of `cluster_plan_variants`, and why a narrower group was not used.
+    cluster_plan_packings: Vec<(llmfit_core::placement::Packing, Option<String>)>,
 
     // Background provider detection
     provider_detection_rx: mpsc::Receiver<ProviderDetectionMsg>,
@@ -1928,6 +1937,9 @@ impl App {
             cluster_plan_context: None,
             cluster_plan_kv: llmfit_core::models::KvQuant::Fp16,
             cluster_plan_users: None,
+            cluster_plan_replicas: false,
+            cluster_plan_tp: None,
+            cluster_plan_packings: Vec::new(),
             provider_detection_rx,
             providers_loading: true,
         };
@@ -3245,6 +3257,7 @@ impl App {
     /// not failures.
     fn recompute_cluster_plan(&mut self) {
         self.cluster_plan_variants.clear();
+        self.cluster_plan_packings.clear();
         self.cluster_plan_cursor = 0;
         self.cluster_plan_planned = None;
         let Some(saved) = self.cluster_plan_config.clone() else {
@@ -3315,27 +3328,89 @@ impl App {
             None => llmfit_core::concurrency::DEFAULT_CONTEXT_LADDER.to_vec(),
         };
         let db = self.cluster_plan_db.get_or_insert_with(ModelDatabase::new);
-        let plan = llmfit_core::family::plan_family(
-            db.get_all_models(),
-            &self.cluster_plan_family,
-            &specs,
-            // The page's context setting, capped by the launch
-            // `--max-context` as `cluster plan` caps `--context`.
-            match (self.cluster_plan_context, self.context_limit) {
-                (Some(c), Some(cap)) => Some(c.min(cap)),
-                (c, cap) => c.or(cap),
-            },
-            self.cluster_plan_min_fit,
-            self.cluster_plan_precision,
-            &contexts,
-            self.cluster_plan_kv,
-        );
+        // The page's context setting, capped by the launch `--max-context`
+        // as `cluster plan` caps `--context`.
+        let fit_context = match (self.cluster_plan_context, self.context_limit) {
+            (Some(c), Some(cap)) => Some(c.min(cap)),
+            (c, cap) => c.or(cap),
+        };
+        if self.cluster_plan_replicas && !planned.duplicate_gpu_hostnames().is_empty() {
+            self.cluster_plan_error = Some(format!(
+                "More than one GPU node in cluster.toml is named {}, so a placement could not say which node a GPU is on. Give each node its own hostname, then press r.",
+                planned.duplicate_gpu_hostnames().join(", ")
+            ));
+            return;
+        }
+        let plan = if self.cluster_plan_replicas {
+            // `cluster plan --replicas max [--tp N]`: each variant sized for
+            // one replica's GPUs, then packed onto the nodes.
+            let memory = self.cluster_plan_gpu_memory_gb;
+            let layout = llmfit_core::family::plan_family_layout(
+                db.get_all_models(),
+                &self.cluster_plan_family,
+                &planned,
+                &|pool| {
+                    let specs = pool.to_system_specs();
+                    match memory {
+                        Some(gb) => specs.with_gpu_memory_override(gb),
+                        None => specs,
+                    }
+                },
+                fit_context,
+                self.cluster_plan_min_fit,
+                self.cluster_plan_precision,
+                &contexts,
+                self.cluster_plan_kv,
+                llmfit_core::family::LayoutRequest {
+                    tp: self.cluster_plan_tp,
+                    pp: None,
+                    replicas: llmfit_core::placement::ReplicaRequest::Max,
+                },
+            );
+            let mut variants = Vec::new();
+            for v in layout.variants {
+                variants.push(v.variant);
+                self.cluster_plan_packings.push((v.packing, v.narrower));
+            }
+            llmfit_core::family::ClusterPlan {
+                selection_reference: layout.selection_reference,
+                variants,
+                analysed: layout.analysed,
+                skipped: layout.skipped,
+                suggestions: layout.suggestions,
+                ambiguous: layout.ambiguous,
+            }
+        } else {
+            llmfit_core::family::plan_family(
+                db.get_all_models(),
+                &self.cluster_plan_family,
+                &specs,
+                fit_context,
+                self.cluster_plan_min_fit,
+                self.cluster_plan_precision,
+                &contexts,
+                self.cluster_plan_kv,
+            )
+        };
         self.cluster_plan_error = if !plan.ambiguous.is_empty() {
             Some(format!(
                 "'{}' names several different models, so there is no one family to rank. Name one, for example: {}.",
                 self.cluster_plan_family.trim(),
                 plan.ambiguous.join(", ")
             ))
+        } else if plan.variants.is_empty() && plan.analysed > 0 && self.cluster_plan_replicas {
+            // The family matched, but no variant runs as a replica.
+            Some(match self.cluster_plan_tp {
+                Some(tp) => format!(
+                    "No {} variant runs as a TP={tp} replica on this pool: the split is not one vLLM accepts for the model, the pool cannot supply the GPUs, or {tp} GPU{} do not hold it. Press t for another size or m for one copy.",
+                    self.cluster_plan_family.trim(),
+                    if tp == 1 { "" } else { "s" }
+                ),
+                None => format!(
+                    "No {} variant fits on a single node of this pool, so there is no node-local replica to place. Press t to state a wider group (it will span nodes) or m for one copy over the pool.",
+                    self.cluster_plan_family.trim()
+                ),
+            })
         } else if plan.variants.is_empty() && plan.analysed > 0 {
             // The family matched, but nothing survives the settings.
             Some(format!(
@@ -3539,6 +3614,57 @@ impl App {
             Some(64),
         ];
         self.cluster_plan_users = Self::next_in_cycle(&OPTIONS, self.cluster_plan_users);
+    }
+
+    /// Tests in other modules set the cluster the page plans against.
+    #[cfg(test)]
+    pub(crate) fn set_cluster_plan_config_for_test(
+        &mut self,
+        cluster: llmfit_core::cluster::ClusterConfig,
+    ) {
+        self.cluster_plan_config = Some(cluster);
+    }
+
+    /// `m`: switch between one copy over the widest split and replicas.
+    pub fn cluster_plan_toggle_replicas(&mut self) {
+        self.cluster_plan_replicas = !self.cluster_plan_replicas;
+        self.recompute_cluster_plan_keeping_cursor();
+    }
+
+    /// `t`: cycle the replicas' tensor-parallel size: automatic (the
+    /// narrowest group that holds each variant on one node), then each power
+    /// of two up to the pool's GPU count. Turns replicas on.
+    pub fn cluster_plan_cycle_tp(&mut self) {
+        let gpus = self
+            .cluster_plan_planned
+            .as_ref()
+            .or(self.cluster_plan_config.as_ref())
+            .map_or(0, |cluster| cluster.total_gpu_count());
+        let mut options: Vec<Option<u32>> = vec![None];
+        let mut tp = 1u32;
+        while tp as usize <= gpus {
+            options.push(Some(tp));
+            tp = tp.saturating_mul(2);
+        }
+        if self.cluster_plan_replicas {
+            self.cluster_plan_tp = Self::next_in_cycle(&options, self.cluster_plan_tp);
+        } else {
+            self.cluster_plan_replicas = true;
+        }
+        self.recompute_cluster_plan_keeping_cursor();
+    }
+
+    /// With replicas on: where the selected variant's replicas go, and why
+    /// a narrower group was not used.
+    pub fn cluster_plan_selected_packing(
+        &self,
+    ) -> Option<&(llmfit_core::placement::Packing, Option<String>)> {
+        self.cluster_plan_packings.get(self.cluster_plan_cursor)
+    }
+
+    /// With replicas on: every variant's placement, in ranking order.
+    pub fn cluster_plan_packings(&self) -> &[(llmfit_core::placement::Packing, Option<String>)] {
+        &self.cluster_plan_packings
     }
 
     /// The currently selected ranked variant, if any.
@@ -9039,6 +9165,82 @@ mod tests {
         let mut app = test_app();
         app.cluster_plan_cycle_nodes();
         assert_eq!(app.cluster_plan_nodes, None, "no GPU nodes to step through");
+    }
+
+    /// `m` lays the family out as replicas and `t` steps the group size;
+    /// both keep the page's variants and placements in step.
+    #[test]
+    fn cluster_plan_replicas_toggle_and_tp_cycle() {
+        use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+        use llmfit_core::family::ServedPrecision;
+        use llmfit_core::hardware::GpuBackend;
+
+        let node = |host: &str, gpus: u32| ClusterNode {
+            hostname: host.to_string(),
+            ip: "10.0.0.1".to_string(),
+            gpu_name: "NVIDIA B200".to_string(),
+            gpu_vram_gb: 179.06,
+            total_ram_gb: 2015.5,
+            cpu_cores: 224,
+            gpu_count: gpus,
+            allocatable_gpu_count: Some(8),
+            unified_memory: false,
+            is_head: false,
+            backend: Some(GpuBackend::Cuda),
+        };
+        let mut app = test_app();
+        app.cluster_plan_config = Some(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![node("b200-1", 8), node("b200-2", 7)],
+        ));
+        app.cluster_plan_family = "GLM-5.3".to_string();
+        app.cluster_plan_precision = Some(ServedPrecision::EightBit);
+        app.recompute_cluster_plan();
+        assert!(app.cluster_plan_selected_packing().is_none(), "one copy");
+        assert!(!app.cluster_plan_variants().is_empty());
+
+        app.cluster_plan_toggle_replicas();
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        assert_eq!(
+            app.cluster_plan_packings().len(),
+            app.cluster_plan_variants().len()
+        );
+        let (packing, narrower) = app.cluster_plan_selected_packing().expect("placement");
+        assert_eq!(packing.shape.label(), "TP=8");
+        assert_eq!(packing.replicas.len(), 1);
+        assert!(narrower.is_some());
+        assert_eq!(app.cluster_plan_selected().unwrap().fit.tp_size, Some(8));
+
+        // auto -> 1: an 8-bit GLM-5.3 does not fit one GPU, and the page
+        // says which keys change that.
+        app.cluster_plan_cycle_tp();
+        assert_eq!(app.cluster_plan_tp, Some(1));
+        assert!(app.cluster_plan_packings().is_empty());
+        let error = app
+            .cluster_plan_error
+            .clone()
+            .expect("nothing runs at TP=1");
+        assert!(
+            error.contains("TP=1") && error.contains("Press t"),
+            "{error}"
+        );
+        // 1 -> 2 -> 4 -> 8, then past the 15 GPUs back to auto.
+        for expected in [Some(2), Some(4), Some(8), None] {
+            app.cluster_plan_cycle_tp();
+            assert_eq!(app.cluster_plan_tp, expected);
+        }
+
+        // `t` from one copy turns replicas on without stepping the size.
+        app.cluster_plan_toggle_replicas();
+        assert!(app.cluster_plan_packings().is_empty());
+        app.cluster_plan_cycle_tp();
+        assert!(app.cluster_plan_replicas);
+        assert_eq!(app.cluster_plan_tp, None);
+        assert!(!app.cluster_plan_packings().is_empty());
     }
 
     #[test]
