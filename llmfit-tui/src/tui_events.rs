@@ -1781,6 +1781,9 @@ fn handle_cluster_plan_mode(app: &mut App, key: KeyEvent) {
         KeyCode::Char('c') => app.cluster_plan_cycle_context(),
         KeyCode::Char('v') => app.cluster_plan_cycle_kv(),
         KeyCode::Char('u') => app.cluster_plan_cycle_users(),
+        // Replicas: `cluster plan --replicas max` and `--tp`.
+        KeyCode::Char('m') => app.cluster_plan_toggle_replicas(),
+        KeyCode::Char('t') => app.cluster_plan_cycle_tp(),
         _ => {}
     }
 }
