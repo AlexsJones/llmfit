@@ -4819,9 +4819,10 @@ fn opens_tui(cli: &Cli) -> bool {
 /// classic table with no subcommand. `storage` refuses it with its own
 /// documented error. Every other command would print its usual text and
 /// exit 0, which a script reading CSV cannot tell apart from a result, so it
-/// is an error there.
+/// is an error there. `--tui` ignores the subcommand and output flags, so it
+/// is never refused.
 fn csv_misuse(cli: &Cli) -> Option<&'static str> {
-    if !cli.csv {
+    if !cli.csv || cli.tui {
         return None;
     }
     match &cli.command {
@@ -4839,9 +4840,10 @@ fn csv_misuse(cli: &Cli) -> Option<&'static str> {
 /// `doctor`, `download`, `hf-search`, `run`, `serve` and `update` only ever
 /// print text. With `--json` they would print it anyway and exit 0, which a
 /// script parsing JSON cannot tell apart from a result, so it is an error
-/// there.
+/// there. `--tui` ignores the subcommand and output flags, so it is never
+/// refused.
 fn json_misuse(cli: &Cli) -> Option<&'static str> {
-    if !cli.json {
+    if !cli.json || cli.tui {
         return None;
     }
     match &cli.command {
@@ -5835,6 +5837,22 @@ mod tests {
         use clap::Parser;
         assert!(Cli::try_parse_from(["llmfit", "--profile", "x", "--cluster"]).is_err());
         assert!(Cli::try_parse_from(["llmfit", "--profile", "x", "--no-cluster"]).is_ok());
+    }
+
+    /// `--tui` opens the interactive view whatever subcommand or output flag
+    /// a baked-in Docker CMD carries, so the `--csv` and `--json` refusals
+    /// must not stop it.
+    #[test]
+    fn forced_tui_ignores_unsupported_output_flags() {
+        use clap::Parser;
+        let csv = Cli::try_parse_from(["llmfit", "--tui", "--csv", "system"]).unwrap();
+        assert_eq!(csv_misuse(&csv), None);
+        let json = Cli::try_parse_from(["llmfit", "--tui", "--json", "doctor"]).unwrap();
+        assert_eq!(json_misuse(&json), None);
+        let csv = Cli::try_parse_from(["llmfit", "--csv", "system"]).unwrap();
+        assert!(csv_misuse(&csv).is_some());
+        let json = Cli::try_parse_from(["llmfit", "--json", "doctor"]).unwrap();
+        assert!(json_misuse(&json).is_some());
     }
 
     /// `--users` asks for sessions sharing one copy of the weights, which
