@@ -1540,6 +1540,41 @@ fn cluster_plan_replicas_reports_where_each_replica_goes() {
     );
 }
 
+/// With an exact count, a variant that meets it is listed before a
+/// higher-ranked one that does not, so `-n 1` still shows a working choice.
+/// Nine replicas: the 8-bit repos need a node each and place eight; the
+/// 4-bit repos fit two to a node.
+#[cfg(unix)]
+#[test]
+fn cluster_plan_exact_replicas_lists_a_variant_that_meets_the_count_first() {
+    let (home, kubectl) = saved_b200_cluster("plan-replicas-order");
+    let args = ["--json", "cluster", "plan", "GLM-5.3", "--precision"];
+    let eight = json_stdout(llmfit_with_home(&home, &kubectl).args(args).args([
+        "8bit",
+        "--replicas",
+        "max",
+        "-n",
+        "1",
+    ]));
+    let any = json_stdout(llmfit_with_home(&home, &kubectl).args([
+        "--json",
+        "cluster",
+        "plan",
+        "GLM-5.3",
+        "--replicas",
+        "9",
+        "-n",
+        "1",
+    ]));
+    let _ = fs::remove_dir_all(&home);
+
+    assert_eq!(eight["models"][0]["replicas"]["placed"], 8);
+    let shown = &any["models"][0]["replicas"];
+    assert_eq!(shown["requested"], 9);
+    assert_eq!(shown["placed"], 9, "the one model shown meets the count");
+    assert!(shown["shortfall"].is_null());
+}
+
 /// Layout requests that cannot be met fail with exit 1 and a stable kind;
 /// malformed flags are clap rejections (exit 2).
 #[cfg(unix)]
@@ -1579,6 +1614,11 @@ fn cluster_plan_layout_refusals_are_structured() {
     );
     // 128 GPUs do not exist on this cluster.
     assert_eq!(kind(&["--tp", "128"]).0, "cluster_plan_layout_unfit");
+    // More stages than nodes is refused at once, however large the number.
+    assert_eq!(
+        kind(&["--tp", "1", "--pp", "4000000000"]).0,
+        "cluster_plan_layout_unfit"
+    );
     for args in [&["--pp", "2"][..], &["--tp", "0"][..]] {
         let out = llmfit_with_home(&home, &kubectl)
             .args(["cluster", "plan", "GLM-5.3"])

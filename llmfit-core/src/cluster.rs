@@ -534,6 +534,19 @@ impl ClusterConfig {
     /// The first `n` GPU-bearing nodes, in saved order, as a sub-cluster.
     /// `None` when `n` is zero or the cluster has fewer than `n` such nodes.
     /// Shared by `cluster plan --nodes` and the TUI's Cluster Plan page.
+    /// Hostnames that more than one GPU-bearing node carries. A placement
+    /// names GPUs by hostname and index, so these would be ambiguous.
+    pub fn duplicate_gpu_hostnames(&self) -> Vec<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut repeated = std::collections::BTreeSet::new();
+        for node in self.nodes.iter().filter(|n| n.gpu_count > 0) {
+            if !seen.insert(node.hostname.as_str()) {
+                repeated.insert(node.hostname.clone());
+            }
+        }
+        repeated.into_iter().collect()
+    }
+
     /// The GPU-bearing nodes with these hostnames, in the saved order. `Err`
     /// names the hostnames that are not GPU nodes of this cluster.
     pub fn gpu_nodes_named(&self, hostnames: &[String]) -> Result<Self, Vec<String>> {
@@ -564,21 +577,38 @@ impl ClusterConfig {
     /// - otherwise the group spans nodes: the nodes with the most GPUs, as
     ///   many as it takes to supply `tp`.
     ///
-    /// Every GPU is given the smallest per-GPU VRAM of any GPU node, as
-    /// [`Self::to_system_specs`] does, since a replica may land on any node.
-    /// `None` when the cluster has no GPU nodes or `tp` or `pp` is 0.
+    /// A replica may land on any node, so every GPU in the pool is the
+    /// cluster's worst case, as in [`Self::to_system_specs`]: the smallest
+    /// per-GPU VRAM, and the name of the GPU with the oldest architecture,
+    /// which decides the quantization kernels every node can run.
+    /// `None` when the cluster has no GPU nodes, `tp` or `pp` is 0, or `pp`
+    /// asks for more stages than there are GPU nodes.
     pub fn replica_pool(&self, tp: u32, pp: u32) -> Option<Self> {
         if tp == 0 || pp == 0 {
             return None;
         }
         let gpu_nodes: Vec<&ClusterNode> = self.nodes.iter().filter(|n| n.gpu_count > 0).collect();
+        // One stage per node: more stages than nodes cannot be placed, and
+        // the count is unbounded input, so refuse before building anything.
+        if pp > 1 && pp as usize > gpu_nodes.len() {
+            return None;
+        }
         let smallest = gpu_nodes
             .iter()
             .copied()
             .min_by(|a, b| a.gpu_vram_gb.total_cmp(&b.gpu_vram_gb))?;
+        // `None` (a GPU llmfit cannot identify) sorts first, as in
+        // `to_system_specs`: its kernel support is unknown, not borrowed.
+        let weakest = gpu_nodes
+            .iter()
+            .copied()
+            .min_by_key(|n| gpu_compute_capability(&n.gpu_name))?;
+        let unified_memory = gpu_nodes.iter().all(|n| n.unified_memory);
         let node = |source: &ClusterNode, gpus: u32| ClusterNode {
             gpu_count: gpus,
             gpu_vram_gb: smallest.gpu_vram_gb,
+            gpu_name: weakest.gpu_name.clone(),
+            unified_memory,
             allocatable_gpu_count: None,
             ..source.clone()
         };
@@ -1164,10 +1194,60 @@ mod tests {
             (8, vec![4, 4])
         );
         assert!(cluster.replica_pool(0, 1).is_none());
+        // More stages than GPU nodes, however many: refused, nothing built.
+        assert!(cluster.replica_pool(1, 3).is_none());
+        assert!(cluster.replica_pool(1, u32::MAX).is_none());
         assert!(
             ClusterConfig::from_nodes("h", vec![pool_node("head", 0, 0.0)])
                 .replica_pool(1, 1)
                 .is_none()
+        );
+    }
+
+    /// A replica can land on any node, so its pool carries the oldest GPU's
+    /// name (which decides kernel support) as well as the smallest VRAM,
+    /// even when those belong to different nodes.
+    #[test]
+    fn replica_pool_reports_the_weakest_gpu_of_a_mixed_cluster() {
+        let mut t4 = pool_node("old", 4, 16.0);
+        t4.gpu_name = "Tesla T4".to_string();
+        let mut v100 = pool_node("older", 4, 32.0);
+        v100.gpu_name = "Tesla V100".to_string();
+        let cluster = ClusterConfig::from_nodes("h", vec![t4, v100]);
+        let whole = cluster.to_system_specs();
+        for (tp, pp) in [(1, 1), (4, 1), (2, 2), (8, 1)] {
+            let pool = cluster
+                .replica_pool(tp, pp)
+                .expect("pool")
+                .to_system_specs();
+            assert_eq!(pool.gpus[0].name, whole.gpus[0].name, "tp={tp} pp={pp}");
+            assert_eq!(pool.gpu_vram_gb, whole.gpu_vram_gb, "tp={tp} pp={pp}");
+        }
+        assert_eq!(whole.gpus[0].name, "Tesla V100");
+        assert_eq!(whole.gpu_vram_gb, Some(16.0));
+    }
+
+    #[test]
+    fn duplicate_gpu_hostnames_are_named_once_each() {
+        let cluster = ClusterConfig::from_nodes(
+            "h",
+            vec![
+                pool_node("worker", 8, 179.0),
+                pool_node("worker", 8, 179.0),
+                pool_node("worker", 8, 179.0),
+                pool_node("other", 8, 179.0),
+                pool_node("head", 0, 0.0),
+                pool_node("head", 0, 0.0),
+            ],
+        );
+        assert_eq!(
+            cluster.duplicate_gpu_hostnames(),
+            vec!["worker".to_string()]
+        );
+        assert!(
+            ClusterConfig::from_nodes("h", vec![pool_node("a", 8, 179.0)])
+                .duplicate_gpu_hostnames()
+                .is_empty()
         );
     }
 

@@ -599,6 +599,22 @@ impl LayoutFlags {
     }
 }
 
+/// A placement names GPUs by hostname and index, so two GPU nodes with one
+/// hostname cannot be told apart in it.
+fn refuse_duplicate_hostnames(json: bool, cluster: &ClusterConfig) {
+    let repeated = cluster.duplicate_gpu_hostnames();
+    if !repeated.is_empty() {
+        fail(
+            json,
+            "cluster_duplicate_hostnames",
+            &format!(
+                "More than one GPU node in the cluster config is named {}, so a placement could not say which node a GPU is on. Give each node its own hostname in cluster.toml.",
+                repeated.join(", ")
+            ),
+        );
+    }
+}
+
 /// Fail for a family name that is ambiguous or matched nothing at all. A
 /// family whose repos were all left out did match, and is not an error.
 fn refuse_unresolved_family(
@@ -874,6 +890,7 @@ fn run_cluster_plan(
         (c, cap) => c.or(cap),
     };
     if let Some(request) = layout {
+        refuse_duplicate_hostnames(json, &sub_cluster);
         let plan = llmfit_core::family::plan_family_layout(
             db.get_all_models(),
             family,
@@ -1157,6 +1174,11 @@ fn print_layout_plan(
     }
 
     let fitting = plan.variants.len();
+    let mut variants = plan.variants;
+    // With an exact count, variants that meet it come first (each group in
+    // ranking order), so `-n` cannot hide every working choice behind a
+    // higher-ranked variant that places fewer.
+    variants.sort_by_key(|v| v.packing.is_short());
     eprintln!(
         "Family {}: {} vLLM-servable variant{} in the catalog, {} fit{} a replica's GPUs on {}, {} GPUs{}",
         family.trim(),
@@ -1176,7 +1198,6 @@ fn print_layout_plan(
             eprintln!("  left out {}: {}", n, reason.label());
         }
     }
-    let mut variants = plan.variants;
     variants.truncate(limit);
     if let Some(v) = variants.iter().find(|v| v.packing.cross_node_tp) {
         eprintln!(
@@ -1379,6 +1400,7 @@ fn run_cluster_place(
     let specs_in: Vec<llmfit_core::family::WorkloadSpec> =
         workloads.iter().map(|w| parse_workload(w, json)).collect();
     let (cluster, specs) = load_planning_cluster(json, nodes.as_deref(), overrides);
+    refuse_duplicate_hostnames(json, &cluster);
     let kv = parse_kv_quant(kv_quant, json);
     let min_level = parse_min_fit(min_fit, json);
     let contexts: Vec<u32> = match context {

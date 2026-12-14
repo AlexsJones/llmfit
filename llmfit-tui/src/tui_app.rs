@@ -3340,6 +3340,15 @@ impl App {
             (Some(c), Some(cap)) => Some(c.min(cap)),
             (c, cap) => c.or(cap),
         };
+        if (self.cluster_plan_replicas || self.cluster_plan_family.contains('+'))
+            && !planned.duplicate_gpu_hostnames().is_empty()
+        {
+            self.cluster_plan_error = Some(format!(
+                "More than one GPU node in cluster.toml is named {}, so a placement could not say which node a GPU is on. Give each node its own hostname, then press r.",
+                planned.duplicate_gpu_hostnames().join(", ")
+            ));
+            return;
+        }
         // Several models joined by `+`: `cluster place`, one row per model.
         if self.cluster_plan_family.contains('+') {
             use llmfit_core::family::{WorkloadError, WorkloadSpec};
