@@ -1446,11 +1446,15 @@ impl LlamaCppProvider {
     /// expands the first shard back into the full set.
     pub fn select_best_gguf(files: &[(String, u64)], budget_gb: f64) -> Option<(String, u64)> {
         // Quant preference order (best quality first)
+        // The `_L`/`_XL` variants keep the embedding and output tensors at a
+        // higher precision, so each one ranks just above the variant it
+        // extends. `Q6_K_L` must come before `Q6_K`, which is a substring of it.
         let quant_order = [
-            "Q8_0", "q8_0", "Q6_K", "q6_k", "Q6_K_L", "q6_k_l", "Q5_K_M", "q5_k_m", "Q5_K_S",
-            "q5_k_s", "Q4_K_M", "q4_k_m", "Q4_K_S", "q4_k_s", "Q4_0", "q4_0", "IQ4_XS", "iq4_xs",
-            "Q3_K_M", "q3_k_m", "IQ3_M", "iq3_m", "Q3_K_S", "q3_k_s", "Q2_K", "q2_k", "IQ2_M",
-            "iq2_m", "IQ1_M", "iq1_m",
+            "Q8_0", "q8_0", "Q6_K_L", "q6_k_l", "Q6_K", "q6_k", "Q5_K_L", "q5_k_l", "Q5_K_M",
+            "q5_k_m", "Q5_K_S", "q5_k_s", "Q4_K_L", "q4_k_l", "Q4_K_M", "q4_k_m", "Q4_K_S",
+            "q4_k_s", "Q4_0", "q4_0", "IQ4_NL", "iq4_nl", "IQ4_XS", "iq4_xs", "Q3_K_XL", "q3_k_xl",
+            "Q3_K_L", "q3_k_l", "Q3_K_M", "q3_k_m", "IQ3_M", "iq3_m", "Q3_K_S", "q3_k_s", "Q2_K",
+            "q2_k", "IQ2_M", "iq2_m", "IQ1_M", "iq1_m",
         ];
         let budget_bytes = (budget_gb * 1024.0 * 1024.0 * 1024.0) as u64;
         let candidates = build_gguf_candidates(files);
@@ -1844,32 +1848,33 @@ fn parse_shard_info(filename: &str) -> Option<(u32, u32)> {
     Some((index, total))
 }
 
+/// The shard set a shard path belongs to: everything before its index (with
+/// the trailing '-') and its `-of-MMMMM.gguf` tail. Two shards are siblings
+/// only when both parts are equal, so `m-Q8_0-00001-of-00002.gguf` is not in
+/// the `m-…-of-00002.gguf` set. `None` if `path` isn't a shard.
+fn shard_group(path: &str) -> Option<(&str, &str)> {
+    parse_shard_info(path)?;
+    let stem = path.strip_suffix(".gguf")?;
+    let of_pos = stem.rfind("-of-")?;
+    let dash_pos = stem[..of_pos].rfind('-')?;
+    // Positions in `path` and `stem` align: `stem` is `path` minus ".gguf".
+    Some((&path[..=dash_pos], &path[of_pos..]))
+}
+
 /// Given a shard path and a listing of repo files, return all sibling shards
 /// in the same set, sorted by index. Returns `None` if `path` isn't a shard.
 /// The returned vec is empty only if no matching siblings exist (which
 /// shouldn't normally happen since the path itself is a shard).
 pub fn collect_shard_set(files: &[(String, u64)], path: &str) -> Option<Vec<(String, u64)>> {
-    let (_, total) = parse_shard_info(path)?;
-    let stem = path.strip_suffix(".gguf")?;
-    let of_pos = stem.rfind("-of-")?;
-    let before = &stem[..of_pos];
-    let dash_pos = before.rfind('-')?;
-    // `prefix` includes the trailing '-' that separates the shard index.
-    let prefix = &path[..=dash_pos];
-    // `suffix` is the "-of-MMMMM.gguf" tail (positions in `path` and `stem`
-    // align since `stem` is just `path` minus the trailing ".gguf").
-    let suffix = &path[of_pos..];
+    let group = shard_group(path)?;
 
     let mut matches: Vec<(u32, String, u64)> = files
         .iter()
         .filter_map(|(f, s)| {
-            if !f.starts_with(prefix) || !f.ends_with(suffix) {
+            if shard_group(f)? != group {
                 return None;
             }
-            let (idx, t) = parse_shard_info(f)?;
-            if t != total {
-                return None;
-            }
+            let (idx, _) = parse_shard_info(f)?;
             Some((idx, f.clone(), *s))
         })
         .collect();
@@ -1880,28 +1885,28 @@ pub fn collect_shard_set(files: &[(String, u64)], path: &str) -> Option<Vec<(Str
     Some(matches.into_iter().map(|(_, f, s)| (f, s)).collect())
 }
 
+/// True if a GGUF path names a vision projector (`mmproj` anywhere in the
+/// basename, ignoring case), e.g. `mmproj-model-F16.gguf` or
+/// `llava-v1.5-7b-mmproj-Q4_0.gguf`. Projectors are not runnable models.
+fn is_mmproj_gguf(path: &str) -> bool {
+    let basename = path.rsplit('/').next().unwrap_or(path);
+    basename.to_ascii_lowercase().contains("mmproj")
+}
+
 /// Convert a flat repo file listing into selection candidates. Each shard
 /// group is collapsed to a single entry whose path is the first shard and
 /// whose size is the sum of all shards. Non-shard files are passed through
-/// unchanged. Order is preserved relative to the first occurrence.
+/// unchanged. Vision projectors are excluded. Order is preserved relative to
+/// the first occurrence.
 fn build_gguf_candidates(files: &[(String, u64)]) -> Vec<(String, u64)> {
-    let mut seen_groups: HashSet<String> = HashSet::new();
+    let mut seen_groups: HashSet<(&str, &str)> = HashSet::new();
     let mut out: Vec<(String, u64)> = Vec::new();
     for (f, s) in files {
-        if parse_shard_info(f).is_some() {
-            // Build a stable group key from prefix + suffix.
-            let Some(stem) = f.strip_suffix(".gguf") else {
-                continue;
-            };
-            let Some(of_pos) = stem.rfind("-of-") else {
-                continue;
-            };
-            let before = &stem[..of_pos];
-            let Some(dash_pos) = before.rfind('-') else {
-                continue;
-            };
-            let key = format!("{}|{}", &f[..=dash_pos], &f[of_pos..]);
-            if !seen_groups.insert(key) {
+        if is_mmproj_gguf(f) {
+            continue;
+        }
+        if let Some(group) = shard_group(f) {
+            if !seen_groups.insert(group) {
                 continue;
             }
             if let Some(shards) = collect_shard_set(files, f) {
@@ -2222,8 +2227,13 @@ impl ModelProvider for LlamaCppProvider {
             if let Some((filename, _)) = Self::select_best_gguf(&files, 999.0) {
                 return self.download_gguf(model_tag, &filename);
             }
-            // Fallback: just pick the first
-            let (filename, _) = &files[0];
+            // Fallback: the first file that is not a vision projector
+            let Some((filename, _)) = files.iter().find(|(f, _)| !is_mmproj_gguf(f)) else {
+                return Err(format!(
+                    "Repository '{}' only contains vision projector (mmproj) GGUF files",
+                    model_tag
+                ));
+            };
             return self.download_gguf(model_tag, filename);
         }
 
@@ -2244,7 +2254,12 @@ impl ModelProvider for LlamaCppProvider {
         if let Some((filename, _)) = Self::select_best_gguf(&files, 999.0) {
             return self.download_gguf(repo_id, &filename);
         }
-        let (filename, _) = &files[0];
+        let Some((filename, _)) = files.iter().find(|(f, _)| !is_mmproj_gguf(f)) else {
+            return Err(format!(
+                "Repository '{}' only contains vision projector (mmproj) GGUF files",
+                repo_id
+            ));
+        };
         self.download_gguf(repo_id, filename)
     }
 }
@@ -6265,6 +6280,89 @@ mod tests {
     }
 
     #[test]
+    fn test_select_best_gguf_skips_higher_quant_projector() {
+        let files = vec![
+            ("vision-Q4_K_M.gguf".to_string(), 4 * 1024 * 1024 * 1024),
+            (
+                "vision/mmproj-vision-Q8_0.gguf".to_string(),
+                512 * 1024 * 1024,
+            ),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_best_gguf(&files, 8.0),
+            Some(files[0].clone())
+        );
+    }
+
+    #[test]
+    fn test_select_best_gguf_fallback_skips_larger_projector() {
+        // A small F16 language model can be smaller than its vision projector.
+        let files = vec![
+            (
+                "mmproj-assets/vision-F16.gguf".to_string(),
+                512 * 1024 * 1024,
+            ),
+            ("vision/MMProj-F16.gguf".to_string(), 1024 * 1024 * 1024),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_best_gguf(&files, 8.0),
+            Some(files[0].clone())
+        );
+    }
+
+    #[test]
+    fn test_select_best_gguf_only_projectors() {
+        for filename in [
+            "mmproj-model-Q8_0.gguf",
+            "vision/MMPROJ-F16.gguf",
+            "llava-v1.5-7b-mmproj-Q4_0.gguf",
+        ] {
+            let files = vec![(filename.to_string(), 512 * 1024 * 1024)];
+            assert!(LlamaCppProvider::select_best_gguf(&files, 8.0).is_none());
+        }
+    }
+
+    #[test]
+    fn test_select_best_gguf_skips_model_first_projector_name() {
+        let files = vec![
+            (
+                "llava-v1.5-7b-mmproj-Q8_0.gguf".to_string(),
+                600 * 1024 * 1024,
+            ),
+            (
+                "llava-v1.5-7b-Q4_K_M.gguf".to_string(),
+                4 * 1024 * 1024 * 1024,
+            ),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_best_gguf(&files, 8.0),
+            Some(files[1].clone())
+        );
+    }
+
+    #[test]
+    fn test_is_mmproj_gguf() {
+        assert!(is_mmproj_gguf("mmproj-model-F16.gguf"));
+        assert!(is_mmproj_gguf("vision/MMProj-F16.gguf"));
+        assert!(is_mmproj_gguf("llava-v1.5-7b-mmproj-Q4_0.gguf"));
+        assert!(!is_mmproj_gguf("mmproj-assets/vision-F16.gguf"));
+        assert!(!is_mmproj_gguf("model-Q4_K_M.gguf"));
+    }
+
+    #[test]
+    fn test_select_best_ternary_gguf_skips_projectors() {
+        let files = vec![
+            ("vision/MMProj-i2_s.gguf".to_string(), 512 * 1024 * 1024),
+            ("vision-TQ1_0.gguf".to_string(), 1024 * 1024 * 1024),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_best_ternary_gguf(&files),
+            Some(files[1].clone())
+        );
+        assert!(LlamaCppProvider::select_best_ternary_gguf(&files[..1]).is_none());
+    }
+
+    #[test]
     fn test_select_best_ternary_gguf_prefers_i2s_and_rejects_kquant() {
         // A repo shipping both an ordinary k-quant and a ternary artifact must
         // resolve to the ternary file for the bitnet.cpp runtime.
@@ -6343,6 +6441,45 @@ mod tests {
         ];
         let (name, _) = LlamaCppProvider::select_best_gguf(&files, 6.5).unwrap();
         assert_eq!(name, "model-IQ3_M.gguf");
+    }
+
+    #[test]
+    fn test_select_best_gguf_prefers_large_variants_that_fit() {
+        let gib = |g: f64| (g * 1024.0 * 1024.0 * 1024.0) as u64;
+        // A Q5_K_L that fits beats the smaller Q5_K_M.
+        let files = vec![
+            ("model-Q4_K_M.gguf".to_string(), gib(4.7)),
+            ("model-Q5_K_M.gguf".to_string(), gib(5.4)),
+            ("model-Q5_K_L.gguf".to_string(), gib(5.7)),
+            ("model-Q6_K.gguf".to_string(), gib(6.3)),
+        ];
+        let (name, _) = LlamaCppProvider::select_best_gguf(&files, 6.0).unwrap();
+        assert_eq!(name, "model-Q5_K_L.gguf");
+
+        // Q3_K_L used to be passed over for Q3_K_M (and IQ4_NL for Q3 quants).
+        let files = vec![
+            ("model-Q2_K.gguf".to_string(), gib(3.0)),
+            ("model-Q3_K_M.gguf".to_string(), gib(3.8)),
+            ("model-Q3_K_L.gguf".to_string(), gib(4.1)),
+            ("model-Q4_K_M.gguf".to_string(), gib(4.7)),
+        ];
+        let (name, _) = LlamaCppProvider::select_best_gguf(&files, 4.2).unwrap();
+        assert_eq!(name, "model-Q3_K_L.gguf");
+        let files = vec![
+            ("model-Q3_K_M.gguf".to_string(), gib(3.8)),
+            ("model-IQ4_NL.gguf".to_string(), gib(4.4)),
+            ("model-Q4_K_M.gguf".to_string(), gib(4.7)),
+        ];
+        let (name, _) = LlamaCppProvider::select_best_gguf(&files, 4.5).unwrap();
+        assert_eq!(name, "model-IQ4_NL.gguf");
+
+        // Q6_K_L wins over Q6_K whatever order the repo lists them in.
+        let files = vec![
+            ("model-Q6_K.gguf".to_string(), gib(6.3)),
+            ("model-Q6_K_L.gguf".to_string(), gib(6.6)),
+        ];
+        let (name, _) = LlamaCppProvider::select_best_gguf(&files, 7.0).unwrap();
+        assert_eq!(name, "model-Q6_K_L.gguf");
     }
 
     #[test]
@@ -6471,6 +6608,36 @@ mod tests {
         assert_eq!(q4.len(), 2);
         let q5 = collect_shard_set(&files, "Q5_K_M/m-Q5_K_M-00002-of-00003.gguf").unwrap();
         assert_eq!(q5.len(), 3);
+    }
+
+    #[test]
+    fn test_collect_shard_set_skips_groups_that_extend_its_prefix() {
+        // An untagged shard set next to a tagged one with the same part count:
+        // `m-Q8_0-…` starts with `m-` and ends with `-of-00002.gguf`, but it is
+        // a different group and must not be pulled into the `m-` set.
+        let files = vec![
+            ("m-00001-of-00002.gguf".to_string(), 10_000),
+            ("m-00002-of-00002.gguf".to_string(), 10_000),
+            ("m-Q8_0-00001-of-00002.gguf".to_string(), 5_000),
+            ("m-Q8_0-00002-of-00002.gguf".to_string(), 5_000),
+        ];
+        let plain = collect_shard_set(&files, "m-00001-of-00002.gguf").unwrap();
+        let names: Vec<&str> = plain.iter().map(|(f, _)| f.as_str()).collect();
+        assert_eq!(names, ["m-00001-of-00002.gguf", "m-00002-of-00002.gguf"]);
+
+        let q8 = collect_shard_set(&files, "m-Q8_0-00001-of-00002.gguf").unwrap();
+        assert_eq!(q8.len(), 2);
+
+        // Each group is one candidate with its own summed size.
+        let mut candidates = build_gguf_candidates(&files);
+        candidates.sort();
+        assert_eq!(
+            candidates,
+            [
+                ("m-00001-of-00002.gguf".to_string(), 20_000),
+                ("m-Q8_0-00001-of-00002.gguf".to_string(), 10_000),
+            ]
+        );
     }
 
     // ── select_best_gguf shard awareness ─────────────────────────────

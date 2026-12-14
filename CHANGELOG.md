@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.1.25](https://github.com/AlexsJones/llmfit/compare/v1.1.24...v1.1.25) (2026-12-14)
+
+
+### Features
+
+* **cluster:** lay out replicas with --tp, --pp, --replicas and named --nodes ([#1378](https://github.com/AlexsJones/llmfit/issues/1378)) ([3febd05](https://github.com/AlexsJones/llmfit/commit/3febd05741897025d905fdc09deee32d1f1b107f))
+
+
+### Bug Fixes
+
+* **bench:** clarify prompt eval and TTFT labels ([#1290](https://github.com/AlexsJones/llmfit/issues/1290)) ([90885ee](https://github.com/AlexsJones/llmfit/commit/90885eed895efb3238752f0f02b562e353598e02))
+* **download:** reject NaN, infinite and non-positive --budget values ([#1359](https://github.com/AlexsJones/llmfit/issues/1359)) ([6820c1c](https://github.com/AlexsJones/llmfit/commit/6820c1cc698018e73908f4bdd153ec77b81357e3))
+* **fit:** ignore a forced runtime that cannot load MLX weights ([#1344](https://github.com/AlexsJones/llmfit/issues/1344)) ([4fe53f7](https://github.com/AlexsJones/llmfit/commit/4fe53f7ef652cb9370c5fe5c398f862b10e8b30a))
+* **models:** size AutoRound-6bit and NVFP4 quants and score uncovered catalog labels ([#1328](https://github.com/AlexsJones/llmfit/issues/1328)) ([d6669ad](https://github.com/AlexsJones/llmfit/commit/d6669ad61a6d570c67c7e613d5a98b067c21b8dd))
+* **ollama:** validate tags before accepting endpoint ([#1354](https://github.com/AlexsJones/llmfit/issues/1354)) ([fb7aea5](https://github.com/AlexsJones/llmfit/commit/fb7aea5ccaf9603d680e56801ed1e6b9bd7167f7))
+* **providers:** keep shard sets apart when one prefix extends another ([#1369](https://github.com/AlexsJones/llmfit/issues/1369)) ([c48e5e2](https://github.com/AlexsJones/llmfit/commit/c48e5e29fe823ccd65a6fab5be1b3f83b0cd256e))
+* **providers:** rank _L, _XL and IQ4_NL quants in select_best_gguf ([#1360](https://github.com/AlexsJones/llmfit/issues/1360)) ([e008d62](https://github.com/AlexsJones/llmfit/commit/e008d6248c289b1d90b23ed37567366642854091))
+* **providers:** skip mmproj vision projectors when picking a GGUF to download ([#1346](https://github.com/AlexsJones/llmfit/issues/1346)) ([e1ec121](https://github.com/AlexsJones/llmfit/commit/e1ec121ff5f09f796ed135675e8229ebb77c5eff))
+* **share:** keep unidentified-hardware submissions pending after a share ([#1363](https://github.com/AlexsJones/llmfit/issues/1363)) ([1a94e57](https://github.com/AlexsJones/llmfit/commit/1a94e57bffbc7c53d6f74842399e5a866c0fd2b3)), closes [#1362](https://github.com/AlexsJones/llmfit/issues/1362)
+* **update:** round parsed parameter counts instead of truncating ([#1361](https://github.com/AlexsJones/llmfit/issues/1361)) ([3a20321](https://github.com/AlexsJones/llmfit/commit/3a2032174fd92d4c92765ac6255949cb1c3f3ef8))
+
 ## [1.1.24](https://github.com/AlexsJones/llmfit/compare/v1.1.23...v1.1.24) (2026-12-13)
 
 
