@@ -2196,6 +2196,14 @@ def enrich_gguf_sources(models: list[dict], threads: int = 1,
         if model.get("format", "gguf") != "gguf":
             continue
 
+        # Published checkpoints (PUBLISHED_QUANT) are the weights themselves,
+        # not GGUF masters. A GGUF repack published elsewhere (e.g.
+        # ggml-org/Ergo-GGUF) must not attach as a "source" here: that would
+        # flip the entry from a fixed MXFP4/MXFP8/BF16 checkpoint to a
+        # llama.cpp GGUF fit and break the prequantized-routing tests.
+        if repo_id in PUBLISHED_QUANT:
+            continue
+
         # Check cache first
         if repo_id in cache and _cache_entry_fresh(cache[repo_id]):
             sources = cache[repo_id]["sources"]
