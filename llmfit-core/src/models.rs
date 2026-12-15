@@ -951,12 +951,39 @@ pub fn matches_license_filter(license: &Option<String>, filter: &str) -> bool {
 }
 
 /// A known GGUF download source for a model on HuggingFace.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GgufSource {
     /// HuggingFace repo ID (e.g. "unsloth/Llama-3.1-8B-Instruct-GGUF")
     pub repo: String,
     /// Provider who published the GGUF (e.g. "unsloth", "bartowski")
     pub provider: String,
+    /// Whether this repo lists a vision projector GGUF. None if unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_mmproj: Option<bool>,
+    /// Complete GGUF weight variants listed by this repo, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantizations: Option<Vec<String>>,
+    /// Complete weight bytes by quantization. Missing means unknown or ambiguous.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub weight_sizes_bytes: std::collections::BTreeMap<String, u64>,
+    /// Complete projector bytes by repo-relative path (first shard for split files).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub mmproj_sizes_bytes: std::collections::BTreeMap<String, u64>,
+}
+
+impl GgufSource {
+    pub fn weight_size_bytes(&self, quant: &str) -> Option<u64> {
+        self.weight_sizes_bytes
+            .get(&quant.to_ascii_uppercase())
+            .copied()
+    }
+
+    /// None means the source's weight inventory is unknown.
+    pub fn has_quantization(&self, quant: &str) -> Option<bool> {
+        self.quantizations
+            .as_ref()
+            .map(|labels| labels.iter().any(|label| label.eq_ignore_ascii_case(quant)))
+    }
 }
 
 /// Returns whether a model's canonical provider or any GGUF publisher matches.
@@ -2101,7 +2128,32 @@ fn merge_duplicate_entry(existing: &mut HfModelEntry, entry: HfModelEntry) {
     }
     // Merge gguf_sources (union by repo).
     for src in &entry.gguf_sources {
-        if !existing.gguf_sources.iter().any(|s| s.repo == src.repo) {
+        if let Some(known) = existing
+            .gguf_sources
+            .iter_mut()
+            .find(|s| s.repo == src.repo)
+        {
+            known.has_mmproj = known.has_mmproj.or(src.has_mmproj);
+            if known.quantizations.is_none() {
+                known.quantizations.clone_from(&src.quantizations);
+            }
+            for (quant, bytes) in &src.weight_sizes_bytes {
+                if known.has_quantization(quant) != Some(false) {
+                    known
+                        .weight_sizes_bytes
+                        .entry(quant.clone())
+                        .or_insert(*bytes);
+                }
+            }
+            if known.has_mmproj != Some(false) {
+                for (path, bytes) in &src.mmproj_sizes_bytes {
+                    known
+                        .mmproj_sizes_bytes
+                        .entry(path.clone())
+                        .or_insert(*bytes);
+                }
+            }
+        } else {
             existing.gguf_sources.push(src.clone());
         }
     }
@@ -4075,6 +4127,7 @@ mod tests {
                 gguf_sources: vec![GgufSource {
                     repo: "test/model-a-gguf".to_string(),
                     provider: "test".to_string(),
+                    ..Default::default()
                 }],
                 capabilities: vec![Capability::Vision],
                 languages: vec!["en".to_string()],
@@ -4111,10 +4164,22 @@ mod tests {
                 active_experts: Some(8),
                 active_parameters: Some(3_000_000_000),
                 release_date: Some("2026-02-01".to_string()),
-                gguf_sources: vec![GgufSource {
-                    repo: "unsloth/model-a-gguf".to_string(),
-                    provider: "unsloth".to_string(),
-                }],
+                gguf_sources: vec![
+                    GgufSource {
+                        repo: "unsloth/model-a-gguf".to_string(),
+                        provider: "unsloth".to_string(),
+                        has_mmproj: Some(false),
+                        ..Default::default()
+                    },
+                    GgufSource {
+                        repo: "test/model-a-gguf".to_string(),
+                        provider: "test".to_string(),
+                        has_mmproj: Some(true),
+                        quantizations: Some(vec!["Q8_0".into()]),
+                        weight_sizes_bytes: [("Q8_0".into(), 5_000_000_000)].into(),
+                        mmproj_sizes_bytes: [("mmproj.gguf".into(), 123)].into(),
+                    },
+                ],
                 capabilities: vec![Capability::ToolUse],
                 languages: vec!["de".to_string()],
                 format: ModelFormat::Gguf,
@@ -4172,6 +4237,21 @@ mod tests {
 
         // GGUF sources: both repos present
         assert_eq!(m.gguf_sources.len(), 2);
+        for source in &m.gguf_sources {
+            assert_eq!(source.has_mmproj, Some(source.provider == "test"));
+            assert_eq!(
+                source.weight_size_bytes("q8_0"),
+                (source.provider == "test").then_some(5_000_000_000)
+            );
+            assert_eq!(
+                source.mmproj_sizes_bytes.get("mmproj.gguf").copied(),
+                (source.provider == "test").then_some(123)
+            );
+            assert_eq!(
+                source.has_quantization("Q8_0"),
+                (source.provider == "test").then_some(true)
+            );
+        }
         assert!(m.gguf_sources.iter().any(|s| s.repo == "test/model-a-gguf"));
         assert!(
             m.gguf_sources
@@ -4567,6 +4647,36 @@ mod tests {
         let source: GgufSource = serde_json::from_str(json).unwrap();
         assert_eq!(source.repo, "unsloth/Llama-3.1-8B-Instruct-GGUF");
         assert_eq!(source.provider, "unsloth");
+        assert_eq!(source.has_quantization("Q4_K_M"), None);
+    }
+
+    #[test]
+    fn gguf_source_reports_only_its_weight_quantizations() {
+        let value = serde_json::json!({
+            "repo": "ggml-org/SmolVLM-256M-Instruct-GGUF", "provider": "ggml-org",
+            "quantizations": ["F16", "Q8_0"],
+            "weight_sizes_bytes": {"Q8_0": 0},
+            "mmproj_sizes_bytes": {"mmproj-F16.gguf": 42}
+        });
+        let source: GgufSource = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(source.has_quantization("q8_0"), Some(true));
+        assert_eq!(source.weight_size_bytes("q8_0"), Some(0));
+        assert_eq!(source.weight_size_bytes("F16"), None);
+        assert_eq!(source.has_quantization("Q4_K_M"), Some(false));
+        assert_eq!(serde_json::to_value(source).unwrap(), value);
+    }
+
+    #[test]
+    fn test_gguf_source_projector_round_trip() {
+        for value in [
+            serde_json::json!({"repo":"org/a", "provider":"org"}),
+            serde_json::json!({"repo":"org/b", "provider":"org", "has_mmproj":false}),
+            serde_json::json!({"repo":"org/c", "provider":"org", "has_mmproj":true}),
+        ] {
+            let source: GgufSource = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(source.has_mmproj, value["has_mmproj"].as_bool());
+            assert_eq!(serde_json::to_value(source).unwrap(), value);
+        }
     }
 
     #[test]
@@ -4750,6 +4860,7 @@ mod tests {
         model.gguf_sources = vec![GgufSource {
             repo: "bartowski/Test-8B-GGUF".to_string(),
             provider: "bartowski".to_string(),
+            ..Default::default()
         }];
 
         assert!(matches_provider_filter(&model, |name| name.eq_ignore_ascii_case("ALIBABA")));

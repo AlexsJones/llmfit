@@ -24,6 +24,7 @@ import time
 import urllib.request
 import urllib.error
 from datetime import date, datetime, timedelta, timezone
+from typing import NamedTuple
 
 HF_API = "https://huggingface.co/api/models"
 
@@ -2079,6 +2080,105 @@ def check_gguf_repo_exists(
     source_repo_id: str | None = None,
     source_params: int | None = None,
 ) -> bool | None:
+    return _probe_gguf_repo(repo_id, source_repo_id, source_params).accepted
+
+
+class _GgufProbe(NamedTuple):
+    accepted: bool | None
+    has_mmproj: bool | None = None
+    quantizations: list[str] | None = None
+    weight_sizes_bytes: dict[str, int] | None = None
+    mmproj_sizes_bytes: dict[str, int] | None = None
+
+
+_GGUF_WEIGHT_SUFFIX = re.compile(
+    r"(?:^|[._-])(?P<quant>BF16|F16|F32|MXFP4|[IT]?Q[1-8](?:_[A-Z0-9]+)+)"
+    r"\.gguf$",
+    re.IGNORECASE,
+)
+
+
+_GGUF_SHARD = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+
+
+def _gguf_artifacts(files: dict[str, int | None]):
+    """Yield complete artifacts by first path, with unknown totals left unset."""
+    shards = {}
+    for path, size in files.items():
+        match = _GGUF_SHARD.search(path)
+        if not match:
+            yield path, size
+            continue
+        part, count = map(int, match.groups())
+        if 1 <= part <= count:
+            shards.setdefault((path[:match.start()], count), {})[part] = (path, size)
+    for (_, count), parts in shards.items():
+        if len(parts) == count:
+            sizes = [size for _, size in parts.values()]
+            total = None if None in sizes else sum(sizes)
+            yield parts[1][0], total if total is not None and total < 2**64 else None
+
+
+def _gguf_weight_inventory(weights):
+    labels = {}
+    totals = {}
+    for path in weights:
+        shard = _GGUF_SHARD.search(path)
+        if shard and not 1 <= int(shard[1]) <= int(shard[2]):
+            return None, None
+        name = _GGUF_SHARD.sub(".gguf", path.rsplit("/", 1)[-1])
+        match = _GGUF_WEIGHT_SUFFIX.search(name)
+        if not match:
+            return None, None
+        labels[path] = match["quant"].upper()
+    for path, size in _gguf_artifacts(weights):
+        label = labels[path]
+        # A label alone cannot select between differently sized alternatives.
+        if totals.setdefault(label, size) != size:
+            totals[label] = None
+    return sorted(totals), {k: v for k, v in totals.items() if v is not None}
+
+
+def _classify_gguf_files(siblings) -> _GgufProbe:
+    if not isinstance(siblings, list):
+        return _GgufProbe(accepted=True)
+    weights = {}
+    projectors = {}
+    complete = True
+    for sibling in siblings:
+        path = sibling.get("rfilename") if isinstance(sibling, dict) else None
+        if not isinstance(path, str) or not path.strip():
+            complete = False
+            continue
+        name = path.rsplit("/", 1)[-1].lower()
+        if name.endswith(".gguf"):
+            files = projectors if "mmproj" in name else weights
+            size = sibling.get("size")
+            if size is None and isinstance(sibling.get("lfs"), dict):
+                size = sibling["lfs"].get("size")
+            if type(size) is not int or not 0 <= size < 2**64:
+                size = None
+            if files.setdefault(path, size) != size:
+                files[path] = None
+    projector = bool(projectors)
+    if not weights:
+        if complete:
+            return _GgufProbe(accepted=False)
+        if projector:
+            return _GgufProbe(accepted=None)
+    labels, sizes = _gguf_weight_inventory(weights) if complete else (None, None)
+    return _GgufProbe(
+        accepted=True,
+        has_mmproj=projector if complete or projector else None,
+        quantizations=labels,
+        weight_sizes_bytes=sizes,
+        mmproj_sizes_bytes={p: n for p, n in _gguf_artifacts(projectors) if n is not None},
+    )
+
+
+def _probe_gguf_repo(
+    repo_id: str, source_repo_id: str | None, source_params: int | None,
+) -> _GgufProbe:
     """Check that a HuggingFace repo exists, has GGUF files, and — when the
     repo declares `base_model` tags — was actually quantized from
     `source_repo_id`.
@@ -2093,41 +2193,45 @@ def check_gguf_repo_exists(
     the canonical upstream). Repos without base_model tags are accepted as
     before (unverifiable).
 
-    Returns None when HuggingFace did not answer, for the candidate or for a
+    Acceptance is None when HuggingFace did not answer, for the candidate or for a
     base_model lookup: rate limited after the retries, a 5xx, or a transport
     failure. The answer is unknown, and enrich_gguf_sources must not cache
     it as a miss.
     """
-    url = f"{HF_API}/{repo_id}"
+    url = f"{HF_API}/{repo_id}?blobs=true"
     try:
         with _hf_urlopen(url, timeout=10, kind="gguf_probe") as resp:
             info = json.loads(resp.read().decode())
             tags = info.get("tags", [])
             if "gguf" not in tags:
-                return False
+                return _GgufProbe(accepted=False)
+            probe = _classify_gguf_files(info.get("siblings"))
+            if not probe.accepted:
+                return probe
             if source_repo_id:
                 bases = _base_models_from_tags(tags)
                 if bases and source_repo_id.lower() not in bases:
                     if not source_params:
-                        return False
+                        return _GgufProbe(accepted=False)
                     base_params = next(
                         (p for p in (_repo_total_params(b) for b in bases) if p),
                         None,
                     )
                     if not base_params:
-                        return False
+                        return _GgufProbe(accepted=False)
                     ratio = base_params / source_params
-                    return abs(ratio - 1.0) <= _MIRROR_PARAMS_TOLERANCE
-            return True
+                    if abs(ratio - 1.0) > _MIRROR_PARAMS_TOLERANCE:
+                        return _GgufProbe(accepted=False)
+            return probe
     except urllib.error.HTTPError as e:
         if e.code == 429 or e.code >= 500:
-            return None
-        return False
+            return _GgufProbe(accepted=None)
+        return _GgufProbe(accepted=False)
     except (OSError, ValueError, http.client.HTTPException):
         # HF did not answer: unknown, never cached as a miss
-        return None
+        return _GgufProbe(accepted=None)
     except Exception:
-        return False
+        return _GgufProbe(accepted=False)
 
 
 def _resolve_gguf_sources(
@@ -2141,12 +2245,21 @@ def _resolve_gguf_sources(
     sources: list[dict] = []
     checks: list[tuple[str, bool | None]] = []
     for provider, candidate_repo in _model_gguf_repo_candidates(repo_id):
-        exists = check_gguf_repo_exists(
+        probe = _probe_gguf_repo(
             candidate_repo, source_repo_id=repo_id, source_params=source_params
         )
-        checks.append((candidate_repo, exists))
-        if exists:
-            sources.append({"repo": candidate_repo, "provider": provider})
+        checks.append((candidate_repo, probe.accepted))
+        if probe.accepted:
+            source = {"repo": candidate_repo, "provider": provider}
+            if probe.has_mmproj is not None:
+                source["has_mmproj"] = probe.has_mmproj
+            if probe.quantizations is not None:
+                source["quantizations"] = probe.quantizations
+            if probe.weight_sizes_bytes:
+                source["weight_sizes_bytes"] = probe.weight_sizes_bytes
+            if probe.mmproj_sizes_bytes:
+                source["mmproj_sizes_bytes"] = probe.mmproj_sizes_bytes
+            sources.append(source)
         time.sleep(0.15)  # Be polite to the API
     return sources, checks
 
