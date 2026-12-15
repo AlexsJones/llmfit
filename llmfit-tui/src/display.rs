@@ -1296,6 +1296,8 @@ mod tests {
                 gguf_sources: vec![GgufSource {
                     repo: "test/model-7b-GGUF".to_string(),
                     provider: "test".to_string(),
+                    has_mmproj: None,
+                    quantizations: None,
                 }],
                 capabilities: vec![],
                 languages: vec![],
