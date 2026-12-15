@@ -46,6 +46,10 @@ pub fn quant_bpp(quant: &str) -> f64 {
         // (attention, shared expert, and embeddings left in BF16/FP32) is
         // 1,167,159,588,888 bytes / 1,105,550,933,760 params = 1.06.
         "MXFP8" => 1.06,
+        // FP8 safetensors as vLLM serves them (llm-compressor `FP8-dynamic`
+        // and the like): one byte per weight. Set by the family ranking,
+        // which reads it from the repo name; the catalog never carries it.
+        "FP8" => 1.0,
         "UD-Q2_K_XL" | "UD-Q2_K_L" | "UD-Q2_K_M" | "UD-Q2_K_S" => 0.37,
         "UD-Q3_K_XL" | "UD-Q3_K_L" | "UD-Q3_K_M" | "UD-Q3_K_S" => 0.48,
         "UD-Q4_K_XL" | "UD-Q4_K_L" | "UD-Q4_K_M" | "UD-Q4_K_S" => 0.58,
@@ -60,6 +64,8 @@ pub fn quant_bpp(quant: &str) -> f64 {
         "GPTQ-Int8" => 1.0,
         "AutoRound-4bit" => 0.5,
         "AutoRound-8bit" => 1.0,
+        "AutoRound-6bit" => 0.75,
+        "NVFP4" => 0.58,
         _ => 0.58,
     }
 }
@@ -88,6 +94,7 @@ pub fn quant_speed_multiplier(quant: &str) -> f64 {
         "I2_S" | "TQ2_0" | "TQ1_0" => 1.3,
         "MXFP4" => 1.15,
         "MXFP8" => 0.8,
+        "FP8" => 0.85,
         "UD-Q2_K_XL" | "UD-Q2_K_L" | "UD-Q2_K_M" | "UD-Q2_K_S" => 1.35,
         "UD-Q3_K_XL" | "UD-Q3_K_L" | "UD-Q3_K_M" | "UD-Q3_K_S" => 1.25,
         "UD-Q4_K_XL" | "UD-Q4_K_L" | "UD-Q4_K_M" | "UD-Q4_K_S" => 1.15,
@@ -98,6 +105,7 @@ pub fn quant_speed_multiplier(quant: &str) -> f64 {
         "mlx-8bit" => 0.85,
         "AWQ-4bit" | "GPTQ-Int4" | "AutoRound-4bit" => 1.2,
         "AWQ-8bit" | "GPTQ-Int8" | "AutoRound-8bit" => 0.85,
+        "NVFP4" => 1.15,
         _ => 1.0,
     }
 }
@@ -119,6 +127,7 @@ pub fn quant_bytes_per_param(quant: &str) -> f64 {
         "MXFP4" => 0.53,
         // 8-bit values plus one 8-bit scale per 32 weights.
         "MXFP8" => 1.03,
+        "FP8" => 1.0,
         "UD-Q2_K_XL" | "UD-Q2_K_L" | "UD-Q2_K_M" | "UD-Q2_K_S" => 0.25,
         "UD-Q3_K_XL" | "UD-Q3_K_L" | "UD-Q3_K_M" | "UD-Q3_K_S" => 0.375,
         "UD-Q4_K_XL" | "UD-Q4_K_L" | "UD-Q4_K_M" | "UD-Q4_K_S" => 0.5,
@@ -129,6 +138,8 @@ pub fn quant_bytes_per_param(quant: &str) -> f64 {
         "mlx-8bit" => 1.0,
         "AWQ-4bit" | "GPTQ-Int4" | "AutoRound-4bit" => 0.5,
         "AWQ-8bit" | "GPTQ-Int8" | "AutoRound-8bit" => 1.0,
+        "AutoRound-6bit" => 0.75,
+        "NVFP4" => 0.56,
         _ => 0.5, // default to ~4-bit
     }
 }
@@ -158,6 +169,7 @@ pub fn quant_is_recognized(quant: &str) -> bool {
             | "TQ1_0"
             | "MXFP4"
             | "MXFP8"
+            | "FP8"
             | "UD-Q2_K_XL"
             | "UD-Q2_K_L"
             | "UD-Q2_K_M"
@@ -190,6 +202,8 @@ pub fn quant_is_recognized(quant: &str) -> bool {
             | "GPTQ-Int8"
             | "AutoRound-4bit"
             | "AutoRound-8bit"
+            | "AutoRound-6bit"
+            | "NVFP4"
     )
 }
 
@@ -209,6 +223,7 @@ pub fn quant_quality_penalty(quant: &str) -> f64 {
         // no quantization loss to charge.
         "MXFP4" => 0.0,
         "MXFP8" => 0.0,
+        "FP8" => 0.0,
         "UD-Q2_K_XL" | "UD-Q2_K_L" | "UD-Q2_K_M" | "UD-Q2_K_S" => -12.0,
         "UD-Q3_K_XL" | "UD-Q3_K_L" | "UD-Q3_K_M" | "UD-Q3_K_S" => -8.0,
         "UD-Q4_K_XL" | "UD-Q4_K_L" | "UD-Q4_K_M" | "UD-Q4_K_S" => -5.0,
@@ -223,6 +238,9 @@ pub fn quant_quality_penalty(quant: &str) -> f64 {
         "GPTQ-Int8" => 0.0,
         "AutoRound-4bit" => -3.0,
         "AutoRound-8bit" => 0.0,
+        "AutoRound-6bit" => -1.0,
+        "AutoRound-2bit" | "GPTQ-Int2" => -12.0,
+        "NVFP4" => -3.0,
         _ => -5.0,
     }
 }
@@ -2784,6 +2802,65 @@ mod tests {
         assert!(quant_is_recognized("I2_S"));
         assert!(quant_is_recognized("TQ2_0"));
         assert!(quant_is_recognized("TQ1_0"));
+        assert!(quant_is_recognized("AutoRound-6bit"));
+        assert!(quant_is_recognized("NVFP4"));
+        assert!(!quant_is_recognized("nvfp4"));
+        assert!(!quant_is_recognized("AutoRound-3bit"));
+    }
+
+    #[test]
+    fn quant_sizes_autoround_6bit_and_nvfp4() {
+        assert_eq!(quant_bpp("AutoRound-6bit"), 0.75);
+        assert_eq!(quant_bytes_per_param("AutoRound-6bit"), 0.75);
+        assert_eq!(quant_bytes_per_param("NVFP4"), 0.56);
+        assert_eq!(quant_speed_multiplier("NVFP4"), 1.15);
+        assert_eq!(quant_bpp("NVFP4"), 0.58);
+        assert!(quant_bpp("AutoRound-4bit") < quant_bpp("AutoRound-6bit"));
+        assert!(quant_bpp("AutoRound-6bit") < quant_bpp("AutoRound-8bit"));
+        assert!(quant_bpp("AutoRound-6bit") < quant_bpp("Q6_K"));
+        assert!(quant_bytes_per_param("AutoRound-4bit") < quant_bytes_per_param("AutoRound-6bit"));
+        assert!(quant_bytes_per_param("AutoRound-6bit") < quant_bytes_per_param("AutoRound-8bit"));
+        assert!(quant_bytes_per_param("NVFP4") > quant_bytes_per_param("MXFP4"));
+        assert!(quant_bytes_per_param("NVFP4") > quant_bytes_per_param("Q4_K_M"));
+        assert!(quant_bytes_per_param("NVFP4") < quant_bytes_per_param("Q5_K_M"));
+        assert_eq!(
+            quant_speed_multiplier("NVFP4"),
+            quant_speed_multiplier("MXFP4")
+        );
+    }
+
+    #[test]
+    fn quant_quality_penalty_covers_catalog_labels() {
+        assert_eq!(quant_quality_penalty("AutoRound-6bit"), -1.0);
+        assert_eq!(
+            quant_quality_penalty("AutoRound-6bit"),
+            quant_quality_penalty("Q6_K")
+        );
+        assert!(quant_quality_penalty("AutoRound-6bit") >= quant_quality_penalty("AutoRound-4bit"));
+        assert!(quant_quality_penalty("AutoRound-6bit") <= quant_quality_penalty("AutoRound-8bit"));
+        assert_eq!(quant_quality_penalty("AutoRound-2bit"), -12.0);
+        assert_eq!(quant_quality_penalty("GPTQ-Int2"), -12.0);
+        assert_eq!(
+            quant_quality_penalty("AutoRound-2bit"),
+            quant_quality_penalty("Q2_K")
+        );
+        assert!(quant_quality_penalty("GPTQ-Int2") < quant_quality_penalty("GPTQ-Int4"));
+        assert_eq!(quant_quality_penalty("NVFP4"), -3.0);
+        assert_eq!(
+            quant_quality_penalty("NVFP4"),
+            quant_quality_penalty("AWQ-4bit")
+        );
+        assert!(quant_quality_penalty("NVFP4") < quant_quality_penalty("MXFP4"));
+    }
+
+    #[test]
+    fn two_bit_catalog_labels_keep_the_fallback_sizing() {
+        for label in ["AutoRound-2bit", "GPTQ-Int2"] {
+            assert!(!quant_is_recognized(label), "{label}");
+            assert_eq!(quant_bpp(label), 0.58, "{label}");
+            assert_eq!(quant_bytes_per_param(label), 0.5, "{label}");
+            assert_eq!(quant_speed_multiplier(label), 1.0, "{label}");
+        }
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -4337,6 +4414,10 @@ mod tests {
         assert_eq!(quant_speed_multiplier("GPTQ-Int8"), 0.85);
         assert_eq!(quant_quality_penalty("GPTQ-Int4"), -3.0);
         assert_eq!(quant_quality_penalty("GPTQ-Int8"), 0.0);
+        assert_eq!(quant_bpp("AutoRound-4bit"), 0.5);
+        assert_eq!(quant_bpp("AutoRound-8bit"), 1.0);
+        assert_eq!(quant_quality_penalty("AutoRound-4bit"), -3.0);
+        assert_eq!(quant_quality_penalty("AutoRound-8bit"), 0.0);
     }
 
     #[test]

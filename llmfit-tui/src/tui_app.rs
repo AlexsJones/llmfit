@@ -135,6 +135,7 @@ pub enum InputMode {
     FilterPopup,
     Benchmarks,
     BenchOffer,
+    ClusterPlan,
 }
 
 /// Fields in the Filter Popup modal.
@@ -660,10 +661,10 @@ fn bench_offer_worker(
         }
     };
 
-    let ttft = result
+    let prompt_eval = result
         .summary
         .avg_ttft_ms
-        .map(|v| format!("{:.0} ms TTFT, ", v))
+        .map(|v| format!("{:.0} ms prompt eval, ", v))
         .unwrap_or_default();
     let summary = format!(
         "{}: {:.1} tok/s avg ({:.1}–{:.1}), {}{} runs via {}",
@@ -671,7 +672,7 @@ fn bench_offer_worker(
         result.summary.avg_tps,
         result.summary.min_tps,
         result.summary.max_tps,
-        ttft,
+        prompt_eval,
         result.summary.num_runs,
         provider,
     );
@@ -1057,6 +1058,43 @@ pub(crate) fn matched_gguf_provider<'a>(
         .map(|gs| gs.provider.as_str())
 }
 
+/// A Cluster Plan setting that Tab can move to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClusterPlanField {
+    Models,
+    Layout,
+    Tp,
+    Precision,
+    Nodes,
+    Fit,
+    Context,
+    Kv,
+    Users,
+}
+
+impl ClusterPlanField {
+    pub const ALL: [ClusterPlanField; 9] = [
+        ClusterPlanField::Models,
+        ClusterPlanField::Layout,
+        ClusterPlanField::Tp,
+        ClusterPlanField::Precision,
+        ClusterPlanField::Nodes,
+        ClusterPlanField::Fit,
+        ClusterPlanField::Context,
+        ClusterPlanField::Kv,
+        ClusterPlanField::Users,
+    ];
+}
+
+/// How a key changes a setting: the letter keys cycle and wrap, the arrow
+/// keys go up or down and stop at the ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Cycle,
+    Up,
+    Down,
+}
+
 pub struct App {
     pub should_quit: bool,
     pub input_mode: InputMode,
@@ -1331,6 +1369,68 @@ pub struct App {
     pub bench_offer_share_note: Option<String>,
     pub bench_offer_error: Option<String>,
     bench_offer_rx: Option<mpsc::Receiver<BenchOfferMsg>>,
+
+    // Cluster plan view (`K`): rank a model family against the saved
+    // cluster.toml, with a GPU grid showing the chosen TP/PP shard.
+    pub show_cluster_plan: bool,
+    /// The family being planned; empty until the user types one.
+    pub cluster_plan_family: String,
+    /// True while `cluster_plan_family` is capturing keystrokes.
+    pub cluster_plan_family_active: bool,
+    /// The text before the current edit, which Esc puts back.
+    cluster_plan_family_before: String,
+    /// Catalog family names the picker searches. Filled on the first edit.
+    cluster_plan_names: llmfit_core::family::FamilyIndex,
+    /// Names matching the model being typed, best first.
+    cluster_plan_suggestions: Vec<String>,
+    /// The highlighted suggestion. `None` keeps the text as typed.
+    cluster_plan_suggestion: Option<usize>,
+    /// The setting Tab has moved to; the arrow keys change it.
+    pub cluster_plan_focus: ClusterPlanField,
+    /// Loaded once on entry and replaced wholesale by `r` (refresh).
+    cluster_plan_config: Option<llmfit_core::cluster::ClusterConfig>,
+    /// The pool the last plan was made against: the saved cluster, or its
+    /// first `cluster_plan_nodes` GPU nodes. The GPU grid draws this.
+    cluster_plan_planned: Option<llmfit_core::cluster::ClusterConfig>,
+    /// Last-computed ranking + concurrency for `cluster_plan_family`.
+    cluster_plan_variants: Vec<llmfit_core::family::PlannedVariant>,
+    /// The model catalog the plans are ranked from. Parsed on the first plan
+    /// and kept, so a settings key does not re-parse it.
+    cluster_plan_db: Option<ModelDatabase>,
+    /// Per-GPU VRAM from `--memory` at launch. It stands in for a saved
+    /// cluster's missing `gpu_vram_gb`, as it does for `cluster plan`.
+    pub cluster_plan_gpu_memory_gb: Option<f64>,
+    pub cluster_plan_cursor: usize,
+    /// Set when there is no saved cluster, or the family has no match; shown
+    /// in the view instead of an empty grid.
+    pub cluster_plan_error: Option<String>,
+    // Planning settings, the same knobs `llmfit cluster plan` takes. Each
+    // defaults to what the CLI does without its flag.
+    /// `None` ranks every served precision (`--precision`).
+    pub cluster_plan_precision: Option<llmfit_core::family::ServedPrecision>,
+    /// `None` plans against every GPU node (`--nodes`).
+    pub cluster_plan_nodes: Option<usize>,
+    /// Lowest fit level shown (`--min-fit`).
+    pub cluster_plan_min_fit: llmfit_core::fit::FitLevel,
+    /// `None` uses the default context ladder (`--context`).
+    pub cluster_plan_context: Option<u32>,
+    /// KV cache quantization (`--kv-quant`).
+    pub cluster_plan_kv: llmfit_core::models::KvQuant,
+    /// `None` shows no concurrency-for-users line (`--users`).
+    pub cluster_plan_users: Option<u32>,
+    /// True lays the family out as replicas (`cluster plan --replicas max`);
+    /// false sizes one copy over the widest split that fits.
+    pub cluster_plan_replicas: bool,
+    /// The replicas' tensor-parallel size (`--tp`). `None` gives each
+    /// variant the narrowest group that holds it on one node.
+    pub cluster_plan_tp: Option<u32>,
+    /// With `cluster_plan_replicas`: each variant's placement, in the order
+    /// of `cluster_plan_variants`, and why a narrower group was not used.
+    cluster_plan_packings: Vec<(llmfit_core::placement::Packing, Option<String>)>,
+    /// Set when the family box names several models joined by `+`: where
+    /// they all go (`cluster place`). `cluster_plan_variants` then holds one
+    /// entry per model, in the order typed.
+    cluster_plan_placement: Option<llmfit_core::placement::MultiPacking>,
 
     // Background provider detection
     provider_detection_rx: mpsc::Receiver<ProviderDetectionMsg>,
@@ -1886,6 +1986,31 @@ impl App {
             bench_offer_share_note: None,
             bench_offer_error: None,
             bench_offer_rx: None,
+            show_cluster_plan: false,
+            cluster_plan_family: String::new(),
+            cluster_plan_family_active: false,
+            cluster_plan_family_before: String::new(),
+            cluster_plan_names: llmfit_core::family::FamilyIndex::default(),
+            cluster_plan_suggestions: Vec::new(),
+            cluster_plan_suggestion: None,
+            cluster_plan_focus: ClusterPlanField::Models,
+            cluster_plan_config: None,
+            cluster_plan_planned: None,
+            cluster_plan_variants: Vec::new(),
+            cluster_plan_db: None,
+            cluster_plan_gpu_memory_gb: None,
+            cluster_plan_cursor: 0,
+            cluster_plan_error: None,
+            cluster_plan_precision: None,
+            cluster_plan_nodes: None,
+            cluster_plan_min_fit: llmfit_core::fit::FitLevel::Marginal,
+            cluster_plan_context: None,
+            cluster_plan_kv: llmfit_core::models::KvQuant::Fp16,
+            cluster_plan_users: None,
+            cluster_plan_replicas: false,
+            cluster_plan_tp: None,
+            cluster_plan_packings: Vec::new(),
+            cluster_plan_placement: None,
             provider_detection_rx,
             providers_loading: true,
         };
@@ -3172,15 +3297,904 @@ impl App {
         self.fetch_benchmarks();
     }
 
+    // ── Cluster plan view (`K`) ─────────────────────────────────────────────
+
+    /// Load the saved `cluster.toml`. `Ok(None)` and `Err` both clear the
+    /// config and set `cluster_plan_error`; the view still opens either way
+    /// so the message is visible rather than a silent empty screen.
+    fn load_cluster_plan_config(&mut self) {
+        match llmfit_core::cluster::ClusterConfig::load() {
+            Ok(Some(cfg)) => {
+                self.cluster_plan_config = Some(cfg);
+                self.cluster_plan_error = None;
+            }
+            Ok(None) => {
+                self.cluster_plan_config = None;
+                self.cluster_plan_error = Some(
+                    "No cluster configured. Run `llmfit cluster init` to set one up, then press r to refresh."
+                        .to_string(),
+                );
+            }
+            Err(e) => {
+                self.cluster_plan_config = None;
+                self.cluster_plan_error = Some(format!("Invalid cluster config: {e}"));
+            }
+        }
+    }
+
+    /// Re-rank `cluster_plan_family` against the loaded cluster config.
+    /// Clears the ranking (without an error) when there is no cluster or no
+    /// family typed yet — those are blank states the view renders as such,
+    /// not failures.
+    fn recompute_cluster_plan(&mut self) {
+        self.cluster_plan_lift_single_model_options();
+        self.cluster_plan_variants.clear();
+        self.cluster_plan_packings.clear();
+        self.cluster_plan_placement = None;
+        self.cluster_plan_cursor = 0;
+        self.cluster_plan_planned = None;
+        let Some(saved) = self.cluster_plan_config.clone() else {
+            return; // cluster_plan_error already set by load_cluster_plan_config
+        };
+        // The pool to plan against: the whole saved cluster, or its first N
+        // GPU nodes, the same way `cluster plan --nodes N` does it.
+        let planned = match self.cluster_plan_nodes {
+            None => saved.clone(),
+            Some(n) => match saved.first_gpu_nodes(n) {
+                Some(sub) => sub,
+                None => {
+                    self.cluster_plan_error = Some(format!(
+                        "The saved cluster has {} GPU-bearing node{}, not {n}.",
+                        saved.gpu_node_count(),
+                        if saved.gpu_node_count() == 1 { "" } else { "s" }
+                    ));
+                    return;
+                }
+            },
+        };
+        self.cluster_plan_planned = Some(planned.clone());
+        self.cluster_plan_error = None;
+        if self.cluster_plan_family.trim().is_empty() {
+            return;
+        }
+        // The checks `--cluster` and `cluster plan` make: a pool that mixes
+        // backends or has no VRAM figure cannot be planned.
+        let backends = planned.conflicting_backends();
+        if !backends.is_empty() {
+            self.cluster_plan_error = Some(format!(
+                "The cluster's GPU nodes name different backends ({}); tensor parallelism cannot span them. Use one backend in cluster.toml, then press r.",
+                backends.join(", ")
+            ));
+            return;
+        }
+        let unset_vram = match self.cluster_plan_gpu_memory_gb {
+            Some(_) => 0,
+            None => planned.zero_vram_gpu_nodes().len(),
+        };
+        if unset_vram > 0 {
+            self.cluster_plan_error = Some(format!(
+                "{unset_vram} GPU node{} in cluster.toml {} no gpu_vram_gb, so nothing can be sized. Set it per node and press r, or start llmfit with --memory <per-GPU VRAM>.",
+                if unset_vram == 1 { "" } else { "s" },
+                if unset_vram == 1 { "has" } else { "have" }
+            ));
+            return;
+        }
+        let mut specs = planned.to_system_specs();
+        if let Some(gb) = self.cluster_plan_gpu_memory_gb {
+            specs = specs.with_gpu_memory_override(gb);
+        }
+        if !matches!(
+            specs.backend,
+            llmfit_core::hardware::GpuBackend::Cuda | llmfit_core::hardware::GpuBackend::Rocm
+        ) || !specs.has_gpu
+        {
+            self.cluster_plan_error = Some(
+                "The saved cluster needs NVIDIA (CUDA) or AMD (ROCm) GPU nodes to rank vLLM variants."
+                    .to_string(),
+            );
+            return;
+        }
+        // Same calls as `run_cluster_plan`: `--context` both caps the fit and
+        // narrows the ladder to that one length.
+        let contexts: Vec<u32> = match self.cluster_plan_context {
+            Some(c) => vec![c],
+            None => llmfit_core::concurrency::DEFAULT_CONTEXT_LADDER.to_vec(),
+        };
+        let db = self.cluster_plan_db.get_or_insert_with(ModelDatabase::new);
+        // The page's context setting, capped by the launch `--max-context`
+        // as `cluster plan` caps `--context`.
+        let fit_context = match (self.cluster_plan_context, self.context_limit) {
+            (Some(c), Some(cap)) => Some(c.min(cap)),
+            (c, cap) => c.or(cap),
+        };
+        if (self.cluster_plan_replicas || self.cluster_plan_family.contains('+'))
+            && !planned.duplicate_gpu_hostnames().is_empty()
+        {
+            self.cluster_plan_error = Some(format!(
+                "More than one GPU node in cluster.toml is named {}, so a placement could not say which node a GPU is on. Give each node its own hostname, then press r.",
+                planned.duplicate_gpu_hostnames().join(", ")
+            ));
+            return;
+        }
+        // Several models joined by `+`: `cluster place`, one row per model.
+        if self.cluster_plan_family.contains('+') {
+            use llmfit_core::family::{WorkloadError, WorkloadSpec};
+            let mut workloads = Vec::new();
+            for part in self.cluster_plan_family.split('+') {
+                match WorkloadSpec::parse(part) {
+                    Ok(spec) => workloads.push(spec),
+                    Err(why) => {
+                        self.cluster_plan_error = Some(format!(
+                            "'{}': {why}. Write each model as FAMILY[,precision=8bit][,tp=N][,replicas=N|max], joined by +.",
+                            part.trim()
+                        ));
+                        return;
+                    }
+                }
+            }
+            let memory = self.cluster_plan_gpu_memory_gb;
+            match llmfit_core::family::place_workloads(
+                db.get_all_models(),
+                &planned,
+                &|pool| {
+                    let specs = pool.to_system_specs();
+                    match memory {
+                        Some(gb) => specs.with_gpu_memory_override(gb),
+                        None => specs,
+                    }
+                },
+                fit_context,
+                self.cluster_plan_min_fit,
+                &contexts,
+                self.cluster_plan_kv,
+                &workloads,
+            ) {
+                Ok(plan) => {
+                    self.cluster_plan_variants =
+                        plan.workloads.into_iter().map(|w| w.variant).collect();
+                    self.cluster_plan_placement = Some(plan.packing);
+                }
+                Err((index, error)) => {
+                    let family = workloads[index].family.trim();
+                    self.cluster_plan_error = Some(match error {
+                        WorkloadError::Ambiguous(names) => format!(
+                            "'{family}' names several different models. Name one, for example: {}.",
+                            names.join(", ")
+                        ),
+                        WorkloadError::NotFound(close) if close.is_empty() => {
+                            format!("No catalog model is named '{family}'.")
+                        }
+                        WorkloadError::NotFound(close) => format!(
+                            "No catalog model is named '{family}'. Close names: {}.",
+                            close.join(", ")
+                        ),
+                        WorkloadError::NoNodeLocalVariant => format!(
+                            "No {family} variant runs on a single node of this pool, and placing several models keeps every replica on one node. Try another precision or tp=."
+                        ),
+                    });
+                }
+            }
+            return;
+        }
+        let plan = if self.cluster_plan_replicas {
+            // `cluster plan --replicas max [--tp N]`: each variant sized for
+            // one replica's GPUs, then packed onto the nodes.
+            let memory = self.cluster_plan_gpu_memory_gb;
+            let layout = llmfit_core::family::plan_family_layout(
+                db.get_all_models(),
+                &self.cluster_plan_family,
+                &planned,
+                &|pool| {
+                    let specs = pool.to_system_specs();
+                    match memory {
+                        Some(gb) => specs.with_gpu_memory_override(gb),
+                        None => specs,
+                    }
+                },
+                fit_context,
+                self.cluster_plan_min_fit,
+                self.cluster_plan_precision,
+                &contexts,
+                self.cluster_plan_kv,
+                llmfit_core::family::LayoutRequest {
+                    tp: self.cluster_plan_tp,
+                    pp: None,
+                    replicas: llmfit_core::placement::ReplicaRequest::Max,
+                },
+            );
+            let mut variants = Vec::new();
+            for v in layout.variants {
+                variants.push(v.variant);
+                self.cluster_plan_packings.push((v.packing, v.narrower));
+            }
+            llmfit_core::family::ClusterPlan {
+                selection_reference: layout.selection_reference,
+                variants,
+                analysed: layout.analysed,
+                skipped: layout.skipped,
+                suggestions: layout.suggestions,
+                ambiguous: layout.ambiguous,
+            }
+        } else {
+            llmfit_core::family::plan_family(
+                db.get_all_models(),
+                &self.cluster_plan_family,
+                &specs,
+                fit_context,
+                self.cluster_plan_min_fit,
+                self.cluster_plan_precision,
+                &contexts,
+                self.cluster_plan_kv,
+            )
+        };
+        self.cluster_plan_error = if !plan.ambiguous.is_empty() {
+            Some(format!(
+                "'{}' names several different models, so there is no one family to rank. Name one, for example: {}.",
+                self.cluster_plan_family.trim(),
+                plan.ambiguous.join(", ")
+            ))
+        } else if plan.variants.is_empty() && plan.analysed > 0 && self.cluster_plan_replicas {
+            // The family matched, but no variant runs as a replica.
+            Some(match self.cluster_plan_tp {
+                Some(tp) => format!(
+                    "No {} variant runs as a TP={tp} replica on this pool: the split is not one vLLM accepts for the model, the pool cannot supply the GPUs, or {tp} GPU{} do not hold it. Press t for another size or m for one copy.",
+                    self.cluster_plan_family.trim(),
+                    if tp == 1 { "" } else { "s" }
+                ),
+                None => format!(
+                    "No {} variant fits on a single node of this pool, so there is no node-local replica to place. Press t to state a wider group (it will span nodes) or m for one copy over the pool.",
+                    self.cluster_plan_family.trim()
+                ),
+            })
+        } else if plan.variants.is_empty() && plan.analysed > 0 {
+            // The family matched, but nothing survives the settings.
+            Some(format!(
+                "No {} variant fits this pool with these settings. Try another precision, a lower min fit, or more nodes.",
+                self.cluster_plan_family.trim()
+            ))
+        } else if plan.variants.is_empty() && !plan.skipped.is_empty() {
+            // The name matched, but vLLM serves none of the repos.
+            let count = |reason| plan.skipped.iter().filter(|(_, r)| *r == reason).count();
+            let mut left_out = Vec::new();
+            for reason in llmfit_core::family::SkipReason::ALL {
+                let n = count(reason);
+                if n > 0 {
+                    left_out.push(format!("{n} {}", reason.label()));
+                }
+            }
+            Some(format!(
+                "The catalog has no vLLM-servable {} repo. Left out: {}.",
+                self.cluster_plan_family.trim(),
+                left_out.join("; ")
+            ))
+        } else if plan.variants.is_empty() {
+            Some(if plan.suggestions.is_empty() {
+                format!(
+                    "No catalog model is named '{}'.",
+                    self.cluster_plan_family.trim()
+                )
+            } else {
+                format!(
+                    "No catalog model is named '{}'. Close names: {}.",
+                    self.cluster_plan_family.trim(),
+                    plan.suggestions.join(", ")
+                )
+            })
+        } else {
+            None
+        };
+        self.cluster_plan_variants = plan.variants;
+    }
+
+    pub fn open_cluster_plan(&mut self) {
+        self.show_detail = false;
+        self.show_compare = false;
+        self.show_multi_compare = false;
+        self.show_plan = false;
+        self.show_downloads = false;
+        self.show_benchmarks = false;
+        self.show_bench = false;
+        self.show_cluster_plan = true;
+        self.input_mode = InputMode::ClusterPlan;
+        self.cluster_plan_family_active = false;
+        self.load_cluster_plan_config();
+        self.recompute_cluster_plan();
+    }
+
+    pub fn close_cluster_plan(&mut self) {
+        self.show_cluster_plan = false;
+        self.input_mode = InputMode::Normal;
+    }
+
+    /// `r`: reload `cluster.toml` from disk and re-rank. A fast local file
+    /// read, not a background kubectl re-invocation — `cluster.toml` does
+    /// not record which kubeconfig/context produced it, so re-running
+    /// discovery from inside the TUI isn't possible yet; re-run `llmfit
+    /// cluster init` in another terminal, then press `r` here to pick it up.
+    pub fn refresh_cluster_plan(&mut self) {
+        self.load_cluster_plan_config();
+        self.recompute_cluster_plan();
+    }
+
+    pub fn cluster_plan_move_up(&mut self) {
+        if self.cluster_plan_cursor > 0 {
+            self.cluster_plan_cursor -= 1;
+        }
+    }
+
+    pub fn cluster_plan_move_down(&mut self) {
+        if self.cluster_plan_cursor + 1 < self.cluster_plan_row_count() {
+            self.cluster_plan_cursor += 1;
+        }
+    }
+
+    /// `/`: edit the model text, with a list of matching catalog families.
+    pub fn cluster_plan_family_start(&mut self) {
+        self.cluster_plan_family_before = self.cluster_plan_family.clone();
+        self.cluster_plan_family_active = true;
+        self.cluster_plan_focus = ClusterPlanField::Models;
+        if self.cluster_plan_names.is_empty() {
+            let db = self.cluster_plan_db.get_or_insert_with(ModelDatabase::new);
+            self.cluster_plan_names = llmfit_core::family::FamilyIndex::new(db.get_all_models());
+        }
+        self.cluster_plan_refresh_suggestions();
+    }
+
+    /// `a`: add another model beside the ones already planned, to share the
+    /// same GPUs. The first model keeps the page's precision and replica
+    /// settings by having them written into its text.
+    pub fn cluster_plan_add_model(&mut self) {
+        let before = self.cluster_plan_family.clone();
+        if before.trim().is_empty() {
+            self.cluster_plan_family_start();
+            return;
+        }
+        if !self.cluster_plan_is_several()
+            && let Ok(mut spec) = llmfit_core::family::WorkloadSpec::parse(&before)
+        {
+            spec.precision = spec.precision.or(self.cluster_plan_precision);
+            if self.cluster_plan_replicas {
+                spec.tp = spec.tp.or(self.cluster_plan_tp);
+                if !before.contains("replicas=") {
+                    spec.replicas = llmfit_core::placement::ReplicaRequest::Max;
+                }
+            }
+            self.cluster_plan_family = spec.to_text();
+        }
+        self.cluster_plan_family.push_str(" + ");
+        self.cluster_plan_family_start();
+        self.cluster_plan_family_before = before;
+    }
+
+    /// `x`: take the selected model out. With one model, clear it.
+    pub fn cluster_plan_remove_model(&mut self) {
+        let mut parts = self.cluster_plan_parts();
+        if parts.len() <= 1 {
+            self.cluster_plan_family_clear();
+            return;
+        }
+        let index = self.cluster_plan_cursor.min(parts.len() - 1);
+        parts.remove(index);
+        self.cluster_plan_family = parts.join(" + ");
+        // Back to one model: the page's settings become that model's own.
+        if let [only] = parts.as_slice()
+            && let Ok(spec) = llmfit_core::family::WorkloadSpec::parse(only)
+        {
+            self.cluster_plan_apply_single_model(spec);
+        }
+        self.recompute_cluster_plan_keeping_cursor();
+    }
+
+    /// Enter: take the highlighted suggestion, if any, and plan.
+    pub fn cluster_plan_family_accept(&mut self) {
+        self.cluster_plan_family_complete();
+        self.cluster_plan_family_active = false;
+        self.cluster_plan_suggestions.clear();
+        self.cluster_plan_suggestion = None;
+        // A model left unfinished after a `+` is dropped.
+        let parts = self.cluster_plan_parts();
+        self.cluster_plan_family = parts.join(" + ");
+        self.recompute_cluster_plan();
+        // Several models: land on the one just typed, the last.
+        if self.cluster_plan_is_several() {
+            self.cluster_plan_cursor = parts.len().saturating_sub(1);
+        }
+    }
+
+    /// Esc: leave the edit and put back the text from before it.
+    pub fn cluster_plan_family_cancel(&mut self) {
+        self.cluster_plan_family_active = false;
+        self.cluster_plan_suggestions.clear();
+        self.cluster_plan_suggestion = None;
+        self.cluster_plan_family = std::mem::take(&mut self.cluster_plan_family_before);
+    }
+
+    /// `X`: clear every model.
+    pub fn cluster_plan_family_clear(&mut self) {
+        self.cluster_plan_family_active = false;
+        self.cluster_plan_suggestions.clear();
+        self.cluster_plan_suggestion = None;
+        self.cluster_plan_family.clear();
+        self.recompute_cluster_plan();
+    }
+
+    pub fn cluster_plan_family_input(&mut self, c: char) {
+        if c.is_ascii_graphic() || c == ' ' {
+            self.cluster_plan_family.push(c);
+            self.cluster_plan_refresh_suggestions();
+        }
+    }
+
+    pub fn cluster_plan_family_backspace(&mut self) {
+        self.cluster_plan_family.pop();
+        self.cluster_plan_refresh_suggestions();
+    }
+
+    /// Where the model being typed starts: after the last `+`.
+    fn cluster_plan_typing_start(&self) -> usize {
+        self.cluster_plan_family.rfind('+').map_or(0, |i| i + 1)
+    }
+
+    /// Search the catalog for the model being typed. Once its options are
+    /// being typed (after a comma) the name is settled and the list closes.
+    fn cluster_plan_refresh_suggestions(&mut self) {
+        let typing = &self.cluster_plan_family[self.cluster_plan_typing_start()..];
+        self.cluster_plan_suggestions = if typing.contains(',') {
+            Vec::new()
+        } else {
+            self.cluster_plan_names.search(typing, 8)
+        };
+        // The top match is highlighted, so Enter takes it. Text that is
+        // already a catalog repo's own name (`GLM-5.3-FP8`) is kept unless
+        // the user moves into the list.
+        let typed_is_repo = self.cluster_plan_names.is_repo_name(typing)
+            && self
+                .cluster_plan_suggestions
+                .first()
+                .is_none_or(|top| !top.eq_ignore_ascii_case(typing.trim()));
+        self.cluster_plan_suggestion = if self.cluster_plan_suggestions.is_empty() || typed_is_repo
+        {
+            None
+        } else {
+            Some(0)
+        };
+    }
+
+    /// ↓ in the picker. From the typed text it enters the list.
+    pub fn cluster_plan_suggestion_down(&mut self) {
+        let last = self.cluster_plan_suggestions.len().saturating_sub(1);
+        self.cluster_plan_suggestion = match self.cluster_plan_suggestion {
+            _ if self.cluster_plan_suggestions.is_empty() => None,
+            None => Some(0),
+            Some(i) => Some((i + 1).min(last)),
+        };
+    }
+
+    /// ↑ in the picker. Past the first suggestion it returns to the typed
+    /// text, so Enter can plan a name the list does not offer.
+    pub fn cluster_plan_suggestion_up(&mut self) {
+        self.cluster_plan_suggestion = match self.cluster_plan_suggestion {
+            None | Some(0) => None,
+            Some(i) => Some(i - 1),
+        };
+    }
+
+    /// Tab in the picker: write the highlighted suggestion into the text
+    /// and keep editing, to add `,tp=2` or ` + ` and another model.
+    pub fn cluster_plan_family_complete(&mut self) {
+        let Some(name) = self
+            .cluster_plan_suggestion
+            .and_then(|i| self.cluster_plan_suggestions.get(i))
+            .cloned()
+        else {
+            return;
+        };
+        let start = self.cluster_plan_typing_start();
+        self.cluster_plan_family.truncate(start);
+        if start > 0 {
+            self.cluster_plan_family.push(' ');
+        }
+        self.cluster_plan_family.push_str(&name);
+        self.cluster_plan_refresh_suggestions();
+    }
+
+    /// The picker's list and which entry is highlighted.
+    pub fn cluster_plan_suggestions(&self) -> (&[String], Option<usize>) {
+        (&self.cluster_plan_suggestions, self.cluster_plan_suggestion)
+    }
+
+    /// One model written with options (`GLM-5.3,precision=8bit`, typed, or
+    /// left when the others were removed) is planned by the single-model
+    /// view, whose settings line holds those options. Move them there and
+    /// keep only the family name. A replica count above one turns replicas
+    /// on; that view places as many as fit.
+    fn cluster_plan_lift_single_model_options(&mut self) {
+        if self.cluster_plan_is_several() || !self.cluster_plan_family.contains(',') {
+            return;
+        }
+        let Ok(spec) = llmfit_core::family::WorkloadSpec::parse(&self.cluster_plan_family) else {
+            return;
+        };
+        self.cluster_plan_apply_single_model(spec);
+    }
+
+    /// Make `spec` the one model the page plans. Precision, TP and replicas
+    /// all come from it, defaults included, so nothing is left over from a
+    /// model that was there before.
+    fn cluster_plan_apply_single_model(&mut self, spec: llmfit_core::family::WorkloadSpec) {
+        self.cluster_plan_precision = spec.precision;
+        self.cluster_plan_tp = spec.tp;
+        self.cluster_plan_replicas = spec.tp.is_some()
+            || spec.replicas != llmfit_core::placement::ReplicaRequest::Exactly(1);
+        self.cluster_plan_family = spec.family;
+    }
+
+    /// True when several models are typed, joined by `+`.
+    pub fn cluster_plan_is_several(&self) -> bool {
+        self.cluster_plan_family.contains('+')
+    }
+
+    /// Each model's text, in order, without the `+` between them.
+    pub fn cluster_plan_parts(&self) -> Vec<String> {
+        self.cluster_plan_family
+            .split('+')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Rows the cursor can sit on: one per model when several are typed
+    /// (even when they could not be placed), else one per ranked variant.
+    fn cluster_plan_row_count(&self) -> usize {
+        if self.cluster_plan_is_several() {
+            self.cluster_plan_parts().len()
+        } else {
+            self.cluster_plan_variants.len()
+        }
+    }
+
+    /// With several models: which one the cursor is on.
+    pub fn cluster_plan_selected_model(&self) -> usize {
+        self.cluster_plan_cursor
+            .min(self.cluster_plan_parts().len().saturating_sub(1))
+    }
+
+    /// With several models: the selected model's own options.
+    pub fn cluster_plan_selected_spec(&self) -> Option<llmfit_core::family::WorkloadSpec> {
+        let parts = self.cluster_plan_parts();
+        let part = parts.get(self.cluster_plan_selected_model())?;
+        llmfit_core::family::WorkloadSpec::parse(part).ok()
+    }
+
+    /// With several models: change the selected model's options and plan
+    /// again. Text that does not parse is left for the user to fix.
+    fn cluster_plan_edit_selected_model(
+        &mut self,
+        edit: impl FnOnce(&mut llmfit_core::family::WorkloadSpec),
+    ) {
+        let index = self.cluster_plan_selected_model();
+        let mut parts = self.cluster_plan_parts();
+        let Some(mut spec) = parts
+            .get(index)
+            .and_then(|part| llmfit_core::family::WorkloadSpec::parse(part).ok())
+        else {
+            return;
+        };
+        edit(&mut spec);
+        parts[index] = spec.to_text();
+        self.cluster_plan_family = parts.join(" + ");
+        self.recompute_cluster_plan_keeping_cursor();
+    }
+
+    /// Tab: move to the next setting.
+    pub fn cluster_plan_focus_next(&mut self) {
+        self.cluster_plan_focus =
+            Self::step_option(&ClusterPlanField::ALL, self.cluster_plan_focus, Step::Cycle);
+    }
+
+    /// Shift-Tab: move to the previous setting.
+    pub fn cluster_plan_focus_prev(&mut self) {
+        let all = ClusterPlanField::ALL;
+        let at = all
+            .iter()
+            .position(|field| *field == self.cluster_plan_focus)
+            .unwrap_or(0);
+        self.cluster_plan_focus = all[(at + all.len() - 1) % all.len()];
+    }
+
+    /// ←/→: lower or raise the setting Tab is on.
+    pub fn cluster_plan_step_focused(&mut self, step: Step) {
+        self.cluster_plan_step(self.cluster_plan_focus, step);
+    }
+
+    /// The pool the ranking was made against, for the view to render the GPU
+    /// grid and totals from. With a node limit this is only those nodes.
+    pub fn cluster_plan_cluster(&self) -> Option<&llmfit_core::cluster::ClusterConfig> {
+        self.cluster_plan_planned.as_ref()
+    }
+
+    /// Step `current` through `options`. `Cycle` goes to the next entry and
+    /// wraps; `Up` and `Down` stop at the ends. A value not in the list (a
+    /// node count from before the cluster changed, say) goes to the first.
+    fn step_option<T: Copy + PartialEq>(options: &[T], current: T, step: Step) -> T {
+        let last = options.len() - 1;
+        let index = match (options.iter().position(|o| *o == current), step) {
+            (None, _) => 0,
+            (Some(at), Step::Cycle) => (at + 1) % options.len(),
+            (Some(at), Step::Up) => (at + 1).min(last),
+            (Some(at), Step::Down) => at.saturating_sub(1),
+        };
+        options[index]
+    }
+
+    #[cfg(test)]
+    fn next_in_cycle<T: Copy + PartialEq>(options: &[T], current: T) -> T {
+        Self::step_option(options, current, Step::Cycle)
+    }
+
+    /// Re-rank after a setting changed, keeping the cursor on the same row
+    /// position where the new list is long enough.
+    fn recompute_cluster_plan_keeping_cursor(&mut self) {
+        let cursor = self.cluster_plan_cursor;
+        self.recompute_cluster_plan();
+        let last = self.cluster_plan_row_count().saturating_sub(1);
+        self.cluster_plan_cursor = cursor.min(last);
+    }
+
+    /// Replica group sizes on offer: automatic, then each power of two up
+    /// to the pool's GPU count.
+    fn cluster_plan_tp_options(&self) -> Vec<Option<u32>> {
+        let gpus = self
+            .cluster_plan_planned
+            .as_ref()
+            .or(self.cluster_plan_config.as_ref())
+            .map_or(0, |cluster| cluster.total_gpu_count());
+        let mut options: Vec<Option<u32>> = vec![None];
+        let mut tp = 1u32;
+        while tp as usize <= gpus {
+            options.push(Some(tp));
+            tp = tp.saturating_mul(2);
+        }
+        options
+    }
+
+    /// Change one setting. The letter keys pass `Step::Cycle`; the arrow
+    /// keys pass `Up` or `Down`. With several models typed, layout, TP and
+    /// precision belong to the selected model and are written into its text.
+    pub fn cluster_plan_step(&mut self, field: ClusterPlanField, step: Step) {
+        use llmfit_core::family::ServedPrecision::{EightBit, FourBit, Full};
+        use llmfit_core::placement::ReplicaRequest;
+        const PRECISIONS: [Option<llmfit_core::family::ServedPrecision>; 4] =
+            [None, Some(Full), Some(EightBit), Some(FourBit)];
+        let several = self.cluster_plan_is_several();
+        match field {
+            ClusterPlanField::Models => return,
+            // Several models: the selected model's replica count, 1 up to
+            // one per GPU, then "max" (whatever is left over).
+            ClusterPlanField::Layout if several => {
+                let gpus = self
+                    .cluster_plan_planned
+                    .as_ref()
+                    .or(self.cluster_plan_config.as_ref())
+                    .map_or(1, |cluster| cluster.total_gpu_count().max(1));
+                let mut options: Vec<ReplicaRequest> =
+                    (1..=gpus as u32).map(ReplicaRequest::Exactly).collect();
+                options.push(ReplicaRequest::Max);
+                // ← from "max" goes to one fewer than max placed, so the
+                // first press frees a group of GPUs for another model.
+                let placed = self
+                    .cluster_plan_placement
+                    .as_ref()
+                    .and_then(|p| p.workloads.get(self.cluster_plan_selected_model()))
+                    .map(|w| w.replicas.len() as u32);
+                self.cluster_plan_edit_selected_model(|spec| {
+                    spec.replicas = match (spec.replicas, step, placed) {
+                        (ReplicaRequest::Max, Step::Down, Some(n)) => {
+                            ReplicaRequest::Exactly(n.saturating_sub(1).max(1))
+                        }
+                        (now, _, _) => Self::step_option(&options, now, step),
+                    };
+                });
+                return;
+            }
+            ClusterPlanField::Layout => {
+                self.cluster_plan_replicas =
+                    Self::step_option(&[false, true], self.cluster_plan_replicas, step);
+            }
+            ClusterPlanField::Tp if several => {
+                let options = self.cluster_plan_tp_options();
+                self.cluster_plan_edit_selected_model(|spec| {
+                    spec.tp = Self::step_option(&options, spec.tp, step);
+                });
+                return;
+            }
+            // A TP size only means something for replicas, so the first
+            // press turns them on.
+            ClusterPlanField::Tp if !self.cluster_plan_replicas => {
+                if step != Step::Down {
+                    self.cluster_plan_replicas = true;
+                }
+            }
+            ClusterPlanField::Tp => {
+                let options = self.cluster_plan_tp_options();
+                self.cluster_plan_tp = Self::step_option(&options, self.cluster_plan_tp, step);
+            }
+            ClusterPlanField::Precision if several => {
+                self.cluster_plan_edit_selected_model(|spec| {
+                    spec.precision = Self::step_option(&PRECISIONS, spec.precision, step);
+                });
+                return;
+            }
+            ClusterPlanField::Precision => {
+                self.cluster_plan_precision =
+                    Self::step_option(&PRECISIONS, self.cluster_plan_precision, step);
+            }
+            // The letter key goes all, 1, 2, … and wraps. The arrows count
+            // nodes up and down between 1 and all of them.
+            ClusterPlanField::Nodes => {
+                let gpu_nodes = self
+                    .cluster_plan_config
+                    .as_ref()
+                    .map_or(0, |cluster| cluster.gpu_node_count());
+                if step == Step::Cycle {
+                    let mut options: Vec<Option<usize>> = vec![None];
+                    options.extend((1..=gpu_nodes).map(Some));
+                    self.cluster_plan_nodes =
+                        Self::step_option(&options, self.cluster_plan_nodes, step);
+                } else if gpu_nodes > 0 {
+                    let now = self.cluster_plan_nodes.unwrap_or(gpu_nodes).min(gpu_nodes);
+                    let next = if step == Step::Up {
+                        (now + 1).min(gpu_nodes)
+                    } else {
+                        now.saturating_sub(1).max(1)
+                    };
+                    self.cluster_plan_nodes = (next < gpu_nodes).then_some(next);
+                }
+            }
+            ClusterPlanField::Fit => {
+                use llmfit_core::fit::FitLevel::{Good, Marginal, Perfect};
+                self.cluster_plan_min_fit =
+                    Self::step_option(&[Perfect, Good, Marginal], self.cluster_plan_min_fit, step);
+            }
+            ClusterPlanField::Context => {
+                const OPTIONS: [Option<u32>; 8] = [
+                    None,
+                    Some(4_096),
+                    Some(8_192),
+                    Some(16_384),
+                    Some(32_768),
+                    Some(65_536),
+                    Some(131_072),
+                    Some(262_144),
+                ];
+                self.cluster_plan_context =
+                    Self::step_option(&OPTIONS, self.cluster_plan_context, step);
+            }
+            ClusterPlanField::Kv => {
+                use llmfit_core::models::KvQuant::{Fp8, Fp16, Q4_0, Q8_0, TurboQuant};
+                self.cluster_plan_kv = Self::step_option(
+                    &[Fp16, Fp8, Q8_0, Q4_0, TurboQuant],
+                    self.cluster_plan_kv,
+                    step,
+                );
+            }
+            // Users change only the footer line, so nothing is recomputed.
+            ClusterPlanField::Users => {
+                const OPTIONS: [Option<u32>; 8] = [
+                    None,
+                    Some(1),
+                    Some(2),
+                    Some(4),
+                    Some(8),
+                    Some(16),
+                    Some(32),
+                    Some(64),
+                ];
+                self.cluster_plan_users =
+                    Self::step_option(&OPTIONS, self.cluster_plan_users, step);
+                return;
+            }
+        }
+        self.recompute_cluster_plan_keeping_cursor();
+    }
+
+    /// `p`: cycle the served precision (any, 16-bit, 8-bit, 4-bit).
+    pub fn cluster_plan_cycle_precision(&mut self) {
+        self.cluster_plan_step(ClusterPlanField::Precision, Step::Cycle);
+    }
+
+    /// `n`: cycle the node count: every GPU node, then 1 up to the number of
+    /// GPU nodes the saved cluster has.
+    pub fn cluster_plan_cycle_nodes(&mut self) {
+        self.cluster_plan_step(ClusterPlanField::Nodes, Step::Cycle);
+    }
+
+    /// `f`: cycle the lowest fit level shown.
+    pub fn cluster_plan_cycle_min_fit(&mut self) {
+        self.cluster_plan_step(ClusterPlanField::Fit, Step::Cycle);
+    }
+
+    /// `c`: cycle the context length: the default ladder, or one length.
+    pub fn cluster_plan_cycle_context(&mut self) {
+        self.cluster_plan_step(ClusterPlanField::Context, Step::Cycle);
+    }
+
+    /// `v`: cycle the KV cache quantization, as `--kv-quant` takes it.
+    pub fn cluster_plan_cycle_kv(&mut self) {
+        self.cluster_plan_step(ClusterPlanField::Kv, Step::Cycle);
+    }
+
+    /// `u`: cycle the concurrent-user count shown in the footer.
+    pub fn cluster_plan_cycle_users(&mut self) {
+        self.cluster_plan_step(ClusterPlanField::Users, Step::Cycle);
+    }
+
+    /// Tests in other modules set the cluster the page plans against.
+    #[cfg(test)]
+    pub(crate) fn set_cluster_plan_config_for_test(
+        &mut self,
+        cluster: llmfit_core::cluster::ClusterConfig,
+    ) {
+        self.cluster_plan_config = Some(cluster);
+    }
+
+    /// Tests in other modules recompute the page without reloading the
+    /// saved cluster from disk.
+    #[cfg(test)]
+    pub(crate) fn refresh_cluster_plan_for_test(&mut self) {
+        self.recompute_cluster_plan();
+    }
+
+    /// `m`: switch between one copy over the widest split and replicas.
+    pub fn cluster_plan_toggle_replicas(&mut self) {
+        self.cluster_plan_step(ClusterPlanField::Layout, Step::Cycle);
+    }
+
+    /// `t`: cycle the replicas' tensor-parallel size: automatic (the
+    /// narrowest group that holds each variant on one node), then each power
+    /// of two up to the pool's GPU count. Turns replicas on.
+    pub fn cluster_plan_cycle_tp(&mut self) {
+        self.cluster_plan_step(ClusterPlanField::Tp, Step::Cycle);
+    }
+
+    /// With replicas on: where the selected variant's replicas go, and why
+    /// a narrower group was not used.
+    pub fn cluster_plan_selected_packing(
+        &self,
+    ) -> Option<&(llmfit_core::placement::Packing, Option<String>)> {
+        self.cluster_plan_packings.get(self.cluster_plan_cursor)
+    }
+
+    /// With several models typed: where they all go. Entry `i` of its
+    /// `workloads` belongs to row `i` of the list.
+    pub fn cluster_plan_placement(&self) -> Option<&llmfit_core::placement::MultiPacking> {
+        self.cluster_plan_placement.as_ref()
+    }
+
+    /// With replicas on: every variant's placement, in ranking order.
+    pub fn cluster_plan_packings(&self) -> &[(llmfit_core::placement::Packing, Option<String>)] {
+        &self.cluster_plan_packings
+    }
+
+    /// The currently selected ranked variant, if any.
+    pub fn cluster_plan_selected(&self) -> Option<&llmfit_core::family::PlannedVariant> {
+        self.cluster_plan_variants.get(self.cluster_plan_cursor)
+    }
+
+    /// Every ranked variant, for the ranking list.
+    pub fn cluster_plan_variants(&self) -> &[llmfit_core::family::PlannedVariant] {
+        &self.cluster_plan_variants
+    }
+
     /// Try to find cached benchmark data matching the user's detected hardware.
     fn find_cached_for_specs(&self) -> Option<llmfit_core::benchmarks::LeaderboardResponse> {
         let gpu_name = self.specs.gpu_name.as_deref().unwrap_or("");
-        let lower = gpu_name.to_lowercase();
 
         // Try each preset and see if the GPU name matches
         for preset in llmfit_core::benchmarks::HardwarePreset::all() {
             if let Some(hw_name) = preset.hardware_name
-                && lower.contains(&hw_name.to_lowercase())
+                && llmfit_core::benchmarks::gpu_matches_hardware_name(gpu_name, hw_name)
                 && let Some(cached) =
                     llmfit_core::benchmarks::cached_leaderboard_for_preset(preset.label)
                 && !cached.rows.is_empty()
@@ -5961,6 +6975,21 @@ mod tests {
         }
     }
 
+    fn cached_rows_for_gpu(gpu: &str) -> Option<usize> {
+        let mut specs = unified_specs();
+        specs.gpu_name = Some(gpu.to_string());
+        let app = App::with_specs_context_and_config(specs, None, None);
+        app.find_cached_for_specs().map(|c| c.rows.len())
+    }
+
+    #[test]
+    fn cached_bench_lookup_matches_gpu_names_on_token_boundaries() {
+        assert!(cached_rows_for_gpu("Tesla T4").is_some_and(|n| n > 0));
+        assert!(cached_rows_for_gpu("NVIDIA GeForce RTX 4090 (x2)").is_some_and(|n| n > 0));
+        assert_eq!(cached_rows_for_gpu("NVIDIA T400 4GB"), None);
+        assert_eq!(cached_rows_for_gpu("NVIDIA T4G"), None);
+    }
+
     /// The TUI builds its own sweep, so the sanitization gate has to hold here
     /// too rather than only in the CLI's `build_fits` (issue #969, problem 3).
     #[test]
@@ -6772,6 +7801,410 @@ mod tests {
                 username: Some(user.to_string()),
                 verified: None,
             }),
+        }
+    }
+
+    #[test]
+    fn leaderboard_preserves_context_and_verified_user_at_72_columns() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = test_app();
+        app.show_benchmarks = true;
+        app.bench_entries = [32768, 131072]
+            .into_iter()
+            .map(|context| {
+                let mut entry = bench_entry("external", "Model", "ollama", "verified-contributor");
+                entry.context_length = Some(context);
+                entry.user.as_mut().unwrap().verified = Some(true);
+                entry
+            })
+            .collect();
+        let mut terminal = Terminal::new(TestBackend::new(72, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::tui_ui::draw(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = buffer
+            .content
+            .chunks(72)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        let header_y = rows.iter().position(|row| row.contains("Ctx")).unwrap();
+        let header = &buffer.content[header_y * 72..(header_y + 1) * 72];
+        let column = |label: &str| {
+            header
+                .windows(label.len())
+                .position(|cells| {
+                    cells
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .eq(label.split("").filter(|s| !s.is_empty()))
+                })
+                .unwrap()
+        };
+        let ctx_x = column("Ctx");
+        let user_x = column("User");
+        let mut failures = Vec::new();
+        for (i, expected) in ["32768", "131072"].into_iter().enumerate() {
+            let y = header_y + 2 + i;
+            let context: String = buffer.content[y * 72 + ctx_x..y * 72 + user_x]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            let user: String = buffer.content[y * 72 + user_x..(y + 1) * 72 - 1]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            if context.trim() != expected || !user.trim().ends_with(" *") {
+                failures.push(format!(
+                    "expected context {expected} and verified marker, got {context:?} and {user:?}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{}\n{}",
+            failures.join("\n"),
+            rows.join("\n")
+        );
+    }
+
+    #[test]
+    fn leaderboard_explains_prompt_eval_without_relabeling_external_values() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = test_app();
+        app.show_benchmarks = true;
+        let mut local = bench_entry("local:fixture", "Native", "ollama", "you");
+        local.ttft_ms = Some(17.0);
+        let mut external = bench_entry("external", "External", "llamacpp", "someone");
+        external.ttft_ms = Some(34.0);
+        external.engine.as_mut().unwrap().quantization = "UD-Q4_K_XL".to_string();
+        let missing = bench_entry("external:missing", "Missing", "vllm", "sam");
+        app.bench_entries = vec![local, external, missing];
+        for width in [72, 80, 100, 120] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal
+                .draw(|frame| crate::tui_ui::draw(frame, &mut app))
+                .unwrap();
+            let rows: Vec<String> = terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(usize::from(width))
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+                .collect();
+            let header = rows.iter().position(|row| row.contains("TTFT /")).unwrap();
+            if width < 120 {
+                assert!(rows[header + 1].contains("prompt eval"));
+            } else {
+                assert!(rows[header].contains("TTFT / prompt eval"));
+            }
+            for (model, value) in [("Native", "17ms"), ("External", "34ms"), ("Missing", "—")] {
+                assert!(
+                    rows.iter()
+                        .any(|row| row.contains(model) && row.contains(value))
+                );
+            }
+            let screen = rows.join("\n");
+            assert!(screen.contains("Current Ollama: server prompt eval."));
+            assert!(screen.contains("External: may be client TTFT."));
+            assert!(rows.iter().filter(|row| row.contains("Q4_K_M")).count() >= 2);
+            let external = rows
+                .iter()
+                .find(|row| row.contains("External") && row.contains("34ms"))
+                .unwrap();
+            assert!(external.contains("llamacpp"));
+            assert!(
+                external.contains(if width >= 100 {
+                    "UD-Q4_K_XL"
+                } else {
+                    "UD-Q4…"
+                }),
+                "{width}: {external}"
+            );
+            assert!(screen.contains("Historical records may have an unknown measurement method."));
+        }
+    }
+
+    #[test]
+    fn leaderboard_renders_complete_numeric_cells_across_widths() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = test_app();
+        app.show_benchmarks = true;
+        let theme = app.theme.colors();
+        let fixtures = [
+            (
+                Some(2048),
+                Some(0.0),
+                Some(0.0),
+                Some(17.0),
+                Some(0.0),
+                ["0.0", "0.0", "17ms", "0.0G", "2048"],
+            ),
+            (
+                Some(4096),
+                Some(99.9),
+                Some(100.0),
+                Some(34.0),
+                Some(99.9),
+                ["99.9", "100.0", "34ms", "99.9G", "4096"],
+            ),
+            (
+                Some(8192),
+                Some(100.0),
+                Some(999.9),
+                Some(512.4),
+                Some(100.0),
+                ["100.0", "999.9", "512ms", "100.0G", "8192"],
+            ),
+            (
+                Some(16384),
+                Some(999.9),
+                Some(1000.0),
+                Some(12345678.0),
+                Some(999.9),
+                ["999.9", "1000.0", "12345678ms", "999.9G", "16384"],
+            ),
+            (
+                Some(32768),
+                Some(1000.0),
+                Some(9999.9),
+                Some(0.0),
+                Some(1000.0),
+                ["1000.0", "9999.9", "0ms", "1000.0G", "32768"],
+            ),
+            (
+                Some(65536),
+                None,
+                None,
+                None,
+                None,
+                ["", "", "—", "", "65536"],
+            ),
+            (
+                Some(131072),
+                Some(999.96),
+                None,
+                None,
+                Some(9.96),
+                ["1000.0", "", "—", "10.0G", "131072"],
+            ),
+            (
+                Some(262144),
+                None,
+                None,
+                None,
+                None,
+                ["", "", "—", "", "262144"],
+            ),
+            (
+                Some(1_048_576),
+                None,
+                None,
+                None,
+                None,
+                ["", "", "—", "", "1048576"],
+            ),
+            (
+                Some(u32::MAX),
+                None,
+                None,
+                None,
+                None,
+                ["", "", "—", "", "4294967295"],
+            ),
+            (
+                None,
+                Some(f64::MAX),
+                None,
+                None,
+                None,
+                ["…", "", "—", "", ""],
+            ),
+            (
+                None,
+                Some(123456.0),
+                None,
+                Some(1234567890.0),
+                None,
+                ["123456.0", "", "1234567890ms", "", ""],
+            ),
+            (
+                None,
+                Some(1234567.0),
+                None,
+                None,
+                None,
+                ["1234567.0", "", "—", "", ""],
+            ),
+            (
+                None,
+                Some(12345678.0),
+                None,
+                None,
+                None,
+                ["12345678.0", "", "—", "", ""],
+            ),
+        ];
+        app.bench_entries = fixtures
+            .iter()
+            .enumerate()
+            .map(|(i, &(ctx, out, total, timing, vram, _))| {
+                let (id, model, engine, user, verified) = match i {
+                    0 => ("local:run", "Native", "ollama", "you", true),
+                    1 => (
+                        "community:run",
+                        "組織/模型模型模型模型模型模型模型模型模型模型",
+                        "llamacpp",
+                        "合作使用者很長",
+                        true,
+                    ),
+                    2 => (
+                        "external",
+                        "org/Historical",
+                        "vllm",
+                        "ordinary-contributor",
+                        false,
+                    ),
+                    3 => ("external", "Sized", "ollama", "exactly8", false),
+                    _ => ("external", "Missing", "vllm", "", false),
+                };
+                let mut entry = bench_entry(id, model, engine, user);
+                entry.user.as_mut().unwrap().verified = Some(verified);
+                if i >= 4 {
+                    entry.user = None;
+                }
+                if i == 4 {
+                    entry.engine.as_mut().unwrap().quantization = "ＡＢＣＤ".to_owned();
+                }
+                entry.context_length = ctx;
+                entry.tok_s_out = out;
+                entry.tok_s_total = total;
+                entry.ttft_ms = timing;
+                entry.peak_vram_gb = vram;
+                entry
+            })
+            .collect();
+
+        for width in 72..=160 {
+            let mut term = Terminal::new(TestBackend::new(width, 30)).unwrap();
+            term.draw(|frame| crate::tui_ui::draw(frame, &mut app))
+                .unwrap();
+            let buffer = term.backend().buffer();
+            // Match each header in terminal cells, independent of the column allocator.
+            let find = |row: &[ratatui::buffer::Cell], label: &str| {
+                row.windows(label.len()).position(|cells| {
+                    cells
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .eq(label.split("").filter(|s| !s.is_empty()))
+                })
+            };
+            let row_width = usize::from(width);
+            let (header_y, header) = buffer
+                .content
+                .chunks(row_width)
+                .enumerate()
+                .find(|(_, row)| find(row, "Ctx").is_some() && find(row, "TTFT /").is_some())
+                .unwrap_or_else(|| panic!("leaderboard header at {width} columns"));
+            let starts = [
+                "Model", "Eng", "Quant", "tok/s", "Tot/s", "TTFT /", "VRAM", "Ctx", "User",
+            ]
+            .map(|label| {
+                find(header, label).unwrap_or_else(|| panic!("{label} at {width} columns"))
+            });
+            let first_y = header_y + if width < 120 { 2 } else { 1 };
+            for (i, (_, _, _, _, _, expected)) in fixtures.iter().enumerate() {
+                let y = first_y + i;
+                let row = &buffer.content[y * row_width..(y + 1) * row_width];
+                let cell = |column: usize| {
+                    let end = starts
+                        .get(column + 1)
+                        .map_or(row_width - 1, |next| next - 1);
+                    row[starts[column]..end]
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .collect::<String>()
+                };
+                for (j, value) in expected.iter().enumerate() {
+                    let value = match (i, j) {
+                        (11..=13, 0) if usize::from(width) < 74 + i - 11 => "…",
+                        (11, 2) if width == 72 || (74..77).contains(&width) => "…",
+                        _ => *value,
+                    };
+                    assert_eq!(
+                        cell(j + 3).trim(),
+                        value,
+                        "width {width}, row {i}, numeric column {j}: {}",
+                        row.iter().map(|cell| cell.symbol()).collect::<String>(),
+                    );
+                }
+                let quant = cell(2);
+                if i == 4 {
+                    let rendered: String = quant.chars().filter(|c| *c != ' ').collect();
+                    assert_eq!(
+                        rendered,
+                        if width < 100 {
+                            "ＡＢ…"
+                        } else {
+                            "ＡＢＣＤ"
+                        }
+                    );
+                } else {
+                    assert_eq!(
+                        quant.trim(),
+                        "Q4_K_M",
+                        "quantization at width {width}, row {i}"
+                    );
+                }
+                let name = match i {
+                    0 | 3 => "ollama",
+                    1 => "llamacpp",
+                    _ => "vllm",
+                };
+                let engine_width = starts[2] - starts[1] - 1;
+                let engine = cell(1);
+                if name.len() <= engine_width {
+                    assert_eq!(engine.trim(), name);
+                } else {
+                    assert_eq!(engine.trim(), format!("{}…", &name[..engine_width - 1]));
+                }
+                let user = cell(8);
+                match i {
+                    0 => {
+                        assert_eq!(user.trim(), "you *");
+                        assert_eq!(row[starts[8]].fg, theme.accent);
+                    }
+                    1 => {
+                        assert!(
+                            user.trim().ends_with(" *"),
+                            "verified user at {width}: {user:?}"
+                        );
+                        assert_eq!(row[starts[8]].fg, theme.info);
+                        assert!(cell(0).starts_with("組"), "wide character at {width}");
+                    }
+                    2 => {
+                        assert!(user.starts_with("ord") && user.trim().ends_with('…'));
+                        assert_eq!(row[starts[8]].fg, theme.fg);
+                    }
+                    3 => assert_eq!(user.trim(), "exactly8"),
+                    _ => assert_eq!(user.trim(), "anon"),
+                }
+                assert_eq!(
+                    row[row_width - 1].symbol(),
+                    "│",
+                    "right border at width {width}"
+                );
+                for &x in &starts[1..] {
+                    assert_eq!(
+                        row[x - 1].symbol(),
+                        " ",
+                        "column separator at width {width}"
+                    );
+                }
+            }
         }
     }
 
@@ -8267,5 +9700,567 @@ mod tests {
             assert!(!json_same_but_for_rounding(&a, &other), "{other}");
             assert!(!json_same_but_for_rounding(&other, &a), "{other}");
         }
+    }
+
+    #[test]
+    fn cluster_plan_family_edit_appends_removes_and_clears() {
+        let mut app = test_app();
+        app.cluster_plan_family_start();
+        assert!(app.cluster_plan_family_active);
+        for c in "GLM".chars() {
+            app.cluster_plan_family_input(c);
+        }
+        app.cluster_plan_family_backspace();
+        assert_eq!(app.cluster_plan_family, "GL");
+        app.cluster_plan_family_clear();
+        assert!(app.cluster_plan_family.is_empty());
+        assert!(!app.cluster_plan_family_active);
+    }
+
+    #[test]
+    fn cluster_plan_cursor_stays_put_on_an_empty_ranking() {
+        let mut app = test_app();
+        app.cluster_plan_move_down();
+        app.cluster_plan_move_up();
+        assert_eq!(app.cluster_plan_cursor, 0);
+        assert!(app.cluster_plan_selected().is_none());
+    }
+
+    #[test]
+    fn close_cluster_plan_restores_normal_mode() {
+        let mut app = test_app();
+        app.show_cluster_plan = true;
+        app.input_mode = InputMode::ClusterPlan;
+        app.close_cluster_plan();
+        assert!(!app.show_cluster_plan);
+        assert_eq!(app.input_mode, InputMode::Normal);
+    }
+
+    #[test]
+    fn cluster_plan_settings_cycle_and_wrap() {
+        use llmfit_core::family::ServedPrecision;
+        use llmfit_core::fit::FitLevel;
+        use llmfit_core::models::KvQuant;
+
+        let mut app = test_app();
+        // No cluster is loaded, so these only move the settings and never
+        // touch the disk.
+        assert_eq!(app.cluster_plan_precision, None);
+        app.cluster_plan_cycle_precision();
+        assert_eq!(app.cluster_plan_precision, Some(ServedPrecision::Full));
+        app.cluster_plan_cycle_precision();
+        app.cluster_plan_cycle_precision();
+        app.cluster_plan_cycle_precision();
+        assert_eq!(app.cluster_plan_precision, None, "wraps back to any");
+
+        assert_eq!(app.cluster_plan_min_fit, FitLevel::Marginal);
+        app.cluster_plan_cycle_min_fit();
+        assert_eq!(
+            app.cluster_plan_min_fit,
+            FitLevel::Perfect,
+            "wraps past the end"
+        );
+
+        assert_eq!(app.cluster_plan_kv, KvQuant::Fp16);
+        app.cluster_plan_cycle_kv();
+        assert_eq!(app.cluster_plan_kv, KvQuant::Fp8);
+
+        assert_eq!(app.cluster_plan_context, None);
+        app.cluster_plan_cycle_context();
+        assert_eq!(app.cluster_plan_context, Some(4_096));
+
+        assert_eq!(app.cluster_plan_users, None);
+        app.cluster_plan_cycle_users();
+        assert_eq!(app.cluster_plan_users, Some(1));
+    }
+
+    #[test]
+    fn cluster_plan_node_cycle_is_empty_without_a_cluster() {
+        let mut app = test_app();
+        app.cluster_plan_cycle_nodes();
+        assert_eq!(app.cluster_plan_nodes, None, "no GPU nodes to step through");
+    }
+
+    /// `m` lays the family out as replicas and `t` steps the group size;
+    /// both keep the page's variants and placements in step.
+    #[test]
+    fn cluster_plan_replicas_toggle_and_tp_cycle() {
+        use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+        use llmfit_core::family::ServedPrecision;
+        use llmfit_core::hardware::GpuBackend;
+
+        let node = |host: &str, gpus: u32| ClusterNode {
+            hostname: host.to_string(),
+            ip: "10.0.0.1".to_string(),
+            gpu_name: "NVIDIA B200".to_string(),
+            gpu_vram_gb: 179.06,
+            total_ram_gb: 2015.5,
+            cpu_cores: 224,
+            gpu_count: gpus,
+            allocatable_gpu_count: Some(8),
+            unified_memory: false,
+            is_head: false,
+            backend: Some(GpuBackend::Cuda),
+        };
+        let mut app = test_app();
+        app.cluster_plan_config = Some(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![node("b200-1", 8), node("b200-2", 7)],
+        ));
+        app.cluster_plan_family = "GLM-5.3".to_string();
+        app.cluster_plan_precision = Some(ServedPrecision::EightBit);
+        app.recompute_cluster_plan();
+        assert!(app.cluster_plan_selected_packing().is_none(), "one copy");
+        assert!(!app.cluster_plan_variants().is_empty());
+
+        app.cluster_plan_toggle_replicas();
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        assert_eq!(
+            app.cluster_plan_packings().len(),
+            app.cluster_plan_variants().len()
+        );
+        let (packing, narrower) = app.cluster_plan_selected_packing().expect("placement");
+        assert_eq!(packing.shape.label(), "TP=8");
+        assert_eq!(packing.replicas.len(), 1);
+        assert!(narrower.is_some());
+        assert_eq!(app.cluster_plan_selected().unwrap().fit.tp_size, Some(8));
+
+        // auto -> 1: an 8-bit GLM-5.3 does not fit one GPU, and the page
+        // says which keys change that.
+        app.cluster_plan_cycle_tp();
+        assert_eq!(app.cluster_plan_tp, Some(1));
+        assert!(app.cluster_plan_packings().is_empty());
+        let error = app
+            .cluster_plan_error
+            .clone()
+            .expect("nothing runs at TP=1");
+        assert!(
+            error.contains("TP=1") && error.contains("Press t"),
+            "{error}"
+        );
+        // 1 -> 2 -> 4 -> 8, then past the 15 GPUs back to auto.
+        for expected in [Some(2), Some(4), Some(8), None] {
+            app.cluster_plan_cycle_tp();
+            assert_eq!(app.cluster_plan_tp, expected);
+        }
+
+        // `t` from one copy turns replicas on without stepping the size.
+        app.cluster_plan_toggle_replicas();
+        assert!(app.cluster_plan_packings().is_empty());
+        app.cluster_plan_cycle_tp();
+        assert!(app.cluster_plan_replicas);
+        assert_eq!(app.cluster_plan_tp, None);
+        assert!(!app.cluster_plan_packings().is_empty());
+    }
+
+    /// Models joined by `+` in the family box are placed together, and a
+    /// bad or unplaceable entry is explained on the page.
+    /// The whole flow without typing any syntax: search for a model, add a
+    /// second, change the second's replicas, take it out again.
+    #[test]
+    fn cluster_plan_picks_adds_edits_and_removes_models() {
+        use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+        use llmfit_core::hardware::GpuBackend;
+
+        let node = |host: &str| ClusterNode {
+            hostname: host.to_string(),
+            ip: "10.0.0.1".to_string(),
+            gpu_name: "NVIDIA B200".to_string(),
+            gpu_vram_gb: 179.06,
+            total_ram_gb: 2015.5,
+            cpu_cores: 224,
+            gpu_count: 8,
+            allocatable_gpu_count: Some(8),
+            unified_memory: false,
+            is_head: false,
+            backend: Some(GpuBackend::Cuda),
+        };
+        let mut app = test_app();
+        app.cluster_plan_config = Some(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![node("b200-1"), node("b200-2")],
+        ));
+
+        // Loose typing finds the family; Enter takes the top match.
+        app.cluster_plan_family_start();
+        for c in "glm53".chars() {
+            app.cluster_plan_family_input(c);
+        }
+        let (names, highlighted) = app.cluster_plan_suggestions();
+        assert_eq!(names.first().map(String::as_str), Some("GLM-5.3"));
+        assert_eq!(highlighted, Some(0));
+        app.cluster_plan_family_accept();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3");
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        assert!(!app.cluster_plan_variants.is_empty());
+
+        // Esc puts back what was there.
+        app.cluster_plan_family_start();
+        app.cluster_plan_family_input('z');
+        app.cluster_plan_family_cancel();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3");
+
+        // ↑ past the first suggestion keeps the text as typed.
+        app.cluster_plan_family_start();
+        app.cluster_plan_family_input('-');
+        app.cluster_plan_suggestion_up();
+        assert_eq!(app.cluster_plan_suggestions().1, None);
+        app.cluster_plan_family_cancel();
+
+        // `a` with nothing typed after it changes nothing.
+        app.cluster_plan_add_model();
+        assert!(app.cluster_plan_family_active);
+        app.cluster_plan_family_accept();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3");
+
+        // `a` carries the page's precision into the first model's text.
+        app.cluster_plan_precision = Some(llmfit_core::family::ServedPrecision::EightBit);
+        app.cluster_plan_add_model();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3,precision=8bit + ");
+        for c in "gemma-3-27b-it".chars() {
+            app.cluster_plan_family_input(c);
+        }
+        app.cluster_plan_family_accept();
+        assert_eq!(
+            app.cluster_plan_family,
+            "GLM-5.3,precision=8bit + gemma-3-27b-it"
+        );
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        assert_eq!(app.cluster_plan_cursor, 1, "lands on the model just added");
+
+        // →  on the replicas setting raises the selected model's count.
+        app.cluster_plan_step(ClusterPlanField::Layout, Step::Up);
+        assert_eq!(
+            app.cluster_plan_family,
+            "GLM-5.3,precision=8bit + gemma-3-27b-it,replicas=2"
+        );
+        let placed = app.cluster_plan_placement().expect("placement");
+        assert_eq!(placed.workloads[1].replicas.len(), 2);
+        // The first model's text is untouched, and TP edits the same way.
+        app.cluster_plan_step(ClusterPlanField::Tp, Step::Up);
+        app.cluster_plan_step(ClusterPlanField::Tp, Step::Up);
+        assert!(
+            app.cluster_plan_family
+                .ends_with("gemma-3-27b-it,tp=2,replicas=2"),
+            "{}",
+            app.cluster_plan_family
+        );
+
+        // `x` takes the selected model out; with one left it is no longer
+        // a several-model plan.
+        // The model left is planned by the single-model view, with its
+        // options moved to the settings line.
+        app.cluster_plan_precision = None;
+        app.cluster_plan_remove_model();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3");
+        assert_eq!(
+            app.cluster_plan_precision,
+            Some(llmfit_core::family::ServedPrecision::EightBit)
+        );
+        assert!(app.cluster_plan_placement().is_none());
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        assert!(!app.cluster_plan_variants.is_empty());
+
+        // Removing the first of two leaves the second with its own
+        // settings, not the first one's.
+        app.cluster_plan_family = "GLM-5.3,precision=8bit,tp=8 + gemma-3-27b-it".to_string();
+        app.recompute_cluster_plan();
+        app.cluster_plan_cursor = 0;
+        app.cluster_plan_remove_model();
+        assert_eq!(app.cluster_plan_family, "gemma-3-27b-it");
+        assert_eq!(app.cluster_plan_precision, None);
+        assert_eq!(app.cluster_plan_tp, None);
+        assert!(!app.cluster_plan_replicas);
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+
+        // Options typed for one model are lifted the same way.
+        app.cluster_plan_family = "GLM-5.3,precision=4bit,tp=4,replicas=max".to_string();
+        app.recompute_cluster_plan();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3");
+        assert_eq!(app.cluster_plan_tp, Some(4));
+        assert!(app.cluster_plan_replicas);
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        app.cluster_plan_tp = None;
+        app.cluster_plan_replicas = false;
+        app.cluster_plan_precision = None;
+
+        // A repo's own name is planned as typed, not swapped for the top
+        // match; a GGUF-only name is never offered.
+        app.cluster_plan_family_start();
+        app.cluster_plan_family.clear();
+        for c in "GLM-5.3-FP8".chars() {
+            app.cluster_plan_family_input(c);
+        }
+        assert_eq!(app.cluster_plan_suggestions().1, None);
+        app.cluster_plan_family_accept();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3-FP8");
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        app.cluster_plan_family_start();
+        app.cluster_plan_family.clear();
+        for c in "gguf".chars() {
+            app.cluster_plan_family_input(c);
+        }
+        assert!(
+            app.cluster_plan_suggestions()
+                .0
+                .iter()
+                .all(|name| !name.to_lowercase().contains("gguf")),
+            "{:?}",
+            app.cluster_plan_suggestions().0
+        );
+        app.cluster_plan_family_cancel();
+        app.cluster_plan_family = "GLM-5.3".to_string();
+        app.recompute_cluster_plan();
+        app.cluster_plan_remove_model();
+        assert!(app.cluster_plan_family.is_empty());
+    }
+
+    /// Tab walks every setting and wraps; the arrows count nodes down and up
+    /// between 1 and all, and stop at the ends.
+    #[test]
+    fn cluster_plan_tab_focus_and_arrows_change_settings() {
+        use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+        use llmfit_core::hardware::GpuBackend;
+
+        let node = |host: &str| ClusterNode {
+            hostname: host.to_string(),
+            ip: "10.0.0.1".to_string(),
+            gpu_name: "NVIDIA B200".to_string(),
+            gpu_vram_gb: 179.06,
+            total_ram_gb: 2015.5,
+            cpu_cores: 224,
+            gpu_count: 8,
+            allocatable_gpu_count: Some(8),
+            unified_memory: false,
+            is_head: false,
+            backend: Some(GpuBackend::Cuda),
+        };
+        let mut app = test_app();
+        app.cluster_plan_config = Some(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![node("a"), node("b"), node("c")],
+        ));
+
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Models);
+        app.cluster_plan_focus_prev();
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Users);
+        app.cluster_plan_focus_next();
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Models);
+        for _ in 0..4 {
+            app.cluster_plan_focus_next();
+        }
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Nodes);
+
+        assert_eq!(app.cluster_plan_nodes, None);
+        app.cluster_plan_step_focused(Step::Up);
+        assert_eq!(app.cluster_plan_nodes, None, "already every node");
+        app.cluster_plan_step_focused(Step::Down);
+        assert_eq!(app.cluster_plan_nodes, Some(2));
+        app.cluster_plan_step_focused(Step::Down);
+        app.cluster_plan_step_focused(Step::Down);
+        assert_eq!(app.cluster_plan_nodes, Some(1), "stops at one node");
+        app.cluster_plan_step_focused(Step::Up);
+        app.cluster_plan_step_focused(Step::Up);
+        assert_eq!(app.cluster_plan_nodes, None, "back to every node");
+
+        // Other settings stop at their ends too.
+        app.cluster_plan_step(ClusterPlanField::Users, Step::Down);
+        assert_eq!(app.cluster_plan_users, None);
+        app.cluster_plan_step(ClusterPlanField::Users, Step::Up);
+        assert_eq!(app.cluster_plan_users, Some(1));
+        app.cluster_plan_step(ClusterPlanField::Tp, Step::Down);
+        assert!(!app.cluster_plan_replicas, "← does not turn replicas on");
+        app.cluster_plan_step(ClusterPlanField::Tp, Step::Up);
+        assert!(app.cluster_plan_replicas);
+    }
+
+    #[test]
+    fn cluster_plan_places_several_models_typed_with_plus() {
+        use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+        use llmfit_core::hardware::GpuBackend;
+        use llmfit_core::placement::ExactOutcome;
+
+        let node = |host: &str| ClusterNode {
+            hostname: host.to_string(),
+            ip: "10.0.0.1".to_string(),
+            gpu_name: "NVIDIA B200".to_string(),
+            gpu_vram_gb: 179.06,
+            total_ram_gb: 2015.5,
+            cpu_cores: 224,
+            gpu_count: 8,
+            allocatable_gpu_count: Some(8),
+            unified_memory: false,
+            is_head: false,
+            backend: Some(GpuBackend::Cuda),
+        };
+        let mut app = test_app();
+        app.cluster_plan_config = Some(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![node("b200-1"), node("b200-2")],
+        ));
+        app.cluster_plan_family =
+            "GLM-5.3,precision=8bit + gemma-3-27b-it,replicas=max".to_string();
+        app.recompute_cluster_plan();
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        let placement = app.cluster_plan_placement().expect("placement");
+        assert_eq!(placement.exact, ExactOutcome::Placed);
+        assert_eq!(placement.workloads.len(), 2);
+        assert_eq!(app.cluster_plan_variants().len(), 2, "one row per model");
+        assert_eq!(placement.workloads[0].replicas.len(), 1);
+        assert_eq!(placement.workloads[1].replicas.len(), 8);
+        app.cluster_plan_move_down();
+        assert_eq!(app.cluster_plan_cursor, 1);
+
+        // Three whole-node replicas on two nodes: shown, and marked short.
+        app.cluster_plan_family = "GLM-5.3,precision=8bit,replicas=3 + gemma-3-27b-it".to_string();
+        app.recompute_cluster_plan();
+        let placement = app.cluster_plan_placement().expect("placement");
+        assert_eq!(placement.exact, ExactOutcome::Impossible);
+
+        app.cluster_plan_family = "GLM-5.3,gpus=2 + gemma-3-27b-it".to_string();
+        app.recompute_cluster_plan();
+        assert!(app.cluster_plan_placement().is_none());
+        let error = app.cluster_plan_error.clone().expect("bad option");
+        assert!(
+            error.contains("gpus=2") && error.contains("joined by +"),
+            "{error}"
+        );
+
+        // One family again: back to the ranking.
+        app.cluster_plan_family = "GLM-5.3".to_string();
+        app.recompute_cluster_plan();
+        assert!(app.cluster_plan_placement().is_none());
+        assert!(app.cluster_plan_variants().len() > 2);
+    }
+
+    #[test]
+    fn next_in_cycle_restarts_from_the_first_entry_for_an_unknown_value() {
+        assert_eq!(App::next_in_cycle(&[1u32, 2, 4], 9), 1);
+        assert_eq!(App::next_in_cycle(&[1u32, 2, 4], 4), 1);
+        assert_eq!(App::next_in_cycle(&[1u32, 2, 4], 1), 2);
+    }
+
+    #[test]
+    fn cluster_plan_says_when_settings_leave_nothing_to_rank() {
+        use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+        use llmfit_core::family::ServedPrecision;
+        use llmfit_core::hardware::GpuBackend;
+
+        let mut app = test_app();
+        // One 8-GPU B200 node. The 16-bit GLM-5.3 repos need the whole
+        // pool and more, so pinning 16-bit on one node leaves nothing.
+        app.cluster_plan_config = Some(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![ClusterNode {
+                hostname: "b200-1".to_string(),
+                ip: "10.0.0.1".to_string(),
+                gpu_name: "NVIDIA B200".to_string(),
+                gpu_vram_gb: 179.06,
+                total_ram_gb: 2015.5,
+                cpu_cores: 224,
+                gpu_count: 8,
+                allocatable_gpu_count: Some(8),
+                unified_memory: false,
+                is_head: true,
+                backend: Some(GpuBackend::Cuda),
+            }],
+        ));
+        app.cluster_plan_family = "GLM-5.3".to_string();
+        app.cluster_plan_precision = Some(ServedPrecision::Full);
+        app.recompute_cluster_plan();
+
+        assert!(app.cluster_plan_variants().is_empty());
+        let error = app.cluster_plan_error.clone().unwrap_or_default();
+        assert!(error.contains("fits this pool"), "{error}");
+        assert!(!error.contains("No catalog model"), "{error}");
+    }
+
+    /// One 8-GPU B200 node whose saved config has no per-GPU VRAM, as
+    /// Kubernetes discovery leaves it when the memory label is missing.
+    fn cluster_without_vram() -> llmfit_core::cluster::ClusterConfig {
+        use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+        ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![ClusterNode {
+                hostname: "b200-1".to_string(),
+                ip: "10.0.0.1".to_string(),
+                gpu_name: "NVIDIA B200".to_string(),
+                gpu_vram_gb: 0.0,
+                total_ram_gb: 2015.5,
+                cpu_cores: 224,
+                gpu_count: 8,
+                allocatable_gpu_count: Some(8),
+                unified_memory: false,
+                is_head: true,
+                backend: Some(llmfit_core::hardware::GpuBackend::Cuda),
+            }],
+        )
+    }
+
+    #[test]
+    fn cluster_plan_takes_unset_vram_from_the_memory_flag() {
+        let mut app = test_app();
+        app.cluster_plan_config = Some(cluster_without_vram());
+        app.cluster_plan_family = "GLM-5.3".to_string();
+
+        // Without --memory there is nothing to size against.
+        app.recompute_cluster_plan();
+        assert!(app.cluster_plan_variants().is_empty());
+        let error = app.cluster_plan_error.clone().unwrap_or_default();
+        assert!(error.contains("no gpu_vram_gb"), "{error}");
+        assert!(error.contains("--memory"), "{error}");
+
+        // With it the page plans as `cluster plan --memory` does.
+        app.cluster_plan_gpu_memory_gb = Some(179.0);
+        app.recompute_cluster_plan();
+        assert_eq!(app.cluster_plan_error, None);
+        assert!(!app.cluster_plan_variants().is_empty());
+    }
+
+    #[test]
+    fn cluster_plan_refuses_a_name_shared_by_different_models() {
+        let mut app = test_app();
+        let mut cluster = cluster_without_vram();
+        cluster.nodes[0].gpu_vram_gb = 179.06;
+        app.cluster_plan_config = Some(cluster);
+        // No catalog repo is named exactly "Qwen3"; it prefixes many models.
+        app.cluster_plan_family = "Qwen3".to_string();
+        app.recompute_cluster_plan();
+
+        assert!(app.cluster_plan_variants().is_empty());
+        let error = app.cluster_plan_error.clone().unwrap_or_default();
+        assert!(error.contains("names several different models"), "{error}");
     }
 }

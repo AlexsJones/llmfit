@@ -154,9 +154,25 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let outer = main_layout(frame.area());
 
     draw_system_bar(frame, app, outer[0], &tc);
-    draw_search_and_filters(frame, app, outer[1], &tc);
 
-    if app.show_bench {
+    // The Cluster Plan page has its own family input. The global search and
+    // filter row would look editable there but isn't, so the page takes that
+    // row's space as well.
+    if app.show_cluster_plan {
+        let page = Rect {
+            x: outer[1].x,
+            y: outer[1].y,
+            width: outer[1].width,
+            height: outer[1].height + outer[2].height,
+        };
+        draw_cluster_plan(frame, app, page, &tc);
+    } else {
+        draw_search_and_filters(frame, app, outer[1], &tc);
+    }
+
+    if app.show_cluster_plan {
+        // Drawn above.
+    } else if app.show_bench {
         draw_bench(frame, app, outer[2], &tc);
     } else if app.show_benchmarks {
         draw_benchmarks(frame, app, outer[2], &tc);
@@ -590,7 +606,8 @@ fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeC
             | InputMode::DownloadManager
             | InputMode::FilterPopup
             | InputMode::Benchmarks
-            | InputMode::BenchOffer => Style::default().fg(tc.muted),
+            | InputMode::BenchOffer
+            | InputMode::ClusterPlan => Style::default().fg(tc.muted),
         }
     };
 
@@ -3502,7 +3519,7 @@ pub(crate) fn status_keys_and_mode(app: &App) -> (String, String) {
             };
             (
                 format!(
-                    " S:simulate  A:config  b:benchmarks  I:live-bench  h:help  {}  /:search  f:fit  F:filter  s:sort{}  P:providers  U:use cases  C:caps  R:runtime  q:quit",
+                    " S:simulate  A:config  b:benchmarks  I:live-bench  K:cluster  h:help  {}  /:search  f:fit  F:filter  s:sort{}  P:providers  U:use cases  C:caps  R:runtime  q:quit",
                     detail_key, ollama_keys,
                 ),
                 if app.sim_active {
@@ -3632,6 +3649,15 @@ pub(crate) fn status_keys_and_mode(app: &App) -> (String, String) {
             .to_string(),
             "BENCHMARK".to_string(),
         ),
+        InputMode::ClusterPlan => (
+            if app.cluster_plan_family_active {
+                " type:search  ↑/↓:choose  Tab:complete  Enter:plan  Esc:cancel".to_string()
+            } else {
+                " /:model  a:add model  x:remove  ↑/↓:row  Tab:setting  ←/→:change  r:refresh  q/Esc:close"
+                    .to_string()
+            },
+            "CLUSTER PLAN".to_string(),
+        ),
     }
 }
 
@@ -3651,7 +3677,8 @@ fn status_shows_model(app: &App) -> bool {
         || app.show_plan
         || app.show_downloads
         || app.show_benchmarks
-        || app.show_bench)
+        || app.show_bench
+        || app.show_cluster_plan)
 }
 
 pub(crate) fn status_model_area(app: &App, area: Rect) -> Option<Rect> {
@@ -4220,6 +4247,19 @@ fn draw_help_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
             "  I",
             "Inference Bench (local quality scoring against your models)",
         ),
+        (
+            "  K",
+            "Cluster plan: rank a family against the saved cluster",
+        ),
+        (
+            "  p n f c v u",
+            "In cluster plan: precision, nodes, fit, context, KV, users",
+        ),
+        (
+            "  m t",
+            "In cluster plan: one copy or replicas, replica TP size",
+        ),
+        ("  / r q", "In cluster plan: family, refresh, close"),
         ("  H", "Change GPU (in community leaderboard view)"),
         ("  /", "Search results (in community leaderboard view)"),
         ("  y", "Copy model name"),
@@ -5029,7 +5069,10 @@ pub(crate) fn leaderboard_notice(
             "H",
         ));
     }
-    if app.bench_visible_indices().is_empty() && !app.bench_search_query.is_empty() {
+    if !app.bench_search_query.is_empty()
+        && leaderboard_table_areas(area).is_some()
+        && app.bench_visible_indices().is_empty()
+    {
         let content =
             Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas::<2>(inner)[1];
         return Some((
@@ -5046,6 +5089,56 @@ pub(crate) fn leaderboard_notice(
         ));
     }
     None
+}
+
+pub(crate) fn leaderboard_header_height(area: Rect) -> u16 {
+    if area.width < 120 { 2 } else { 1 }
+}
+
+pub(crate) fn leaderboard_table_areas(area: Rect) -> Option<[Rect; 3]> {
+    let inner = area.inner(Margin::new(1, 1));
+    let header = leaderboard_header_height(area);
+    // Leave room for the summary, header, one data row and both notes.
+    (area.width >= 72 && inner.height >= header + 4).then(|| {
+        Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(header),
+            Constraint::Length(2),
+        ])
+        .areas::<3>(inner)
+    })
+}
+
+fn leaderboard_text(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(text) <= width {
+        return text.to_owned();
+    }
+    let mut remaining = width.saturating_sub(1);
+    let mut shortened = String::new();
+    for grapheme in text.graphemes(true) {
+        let cells = UnicodeWidthStr::width(grapheme);
+        if cells > remaining {
+            break;
+        }
+        shortened.push_str(grapheme);
+        remaining -= cells;
+    }
+    shortened.push('…');
+    shortened
+}
+
+#[test]
+fn leaderboard_text_respects_graphemes_and_cell_widths() {
+    assert_eq!(leaderboard_text("", 1), "");
+    assert_eq!(leaderboard_text("vllm", 0), "");
+    assert_eq!(leaderboard_text("vllm", 4), "vllm");
+    assert_eq!(leaderboard_text("vllm", 3), "vl…");
+    assert_eq!(leaderboard_text("模型GGUF", 3), "模…");
+    assert_eq!(leaderboard_text("模型", 1), "…");
+    assert_eq!(leaderboard_text("e\u{301}abc", 2), "e\u{301}…");
 }
 
 fn draw_benchmarks(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColors) {
@@ -5079,6 +5172,14 @@ fn draw_benchmarks(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColor
         }
         return;
     }
+
+    let Some([summary_area, table_area, note_area]) = leaderboard_table_areas(area) else {
+        frame.render_widget(Paragraph::new("Not enough space for leaderboard"), inner);
+        if app.bench_hw_picker_open {
+            draw_bench_hw_picker(frame, app, tc);
+        }
+        return;
+    };
 
     // Header + summary line
     let hw_desc = if let Some(ref label) = app.bench_hw_label {
@@ -5141,28 +5242,9 @@ fn draw_benchmarks(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColor
     }
     let summary = Line::from(summary_spans);
 
-    // Table header
-    let header_cells = [
-        " Model",
-        "Engine",
-        "Quant",
-        "tok/s",
-        "Total t/s",
-        "TTFT",
-        "VRAM",
-        "Ctx",
-        "User",
-    ];
-    let header = Row::new(header_cells.iter().map(|h| {
-        Cell::from(*h).style(
-            Style::default()
-                .fg(tc.accent_secondary)
-                .add_modifier(Modifier::BOLD),
-        )
-    }))
-    .height(1);
-
-    let visible_height = inner.height.saturating_sub(3) as usize; // 1 summary + 1 header + 1 spacing
+    let header_height = leaderboard_header_height(area);
+    let compact = header_height == 2;
+    let visible_height = usize::from(table_area.height.saturating_sub(header_height));
     // The cursor indexes into the filtered list; keep it valid and visible.
     if !visible.is_empty() && app.bench_cursor >= visible.len() {
         app.bench_cursor = visible.len() - 1;
@@ -5170,107 +5252,171 @@ fn draw_benchmarks(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColor
     if app.bench_cursor < app.bench_scroll {
         app.bench_scroll = app.bench_cursor;
     } else if app.bench_cursor >= app.bench_scroll + visible_height {
-        app.bench_scroll = app.bench_cursor.saturating_sub(visible_height - 1);
+        app.bench_scroll = app
+            .bench_cursor
+            .saturating_sub(visible_height.saturating_sub(1));
     }
 
-    let rows: Vec<Row> = visible
+    let data: Vec<_> = visible
         .iter()
         .enumerate()
         .skip(app.bench_scroll)
         .take(visible_height)
         .map(|(vi, &i)| {
             let entry = &app.bench_entries[i];
-            let is_selected = vi == app.bench_cursor;
-            let style = if is_selected {
-                Style::default().bg(tc.highlight_bg).fg(tc.fg)
-            } else {
-                Style::default().fg(tc.fg)
-            };
-
-            let tok_out = entry
-                .tok_s_out
-                .map(|v| format!("{:.1}", v))
-                .unwrap_or_default();
-            let tok_total = entry
-                .tok_s_total
-                .map(|v| format!("{:.1}", v))
-                .unwrap_or_default();
-            let ttft = entry
-                .ttft_ms
-                .map(|v| format!("{:.0}ms", v))
-                .unwrap_or_default();
-            let vram = entry
-                .peak_vram_gb
-                .map(|v| format!("{:.1}G", v))
-                .unwrap_or_default();
-            let ctx = entry
-                .context_length
-                .map(|v| format!("{}", v))
-                .unwrap_or_default();
-
-            let is_local = entry.id.starts_with("local:");
-            let is_community = entry.id.starts_with("community:");
-            let verified_marker = if entry.verified() { " *" } else { "" };
-            let user = format!("{}{}", entry.username(), verified_marker);
-
-            // Truncate model name to fit
-            let hf_id = entry.hf_id();
-            let max_name = 36;
-            let name = if hf_id.len() > max_name {
-                format!("{}…", &hf_id[..max_name - 1])
-            } else {
-                hf_id.to_string()
-            };
-
-            Row::new(vec![
-                Cell::from(format!(" {}", name)),
-                Cell::from(entry.engine_name()),
-                Cell::from(entry.quantization()),
-                Cell::from(tok_out).style(Style::default().fg(tc.good)),
-                Cell::from(tok_total),
-                Cell::from(ttft),
-                Cell::from(vram),
-                Cell::from(ctx),
-                if is_local {
-                    // Your own stored results, pinned above the fetched board.
-                    Cell::from(user).style(Style::default().fg(tc.accent))
-                } else if is_community {
-                    // Repo-contributed runs with matching CPU and GPU, shipped
-                    // inside this build.
-                    Cell::from(user).style(Style::default().fg(tc.info))
-                } else {
-                    Cell::from(user)
-                },
-            ])
-            .style(style)
+            let values = [
+                entry
+                    .tok_s_out
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_default(),
+                entry
+                    .tok_s_total
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_default(),
+                entry
+                    .ttft_ms
+                    .map(|v| format!("{v:.0}ms"))
+                    .unwrap_or_else(|| "—".to_owned()),
+                entry
+                    .peak_vram_gb
+                    .map(|v| format!("{v:.1}G"))
+                    .unwrap_or_default(),
+                entry
+                    .context_length
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+            ];
+            (vi, entry, values)
         })
         .collect();
 
-    let widths = [
-        Constraint::Min(28),    // Model
-        Constraint::Length(12), // Engine
-        Constraint::Length(10), // Quant
-        Constraint::Length(8),  // tok/s out
-        Constraint::Length(10), // Total t/s
-        Constraint::Length(8),  // TTFT
-        Constraint::Length(7),  // VRAM
-        Constraint::Length(6),  // Ctx
-        Constraint::Length(14), // User
-    ];
+    let mut widths: [u16; 9] = [5, 3, 6, 5, 5, if compact { 11 } else { 18 }, 5, 6, 8];
+    // Table spacing is one cell between each pair of columns. Fixed widths
+    // within this budget prevent Ratatui from shrinking a numeric column.
+    let mut remaining = table_area.width - widths.iter().sum::<u16>() - 8;
+    let mut requests = Vec::new();
+    for (_, _, values) in &data {
+        for (offset, value) in values.iter().enumerate() {
+            let index = offset + 3;
+            let needed = UnicodeWidthStr::width(value.as_str()) as u16;
+            if needed > widths[index] && needed <= widths[index] + remaining {
+                requests.push((index != 7, needed, index));
+            }
+        }
+    }
+    // Context has priority. For the other columns, grant the smallest
+    // formatted values first so an outlier cannot crowd out ordinary values.
+    requests.sort_unstable();
+    requests.dedup();
+    for (_, needed, index) in requests {
+        let growth = needed - widths[index];
+        if growth <= remaining {
+            widths[index] = needed;
+            remaining -= growth;
+        }
+    }
+    for (index, preferred) in [
+        (0, 8),
+        (1, if compact { 8 } else { 12 }),
+        (2, if area.width >= 100 { 10 } else { 6 }),
+        (8, if compact { 10 } else { 14 }),
+    ] {
+        let growth = (preferred - widths[index]).min(remaining);
+        widths[index] += growth;
+        remaining -= growth;
+    }
+    widths[0] += remaining;
 
-    let table = Table::new(rows, widths).header(header);
+    let header = Row::new(
+        [
+            "Model",
+            if widths[1] < 6 { "Eng" } else { "Engine" },
+            "Quant",
+            "tok/s",
+            "Tot/s",
+            if compact {
+                "TTFT /\nprompt eval"
+            } else {
+                "TTFT / prompt eval"
+            },
+            "VRAM",
+            "Ctx",
+            "User",
+        ]
+        .map(|label| {
+            Cell::from(label).style(
+                Style::default()
+                    .fg(tc.accent_secondary)
+                    .add_modifier(Modifier::BOLD),
+            )
+        }),
+    )
+    .height(header_height);
 
-    // Layout: summary line, then table
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(3)])
-        .split(inner);
+    let rows = data.iter().map(|(vi, entry, values)| {
+        let style = if *vi == app.bench_cursor {
+            Style::default().bg(tc.highlight_bg).fg(tc.fg)
+        } else {
+            Style::default().fg(tc.fg)
+        };
+        let marker = if entry.verified() { " *" } else { "" };
+        let user = leaderboard_text(entry.username(), usize::from(widths[8]) - marker.len());
+        let user = Cell::from(format!("{user}{marker}"));
+        let user = if entry.id.starts_with("local:") {
+            user.style(Style::default().fg(tc.accent))
+        } else if entry.id.starts_with("community:") {
+            user.style(Style::default().fg(tc.info))
+        } else {
+            user
+        };
+        let [out, total, timing, vram, context] = std::array::from_fn(|i| {
+            let value = values[i].as_str();
+            // An exceptional value may exceed the entire terminal's budget.
+            // Omit the whole value rather than displaying a plausible prefix.
+            Cell::from(
+                if UnicodeWidthStr::width(value) > usize::from(widths[i + 3]) {
+                    "…"
+                } else {
+                    value
+                },
+            )
+        });
+        Row::new([
+            Cell::from(leaderboard_text(entry.hf_id(), usize::from(widths[0]))),
+            Cell::from(leaderboard_text(
+                entry.engine_name(),
+                usize::from(widths[1]),
+            )),
+            Cell::from(leaderboard_text(
+                entry.quantization(),
+                usize::from(widths[2]),
+            )),
+            out.style(Style::default().fg(tc.good)),
+            total,
+            timing,
+            vram,
+            context,
+            user,
+        ])
+        .style(style)
+    });
 
-    frame.render_widget(Paragraph::new(summary), chunks[0]);
+    let table = Table::new(rows, widths.map(Constraint::Length))
+        .column_spacing(1)
+        .header(header);
+
+    frame.render_widget(Paragraph::new(summary), summary_area);
     if let Some((notice_area, lines, _)) = leaderboard_notice(app, area) {
         frame.render_widget(Paragraph::new(lines), notice_area);
     } else {
-        frame.render_widget(table, chunks[1]);
+        frame.render_widget(table, table_area);
+        let note = Paragraph::new(vec![
+            Line::from("Current Ollama: server prompt eval. External: may be client TTFT."),
+            Line::from("Historical records may have an unknown measurement method."),
+        ])
+        .style(Style::default().fg(tc.muted))
+        .wrap(Wrap { trim: true });
+        frame.render_widget(note, note_area);
     }
 
     // Draw hardware picker popup overlay if open
@@ -5356,6 +5502,1061 @@ fn draw_bench_hw_picker(frame: &mut Frame, app: &App, tc: &ThemeColors) {
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// What one GPU slot on a node is doing, as drawn by the Cluster Plan grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GridCellState {
+    /// Free, and not used by the selected variant.
+    Free,
+    /// Held by something else (pods outside llmfit's view). Only known when
+    /// the cluster source reports an allocatable count.
+    OccupiedElsewhere,
+    /// Would be used by the selected variant's TP/PP shard.
+    Selected,
+}
+
+/// Per-node GPU cells for the Cluster Plan grid. `layout` is the selected
+/// variant's `(tp, pp)`; `None` draws no shard overlay. Pure, so the cell
+/// logic is testable without a `Frame`.
+fn cluster_grid_rows(
+    cluster: &llmfit_core::cluster::ClusterConfig,
+    layout: Option<(u32, u32)>,
+) -> Vec<(String, Vec<GridCellState>)> {
+    let used: Vec<u32> = match layout {
+        Some((tp, pp)) => llmfit_core::cluster::node_gpu_usage(&cluster.nodes, tp, pp)
+            .iter()
+            .map(|usage| usage.used)
+            .collect(),
+        None => vec![0; cluster.nodes.len()],
+    };
+    cluster
+        .nodes
+        .iter()
+        .zip(used)
+        .map(|(node, used)| {
+            // Free GPUs are `gpu_count`; when the allocatable total is known,
+            // the remainder up to it is held by other workloads.
+            let total = node.allocatable_gpu_count.unwrap_or(node.gpu_count);
+            let cells = (0..total)
+                .map(|i| {
+                    if i < used {
+                        GridCellState::Selected
+                    } else if i < node.gpu_count {
+                        GridCellState::Free
+                    } else {
+                        GridCellState::OccupiedElsewhere
+                    }
+                })
+                .collect();
+            (node.hostname.clone(), cells)
+        })
+        .collect()
+}
+
+/// Shown under the grid when the cluster source does not say how many GPUs
+/// other workloads hold, so "free" only means "not used by this plan".
+const OCCUPANCY_UNKNOWN: &str =
+    "Occupancy unknown for this cluster source (no allocatable GPU count).";
+
+fn occupancy_unknown(cluster: &llmfit_core::cluster::ClusterConfig) -> bool {
+    cluster
+        .nodes
+        .iter()
+        .any(|n| n.gpu_count > 0 && n.allocatable_gpu_count.is_none())
+}
+
+/// One GPU slot on the Cluster Plan grid when replicas are laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplicaCell {
+    /// Used by this replica (counted from 0).
+    Replica(usize),
+    Free,
+    /// Held by something else; see [`GridCellState::OccupiedElsewhere`].
+    OccupiedElsewhere,
+}
+
+/// Per-node GPU cells with every placed replica marked. Pure, like
+/// [`cluster_grid_rows`].
+fn cluster_replica_rows(
+    cluster: &llmfit_core::cluster::ClusterConfig,
+    packing: &llmfit_core::placement::Packing,
+) -> Vec<(String, Vec<ReplicaCell>)> {
+    cluster
+        .nodes
+        .iter()
+        .map(|node| {
+            let total = node.allocatable_gpu_count.unwrap_or(node.gpu_count);
+            let mut cells: Vec<ReplicaCell> = (0..total)
+                .map(|i| {
+                    if i < node.gpu_count {
+                        ReplicaCell::Free
+                    } else {
+                        ReplicaCell::OccupiedElsewhere
+                    }
+                })
+                .collect();
+            for (index, replica) in packing.replicas.iter().enumerate() {
+                for group in replica
+                    .groups
+                    .iter()
+                    .filter(|g| g.hostname == node.hostname)
+                {
+                    for &gpu in &group.gpus {
+                        if let Some(cell) = cells.get_mut(gpu as usize) {
+                            *cell = ReplicaCell::Replica(index);
+                        }
+                    }
+                }
+            }
+            (node.hostname.clone(), cells)
+        })
+        .collect()
+}
+
+/// The colour a replica is drawn in. These are the terminal's own palette
+/// entries, so they follow the terminal theme and stay distinct from each
+/// other and from the green of a free GPU, whatever the llmfit theme. The
+/// number in each cell tells apart replicas that share a colour.
+fn replica_color(index: usize) -> Color {
+    [
+        Color::Cyan,
+        Color::Magenta,
+        Color::Yellow,
+        Color::Blue,
+        Color::LightRed,
+        Color::Green,
+        Color::LightBlue,
+        Color::LightMagenta,
+    ][index % 8]
+}
+
+/// The list of catalog families matching the model being typed, drawn
+/// over the page just under the model line. ↑/↓ move through it.
+fn draw_cluster_model_picker(frame: &mut Frame, app: &App, inner: Rect, tc: &ThemeColors) {
+    if !app.cluster_plan_family_active {
+        return;
+    }
+    let (names, highlighted) = app.cluster_plan_suggestions();
+    let typing = app
+        .cluster_plan_family
+        .rsplit('+')
+        .next()
+        .unwrap_or_default();
+    // Nothing typed yet, or the name is settled and options are being typed.
+    if typing.trim().is_empty() || typing.contains(',') {
+        return;
+    }
+    let lines: Vec<Line> = if names.is_empty() {
+        vec![Line::from(Span::styled(
+            " no catalog model matches; Enter plans the text as typed ",
+            Style::default().fg(tc.muted),
+        ))]
+    } else {
+        names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                if Some(index) == highlighted {
+                    Line::from(Span::styled(
+                        format!(" ▶ {name} "),
+                        Style::default()
+                            .fg(tc.accent)
+                            .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                    ))
+                } else {
+                    Line::from(Span::styled(
+                        format!("   {name} "),
+                        Style::default().fg(tc.fg),
+                    ))
+                }
+            })
+            .collect()
+    };
+    let title = " ↑/↓ choose · Tab complete · Enter plan ";
+    let width = lines
+        .iter()
+        .map(Line::width)
+        .max()
+        .unwrap_or(0)
+        .max(title.chars().count())
+        .saturating_add(2)
+        .min(inner.width as usize) as u16;
+    let height = (lines.len() as u16 + 2).min(inner.height.saturating_sub(1));
+    if width < 3 || height < 3 {
+        return;
+    }
+    let x = inner.x + 8u16.min(inner.width - width);
+    let popup = Rect::new(x, inner.y + 1, width, height);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(tc.accent_secondary))
+                .title(title)
+                .title_style(Style::default().fg(tc.muted)),
+        ),
+        popup,
+    );
+}
+
+/// Cluster Plan page: family input and cluster summary on top, the ranked
+/// variants beside the per-node GPU grid, and the selected variant's
+/// concurrency summary underneath.
+fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(tc.accent))
+        .title(" Cluster Plan ")
+        .title_style(Style::default().fg(tc.accent).add_modifier(Modifier::BOLD));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    // Header: the model or models being planned, and the cluster's totals.
+    let several = app.cluster_plan_is_several();
+    let models_focused = app.cluster_plan_focus == crate::tui_app::ClusterPlanField::Models;
+    let hint = Style::default().fg(tc.muted);
+    let key = Style::default().fg(tc.accent_secondary);
+    let mut family_spans = vec![Span::styled(
+        if several { "Models: " } else { "Model:  " },
+        if models_focused && !app.cluster_plan_family_active {
+            Style::default().fg(tc.accent).add_modifier(Modifier::BOLD)
+        } else {
+            hint
+        },
+    )];
+    if app.cluster_plan_family_active {
+        // Editing: the text as typed, with a cursor. Text wider than the
+        // line shows its end, where the typing is.
+        let room = (inner.width as usize).saturating_sub(10);
+        let length = app.cluster_plan_family.chars().count();
+        let shown = if length > room {
+            let tail: String = app
+                .cluster_plan_family
+                .chars()
+                .skip(length - room.saturating_sub(1))
+                .collect();
+            format!("…{tail}")
+        } else {
+            app.cluster_plan_family.clone()
+        };
+        family_spans.push(Span::styled(
+            shown,
+            Style::default().fg(tc.accent_secondary),
+        ));
+        family_spans.push(Span::styled("▏", Style::default().fg(tc.accent_secondary)));
+    } else if app.cluster_plan_family.is_empty() {
+        family_spans.push(Span::styled("[/]", key));
+        family_spans.push(Span::styled(" search the catalog for a model", hint));
+    } else if several {
+        // One lettered tag per model, coloured as in the GPU grid. The
+        // selected model is the one the per-model settings change.
+        let selected = app.cluster_plan_selected_model();
+        for (index, part) in app.cluster_plan_parts().iter().enumerate() {
+            family_spans.push(Span::styled(
+                format!(" {} ", placement_letter(index)),
+                Style::default()
+                    .fg(replica_color(index))
+                    .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+            ));
+            let name = part.split(',').next().unwrap_or(part).trim();
+            family_spans.push(Span::styled(
+                format!(" {name}  "),
+                if index == selected {
+                    Style::default().fg(tc.fg).add_modifier(Modifier::BOLD)
+                } else {
+                    hint
+                },
+            ));
+        }
+        family_spans.push(Span::styled("[a]", key));
+        family_spans.push(Span::styled(" add  ", hint));
+        family_spans.push(Span::styled("[x]", key));
+        family_spans.push(Span::styled(" remove selected", hint));
+    } else {
+        family_spans.push(Span::styled(
+            app.cluster_plan_family.clone(),
+            Style::default().fg(tc.fg),
+        ));
+        family_spans.push(Span::styled("   [a]", key));
+        family_spans.push(Span::styled(
+            " add another model to share these GPUs  ",
+            hint,
+        ));
+        family_spans.push(Span::styled("[/]", key));
+        family_spans.push(Span::styled(" change", hint));
+    }
+    let cluster_line = match app.cluster_plan_cluster() {
+        // The warning `cluster plan` prints: some nodes name no backend, so
+        // the plan assumes CUDA for them.
+        Some(cluster) if cluster.backend_warning().is_some() => Line::from(vec![
+            Span::styled(
+                format!(
+                    "{} · {} GPUs",
+                    llmfit_core::cluster::nodes_label(cluster.node_count()),
+                    cluster.total_gpu_count(),
+                ),
+                Style::default().fg(tc.muted),
+            ),
+            Span::styled(
+                " · GPU backend unset on some nodes, assuming CUDA (set backend in cluster.toml)",
+                Style::default().fg(tc.warning),
+            ),
+        ]),
+        Some(cluster) => Line::from(Span::styled(
+            format!(
+                "{} · {} GPUs · {:.0} GB VRAM",
+                llmfit_core::cluster::nodes_label(cluster.node_count()),
+                cluster.total_gpu_count(),
+                // `--memory` sets every GPU's VRAM for the plan, so the
+                // header shows the pool the plan is made against.
+                app.cluster_plan_gpu_memory_gb.map_or_else(
+                    || cluster.total_vram_gb(),
+                    |gb| gb * cluster.total_gpu_count() as f64,
+                )
+            ),
+            Style::default().fg(tc.muted),
+        )),
+        None => Line::from(Span::styled(
+            "No saved cluster",
+            Style::default().fg(tc.warning),
+        )),
+    };
+    // Planning settings, each with the key that changes it. These are the
+    // same knobs `llmfit cluster plan` takes as flags.
+    // Several models typed: replicas, TP and precision belong to the
+    // selected model, so those three show its values, tagged with its letter.
+    use crate::tui_app::ClusterPlanField as Field;
+    let spec = if several {
+        app.cluster_plan_selected_spec()
+    } else {
+        None
+    };
+    let tag = placement_letter(app.cluster_plan_selected_model());
+    let per_model = |label: &str| format!("{tag} {label}");
+    let settings: [(Field, &str, String, String); 8] = [
+        (
+            Field::Layout,
+            "m",
+            if several {
+                per_model("replicas")
+            } else {
+                "layout".to_string()
+            },
+            match &spec {
+                Some(spec) => match spec.replicas {
+                    llmfit_core::placement::ReplicaRequest::Max => "max".to_string(),
+                    llmfit_core::placement::ReplicaRequest::Exactly(n) => n.to_string(),
+                },
+                None if several => "?".to_string(),
+                None if app.cluster_plan_replicas => "replicas".to_string(),
+                None => "one copy".to_string(),
+            },
+        ),
+        (
+            Field::Tp,
+            "t",
+            if several {
+                per_model("tp")
+            } else {
+                "tp".to_string()
+            },
+            match (&spec, app.cluster_plan_replicas, app.cluster_plan_tp) {
+                (Some(spec), _, _) => spec.tp.map_or("auto".to_string(), |tp| tp.to_string()),
+                _ if several => "?".to_string(),
+                (None, false, _) => "widest".to_string(),
+                (None, true, None) => "auto".to_string(),
+                (None, true, Some(tp)) => tp.to_string(),
+            },
+        ),
+        (
+            Field::Precision,
+            "p",
+            if several {
+                per_model("precision")
+            } else {
+                "precision".to_string()
+            },
+            match &spec {
+                Some(spec) => spec
+                    .precision
+                    .map_or("any".to_string(), |p| p.label().to_string()),
+                None if several => "?".to_string(),
+                None => app
+                    .cluster_plan_precision
+                    .map_or("any".to_string(), |p| p.label().to_string()),
+            },
+        ),
+        (
+            Field::Nodes,
+            "n",
+            "nodes".to_string(),
+            app.cluster_plan_nodes
+                .map_or("all".to_string(), |n| n.to_string()),
+        ),
+        (
+            Field::Fit,
+            "f",
+            "fit".to_string(),
+            format!("{:?}", app.cluster_plan_min_fit).to_lowercase(),
+        ),
+        (
+            Field::Context,
+            "c",
+            "context".to_string(),
+            app.cluster_plan_context
+                .map_or("ladder".to_string(), crate::fmt_context_short),
+        ),
+        (
+            Field::Kv,
+            "v",
+            "kv".to_string(),
+            app.cluster_plan_kv.label().to_string(),
+        ),
+        (
+            Field::Users,
+            "u",
+            "users".to_string(),
+            app.cluster_plan_users
+                .map_or("off".to_string(), |u| u.to_string()),
+        ),
+    ];
+    // One line when the terminal is wide enough; otherwise the settings
+    // wrap between items, so every current value stays on screen.
+    let mut settings_lines: Vec<Vec<Span>> = vec![Vec::new()];
+    let mut line_width = 0usize;
+    for (field, key, label, value) in settings {
+        // The setting Tab is on shows ‹ › around its value: ←/→ change it.
+        let focused = field == app.cluster_plan_focus && !app.cluster_plan_family_active;
+        let key = format!("[{key}] ");
+        let label = format!("{label} ");
+        let value = if focused {
+            format!("‹ {value} ›")
+        } else {
+            value
+        };
+        let width = key.chars().count() + label.chars().count() + value.chars().count() + 2;
+        if line_width > 0 && line_width + width > inner.width as usize {
+            settings_lines.push(Vec::new());
+            line_width = 0;
+        }
+        line_width += width;
+        if let Some(line) = settings_lines.last_mut() {
+            line.push(Span::styled(key, Style::default().fg(tc.accent_secondary)));
+            line.push(Span::styled(label, Style::default().fg(tc.fg)));
+            line.push(Span::styled(
+                value,
+                if focused {
+                    Style::default()
+                        .fg(tc.accent)
+                        .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                } else {
+                    Style::default().fg(tc.fg)
+                },
+            ));
+            line.push(Span::raw("  "));
+        }
+    }
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            // Family, cluster, the settings lines, and the border.
+            Constraint::Length(3 + settings_lines.len() as u16),
+            Constraint::Min(0),
+            Constraint::Length(3),
+        ])
+        .split(inner);
+
+    let mut header_lines = vec![Line::from(family_spans), cluster_line];
+    header_lines.extend(settings_lines.into_iter().map(Line::from));
+    let header = Paragraph::new(header_lines).block(
+        Block::default()
+            .borders(Borders::BOTTOM)
+            .border_style(Style::default().fg(tc.border)),
+    );
+    frame.render_widget(header, rows[0]);
+
+    // Body: ranking and grid, or the reason there is nothing to show.
+    if let Some(err) = &app.cluster_plan_error {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!("  {}", err),
+                Style::default().fg(tc.warning),
+            )))
+            .wrap(Wrap { trim: false }),
+            rows[1],
+        );
+    } else if app.cluster_plan_variants().is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "  Press / and type a model name to rank its variants against the cluster.",
+                Style::default().fg(tc.muted),
+            ))),
+            rows[1],
+        );
+    } else {
+        let body = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+            .split(rows[1]);
+        draw_cluster_ranking(frame, app, body[0], tc);
+        draw_cluster_gpu_grid(frame, app, body[1], tc);
+    }
+
+    draw_cluster_model_picker(frame, app, inner, tc);
+
+    // Footer: the selected variant's memory pool and session capacity.
+    let footer_line = match app.cluster_plan_selected() {
+        Some(variant) => {
+            let conc = &variant.concurrency;
+            let capacity = match conc.ladder.first() {
+                Some(slot) => format!(
+                    "{} sessions @ {}",
+                    slot.max_sessions,
+                    crate::fmt_context_short(slot.effective_context)
+                ),
+                None => "no session capacity".to_string(),
+            };
+            // `--users N` in the CLI: how far the context can go with N
+            // sessions running at once on this variant.
+            // Replicas of the selected row, when replicas are laid out.
+            let replicas = app
+                .cluster_plan_selected_packing()
+                .map(|(packing, _)| packing.replicas.len())
+                .or_else(|| {
+                    app.cluster_plan_placement()
+                        .and_then(|p| p.workloads.get(app.cluster_plan_cursor))
+                        .map(|w| w.replicas.len())
+                });
+            let (per, across) = match replicas {
+                Some(count) => (
+                    " per replica",
+                    conc.ladder.first().map_or(String::new(), |slot| {
+                        format!(
+                            " · {} across {} replica{}",
+                            u64::from(slot.max_sessions) * count as u64,
+                            count,
+                            if count == 1 { "" } else { "s" }
+                        )
+                    }),
+                ),
+                None => ("", String::new()),
+            };
+            let users = match app.cluster_plan_users {
+                None => String::new(),
+                Some(u) => {
+                    let noun = if u == 1 { "user" } else { "users" };
+                    match conc.max_context_for(u) {
+                        Some(c) => format!(" · {u} {noun} up to {}", crate::fmt_context_short(c)),
+                        None => format!(" · {u} {noun}: no listed context fits"),
+                    }
+                }
+            };
+            Line::from(Span::styled(
+                format!(
+                    "  {} · pool {:.0} GB{per} · weights {:.0} GB resident · {}{per}{}{}",
+                    variant.precision.label(),
+                    conc.pool_gb,
+                    conc.weights_resident_gb,
+                    capacity,
+                    across,
+                    users
+                ),
+                Style::default().fg(tc.fg),
+            ))
+        }
+        None => Line::from(Span::styled(
+            "  / search for a model · a add another to share the GPUs · Tab, then ←/→, change a setting",
+            Style::default().fg(tc.muted),
+        )),
+    };
+    let footer = Paragraph::new(footer_line).block(
+        Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(tc.border)),
+    );
+    frame.render_widget(footer, rows[2]);
+}
+
+/// Ranked variants of the planned family, one row per served precision.
+fn draw_cluster_ranking(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
+    let packings = app.cluster_plan_packings();
+    let placement = app.cluster_plan_placement();
+    let last_column = if packings.is_empty() && placement.is_none() {
+        "Memory"
+    } else {
+        "Replicas"
+    };
+    let first_column = if placement.is_some() {
+        "Served"
+    } else {
+        "Precision"
+    };
+    let header = Row::new(
+        [first_column, "Repo", "Fit", "Layout", last_column]
+            .into_iter()
+            .map(|h| {
+                Cell::from(h).style(
+                    Style::default()
+                        .fg(tc.accent_secondary)
+                        .add_modifier(Modifier::BOLD),
+                )
+            }),
+    );
+
+    let rows: Vec<Row> = app
+        .cluster_plan_variants()
+        .iter()
+        .enumerate()
+        .map(|(row, variant)| {
+            let fit = &variant.fit;
+            // One copy: the memory it needs. Replicas: how many fit.
+            let placed = placement.and_then(|p| p.workloads.get(row));
+            let last = match (placed, packings.get(row)) {
+                (Some(w), _) => match w.requested {
+                    Some(n) => format!("{} of {}", w.replicas.len(), n),
+                    None => format!("{} (max)", w.replicas.len()),
+                },
+                (None, Some((packing, _))) => format!("× {}", packing.replicas.len()),
+                (None, None) => format!("{:.0} GB", fit.memory_required_gb),
+            };
+            // Several models: each row carries its letter in its colour.
+            let first = match placed {
+                Some(_) => Cell::from(Line::from(vec![
+                    Span::styled(
+                        format!("{} ", placement_letter(row)),
+                        Style::default()
+                            .fg(replica_color(row))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(variant.precision.label()),
+                ])),
+                None => Cell::from(variant.precision.label()),
+            };
+            let layout = match (fit.tp_size, fit.pp_size) {
+                (Some(tp), Some(pp)) if pp > 1 => format!("TP{} PP{}", tp, pp),
+                (Some(tp), _) => format!("TP{}", tp),
+                _ => "-".to_string(),
+            };
+            Row::new(vec![
+                first,
+                Cell::from(fit.model.name.clone()),
+                Cell::from(fit.fit_text().to_string())
+                    .style(Style::default().fg(fit_color(fit.fit_level, tc))),
+                Cell::from(layout),
+                Cell::from(last),
+            ])
+        })
+        .collect();
+
+    let widths = [
+        Constraint::Length(9),
+        Constraint::Min(16),
+        Constraint::Length(9),
+        Constraint::Length(10),
+        Constraint::Length(9),
+    ];
+    // Same selection treatment as the main model table: a highlight band,
+    // bold text and a `▶` marker, so the selected row reads without relying
+    // on the theme's colours alone. The text colour (not an accent) keeps the
+    // contrast high on light and dark themes. The highlight also overrides the
+    // cell colours, so the whole row uses the text colour.
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(
+            Block::default()
+                .borders(Borders::RIGHT)
+                .border_style(Style::default().fg(tc.border))
+                .title(if placement.is_some() {
+                    " Models "
+                } else {
+                    " Ranked variants "
+                }),
+        )
+        .row_highlight_style(
+            Style::default()
+                .fg(tc.fg)
+                .bg(tc.highlight_bg)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▶ ")
+        .highlight_spacing(ratatui::widgets::HighlightSpacing::Always);
+    // Selection is local to this frame; the cursor itself lives on `App`.
+    let mut state = TableState::default().with_selected(Some(app.cluster_plan_cursor));
+    frame.render_stateful_widget(table, area, &mut state);
+}
+
+/// One line per node, one 2-cell block per GPU slot. The selected variant's
+/// shard is drawn bold in the accent color, so moving the cursor visibly
+/// moves the overlay.
+fn draw_cluster_gpu_grid(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
+    let Some(cluster) = app.cluster_plan_cluster() else {
+        return;
+    };
+    if let Some(placement) = app.cluster_plan_placement() {
+        draw_cluster_placement_grid(frame, cluster, placement, area, tc);
+        return;
+    }
+    if let Some((packing, narrower)) = app.cluster_plan_selected_packing() {
+        draw_cluster_replica_grid(frame, cluster, packing, narrower.as_deref(), area, tc);
+        return;
+    }
+    let layout = app
+        .cluster_plan_selected()
+        .map(|v| (v.fit.tp_size.unwrap_or(1), v.fit.pp_size.unwrap_or(1)));
+
+    let mut lines: Vec<Line> = cluster_grid_rows(cluster, layout)
+        .into_iter()
+        .map(|(hostname, cells)| {
+            let name: String = hostname.chars().take(14).collect();
+            let mut spans = vec![Span::styled(
+                format!("{:<14} ", name),
+                Style::default().fg(tc.fg),
+            )];
+            for cell in cells {
+                let style = match cell {
+                    GridCellState::Free => Style::default().fg(tc.good),
+                    GridCellState::OccupiedElsewhere => Style::default().fg(tc.muted),
+                    GridCellState::Selected => {
+                        Style::default().fg(tc.accent).add_modifier(Modifier::BOLD)
+                    }
+                };
+                spans.push(Span::styled("██", style));
+                spans.push(Span::raw(" "));
+            }
+            Line::from(spans)
+        })
+        .collect();
+
+    if occupancy_unknown(cluster) {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            OCCUPANCY_UNKNOWN,
+            Style::default().fg(tc.muted),
+        )));
+    }
+
+    let title = match layout {
+        Some((tp, pp)) => format!(" GPUs · TP={} PP={} ", tp, pp),
+        None => " GPUs ".to_string(),
+    };
+    let block = Block::default()
+        .borders(Borders::NONE)
+        .title(title)
+        .title_style(Style::default().fg(tc.muted));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// The GPU grid with replicas laid out: each replica's GPUs carry its number
+/// on its own colour, with the placement summary underneath.
+fn draw_cluster_replica_grid(
+    frame: &mut Frame,
+    cluster: &llmfit_core::cluster::ClusterConfig,
+    packing: &llmfit_core::placement::Packing,
+    narrower: Option<&str>,
+    area: Rect,
+    tc: &ThemeColors,
+) {
+    let mut lines: Vec<Line> = cluster_replica_rows(cluster, packing)
+        .into_iter()
+        .map(|(hostname, cells)| {
+            let name: String = hostname.chars().take(14).collect();
+            let mut spans = vec![Span::styled(
+                format!(" {:<14} ", name),
+                Style::default().fg(tc.fg),
+            )];
+            for cell in cells {
+                spans.push(match cell {
+                    ReplicaCell::Replica(index) => Span::styled(
+                        format!("{:>2}", (index + 1) % 100),
+                        // Reversed: the colour fills the cell and the
+                        // number takes the terminal background, which
+                        // contrasts on light and dark themes alike.
+                        Style::default()
+                            .fg(replica_color(index))
+                            .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+                    ),
+                    ReplicaCell::Free => Span::styled("░░", Style::default().fg(tc.good)),
+                    ReplicaCell::OccupiedElsewhere => {
+                        Span::styled("▒▒", Style::default().fg(tc.muted))
+                    }
+                });
+                spans.push(Span::raw(" "));
+            }
+            Line::from(spans)
+        })
+        .collect();
+
+    let shape = packing.shape;
+    let free: usize = packing.free.iter().map(|g| g.gpus.len()).sum();
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(
+                " {} replica{} placed",
+                packing.replicas.len(),
+                plural(packing.replicas.len())
+            ),
+            Style::default().fg(tc.fg).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                " · {} GPU{} each · {} GPU{} free",
+                shape.gpus(),
+                plural(shape.gpus() as usize),
+                free,
+                plural(free)
+            ),
+            Style::default().fg(tc.fg),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled(
+            " 1 ",
+            Style::default()
+                .fg(replica_color(0))
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+        ),
+        Span::styled(" replica number   ", Style::default().fg(tc.muted)),
+        Span::styled("░░", Style::default().fg(tc.good)),
+        Span::styled(" free   ", Style::default().fg(tc.muted)),
+        Span::styled("▒▒", Style::default().fg(tc.muted)),
+        Span::styled(" held by other pods", Style::default().fg(tc.muted)),
+    ]));
+    lines.push(Line::from(""));
+    if packing.cross_node_tp {
+        lines.push(Line::from(Span::styled(
+            format!(
+                " {} is wider than any node: each replica spans nodes, and the speed estimate does not model the interconnect.",
+                shape.label()
+            ),
+            Style::default().fg(tc.warning),
+        )));
+    }
+    if occupancy_unknown(cluster) {
+        lines.push(Line::from(Span::styled(
+            format!(" {OCCUPANCY_UNKNOWN}"),
+            Style::default().fg(tc.warning),
+        )));
+    }
+    if let Some(why) = &packing.shortfall {
+        lines.push(Line::from(Span::styled(
+            format!(" Next: {why}"),
+            Style::default().fg(tc.muted),
+        )));
+    }
+    if let Some(narrower) = narrower {
+        lines.push(Line::from(Span::styled(
+            format!(" Narrower: {narrower}"),
+            Style::default().fg(tc.muted),
+        )));
+    }
+
+    let block = Block::default()
+        .borders(Borders::NONE)
+        .title(format!(" GPUs · replicas at {} ", shape.label()))
+        .title_style(Style::default().fg(tc.muted));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+/// The letter a model is drawn with when several are placed: A, B, C, ...
+fn placement_letter(index: usize) -> char {
+    char::from(b'A' + (index % 26) as u8)
+}
+
+/// Per-node GPU cells when several models are placed: `(model, replica)`
+/// for a used GPU (both counted from 0). Pure, like [`cluster_grid_rows`].
+#[allow(clippy::type_complexity)]
+fn cluster_placement_rows(
+    cluster: &llmfit_core::cluster::ClusterConfig,
+    placement: &llmfit_core::placement::MultiPacking,
+) -> Vec<(String, Vec<Result<(usize, usize), ReplicaCell>>)> {
+    cluster
+        .nodes
+        .iter()
+        .map(|node| {
+            let total = node.allocatable_gpu_count.unwrap_or(node.gpu_count);
+            let mut cells: Vec<Result<(usize, usize), ReplicaCell>> = (0..total)
+                .map(|i| {
+                    Err(if i < node.gpu_count {
+                        ReplicaCell::Free
+                    } else {
+                        ReplicaCell::OccupiedElsewhere
+                    })
+                })
+                .collect();
+            for (model, workload) in placement.workloads.iter().enumerate() {
+                for (replica, group) in workload.replicas.iter().enumerate() {
+                    if group.hostname != node.hostname {
+                        continue;
+                    }
+                    for &gpu in &group.gpus {
+                        if let Some(cell) = cells.get_mut(gpu as usize) {
+                            *cell = Ok((model, replica));
+                        }
+                    }
+                }
+            }
+            (node.hostname.clone(), cells)
+        })
+        .collect()
+}
+
+/// The GPU grid with several models placed: each GPU carries its model's
+/// letter and replica number on the model's colour.
+fn draw_cluster_placement_grid(
+    frame: &mut Frame,
+    cluster: &llmfit_core::cluster::ClusterConfig,
+    placement: &llmfit_core::placement::MultiPacking,
+    area: Rect,
+    tc: &ThemeColors,
+) {
+    let mut grid: Vec<Line> = Vec::new();
+    for (hostname, cells) in cluster_placement_rows(cluster, placement) {
+        let name: String = hostname.chars().take(14).collect();
+        let mut spans = vec![Span::styled(
+            format!(" {:<14} ", name),
+            Style::default().fg(tc.fg),
+        )];
+        for cell in cells {
+            spans.push(match cell {
+                Ok((model, replica)) => Span::styled(
+                    format!(" {}{:<2}", placement_letter(model), replica + 1),
+                    Style::default()
+                        .fg(replica_color(model))
+                        .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+                ),
+                Err(ReplicaCell::OccupiedElsewhere) => {
+                    Span::styled(" ▒▒ ", Style::default().fg(tc.muted))
+                }
+                Err(_) => Span::styled(" ░░ ", Style::default().fg(tc.good)),
+            });
+            spans.push(Span::raw(" "));
+        }
+        grid.push(Line::from(spans));
+    }
+
+    let mut lines: Vec<Line> = Vec::new();
+    let replicas: usize = placement.workloads.iter().map(|w| w.replicas.len()).sum();
+    let free: usize = placement.free.iter().map(|g| g.gpus.len()).sum();
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(
+                " {} model{} · {} replica{} placed",
+                placement.workloads.len(),
+                plural(placement.workloads.len()),
+                replicas,
+                plural(replicas)
+            ),
+            Style::default().fg(tc.fg).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" · {} GPU{} free", free, plural(free)),
+            Style::default().fg(tc.fg),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled(
+            " A1 ",
+            Style::default()
+                .fg(replica_color(0))
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+        ),
+        Span::styled(" model and replica   ", Style::default().fg(tc.muted)),
+        Span::styled("░░", Style::default().fg(tc.good)),
+        Span::styled(" free   ", Style::default().fg(tc.muted)),
+        Span::styled("▒▒", Style::default().fg(tc.muted)),
+        Span::styled(" held by other pods", Style::default().fg(tc.muted)),
+    ]));
+    if occupancy_unknown(cluster) {
+        lines.push(Line::from(Span::styled(
+            format!(" {OCCUPANCY_UNKNOWN}"),
+            Style::default().fg(tc.warning),
+        )));
+    }
+    if placement.exact != llmfit_core::placement::ExactOutcome::Placed {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            match placement.exact {
+                llmfit_core::placement::ExactOutcome::Impossible => {
+                    " The requested replicas do not all fit: no assignment exists (every one was tried). Shown: the largest groups placed first."
+                }
+                _ => " The requested replicas were not all placed within the search limit. Shown: the largest groups placed first.",
+            },
+            Style::default().fg(tc.warning),
+        )));
+    }
+    for (index, workload) in placement.workloads.iter().enumerate() {
+        if let (Some(why), true) = (
+            &workload.shortfall,
+            free > 0 || workload.requested.is_some(),
+        ) {
+            lines.push(Line::from(Span::styled(
+                format!(" {}: {why}", placement_letter(index)),
+                Style::default().fg(tc.muted),
+            )));
+        }
+    }
+
+    // Lay out by the room there is. With enough rows each node gets a blank
+    // row under it and the summary sits below the grid. With fewer, the
+    // blank rows go. With fewer still, the summary and any refusal come
+    // first, so they stay on screen and it is node rows that are cut.
+    let rows = area.height.saturating_sub(1) as usize;
+    let summary = lines;
+    // Long summary lines wrap, so count the rows they take, not the lines.
+    let summary_rows: usize = summary
+        .iter()
+        .map(|line| line.width().max(1).div_ceil(area.width.max(1) as usize))
+        .sum();
+    let mut lines: Vec<Line> = Vec::new();
+    if 1 + grid.len() * 2 + summary_rows <= rows {
+        lines.push(Line::from(""));
+        for row in grid {
+            lines.push(row);
+            lines.push(Line::from(""));
+        }
+        lines.extend(summary);
+    } else if grid.len() + 1 + summary_rows <= rows {
+        lines.extend(grid);
+        lines.push(Line::from(""));
+        lines.extend(summary);
+    } else {
+        let shown = rows.saturating_sub(summary_rows + 2).min(grid.len());
+        let hidden = grid.len() - shown;
+        lines.extend(summary);
+        lines.push(Line::from(""));
+        lines.extend(grid.into_iter().take(shown));
+        if hidden > 0 {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    " … {hidden} more node{} (enlarge the terminal, or `llmfit cluster place` prints them all)",
+                    if hidden == 1 { "" } else { "s" }
+                ),
+                Style::default().fg(tc.muted),
+            )));
+        }
+    }
+
+    let block = Block::default()
+        .borders(Borders::NONE)
+        .title(" GPUs · several models, every replica on one node ")
+        .title_style(Style::default().fg(tc.muted));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn draw_filter_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
@@ -6511,6 +7712,7 @@ mod tests {
             total_ram_gb: 256.0,
             cpu_cores: 32,
             gpu_count: 1,
+            allocatable_gpu_count: Some(1),
             unified_memory: false,
             is_head: true,
             backend: Some(llmfit_core::hardware::GpuBackend::Cuda),
@@ -6886,5 +8088,417 @@ mod tests {
                 assert!(cells(row) <= width.max(4), "{width} {row:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cluster_plan_grid_tests {
+    use super::*;
+    use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+    use llmfit_core::hardware::GpuBackend;
+
+    fn node(host: &str, gpu_count: u32, allocatable: Option<u32>) -> ClusterNode {
+        ClusterNode {
+            hostname: host.to_string(),
+            ip: "10.0.0.1".to_string(),
+            gpu_name: "NVIDIA B200".to_string(),
+            gpu_vram_gb: 180.0,
+            total_ram_gb: 1024.0,
+            cpu_cores: 224,
+            gpu_count,
+            allocatable_gpu_count: allocatable,
+            unified_memory: false,
+            is_head: false,
+            backend: Some(GpuBackend::Cuda),
+        }
+    }
+
+    /// Replicas are drawn on the GPUs the packing names; held GPUs and the
+    /// free remainder keep their own marks.
+    #[test]
+    fn replica_grid_marks_each_replica_on_its_own_gpus() {
+        use llmfit_core::placement::{NodeGpus, ReplicaRequest, ReplicaShape, pack};
+        let cluster = ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![node("a", 8, Some(8)), node("b", 6, Some(8))],
+        );
+        let nodes: Vec<NodeGpus> = cluster
+            .nodes
+            .iter()
+            .map(|n| NodeGpus {
+                hostname: n.hostname.clone(),
+                gpus: n.gpu_count,
+            })
+            .collect();
+        let packing = pack(&nodes, ReplicaShape { tp: 4, pp: 1 }, ReplicaRequest::Max);
+        let rows: Vec<String> = cluster_replica_rows(&cluster, &packing)
+            .iter()
+            .map(|(_, cells)| {
+                cells
+                    .iter()
+                    .map(|c| match c {
+                        ReplicaCell::Replica(i) => char::from(b'1' + *i as u8),
+                        ReplicaCell::Free => 'F',
+                        ReplicaCell::OccupiedElsewhere => 'O',
+                    })
+                    .collect()
+            })
+            .collect();
+        // The fuller node (b, 6 free) is used first, then a twice.
+        assert_eq!(rows, vec!["22223333", "1111FFOO"]);
+    }
+
+    /// Several models joined by `+` are drawn with a letter per model and a
+    /// replica number per GPU.
+    #[test]
+    fn cluster_plan_page_draws_several_models_on_one_grid() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = crate::tui_app::App::with_specs_context_and_config(
+            ClusterConfig::from_nodes("10.0.0.1", Vec::new()).to_system_specs(),
+            None,
+            None,
+        );
+        app.set_cluster_plan_config_for_test(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![node("b200-1", 8, Some(8)), node("b200-2", 6, Some(8))],
+        ));
+        app.show_cluster_plan = true;
+        app.input_mode = InputMode::ClusterPlan;
+        app.cluster_plan_family =
+            "GLM-5.3,precision=8bit + gemma-3-27b-it,replicas=max".to_string();
+        app.refresh_cluster_plan_for_test();
+
+        let placement = app.cluster_plan_placement().expect("placement");
+        let rows: Vec<String> =
+            cluster_placement_rows(app.cluster_plan_cluster().expect("cluster"), placement)
+                .iter()
+                .map(|(_, cells)| {
+                    cells
+                        .iter()
+                        .map(|c| match c {
+                            Ok((model, _)) => placement_letter(*model),
+                            Err(ReplicaCell::OccupiedElsewhere) => 'o',
+                            Err(_) => '.',
+                        })
+                        .collect()
+                })
+                .collect();
+        assert_eq!(rows, vec!["AAAAAAAA", "BBBBBBoo"]);
+
+        let mut terminal = Terminal::new(TestBackend::new(170, 40)).expect("terminal");
+        terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        // The header tags each model, and the per-model settings show the
+        // selected model's values.
+        assert!(screen.contains(" A  GLM-5.3 "), "{screen}");
+        assert!(screen.contains(" B  gemma-3-27b-it "), "{screen}");
+        assert!(screen.contains("[m] A replicas 1"), "{screen}");
+        assert!(screen.contains("[p] A precision 8-bit"), "{screen}");
+        assert!(screen.contains("2 models · 7 replicas placed"), "{screen}");
+
+        // Select model B, Tab to its replicas, and lower them from max.
+        app.cluster_plan_move_down();
+        app.cluster_plan_focus_next();
+        app.cluster_plan_step_focused(crate::tui_app::Step::Down);
+        let mut terminal = Terminal::new(TestBackend::new(170, 40)).expect("terminal");
+        terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let after: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        // It placed 6 at max, so one step down asks for 5.
+        assert!(after.contains("[m] B replicas ‹ 5 ›"), "{after}");
+        assert!(after.contains("1 GPU free"), "{after}");
+
+        // The picker lists matching families under the model line.
+        app.cluster_plan_add_model();
+        for c in "glm53".chars() {
+            app.cluster_plan_family_input(c);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(170, 40)).expect("terminal");
+        terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let picking: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(picking.contains("▶ GLM-5.3 "), "{picking}");
+
+        // On a narrow terminal the end of the text, where the typing is,
+        // stays on screen.
+        let mut terminal = Terminal::new(TestBackend::new(60, 30)).expect("terminal");
+        terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let narrow: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(narrow.contains("glm53▏"), "{narrow}");
+        assert!(narrow.contains("Models: …"), "{narrow}");
+        assert!(picking.contains("Tab complete"), "{picking}");
+        assert!(
+            screen.contains(" A1 ") && screen.contains(" B6 "),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("1 of 1") && screen.contains("6 (max)"),
+            "{screen}"
+        );
+    }
+
+    /// On a 120-column terminal the settings wrap, so the last one (`u`)
+    /// is still on screen; and a cluster source with no allocatable count
+    /// keeps its occupancy warning in the replica view.
+    #[test]
+    fn cluster_plan_page_keeps_every_setting_and_the_occupancy_warning() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = crate::tui_app::App::with_specs_context_and_config(
+            ClusterConfig::from_nodes("10.0.0.1", Vec::new()).to_system_specs(),
+            None,
+            None,
+        );
+        app.set_cluster_plan_config_for_test(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![node("b200-1", 8, None), node("b200-2", 7, None)],
+        ));
+        app.show_cluster_plan = true;
+        app.input_mode = InputMode::ClusterPlan;
+        app.cluster_plan_family = "GLM-5.3".to_string();
+        app.cluster_plan_precision = Some(llmfit_core::family::ServedPrecision::EightBit);
+        app.cluster_plan_toggle_replicas();
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("terminal");
+        terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("[m] layout replicas"), "{screen}");
+        assert!(screen.contains("[u] users off"), "{screen}");
+        assert!(screen.contains("Occupancy unknown"), "{screen}");
+
+        // The several-models grid carries the same warning.
+        app.cluster_plan_family = "GLM-5.3,precision=8bit + gemma-3-27b-it".to_string();
+        app.refresh_cluster_plan_for_test();
+        terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("2 models"), "{screen}");
+        assert!(screen.contains("Occupancy unknown"), "{screen}");
+    }
+
+    /// On a small terminal the summary and the refusal stay on screen; node
+    /// rows are what gets cut, and the page says how many.
+    #[test]
+    fn placement_summary_stays_visible_on_a_small_terminal() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = crate::tui_app::App::with_specs_context_and_config(
+            ClusterConfig::from_nodes("10.0.0.1", Vec::new()).to_system_specs(),
+            None,
+            None,
+        );
+        app.set_cluster_plan_config_for_test(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            (1..=12)
+                .map(|i| node(&format!("b200-{i:02}"), 8, Some(8)))
+                .collect(),
+        ));
+        app.show_cluster_plan = true;
+        app.input_mode = InputMode::ClusterPlan;
+        // Thirteen whole-node replicas on twelve nodes: a refusal to show.
+        app.cluster_plan_family = "GLM-5.3,precision=8bit,replicas=13 + gemma-3-27b-it".to_string();
+        app.refresh_cluster_plan_for_test();
+
+        let mut screen_at = |width, height| -> String {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+            terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect()
+        };
+        // 80x24 leaves seven rows for the body: the summary and the
+        // refusal come first, ahead of any node row.
+        let small = screen_at(80, 24);
+        assert!(small.contains("2 models"), "{small}");
+        assert!(small.contains("do not all fit"), "{small}");
+        // A little more room: some nodes, and a count of the rest.
+        let medium = screen_at(120, 30);
+        assert!(medium.contains("do not all fit"), "{medium}");
+        assert!(medium.contains("b200-01"), "{medium}");
+        assert!(medium.contains("more node"), "{medium}");
+        // Enough room: every node, nothing cut.
+        let large = screen_at(170, 50);
+        assert!(large.contains("b200-12"), "{large}");
+        assert!(!large.contains("more node"), "{large}");
+    }
+
+    #[test]
+    fn cluster_plan_page_draws_replicas_with_their_summary() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = crate::tui_app::App::with_specs_context_and_config(
+            ClusterConfig::from_nodes("10.0.0.1", Vec::new()).to_system_specs(),
+            None,
+            None,
+        );
+        app.set_cluster_plan_config_for_test(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![node("b200-1", 8, Some(8)), node("b200-2", 7, Some(8))],
+        ));
+        app.show_cluster_plan = true;
+        app.input_mode = InputMode::ClusterPlan;
+        app.cluster_plan_family = "GLM-5.3".to_string();
+        app.cluster_plan_precision = Some(llmfit_core::family::ServedPrecision::EightBit);
+        app.cluster_plan_toggle_replicas();
+
+        let mut terminal = Terminal::new(TestBackend::new(170, 40)).expect("terminal");
+        terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("layout replicas"), "{screen}");
+        assert!(screen.contains("replicas at TP=8"), "{screen}");
+        assert!(screen.contains("1 replica placed"), "{screen}");
+        assert!(screen.contains("7 GPUs free"), "{screen}");
+        assert!(
+            screen.contains("replica 2 needs 8 free GPUs on one node"),
+            "{screen}"
+        );
+        assert!(screen.contains("per replica"), "{screen}");
+    }
+
+    /// One letter per GPU slot: F free, O held elsewhere, S in the shard.
+    fn encode(rows: &[(String, Vec<GridCellState>)]) -> Vec<String> {
+        rows.iter()
+            .map(|(_, cells)| {
+                cells
+                    .iter()
+                    .map(|c| match c {
+                        GridCellState::Free => 'F',
+                        GridCellState::OccupiedElsewhere => 'O',
+                        GridCellState::Selected => 'S',
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn grid_without_a_selection_marks_held_gpus_but_no_shard() {
+        let cluster = ClusterConfig::from_nodes("10.0.0.1", vec![node("a", 6, Some(8))]);
+        assert_eq!(encode(&cluster_grid_rows(&cluster, None)), vec!["FFFFFFOO"]);
+    }
+
+    #[test]
+    fn grid_tp_layout_fills_free_gpus_in_node_order() {
+        let cluster = ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![node("a", 6, Some(8)), node("b", 8, Some(8))],
+        );
+        // TP=8 takes the 6 free GPUs on `a`, then 2 on `b`.
+        assert_eq!(
+            encode(&cluster_grid_rows(&cluster, Some((8, 1)))),
+            vec!["SSSSSSOO", "SSFFFFFF"]
+        );
+    }
+
+    #[test]
+    fn grid_without_allocatable_counts_draws_no_held_gpus() {
+        let cluster = ClusterConfig::from_nodes("10.0.0.1", vec![node("a", 4, None)]);
+        assert_eq!(
+            encode(&cluster_grid_rows(&cluster, Some((2, 1)))),
+            vec!["SSFF"]
+        );
+    }
+
+    #[test]
+    fn grid_pipeline_layout_puts_one_stage_on_each_of_the_first_nodes() {
+        let cluster = ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![
+                node("a", 8, Some(8)),
+                node("b", 8, Some(8)),
+                node("c", 8, Some(8)),
+            ],
+        );
+        assert_eq!(
+            encode(&cluster_grid_rows(&cluster, Some((4, 2)))),
+            vec!["SSSSFFFF", "SSSSFFFF", "FFFFFFFF"]
+        );
+    }
+
+    #[test]
+    fn cluster_plan_page_renders_its_error_without_a_cluster() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = crate::tui_app::App::with_specs_context_and_config(
+            llmfit_core::hardware::SystemSpecs {
+                total_ram_gb: 16.0,
+                available_ram_gb: 12.0,
+                total_cpu_cores: 8,
+                cpu_name: "Test CPU".to_string(),
+                has_gpu: false,
+                gpu_vram_gb: None,
+                total_gpu_vram_gb: None,
+                gpu_available_gb: None,
+                gpu_name: None,
+                gpu_count: 0,
+                unified_memory: false,
+                backend: GpuBackend::CpuX86,
+                gpus: Vec::new(),
+                cluster_mode: false,
+                cluster_node_count: 0,
+                cluster_node_gpu_counts: Vec::new(),
+            },
+            None,
+            None,
+        );
+        app.show_cluster_plan = true;
+        app.input_mode = InputMode::ClusterPlan;
+        app.cluster_plan_error = Some("No cluster configured. Run `llmfit cluster init`.".into());
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("terminal");
+        terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("Cluster Plan"), "{screen}");
+        assert!(screen.contains("No cluster configured"), "{screen}");
     }
 }

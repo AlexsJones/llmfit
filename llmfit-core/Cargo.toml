@@ -6,7 +6,6 @@ authors = ["Alex Jones <alex@example.com>"]
 description = "Core library for llmfit — hardware detection, model fitting, and provider integration"
 license = "MIT"
 repository = "https://github.com/AlexsJones/llmfit"
-homepage = "https://github.com/AlexsJones/llmfit"
 readme = "../README.md"
 keywords = ["llm", "hardware", "inference", "models", "gpu"]
 categories = ["hardware-support"]
@@ -34,4 +33,4 @@ objc2-metal = { version = "0.3", features = ["MTLDevice"] }
 serde_json = "1.0"
 
 [dev-dependencies]
-jsonschema = { version = "0.61", default-features = false }
+jsonschema = { version = "0.63", default-features = false }

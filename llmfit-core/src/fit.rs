@@ -508,27 +508,60 @@ pub(crate) fn pipeline_layout(
         (1..=per_node)
             .rev()
             .filter(|tp| per_node % tp == 0)
-            .find_map(|tp| {
-                if tensor_parallel_layout(model, tp) != TpLayout::Valid {
-                    return None;
-                }
-                let stage = pipeline_busiest_stage(
-                    model,
-                    model.quantization.as_str(),
-                    ctx,
-                    KvQuant::Fp16,
-                    tp,
-                    pp,
-                );
-                let stage_pool = per_gpu * f64::from(tp);
-                (stage.gb <= quant_budget(stage_pool)).then_some(PipelineChoice {
-                    tp,
-                    pp,
-                    stage,
-                    stage_pool,
-                })
-            })
+            .find_map(|tp| pipeline_choice(model, ctx, per_gpu, tp, pp))
     })
+}
+
+/// The pipeline layout `tp` x `pp`, if vLLM accepts a `tp`-way split of this
+/// model and the busiest stage fits its GPUs.
+fn pipeline_choice(
+    model: &LlmModel,
+    ctx: u32,
+    per_gpu: f64,
+    tp: u32,
+    pp: u32,
+) -> Option<PipelineChoice> {
+    if tensor_parallel_layout(model, tp) != TpLayout::Valid {
+        return None;
+    }
+    let stage = pipeline_busiest_stage(
+        model,
+        model.quantization.as_str(),
+        ctx,
+        KvQuant::Fp16,
+        tp,
+        pp,
+    );
+    let stage_pool = per_gpu * f64::from(tp);
+    (stage.gb <= quant_budget(stage_pool)).then_some(PipelineChoice {
+        tp,
+        pp,
+        stage,
+        stage_pool,
+    })
+}
+
+/// [`pipeline_layout`] for one stated layout instead of a search: `pp`
+/// stages (at least 2, no more than the GPU nodes or the layers), each `tp`
+/// GPUs that one node can supply.
+pub(crate) fn pinned_pipeline_layout(
+    model: &LlmModel,
+    system: &SystemSpecs,
+    ctx: u32,
+    per_gpu: f64,
+    tp: u32,
+    pp: u32,
+) -> Option<PipelineChoice> {
+    let per_node = system.cluster_min_gpus_per_node()?;
+    let gpu_nodes = system.cluster_node_gpu_counts.len() as u32;
+    let layers_ok = model
+        .num_hidden_layers
+        .filter(|&l| l > 0)
+        .is_none_or(|layers| pp <= layers);
+    if pp < 2 || pp > gpu_nodes || tp == 0 || tp > per_node || !layers_ok {
+        return None;
+    }
+    pipeline_choice(model, ctx, per_gpu, tp, pp)
 }
 
 /// Memory fit -- does the model fit in the available memory pool?
@@ -770,7 +803,7 @@ impl ModelFit {
         system: &SystemSpecs,
         context_limit: Option<u32>,
     ) -> Self {
-        Self::analyze_inner(model, system, context_limit, None, None)
+        Self::analyze_inner(model, system, context_limit, None, None, None)
     }
 
     /// Analyze with an optional runtime override. When `force_runtime` is
@@ -784,7 +817,7 @@ impl ModelFit {
         context_limit: Option<u32>,
         force_runtime: Option<InferenceRuntime>,
     ) -> Self {
-        Self::analyze_inner(model, system, context_limit, force_runtime, None)
+        Self::analyze_inner(model, system, context_limit, force_runtime, None, None)
     }
 
     /// Analyze with a custom calculation configuration.
@@ -794,7 +827,30 @@ impl ModelFit {
     pub fn analyze_with_config(model: &LlmModel, system: &SystemSpecs, config: CalcConfig) -> Self {
         // Merge config context_cap with a default if not set
         let context_limit = config.context_cap;
-        Self::analyze_inner(model, system, context_limit, None, Some(config))
+        Self::analyze_inner(model, system, context_limit, None, Some(config), None)
+    }
+
+    /// Analyze for vLLM on a cluster, sized only as the pipeline-parallel
+    /// layout `tp` x `pp`: `pp` stages, one per node, each a `tp`-way
+    /// tensor-parallel group. The automatic choice prefers a single-stage
+    /// split whenever one fits, so a caller that wants the figures for a
+    /// pipeline it has decided on asks here. The result has
+    /// `pp_size == Some(pp)` only when that layout is valid and fits.
+    pub fn analyze_for_pipeline(
+        model: &LlmModel,
+        system: &SystemSpecs,
+        context_limit: Option<u32>,
+        tp: u32,
+        pp: u32,
+    ) -> Self {
+        Self::analyze_inner(
+            model,
+            system,
+            context_limit,
+            Some(InferenceRuntime::Vllm),
+            None,
+            Some((tp, pp)),
+        )
     }
 
     fn analyze_inner(
@@ -803,6 +859,8 @@ impl ModelFit {
         context_limit: Option<u32>,
         force_runtime: Option<InferenceRuntime>,
         config: Option<CalcConfig>,
+        // Cluster mode: size this pipeline layout (TP, PP) and nothing else.
+        pipeline_pin: Option<(u32, u32)>,
     ) -> Self {
         let config = config.unwrap_or_default();
         let mut notes = Vec::new();
@@ -919,6 +977,20 @@ impl ModelFit {
                     ));
                     None
                 }
+                // llama.cpp and vLLM cannot load MLX weights. Pre-quantized
+                // MLX repos already default to vLLM, so forcing it changes
+                // nothing there.
+                Some(rt)
+                    if rt != InferenceRuntime::Mlx
+                        && model.is_mlx_model()
+                        && !(rt == InferenceRuntime::Vllm && model.is_prequantized()) =>
+                {
+                    notes.push(format!(
+                        "Ignoring force_runtime={}: it cannot load MLX weights",
+                        rt.label()
+                    ));
+                    None
+                }
                 other => other,
             };
             if let Some(rt) = forced {
@@ -1005,7 +1077,7 @@ impl ModelFit {
                 .map(|(q, mem)| (q, mem + full_extra))
             };
             let chosen = (1..=gpus.max(1)).rev().find_map(|tp| {
-                if tensor_parallel_layout(model, tp) != TpLayout::Valid {
+                if pipeline_pin.is_some() || tensor_parallel_layout(model, tp) != TpLayout::Valid {
                     return None;
                 }
                 let tp_pool = per_gpu * tp as f64;
@@ -1024,7 +1096,9 @@ impl ModelFit {
             // stage per node, each stage a TP group inside its node. Not
             // tried when the unchecked full split already fits, so that
             // result is unchanged.
-            let pipelined = if chosen.is_none()
+            let pipelined = if let Some((tp, pp)) = pipeline_pin {
+                pinned_pipeline_layout(model, system, estimation_ctx, per_gpu, tp, pp)
+            } else if chosen.is_none()
                 && !(full_layout == TpLayout::Unverified && choose_full().is_some())
             {
                 pipeline_layout(model, system, estimation_ctx, per_gpu)
@@ -1253,22 +1327,37 @@ impl ModelFit {
             }
         } else if system.has_gpu {
             if system.unified_memory {
-                // Unified memory (Apple Silicon or NVIDIA Tegra/Grace Blackwell):
-                // GPU and CPU share the same memory pool.
+                // Unified memory (Apple Silicon, NVIDIA Tegra/Grace Blackwell,
+                // AMD APUs or a Windows integrated GPU): GPU and CPU share
+                // the same memory pool.
                 // No CpuOffload -- there's no separate pool to spill to.
                 if let Some(pool) = system.gpu_vram_gb {
-                    notes.push("Unified memory: GPU and CPU share the same pool".to_string());
-                    if model.is_moe {
+                    let pool_choice = choose_quant(pool);
+                    // A Windows integrated GPU may use only part of RAM
+                    // (issue #1304), so a model too large for the pool can
+                    // still fit system RAM and run on the CPU. Where the
+                    // pool is all of RAM, available RAM is never larger and
+                    // this cannot happen.
+                    if pool_choice.is_none() && choose_quant(system.available_ram_gb).is_some() {
                         notes.push(format!(
-                            "MoE: {}/{} experts active (all share unified memory pool)",
-                            model.active_experts.unwrap_or(0),
-                            model.num_experts.unwrap_or(0)
+                            "Model exceeds the {:.1} GB memory pool shared with the GPU",
+                            pool
                         ));
-                    }
-                    if let Some((_, best_mem)) = choose_quant(pool) {
-                        (RunMode::Gpu, best_mem, pool)
+                        cpu_path(model, system, runtime, estimation_ctx, &mut notes)
                     } else {
-                        (RunMode::Gpu, default_mem_required, pool)
+                        notes.push("Unified memory: GPU and CPU share the same pool".to_string());
+                        if model.is_moe {
+                            notes.push(format!(
+                                "MoE: {}/{} experts active (all share unified memory pool)",
+                                model.active_experts.unwrap_or(0),
+                                model.num_experts.unwrap_or(0)
+                            ));
+                        }
+                        if let Some((_, best_mem)) = pool_choice {
+                            (RunMode::Gpu, best_mem, pool)
+                        } else {
+                            (RunMode::Gpu, default_mem_required, pool)
+                        }
                     }
                 } else {
                     cpu_path(model, system, runtime, estimation_ctx, &mut notes)
@@ -1383,6 +1472,13 @@ impl ModelFit {
             // (vLLM serves it as published) plus any replicated KV copies.
             // Re-picking against the whole pool would show a different quant,
             // and a speed and usable context for it, than the memory figure.
+            (model.quantization.as_str(), mem_required)
+        } else if runtime == InferenceRuntime::Vllm {
+            // vLLM serves the weights as published, and the memory above was
+            // sized at the model's own quantization for that reason (see
+            // `best_quant_for_runtime_budget`). Picking a GGUF quantization
+            // here would report a quant, speed and usable context for
+            // weights the memory figure does not describe.
             (model.quantization.as_str(), mem_required)
         } else {
             let budget = quant_budget(mem_available);
@@ -1738,7 +1834,7 @@ const FIT_MARGINAL_MAX_RATIO: f64 = 0.98;
 /// The memory a quant may use in a pool of `pool` GB: the most the verdict
 /// still accepts, so the best quant is never one rated Too Tight when a
 /// smaller one would fit.
-fn quant_budget(pool: f64) -> f64 {
+pub(crate) fn quant_budget(pool: f64) -> f64 {
     pool * FIT_MARGINAL_MAX_RATIO
 }
 
@@ -1928,7 +2024,10 @@ fn moe_memory_for_quant(model: &LlmModel, quant: &str) -> Option<(f64, f64)> {
 ///
 /// One place for the rule so dynamic selection, the run-mode walk and the
 /// runtime budget search cannot disagree about which quants a model has.
-fn quant_hierarchy_for(model: &LlmModel, runtime: InferenceRuntime) -> &'static [&'static str] {
+pub(crate) fn quant_hierarchy_for(
+    model: &LlmModel,
+    runtime: InferenceRuntime,
+) -> &'static [&'static str] {
     if model.format == models::ModelFormat::Onnx {
         models::ONNX_QUANT_HIERARCHY
     } else if runtime == InferenceRuntime::Mlx {
@@ -3309,6 +3408,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn forced_runtime_that_cannot_load_mlx_weights_is_ignored() {
+        let mut model = test_model("7B", 8.0, Some(8.0));
+        model.name = "mlx-community/test-model-4bit".to_string();
+        let mut system = test_system(32.0, true, Some(32.0));
+        system.backend = GpuBackend::Metal;
+        system.unified_memory = true;
+
+        for rt in [InferenceRuntime::LlamaCpp, InferenceRuntime::Vllm] {
+            let fit = ModelFit::analyze_with_forced_runtime(&model, &system, None, Some(rt));
+            assert_eq!(fit.runtime, InferenceRuntime::Mlx);
+            assert!(
+                fit.notes
+                    .iter()
+                    .any(|n| n.starts_with("Ignoring force_runtime=") && n.contains("MLX weights")),
+                "notes: {:?}",
+                fit.notes
+            );
+        }
+    }
+
     fn headed(name: &str, attn: Option<u32>, kv: Option<u32>) -> LlmModel {
         let mut m = test_model(name, 16.0, Some(8.0));
         m.num_attention_heads = attn;
@@ -4215,6 +4335,106 @@ mod tests {
         // Should use GPU path on unified memory
         assert_eq!(fit.run_mode, RunMode::Gpu);
         assert!(fit.notes.iter().any(|n| n.contains("Unified memory")));
+    }
+
+    /// A unified-memory system whose GPU pool is `pool` GB of `ram` GB. A
+    /// Windows integrated GPU reports a pool below RAM (issue #1304).
+    /// `test_system` leaves 80% of RAM available.
+    fn unified_system_with_pool(ram: f64, pool: f64) -> SystemSpecs {
+        let mut system = test_system(ram, true, Some(pool));
+        system.unified_memory = true;
+        system.backend = GpuBackend::Sycl;
+        system
+    }
+
+    /// The memory `model` needs at the smallest quant llmfit can pick for it.
+    fn smallest_quant_mem_gb(model: &LlmModel) -> f64 {
+        let smallest = models::QUANT_HIERARCHY
+            .last()
+            .expect("the quant ladder is not empty");
+        model.estimate_memory_gb(smallest, model.context_length)
+    }
+
+    #[test]
+    fn test_model_fit_unified_pool_below_ram_falls_back_to_cpu() {
+        // 32 GB of RAM with a 16 GB shared pool and 25.6 GB available. A
+        // model larger than the pool and smaller than RAM still runs on the
+        // CPU in system RAM, so it is not Too Tight.
+        let model = test_model("50B", 30.0, Some(30.0));
+        let system = unified_system_with_pool(32.0, 16.0);
+        let need = smallest_quant_mem_gb(&model);
+        assert!(
+            need > quant_budget(16.0),
+            "{need:.1} GB must not fit the pool"
+        );
+        assert!(
+            need <= quant_budget(system.available_ram_gb),
+            "{need:.1} GB must fit system RAM"
+        );
+
+        let fit = ModelFit::analyze(&model, &system);
+
+        assert_eq!(fit.run_mode, RunMode::CpuOnly, "notes: {:?}", fit.notes);
+        assert_ne!(fit.fit_level, FitLevel::TooTight, "notes: {:?}", fit.notes);
+        assert_eq!(fit.memory_available_gb, system.available_ram_gb);
+        assert!(fit.memory_required_gb <= quant_budget(system.available_ram_gb));
+        assert!(
+            !fit.notes.iter().any(|n| n.contains("share the same pool")),
+            "a CPU run does not use the shared pool; notes: {:?}",
+            fit.notes
+        );
+    }
+
+    #[test]
+    fn test_model_fit_unified_pool_below_ram_still_prefers_the_pool() {
+        // The same machine keeps a model that fits the pool on the GPU.
+        let model = test_model("7B", 4.0, Some(4.0));
+        let system = unified_system_with_pool(32.0, 16.0);
+
+        let fit = ModelFit::analyze(&model, &system);
+
+        assert_eq!(fit.run_mode, RunMode::Gpu);
+        assert_eq!(fit.memory_available_gb, 16.0);
+        assert!(fit.notes.iter().any(|n| n.contains("Unified memory")));
+    }
+
+    #[test]
+    fn test_model_fit_unified_too_large_for_pool_and_ram_stays_too_tight() {
+        // Nothing fits the pool or system RAM: the verdict is still reported
+        // against the pool, as before.
+        let model = test_model("120B", 70.0, Some(70.0));
+        let system = unified_system_with_pool(32.0, 16.0);
+        assert!(smallest_quant_mem_gb(&model) > quant_budget(system.available_ram_gb));
+
+        let fit = ModelFit::analyze(&model, &system);
+
+        assert_eq!(fit.fit_level, FitLevel::TooTight);
+        assert_eq!(fit.run_mode, RunMode::Gpu);
+        assert_eq!(fit.memory_available_gb, 16.0);
+    }
+
+    #[test]
+    fn test_model_fit_unified_pool_of_all_ram_never_takes_the_cpu_path() {
+        // Apple Silicon and Ryzen AI MAX report all of RAM as the pool.
+        // Available RAM is never larger than that, so a model too big for
+        // the pool is too big for the CPU path as well.
+        for backend in [GpuBackend::Metal, GpuBackend::Vulkan] {
+            let mut system = unified_system_with_pool(32.0, 32.0);
+            system.backend = backend;
+            for params in ["50B", "70B", "85B", "120B"] {
+                let model = test_model(params, 30.0, Some(30.0));
+
+                let fit = ModelFit::analyze(&model, &system);
+
+                assert_eq!(fit.run_mode, RunMode::Gpu, "{backend:?} {params}");
+                assert_eq!(fit.memory_available_gb, 32.0, "{backend:?} {params}");
+                assert_eq!(
+                    fit.fit_level == FitLevel::TooTight,
+                    smallest_quant_mem_gb(&model) > quant_budget(32.0),
+                    "{backend:?} {params}"
+                );
+            }
+        }
     }
 
     #[test]

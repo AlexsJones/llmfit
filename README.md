@@ -23,6 +23,16 @@
 
 Find out which open-source Large Language Models (LLMs) your hardware can comfortably run. `llmfit` inspects your CPU, system RAM, GPU(s), VRAM, and accelerator configuration to recommend models across popular quantizations.
 
+**🖧 New: cluster mode — plan what your GPU cluster serves, before you launch it.** Point llmfit at a Kubernetes cluster (`llmfit cluster init --kubernetes`), a Ray dashboard, or a hand-written `cluster.toml`. It ranks a model family's vLLM-servable variants against the GPUs that are free right now, lays one model out as replicas, or packs several different models onto the same nodes, and shows which GPUs each one takes with an estimate of concurrent sessions. Press `K` in the TUI, or run `llmfit cluster plan <family>` or `llmfit cluster place -w <model> -w <model>`. [Read the cluster guide →](docs/cluster.md)
+
+<p align="center">
+  <img src="assets/cluster.gif" alt="Cluster Plan: searching for GLM-5.3, ranking its variants across an 8-node B200 pool, laying them out as replicas, then adding two more models to share the GPUs">
+</p>
+
+<p align="center">
+  <img src="assets/cluster-plan-several.png" alt="Cluster Plan page: three models sharing one cluster, each GPU in the grid carrying its model letter and replica number" width="900">
+</p>
+
 **📊 New: benchmark & share — real numbers from your machine, better estimates for everyone.** Download a model, serve it, and measure real tok/s on your hardware — then contribute the results back to the project as a PR, straight from the TUI. No `gh` CLI, no third-party account. Every run is saved locally first, your own measurements replace estimates in the fit table, and each merged submission ships in the next release: anyone on identical hardware gets measured `✓` numbers before they ever run a benchmark. [Follow the step-by-step benchmarking guide →](docs/benchmarking.md)
 
 ![llmfit demo: searching for a model, simulating different hardware, and planning a deployment](assets/demo.gif)
@@ -59,7 +69,7 @@ Ships with an interactive TUI (default) and a classic CLI mode. Supports multi-G
 |  |  |
 |---|---|
 | **Get started** | [Install](#install) · [Usage](#usage) · [How it works](#how-it-works) |
-| **Guides** | [TUI guide](docs/tui.md) · [Benchmarking step-by-step](docs/benchmarking.md) · [CLI & automation](docs/cli.md) · [Cluster mode (Ray / multi-node)](docs/cluster.md) · [Runtime providers](docs/providers.md) · [OpenClaw integration](docs/openclaw.md) |
+| **Guides** | [TUI guide](docs/tui.md) · [Benchmarking step-by-step](docs/benchmarking.md) · [CLI & automation](docs/cli.md) · [Cluster mode](docs/cluster.md) · [Runtime providers](docs/providers.md) · [OpenClaw integration](docs/openclaw.md) |
 | **Reference** | [How it works (full)](docs/how-it-works.md) · [Platform & GPU support](docs/platform-support.md) · [JSON output contract](docs/json-output.md) · [Custom models](docs/custom-models.md) · [Development](docs/development.md) |
 | **Project** | [Contributing](#contributing) · [Alternatives](#alternatives) · [Code signing](#code-signing) · [License](#license) |
 
@@ -243,31 +253,23 @@ llmfit fit                    # table of all models ranked by fit
 llmfit fit --show-incompatible # also show backend-incompatible models as non-runnable
 llmfit recommend --json       # top picks as JSON (agent/script consumption)
 llmfit info "<model>"         # one model: fit analysis, estimate basis, verify commands
-llmfit bench                  # measure real tok/s/TTFT against your running provider
+llmfit bench                  # measure tok/s and Ollama prompt eval against your running provider
 llmfit doctor                 # hardware detection report for bug reports
 llmfit serve                  # start the api and web user interface
 ```
 
 Full reference: [CLI & automation](docs/cli.md).
 
-### Cluster mode (Ray / multi-node)
+### Cluster mode
 
-> **Preview:** so far tested only against a mock Ray Dashboard. If you run Ray, please share the output of `curl <dashboard>/nodes?view=summary` in an [issue](https://github.com/AlexsJones/llmfit/issues/new).
-
-Check which models fit across several machines, such as 3 × DGX Spark or a couple of multi-GPU servers running Ray and vLLM:
-
-- **Know before you launch:** find out whether a model fits across your machines before you spend an hour starting vLLM.
-- **Catch splits vLLM would refuse:** most models can't be split 3 ways across 3 GPUs. llmfit picks a split vLLM accepts, or says none fits, instead of letting vLLM crash at startup.
-- **One reviewable file:** Ray discovery writes a single `cluster.toml`, so you don't have to tally VRAM by hand.
-- **Changes nothing:** llmfit reads Ray's dashboard once and never launches or schedules anything.
+Check what fits across several machines before you start vLLM on them. llmfit reads a Kubernetes cluster, a Ray dashboard or a hand-written `cluster.toml`, and never launches or schedules anything.
 
 ```sh
-llmfit cluster init --ray-url http://<head>:8265   # or hand-write cluster.toml
-llmfit cluster status
-llmfit --cluster fit
+llmfit cluster init --kubernetes     # or --ray-url http://<head>:8265
+llmfit cluster plan GLM-5.3
 ```
 
-See the [cluster guide](docs/cluster.md) for walkthroughs, Ray token handling and today's limits.
+See the [cluster guide](docs/cluster.md) for walkthroughs, replica layouts and today's limits.
 
 ---
 
