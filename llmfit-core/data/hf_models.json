@@ -120304,44 +120304,6 @@
     "_discovered": true
   },
   {
-    "name": "openai/whisper-medium",
-    "provider": "OpenAI",
-    "parameter_count": "307M",
-    "parameters_raw": 307000000,
-    "min_ram_gb": 1.0,
-    "recommended_ram_gb": 1.5,
-    "min_vram_gb": 1.0,
-    "quantization": "F16",
-    "format": "safetensors",
-    "context_length": 448,
-    "use_case": "Audio transcription (balanced accuracy/speed, multi-language)",
-    "capabilities": [
-      "audio"
-    ],
-    "pipeline_tag": "automatic-speech-recognition",
-    "architecture": "whisper",
-    "hf_downloads": 5000000,
-    "hf_likes": 1100,
-    "release_date": "2022-09-21",
-    "num_hidden_layers": null,
-    "num_attention_heads": null,
-    "num_key_value_heads": null,
-    "head_dim": null,
-    "hidden_size": null,
-    "vocab_size": 51865,
-    "moe_intermediate_size": null,
-    "shared_expert_intermediate_size": null,
-    "_audio_rtf_gpu": 0.003,
-    "_audio_rtf_cpu": 0.05,
-    "_audio_vram_gb": 0.6,
-    "_audio_backends": [
-      "faster-whisper",
-      "whisper.cpp",
-      "huggingface",
-      "mlx-openai-server"
-    ]
-  },
-  {
     "name": "Pacific-i64/TR-MOE-306",
     "provider": "pacific-i64",
     "parameter_count": "307M",
@@ -164745,6 +164707,44 @@
     "shared_expert_intermediate_size": null,
     "_discovered": true,
     "license": "openmdw-1.1"
+  },
+  {
+    "name": "openai/whisper-medium",
+    "provider": "OpenAI",
+    "parameter_count": "764M",
+    "parameters_raw": 763857920,
+    "min_ram_gb": 1.7,
+    "recommended_ram_gb": 2.8,
+    "min_vram_gb": 1.6,
+    "quantization": "F16",
+    "format": "safetensors",
+    "context_length": 448,
+    "use_case": "Audio transcription (balanced accuracy/speed, multi-language)",
+    "capabilities": [
+      "audio"
+    ],
+    "pipeline_tag": "automatic-speech-recognition",
+    "architecture": "whisper",
+    "hf_downloads": 5000000,
+    "hf_likes": 1100,
+    "release_date": "2022-09-21",
+    "num_hidden_layers": null,
+    "num_attention_heads": null,
+    "num_key_value_heads": null,
+    "head_dim": null,
+    "hidden_size": null,
+    "vocab_size": 51865,
+    "moe_intermediate_size": null,
+    "shared_expert_intermediate_size": null,
+    "_audio_rtf_gpu": 0.003,
+    "_audio_rtf_cpu": 0.05,
+    "_audio_vram_gb": 1.4,
+    "_audio_backends": [
+      "faster-whisper",
+      "whisper.cpp",
+      "huggingface",
+      "mlx-openai-server"
+    ]
   },
   {
     "name": "hugohrban/progen2-base",

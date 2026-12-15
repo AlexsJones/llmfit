@@ -1402,6 +1402,20 @@ def test_gated_llama_405b_gets_real_head_counts():
     assert shm.apply_gated_arch_fallback({"name": "other/model"}) == []
 
 
+def test_retained_whisper_medium_sizing():
+    # ASR is outside discovery. Check the retained entry against the HF
+    # safetensors total rather than OpenAI's nominal 769M.
+    catalog = Path(__file__).resolve().parents[1] / "llmfit-core/data/hf_models.json"
+    model, = (m for m in json.loads(catalog.read_text()) if m["name"] == "openai/whisper-medium")
+    params = 763_857_920
+    assert model["parameters_raw"] == params, model["parameters_raw"]
+    assert model["parameter_count"] == shm.format_param_count(params)
+    assert model["quantization"] == "F16"
+    assert (model["min_ram_gb"], model["recommended_ram_gb"]) == shm.estimate_ram(params, "F16")
+    assert model["min_vram_gb"] == shm.estimate_vram(params, "F16")
+    assert model["_audio_vram_gb"] == round(params * 2 / 1024**3, 1)
+
+
 if __name__ == "__main__":
     tests = [
         test_preserves_architecture_when_config_fetch_misses,
@@ -1469,6 +1483,7 @@ if __name__ == "__main__":
         test_packed_base_model_count_does_not_cap_the_rescue,
         test_preserve_keeps_moe_fields_when_the_config_fetch_drops,
         test_gated_llama_405b_gets_real_head_counts,
+        test_retained_whisper_medium_sizing,
     ]
     for fn in tests:
         fn()
