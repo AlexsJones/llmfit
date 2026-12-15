@@ -49,10 +49,6 @@ Enthält eine interaktive TUI (Standard) und einen klassischen CLI-Modus. Unters
 - [llmserve](https://github.com/AlexsJones/llmserve) — eine einfache TUI zum Bereitstellen lokaler LLMs. Modell wählen, Backend wählen, starten.
 - [llama-panel](https://github.com/AlexsJones/llama-panel) — eine native macOS-App zum Verwalten lokaler llama-server-Instanzen.
 
-## Community
-
-- [llmfit-gui](https://github.com/raiyyan729-cloud/llmfit-gui) — eine von der Community gepflegte Windows-Beta (PowerShell + WinForms). Das llmfit-Projekt betreut sie nicht. Sie zeigt Empfehlungen, lädt Modelle für LM Studio oder Ollama herunter und startet Benchmarks.
-
 ---
 
 ## Dokumentation

@@ -49,10 +49,6 @@
 - [llmserve](https://github.com/AlexsJones/llmserve) — 用于服务本地 LLM 模型的简单 TUI。选择模型、选择后端、开启服务。
 - [llama-panel](https://github.com/AlexsJones/llama-panel) — 用于管理本地 llama-server 实例的原生 macOS 应用。
 
-## 社区项目
-
-- [llmfit-gui](https://github.com/raiyyan729-cloud/llmfit-gui) — 社区维护的 Windows 测试版（PowerShell + WinForms）。llmfit 项目不维护它。可在桌面窗口中浏览推荐、下载到 LM Studio 或 Ollama，并运行基准测试。
-
 ---
 
 ## 文档导航
