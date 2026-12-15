@@ -2118,12 +2118,45 @@ def check_gguf_repo_exists(
 class _GgufProbe(NamedTuple):
     accepted: bool | None
     has_mmproj: bool | None = None
+    quantizations: list[str] | None = None
+
+
+_GGUF_WEIGHT_SUFFIX = re.compile(
+    r"(?:^|[._-])(?P<quant>BF16|F16|F32|MXFP4|[IT]?Q[1-8](?:_[A-Z0-9]+)+)"
+    r"(?:-(?P<part>\d{5})-of-(?P<count>\d{5}))?\.gguf$",
+    re.IGNORECASE,
+)
+
+
+def _gguf_weight_quantizations(paths: list[str]) -> list[str] | None:
+    labels = set()
+    shards = {}
+    for path in paths:
+        match = _GGUF_WEIGHT_SUFFIX.search(path.rsplit("/", 1)[-1])
+        if not match:
+            # An unlabelled weight could be any quant, so absence isn't known.
+            return None
+        label = match["quant"].upper()
+        if not match["part"]:
+            labels.add(label)
+            continue
+        part, count = int(match["part"]), int(match["count"])
+        if not 1 <= part <= count:
+            return None
+        # Keep identical filenames in different directories separate.
+        prefix = path.rsplit("-", 3)[0]
+        shards.setdefault((prefix, label, count), set()).add(part)
+    for (_, label, count), parts in shards.items():
+        if len(parts) == count:
+            labels.add(label)
+    return sorted(labels)
 
 
 def _classify_gguf_files(siblings) -> _GgufProbe:
     if not isinstance(siblings, list):
         return _GgufProbe(accepted=True)
-    weights = projector = False
+    weights = []
+    projector = False
     complete = True
     for sibling in siblings:
         path = sibling.get("rfilename") if isinstance(sibling, dict) else None
@@ -2135,13 +2168,17 @@ def _classify_gguf_files(siblings) -> _GgufProbe:
             if "mmproj" in name:
                 projector = True
             else:
-                weights = True
+                weights.append(path)
     if not weights:
         if complete:
             return _GgufProbe(accepted=False)
         if projector:
             return _GgufProbe(accepted=None)
-    return _GgufProbe(accepted=True, has_mmproj=projector if complete or projector else None)
+    return _GgufProbe(
+        accepted=True,
+        has_mmproj=projector if complete or projector else None,
+        quantizations=_gguf_weight_quantizations(weights) if complete else None,
+    )
 
 
 def _probe_gguf_repo(
@@ -2221,6 +2258,8 @@ def _resolve_gguf_sources(
             source = {"repo": candidate_repo, "provider": provider}
             if probe.has_mmproj is not None:
                 source["has_mmproj"] = probe.has_mmproj
+            if probe.quantizations is not None:
+                source["quantizations"] = probe.quantizations
             sources.append(source)
         time.sleep(0.15)  # Be polite to the API
     return sources, checks

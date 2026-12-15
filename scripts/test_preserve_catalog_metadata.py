@@ -319,8 +319,9 @@ def test_gguf_projector_availability_from_existing_probe():
     weights = {"rfilename": "mmproj-assets/model-Q4_K_M.gguf"}
     projector = {"rfilename": "vision/model-MMProj-F16.gguf"}
     for metadata, expected in [
-        ({"siblings": [projector, weights]}, {"has_mmproj": True}),
-        ({"siblings": [weights, {"rfilename": "mmproj.json"}]}, {"has_mmproj": False}),
+        ({"siblings": [projector, weights]}, {"has_mmproj": True, "quantizations": ["Q4_K_M"]}),
+        ({"siblings": [weights, {"rfilename": "mmproj.json"}]},
+         {"has_mmproj": False, "quantizations": ["Q4_K_M"]}),
         ({}, {}),
         ({"siblings": [weights, {}]}, {}),
         ({"siblings": [projector]}, None),
@@ -335,6 +336,22 @@ def test_gguf_projector_availability_from_existing_probe():
         ]
         assert model.get("gguf_sources", []) == sources
         assert gguf.cache_writes[-1]["org/model"]["sources"] == sources
+
+
+def test_gguf_weight_quantizations_per_source():
+    def classify(*paths):
+        return shm._classify_gguf_files([{"rfilename": p} for p in paths]).quantizations
+
+    assert classify(
+        "SmolVLM-256M-Instruct-Q8_0.gguf", "SmolVLM-256M-Instruct-f16.gguf",
+        "mmproj-SmolVLM-256M-Instruct-Q8_0.gguf", "vision/mmproj-Q4_K_M.gguf",
+    ) == ["F16", "Q8_0"]
+    assert classify(
+        "model.IQ4_XS.gguf", "model.iq4_xs.GGUF", "model-UD-Q4_K_XL.gguf",
+        "q4/model.Q4_K_M-00002-of-00002.gguf", "q4/model.Q4_K_M-00001-of-00002.gguf",
+        "a/model-Q6_K-00001-of-00002.gguf", "b/model-Q6_K-00002-of-00002.gguf",
+    ) == ["IQ4_XS", "Q4_K_M", "Q4_K_XL"]
+    assert classify("model-Q8_0.gguf", "unlabelled.gguf") is None
 
 
 def test_exhausted_gguf_probe_is_not_cached_as_a_miss():
@@ -1528,6 +1545,7 @@ if __name__ == "__main__":
         test_wait_is_capped_against_bogus_reset_values,
         test_in_flight_threads_report_one_pause_not_eight,
         test_gguf_projector_availability_from_existing_probe,
+        test_gguf_weight_quantizations_per_source,
         test_exhausted_gguf_probe_is_not_cached_as_a_miss,
         test_rate_limited_base_lookup_is_not_cached_as_no_size,
         test_failed_lookup_is_unknown_not_a_miss,
