@@ -82,7 +82,7 @@ jobs:
           rustup default ${{ matrix.rust }}
 
       - name: Set up Node
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: lts/*
           cache: npm
@@ -132,12 +132,12 @@ jobs:
         run: cargo build
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.12'
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.3.0
+        uses: astral-sh/setup-uv@v10.4.2
 
       # Tests integration of Rust code with hatch_build.py and key Python tests when
       # the full Python test suite is not required. Redundant if Python tests below run.
@@ -189,7 +189,7 @@ jobs:
           rustup default stable
 
       - name: Set up Node
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: lts/*
           cache: npm
@@ -246,7 +246,7 @@ jobs:
           rustup default stable
 
       - name: Set up Node
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: lts/*
           cache: npm
@@ -298,12 +298,12 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.12'
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.3.0
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Ruff lint
         run: uv run --only-group=dev ruff check .
