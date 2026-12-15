@@ -959,6 +959,74 @@ def _catalog():
     ]
 
 
+def test_asr_discovery_has_its_own_quota():
+    def page(url):
+        pipeline = url.split("pipeline_tag=")[1].split("&")[0]
+        excluded = []
+        if pipeline == "automatic-speech-recognition":
+            assert "expand[]=downloads" in url
+            excluded = [
+                {"id": "org/runtime-bundle", "downloads": 20_000},
+                {"id": "org/ForcedAligner", "downloads": 20_000, "safetensors": {"total": 123}},
+                {"id": "org/diar", "downloads": 20_000, "tags": ["speaker-diarization"],
+                 "safetensors": {"total": 123}},
+            ]
+        names = [shm.TARGET_MODELS[0]] + [f"org/{pipeline}-{i}" for i in range(12)]
+        models = [{"id": name, "downloads": 20_000, "safetensors": {"total": 123}}
+                  for name in names]
+        models[1]["tags"] = ["transcription", "speaker-diarization"]
+        return excluded + models, None
+
+    saved = shm._fetch_models_page
+    try:
+        shm._fetch_models_page = page
+        with _FakeHF([]) as hf, contextlib.redirect_stdout(io.StringIO()):
+            listings = shm.discover_trending_models(limit=10)
+        assert not hf.requests
+    finally:
+        shm._fetch_models_page = saved
+    pipelines = [m["_pipeline_tag"] for m in listings]
+    assert [m["id"] for m in listings if m["_pipeline_tag"] == "automatic-speech-recognition"] == [
+        "org/automatic-speech-recognition-0", "org/automatic-speech-recognition-1",
+    ]
+    assert pipelines.count("text-generation") == 10
+    assert pipelines.count("text-to-speech") == 2
+    assert not any(m["id"] in shm.TARGET_MODELS for m in listings)
+
+
+def test_asr_refresh_matches_discovery():
+    info = {
+        "id": "org/whisper-finetune", "pipeline_tag": "automatic-speech-recognition",
+        "downloads": 20_000, "likes": 42, "safetensors": {"total": 760_000_000},
+        "tags": ["tf", "en"], "cardData": {"language": ["en"]},
+        "config": {"model_type": "whisper"},
+    }
+    config = {"model_type": "whisper", "max_target_positions": 448, "max_source_positions": 1500}
+    with _FakeHF([_FakeResponse(json.dumps(data).encode(), None)
+                  for data in (info, config, config, {}, {"model_type": "wav2vec2"})]):
+        refreshed = shm.scrape_model(info["id"])
+        listing = {**info, "_total_params": info["safetensors"]["total"]}
+        listing["_pipeline_tag"] = listing.pop("pipeline_tag")
+        model = shm._build_discovered_model(listing)
+        assert model == {**refreshed, "_discovered": True}
+        assert model["context_length"] == 448
+        assert model["languages"] == ["en"]
+        assert model["capabilities"] == ["audio"]
+        assert model["use_case"] == "Audio transcription"
+        assert model["format"] == "safetensors" and model["quantization"] == "F16"
+        assert model["min_vram_gb"] == shm.estimate_vram(760_000_000, "F16")
+        assert "_audio_backends" not in model
+        assert shm._build_discovered_model(listing) is None
+        other = shm._build_discovered_model({**listing, "id": "org/speech", "config": {}})
+        assert other["architecture"] == "wav2vec2" and other["capabilities"] == ["audio"]
+        assert "_audio_backends" not in other
+
+    prior = {"_audio_backends": ["huggingface"], "_audio_rtf_cpu": 0.05,
+             "_audio_vram_gb": 1.5, "use_case": "Audio transcription (English-only)"}
+    preserve_existing_metadata(prior, model)
+    assert prior.items() <= model.items()
+
+
 def test_discovery_listing_expands_created_at():
     url = shm._build_first_page_url("text-generation", "downloads", 1000)
     assert "expand[]=createdAt" in url
@@ -1560,6 +1628,8 @@ if __name__ == "__main__":
         test_a_failing_estimate_keeps_the_reported_count,
         test_malformed_text_config_does_not_abort,
         test_one_broken_repo_is_skipped_not_fatal,
+        test_asr_discovery_has_its_own_quota,
+        test_asr_refresh_matches_discovery,
         test_discovery_listing_expands_created_at,
         test_gguf_header_count_beats_a_smaller_config_estimate,
         test_discovery_listing_expands_gguf,
