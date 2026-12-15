@@ -6,6 +6,8 @@ Check which models fit across several machines before you launch anything: a hom
 
 > **Preview.** Cluster mode is new. If you run Ray, please help by [opening an issue](https://github.com/AlexsJones/llmfit/issues/new) with the output of `curl <dashboard>/nodes?view=summary` (add `-H "Authorization: Bearer $RAY_AUTH_TOKEN"` if your dashboard needs a token, and redact hostnames or IPs you'd rather not share).
 
+> **Whole GPUs only, for now.** Cluster planning gives each model, replica and shard whole GPUs. It does not plan fractions of a GPU (MIG slices, time-slicing or MPS replicas) and never puts two models on the same GPU. See [Limits today](#limits-today).
+
 ## Why this is useful
 
 - **Know before you launch.** Find out whether a model fits across your machines before you spend an hour starting vLLM on them.
@@ -628,6 +630,7 @@ How llmfit sizes a cluster:
 
 ## Limits today
 
+- **Whole GPUs only.** Every layout is counted in whole GPUs: a TP group, a pipeline stage and a replica each take entire cards, and `cluster place` never puts two models on one GPU. A model that needs 20 GB of an 180 GB card still takes the card. Fractional GPUs (MIG slices, time-slicing or MPS replicas) are not planned, and several small models are not packed onto one GPU. On Kubernetes, a GPU with any unfinished pod requesting it counts as taken. The Cluster Plan page shows this as `gpu entire` at the end of its settings row.
 - **One pipeline shape.** Pipelines are one stage per node with an even layer split. TP groups that span nodes inside a pipeline, more stages than nodes, and uneven or memory-weighted splits (`VLLM_PP_LAYER_PARTITION`) aren't modelled; a model that would need one shows as `… needs a layout llmfit does not model`. Mixed nodes are sized by the fewest GPUs per node and the smallest card.
 - **Speed is a ceiling.** Multi-node tok/s uses a flat interconnect factor and, for pipelines, an uncalibrated per-hop placeholder (#1227). Neither has been measured. Treat it as an upper bound.
 - **Memory is optimistic.** Per-GPU runtime overhead and per-architecture KV-cache layouts aren't counted yet. KV replication is counted for standard attention; MLA models (DeepSeek V2/V3, Kimi K2) aren't adjusted.

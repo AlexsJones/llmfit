@@ -262,7 +262,7 @@ Full reference: [CLI & automation](docs/cli.md).
 
 ### Cluster mode
 
-Check what fits across several machines before you start vLLM on them. llmfit reads a Kubernetes cluster, a Ray dashboard or a hand-written `cluster.toml`, and never launches or schedules anything.
+Check what fits across several machines before you start vLLM on them. llmfit reads a Kubernetes cluster, a Ray dashboard or a hand-written `cluster.toml`, and never launches or schedules anything. For now it plans in whole GPUs: no fractional GPUs (MIG, time-slicing, MPS), and no two models on one GPU.
 
 ```sh
 llmfit cluster init --kubernetes     # or --ray-url http://<head>:8265

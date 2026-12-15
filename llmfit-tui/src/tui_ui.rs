@@ -5958,6 +5958,20 @@ fn draw_cluster_plan(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors)
             line.push(Span::raw("  "));
         }
     }
+    // Not a setting yet: every plan gives each replica entire GPUs, and
+    // there is no other mode to switch to. Shown with the settings so the
+    // unit a plan counts in is on screen. The key is drawn muted because it
+    // is not bound; Tab does not stop here.
+    let gpu_mode = [("[e] ", tc.muted), ("gpu ", tc.muted), ("entire", tc.fg)];
+    let width: usize = gpu_mode.iter().map(|(text, _)| text.chars().count()).sum();
+    if line_width > 0 && line_width + width > inner.width as usize {
+        settings_lines.push(Vec::new());
+    }
+    if let Some(line) = settings_lines.last_mut() {
+        for (text, color) in gpu_mode {
+            line.push(Span::styled(text, Style::default().fg(color)));
+        }
+    }
 
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -8293,6 +8307,8 @@ mod cluster_plan_grid_tests {
             .collect();
         assert!(screen.contains("[m] layout replicas"), "{screen}");
         assert!(screen.contains("[u] users off"), "{screen}");
+        // Plans count in entire GPUs; the row says so after the settings.
+        assert!(screen.contains("[e] gpu entire"), "{screen}");
         assert!(screen.contains("Occupancy unknown"), "{screen}");
 
         // The several-models grid carries the same warning.
