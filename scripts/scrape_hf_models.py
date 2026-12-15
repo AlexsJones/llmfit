@@ -2119,44 +2119,63 @@ class _GgufProbe(NamedTuple):
     accepted: bool | None
     has_mmproj: bool | None = None
     quantizations: list[str] | None = None
+    weight_sizes_bytes: dict[str, int] | None = None
+    mmproj_sizes_bytes: dict[str, int] | None = None
 
 
 _GGUF_WEIGHT_SUFFIX = re.compile(
     r"(?:^|[._-])(?P<quant>BF16|F16|F32|MXFP4|(?:UD-)?[IT]?Q[1-8](?:_[A-Z0-9]+)+)"
-    r"(?:-(?P<part>\d{5})-of-(?P<count>\d{5}))?\.gguf$",
+    r"\.gguf$",
     re.IGNORECASE,
 )
 
 
-def _gguf_weight_quantizations(paths: list[str]) -> list[str] | None:
-    labels = set()
+_GGUF_SHARD = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+
+
+def _gguf_artifacts(files: dict[str, int | None]):
+    """Yield complete artifacts by first path, with unknown totals left unset."""
     shards = {}
-    for path in paths:
-        match = _GGUF_WEIGHT_SUFFIX.search(path.rsplit("/", 1)[-1])
+    for path, size in files.items():
+        match = _GGUF_SHARD.search(path)
         if not match:
-            # An unlabelled weight could be any quant, so absence isn't known.
-            return None
-        label = match["quant"].upper()
-        if not match["part"]:
-            labels.add(label)
+            yield path, size
             continue
-        part, count = int(match["part"]), int(match["count"])
-        if not 1 <= part <= count:
-            return None
-        # Keep identical filenames in different directories separate.
-        prefix = path.rsplit("-", 3)[0]
-        shards.setdefault((prefix, label, count), set()).add(part)
-    for (_, label, count), parts in shards.items():
+        part, count = map(int, match.groups())
+        if 1 <= part <= count:
+            shards.setdefault((path[:match.start()], count), {})[part] = (path, size)
+    for (_, count), parts in shards.items():
         if len(parts) == count:
-            labels.add(label)
-    return sorted(labels)
+            sizes = [size for _, size in parts.values()]
+            total = None if None in sizes else sum(sizes)
+            yield parts[1][0], total if total is not None and total < 2**64 else None
+
+
+def _gguf_weight_inventory(weights):
+    labels = {}
+    totals = {}
+    for path in weights:
+        shard = _GGUF_SHARD.search(path)
+        if shard and not 1 <= int(shard[1]) <= int(shard[2]):
+            return None, None
+        name = _GGUF_SHARD.sub(".gguf", path.rsplit("/", 1)[-1])
+        match = _GGUF_WEIGHT_SUFFIX.search(name)
+        if not match:
+            return None, None
+        labels[path] = match["quant"].upper()
+    for path, size in _gguf_artifacts(weights):
+        label = labels[path]
+        # A label alone cannot select between differently sized alternatives.
+        if totals.setdefault(label, size) != size:
+            totals[label] = None
+    return sorted(totals), {k: v for k, v in totals.items() if v is not None}
 
 
 def _classify_gguf_files(siblings) -> _GgufProbe:
     if not isinstance(siblings, list):
         return _GgufProbe(accepted=True)
-    weights = []
-    projector = False
+    weights = {}
+    projectors = {}
     complete = True
     for sibling in siblings:
         path = sibling.get("rfilename") if isinstance(sibling, dict) else None
@@ -2165,19 +2184,27 @@ def _classify_gguf_files(siblings) -> _GgufProbe:
             continue
         name = path.rsplit("/", 1)[-1].lower()
         if name.endswith(".gguf"):
-            if "mmproj" in name:
-                projector = True
-            else:
-                weights.append(path)
+            files = projectors if "mmproj" in name else weights
+            size = sibling.get("size")
+            if size is None and isinstance(sibling.get("lfs"), dict):
+                size = sibling["lfs"].get("size")
+            if type(size) is not int or not 0 <= size < 2**64:
+                size = None
+            if files.setdefault(path, size) != size:
+                files[path] = None
+    projector = bool(projectors)
     if not weights:
         if complete:
             return _GgufProbe(accepted=False)
         if projector:
             return _GgufProbe(accepted=None)
+    labels, sizes = _gguf_weight_inventory(weights) if complete else (None, None)
     return _GgufProbe(
         accepted=True,
         has_mmproj=projector if complete or projector else None,
-        quantizations=_gguf_weight_quantizations(weights) if complete else None,
+        quantizations=labels,
+        weight_sizes_bytes=sizes,
+        mmproj_sizes_bytes={p: n for p, n in _gguf_artifacts(projectors) if n is not None},
     )
 
 
@@ -2203,7 +2230,7 @@ def _probe_gguf_repo(
     failure. The answer is unknown, and enrich_gguf_sources must not cache
     it as a miss.
     """
-    url = f"{HF_API}/{repo_id}"
+    url = f"{HF_API}/{repo_id}?blobs=true"
     try:
         with _hf_urlopen(url, timeout=10, kind="gguf_probe") as resp:
             info = json.loads(resp.read().decode())
@@ -2260,6 +2287,10 @@ def _resolve_gguf_sources(
                 source["has_mmproj"] = probe.has_mmproj
             if probe.quantizations is not None:
                 source["quantizations"] = probe.quantizations
+            if probe.weight_sizes_bytes:
+                source["weight_sizes_bytes"] = probe.weight_sizes_bytes
+            if probe.mmproj_sizes_bytes:
+                source["mmproj_sizes_bytes"] = probe.mmproj_sizes_bytes
             sources.append(source)
         time.sleep(0.15)  # Be polite to the API
     return sources, checks

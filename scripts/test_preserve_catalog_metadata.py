@@ -284,7 +284,7 @@ def test_in_flight_threads_report_one_pause_not_eight():
         assert abs(RATE_LIMIT_STATS["pause_seconds"] - 197.0) < 1e-6
 
 
-PROBE_URL = "https://huggingface.co/api/models/unsloth/model-GGUF"
+PROBE_URL = "https://huggingface.co/api/models/unsloth/model-GGUF?blobs=true"
 
 
 class _OneCandidateNoDisk:
@@ -319,9 +319,26 @@ def test_gguf_projector_availability_from_existing_probe():
     weights = {"rfilename": "mmproj-assets/model-Q4_K_M.gguf"}
     projector = {"rfilename": "vision/model-MMProj-F16.gguf"}
     for metadata, expected in [
+        ({"siblings": [
+            {**projector, "size": 73}, {**weights, "size": 0},
+            {"rfilename": "model-Q8_0-00002-of-00002.gguf", "lfs": {"size": 27}},
+            {"rfilename": "model-Q8_0-00001-of-00002.gguf", "size": 5_000_000_000},
+        ]}, {
+            "has_mmproj": True, "quantizations": ["Q4_K_M", "Q8_0"],
+            "weight_sizes_bytes": {"Q4_K_M": 0, "Q8_0": 5_000_000_027},
+            "mmproj_sizes_bytes": {"vision/model-MMProj-F16.gguf": 73},
+        }),
         ({"siblings": [projector, weights]}, {"has_mmproj": True, "quantizations": ["Q4_K_M"]}),
         ({"siblings": [{"rfilename": "model-UD-Q4_K_XL.gguf"}]},
          {"has_mmproj": False, "quantizations": ["UD-Q4_K_XL"]}),
+        ({"siblings": [
+            {"rfilename": "model-Q4_K_M.gguf", "size": 100},
+            {"rfilename": "model-UD-Q4_K_M-00001-of-00002.gguf", "size": 40},
+            {"rfilename": "model-UD-Q4_K_M-00002-of-00002.gguf", "size": 80},
+        ]}, {
+            "has_mmproj": False, "quantizations": ["Q4_K_M", "UD-Q4_K_M"],
+            "weight_sizes_bytes": {"Q4_K_M": 100, "UD-Q4_K_M": 120},
+        }),
         ({"siblings": [weights, {"rfilename": "mmproj.json"}]},
          {"has_mmproj": False, "quantizations": ["Q4_K_M"]}),
         ({}, {}),
@@ -356,6 +373,26 @@ def test_gguf_weight_quantizations_per_source():
         "a/model-Q6_K-00001-of-00002.gguf", "b/model-Q6_K-00002-of-00002.gguf",
     ) == ["IQ4_XS", "Q4_K_M", "Q4_K_XL", "UD-Q4_K_XL", "UD-Q6_K"]
     assert classify("model-Q8_0.gguf", "unlabelled.gguf") is None
+
+
+def test_gguf_sizes_require_complete_unambiguous_artifacts():
+    probe = shm._classify_gguf_files([
+        {"rfilename": "model-Q8_0-00001-of-00002.gguf", "size": 13},
+        {"rfilename": "model-Q8_0-00002-of-00002.gguf"},
+        {"rfilename": "a/model-Q6_K-00001-of-00002.gguf", "size": 10},
+        {"rfilename": "b/model-Q6_K-00002-of-00002.gguf", "size": 20},
+        {"rfilename": "a/model-Q4_K_M.gguf", "size": 11},
+        {"rfilename": "b/model-Q4_K_M.gguf", "size": 12},
+        {"rfilename": "model-F32.gguf", "size": False},
+        {"rfilename": "model-F16.gguf", "size": 42},
+        {"rfilename": "mmproj-F16-00001-of-00002.gguf", "size": 1},
+        {"rfilename": "mmproj-F16-00002-of-00002.gguf", "size": 2},
+        {"rfilename": "mmproj-F32.gguf", "size": 9},
+    ])
+    assert probe.quantizations == ["F16", "F32", "Q4_K_M", "Q8_0"]
+    assert probe.weight_sizes_bytes == {"F16": 42}
+    assert probe.mmproj_sizes_bytes == {"mmproj-F16-00001-of-00002.gguf": 3,
+                                        "mmproj-F32.gguf": 9}
 
 
 def test_exhausted_gguf_probe_is_not_cached_as_a_miss():
@@ -1550,6 +1587,7 @@ if __name__ == "__main__":
         test_in_flight_threads_report_one_pause_not_eight,
         test_gguf_projector_availability_from_existing_probe,
         test_gguf_weight_quantizations_per_source,
+        test_gguf_sizes_require_complete_unambiguous_artifacts,
         test_exhausted_gguf_probe_is_not_cached_as_a_miss,
         test_rate_limited_base_lookup_is_not_cached_as_no_size,
         test_failed_lookup_is_unknown_not_a_miss,
