@@ -1638,13 +1638,28 @@ def scrape_model(repo_id: str) -> dict | None:
     return _build_model(repo_id, info, total_params)
 
 
-def _build_model(repo_id: str, info: dict, total_params: int) -> dict | None:
+def _build_model(
+    repo_id: str, info: dict, total_params: int, *, discovered: bool = False
+) -> dict | None:
     """Build the same catalog metadata for curated, discovered and retained repos."""
     config = info.get("config") or {}
     pipeline_tag = info.get("pipeline_tag") or info.get("_pipeline_tag")
 
     # Fetch full config.json for accurate context length
     full_config = fetch_config_json(repo_id)
+    architecture = config.get("model_type", "unknown")
+    decoder_limit = None
+    if pipeline_tag == "automatic-speech-recognition":
+        architecture = (full_config or {}).get("model_type") or architecture
+        if architecture == "whisper":
+            decoder_limit = (full_config or {}).get("max_target_positions")
+            if type(decoder_limit) is not int or not 0 < decoder_limit < 2**32:
+                reason = ("could not read config.json" if full_config is None
+                          else "missing or invalid max_target_positions")
+                if discovered:
+                    raise ValueError(reason)
+                print(f"  ⚠ {repo_id}: skipped, {reason}", file=sys.stderr)
+                return None
 
     is_whisper = repo_id.startswith("openai/whisper-")
     if is_whisper:
@@ -1664,15 +1679,10 @@ def _build_model(repo_id: str, info: dict, total_params: int) -> dict | None:
         infer_context_length(full_config) if full_config else infer_context_length(config),
     )
 
-    architecture = config.get("model_type", "unknown")
     language_info = info
     if pipeline_tag == "automatic-speech-recognition":
-        architecture = (full_config or {}).get("model_type") or architecture
-        if architecture == "whisper":
-            # Never replace the decoder limit with the text-model default.
-            context_length = (full_config or {}).get("max_target_positions")
-            if type(context_length) is not int or not 0 < context_length < 2**32:
-                return None
+        if decoder_limit is not None:
+            context_length = decoder_limit
         if default_quant == "Q4_K_M":
             tags = info.get("tags") or []
             if is_prequantized_repo(repo_id, full_config) or "bitnet" in tags:
@@ -1724,6 +1734,8 @@ def _build_model(repo_id: str, info: dict, total_params: int) -> dict | None:
         **arch_meta,
     }
 
+    if discovered:
+        result["_discovered"] = True
     if license_name:
         result["license"] = license_name
 
@@ -3021,10 +3033,7 @@ def _build_discovered_model(listing: dict) -> dict | None:
                 if listing.get(key) is None and info.get(key) is not None:
                     listing[key] = info[key]
 
-    model = _build_model(repo_id, listing, listing["_total_params"])
-    if model is not None:
-        model["_discovered"] = True
-    return model
+    return _build_model(repo_id, listing, listing["_total_params"], discovered=True)
 
 
 # Token formats that upstream metadata has been seen to carry (repo names,
