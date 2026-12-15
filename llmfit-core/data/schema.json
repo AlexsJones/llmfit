@@ -71,6 +71,10 @@
     "ggufSource": {
       "type": "object",
       "properties": {
+        "has_mmproj": {
+          "type": "boolean",
+          "description": "Whether this repo lists a vision projector GGUF. Omitted when unknown."
+        },
         "repo": {
           "type": "string",
           "minLength": 1

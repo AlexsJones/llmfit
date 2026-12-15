@@ -24,6 +24,7 @@ import time
 import urllib.request
 import urllib.error
 from datetime import date, datetime, timedelta, timezone
+from typing import NamedTuple
 
 HF_API = "https://huggingface.co/api/models"
 
@@ -2079,6 +2080,41 @@ def check_gguf_repo_exists(
     source_repo_id: str | None = None,
     source_params: int | None = None,
 ) -> bool | None:
+    return _probe_gguf_repo(repo_id, source_repo_id, source_params).accepted
+
+
+class _GgufProbe(NamedTuple):
+    accepted: bool | None
+    has_mmproj: bool | None = None
+
+
+def _classify_gguf_files(siblings) -> _GgufProbe:
+    if not isinstance(siblings, list):
+        return _GgufProbe(accepted=True)
+    weights = projector = False
+    complete = True
+    for sibling in siblings:
+        path = sibling.get("rfilename") if isinstance(sibling, dict) else None
+        if not isinstance(path, str) or not path.strip():
+            complete = False
+            continue
+        name = path.rsplit("/", 1)[-1].lower()
+        if name.endswith(".gguf"):
+            if "mmproj" in name:
+                projector = True
+            else:
+                weights = True
+    if not weights:
+        if complete:
+            return _GgufProbe(accepted=False)
+        if projector:
+            return _GgufProbe(accepted=None)
+    return _GgufProbe(accepted=True, has_mmproj=projector if complete or projector else None)
+
+
+def _probe_gguf_repo(
+    repo_id: str, source_repo_id: str | None, source_params: int | None,
+) -> _GgufProbe:
     """Check that a HuggingFace repo exists, has GGUF files, and — when the
     repo declares `base_model` tags — was actually quantized from
     `source_repo_id`.
@@ -2093,7 +2129,7 @@ def check_gguf_repo_exists(
     the canonical upstream). Repos without base_model tags are accepted as
     before (unverifiable).
 
-    Returns None when HuggingFace did not answer, for the candidate or for a
+    Acceptance is None when HuggingFace did not answer, for the candidate or for a
     base_model lookup: rate limited after the retries, a 5xx, or a transport
     failure. The answer is unknown, and enrich_gguf_sources must not cache
     it as a miss.
@@ -2104,30 +2140,34 @@ def check_gguf_repo_exists(
             info = json.loads(resp.read().decode())
             tags = info.get("tags", [])
             if "gguf" not in tags:
-                return False
+                return _GgufProbe(accepted=False)
+            probe = _classify_gguf_files(info.get("siblings"))
+            if not probe.accepted:
+                return probe
             if source_repo_id:
                 bases = _base_models_from_tags(tags)
                 if bases and source_repo_id.lower() not in bases:
                     if not source_params:
-                        return False
+                        return _GgufProbe(accepted=False)
                     base_params = next(
                         (p for p in (_repo_total_params(b) for b in bases) if p),
                         None,
                     )
                     if not base_params:
-                        return False
+                        return _GgufProbe(accepted=False)
                     ratio = base_params / source_params
-                    return abs(ratio - 1.0) <= _MIRROR_PARAMS_TOLERANCE
-            return True
+                    if abs(ratio - 1.0) > _MIRROR_PARAMS_TOLERANCE:
+                        return _GgufProbe(accepted=False)
+            return probe
     except urllib.error.HTTPError as e:
         if e.code == 429 or e.code >= 500:
-            return None
-        return False
+            return _GgufProbe(accepted=None)
+        return _GgufProbe(accepted=False)
     except (OSError, ValueError, http.client.HTTPException):
         # HF did not answer: unknown, never cached as a miss
-        return None
+        return _GgufProbe(accepted=None)
     except Exception:
-        return False
+        return _GgufProbe(accepted=False)
 
 
 def _resolve_gguf_sources(
@@ -2141,12 +2181,15 @@ def _resolve_gguf_sources(
     sources: list[dict] = []
     checks: list[tuple[str, bool | None]] = []
     for provider, candidate_repo in _model_gguf_repo_candidates(repo_id):
-        exists = check_gguf_repo_exists(
+        probe = _probe_gguf_repo(
             candidate_repo, source_repo_id=repo_id, source_params=source_params
         )
-        checks.append((candidate_repo, exists))
-        if exists:
-            sources.append({"repo": candidate_repo, "provider": provider})
+        checks.append((candidate_repo, probe.accepted))
+        if probe.accepted:
+            source = {"repo": candidate_repo, "provider": provider}
+            if probe.has_mmproj is not None:
+                source["has_mmproj"] = probe.has_mmproj
+            sources.append(source)
         time.sleep(0.15)  # Be polite to the API
     return sources, checks
 

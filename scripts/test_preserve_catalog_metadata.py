@@ -304,6 +304,28 @@ class _OneCandidateNoDisk:
         ) = self._saved
 
 
+def test_gguf_projector_availability_from_existing_probe():
+    weights = {"rfilename": "mmproj-assets/model-Q4_K_M.gguf"}
+    projector = {"rfilename": "vision/model-MMProj-F16.gguf"}
+    for metadata, expected in [
+        ({"siblings": [projector, weights]}, {"has_mmproj": True}),
+        ({"siblings": [weights, {"rfilename": "mmproj.json"}]}, {"has_mmproj": False}),
+        ({}, {}),
+        ({"siblings": [weights, {}]}, {}),
+        ({"siblings": [projector]}, None),
+    ]:
+        model = {"name": "org/model"}
+        response = json.dumps({"tags": ["gguf"], **metadata}).encode()
+        with _FakeHF([_FakeResponse(response, None)]) as hf, _OneCandidateNoDisk() as gguf:
+            shm.enrich_gguf_sources([model], threads=1)
+            assert hf.requests == [PROBE_URL]
+        sources = [] if expected is None else [
+            {"repo": "unsloth/model-GGUF", "provider": "unsloth", **expected}
+        ]
+        assert model.get("gguf_sources", []) == sources
+        assert gguf.cache_writes[-1]["org/model"]["sources"] == sources
+
+
 def test_exhausted_gguf_probe_is_not_cached_as_a_miss():
     burst = [
         _http_error(PROBE_URL, 429, ratelimit='"api";r=0;t=3')
@@ -1432,6 +1454,7 @@ if __name__ == "__main__":
         test_bucket_named_by_the_response_drives_the_retry_wait,
         test_wait_is_capped_against_bogus_reset_values,
         test_in_flight_threads_report_one_pause_not_eight,
+        test_gguf_projector_availability_from_existing_probe,
         test_exhausted_gguf_probe_is_not_cached_as_a_miss,
         test_rate_limited_base_lookup_is_not_cached_as_no_size,
         test_failed_lookup_is_unknown_not_a_miss,
