@@ -957,6 +957,9 @@ pub struct GgufSource {
     pub repo: String,
     /// Provider who published the GGUF (e.g. "unsloth", "bartowski")
     pub provider: String,
+    /// Whether this repo lists a vision projector GGUF. None if unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_mmproj: Option<bool>,
 }
 
 /// Returns whether a model's canonical provider or any GGUF publisher matches.
@@ -2052,7 +2055,13 @@ fn merge_duplicate_entry(existing: &mut HfModelEntry, entry: HfModelEntry) {
     }
     // Merge gguf_sources (union by repo).
     for src in &entry.gguf_sources {
-        if !existing.gguf_sources.iter().any(|s| s.repo == src.repo) {
+        if let Some(known) = existing
+            .gguf_sources
+            .iter_mut()
+            .find(|s| s.repo == src.repo)
+        {
+            known.has_mmproj = known.has_mmproj.or(src.has_mmproj);
+        } else {
             existing.gguf_sources.push(src.clone());
         }
     }
@@ -4026,6 +4035,7 @@ mod tests {
                 gguf_sources: vec![GgufSource {
                     repo: "test/model-a-gguf".to_string(),
                     provider: "test".to_string(),
+                    has_mmproj: None,
                 }],
                 capabilities: vec![Capability::Vision],
                 languages: vec!["en".to_string()],
@@ -4062,10 +4072,18 @@ mod tests {
                 active_experts: Some(8),
                 active_parameters: Some(3_000_000_000),
                 release_date: Some("2026-02-01".to_string()),
-                gguf_sources: vec![GgufSource {
-                    repo: "unsloth/model-a-gguf".to_string(),
-                    provider: "unsloth".to_string(),
-                }],
+                gguf_sources: vec![
+                    GgufSource {
+                        repo: "unsloth/model-a-gguf".to_string(),
+                        provider: "unsloth".to_string(),
+                        has_mmproj: Some(false),
+                    },
+                    GgufSource {
+                        repo: "test/model-a-gguf".to_string(),
+                        provider: "test".to_string(),
+                        has_mmproj: Some(true),
+                    },
+                ],
                 capabilities: vec![Capability::ToolUse],
                 languages: vec!["de".to_string()],
                 format: ModelFormat::Gguf,
@@ -4123,6 +4141,9 @@ mod tests {
 
         // GGUF sources: both repos present
         assert_eq!(m.gguf_sources.len(), 2);
+        for source in &m.gguf_sources {
+            assert_eq!(source.has_mmproj, Some(source.provider == "test"));
+        }
         assert!(m.gguf_sources.iter().any(|s| s.repo == "test/model-a-gguf"));
         assert!(
             m.gguf_sources
@@ -4521,6 +4542,19 @@ mod tests {
     }
 
     #[test]
+    fn test_gguf_source_projector_round_trip() {
+        for value in [
+            serde_json::json!({"repo":"org/a", "provider":"org"}),
+            serde_json::json!({"repo":"org/b", "provider":"org", "has_mmproj":false}),
+            serde_json::json!({"repo":"org/c", "provider":"org", "has_mmproj":true}),
+        ] {
+            let source: GgufSource = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(source.has_mmproj, value["has_mmproj"].as_bool());
+            assert_eq!(serde_json::to_value(source).unwrap(), value);
+        }
+    }
+
+    #[test]
     fn test_gguf_sources_default_to_empty() {
         let json = r#"{
             "name": "test/model",
@@ -4701,6 +4735,7 @@ mod tests {
         model.gguf_sources = vec![GgufSource {
             repo: "bartowski/Test-8B-GGUF".to_string(),
             provider: "bartowski".to_string(),
+            has_mmproj: None,
         }];
 
         assert!(matches_provider_filter(&model, |name| name.eq_ignore_ascii_case("ALIBABA")));
