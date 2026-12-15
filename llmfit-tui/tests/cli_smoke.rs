@@ -1063,7 +1063,7 @@ fn classic_table_does_not_start_the_dashboard() {
         let started = std::fs::read_to_string(&pid_file).ok();
         if let Some(pid) = &started {
             // Stop the orphaned server before failing.
-            unsafe { libc::kill(pid.trim().parse().unwrap(), libc::SIGTERM) };
+            let _ = std::process::Command::new("kill").arg(pid.trim()).status();
             let _ = std::fs::remove_file(&pid_file);
         }
         assert_eq!(started, None, "{flag} started the dashboard");
