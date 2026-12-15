@@ -33,6 +33,16 @@ from scrape_hf_models import (  # noqa: E402
 )
 
 
+def test_card_languages_allow_iso3_without_trusting_generic_tags():
+    info = {
+        "tags": ["en", "fon", "tts"],
+        "cardData": {"language": ["en", "fon", "nso", "tum", "code", None]},
+    }
+    assert shm.infer_languages(info, None) == ["en", "fon", "nso", "tum"]
+    info["cardData"]["language"] = "PT_BR"
+    assert shm.infer_languages(info, None) == ["en", "pt-br"]
+
+
 def test_preserves_architecture_when_config_fetch_misses():
     old = {
         "license": "mit",
@@ -1404,6 +1414,7 @@ def test_gated_llama_405b_gets_real_head_counts():
 
 if __name__ == "__main__":
     tests = [
+        test_card_languages_allow_iso3_without_trusting_generic_tags,
         test_preserves_architecture_when_config_fetch_misses,
         test_does_not_invent_heads_the_catalog_never_had,
         test_mass_drop_limit_would_have_caught_2026_08_28,
