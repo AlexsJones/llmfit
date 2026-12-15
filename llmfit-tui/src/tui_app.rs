@@ -8064,7 +8064,12 @@ mod tests {
             .collect();
 
         for width in 72..=160 {
-            let mut term = Terminal::new(TestBackend::new(width, 30)).unwrap();
+            // Keep the leaderboard's body height unchanged when the system header wraps at narrow widths.
+            let header_extra =
+                crate::tui_ui::app_layout(&app, ratatui::layout::Rect::new(0, 0, width, 30))[0]
+                    .height
+                    .saturating_sub(4);
+            let mut term = Terminal::new(TestBackend::new(width, 30 + header_extra)).unwrap();
             term.draw(|frame| crate::tui_ui::draw(frame, &mut app))
                 .unwrap();
             let buffer = term.backend().buffer();
@@ -9030,6 +9035,65 @@ mod tests {
     }
 
     #[test]
+    fn system_header_wraps_at_narrow_widths_and_returns_to_compact_when_wide() {
+        use ratatui::{Terminal, backend::TestBackend, layout::Rect};
+        let mut app = test_app();
+        let render = |app: &mut App, width: u16, height: u16| -> (Vec<String>, u16) {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+            terminal
+                .draw(|frame| crate::tui_ui::draw(frame, app))
+                .expect("frame");
+            let rows = terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(usize::from(width))
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>();
+            let header = crate::tui_ui::app_layout(app, Rect::new(0, 0, width, height))[0].height;
+            (rows, header)
+        };
+        let fields = [
+            "CPU:",
+            "RAM:",
+            "GPU:",
+            "Ollama:",
+            "MLX:",
+            "llama.cpp:",
+            "Docker:",
+            "LM Studio:",
+            "vLLM:",
+            "RamaLama:",
+        ];
+        for width in [60u16, 80, 100] {
+            let (rows, header) = render(&mut app, width, 30);
+            assert!(header > 4, "header should wrap at {width} columns");
+            for field in fields {
+                assert!(
+                    rows.iter().any(|row| row.contains(field)),
+                    "{field} missing at {width} columns"
+                );
+            }
+        }
+        // A wide terminal keeps the compact two-row layout: hardware on one row, providers on the next.
+        let (rows, header) = render(&mut app, 200, 30);
+        assert_eq!(header, 4);
+        assert!(
+            rows[1].contains("CPU:") && rows[1].contains("RAM:") && rows[1].contains("GPU:"),
+            "{}",
+            rows[1]
+        );
+        assert!(
+            rows[2].contains("Ollama:") && rows[2].contains("RamaLama:"),
+            "{}",
+            rows[2]
+        );
+        // Shrinking again wraps the header afresh.
+        let (rows, header) = render(&mut app, 80, 30);
+        assert!(header > 4 && rows.iter().any(|row| row.contains("RamaLama:")));
+    }
+
+    #[test]
     fn the_selection_keys_show_in_full_at_80_columns_and_can_be_clicked() {
         use crossterm::event::KeyCode;
         use ratatui::{
@@ -9074,7 +9138,7 @@ mod tests {
             );
         }
 
-        let footer = crate::tui_ui::main_layout(area)[3];
+        let footer = crate::tui_ui::app_layout(&app, area)[3];
         let hint = |label: &str| {
             crate::tui_events::selection_hint_at(&app, footer, find(label).expect(label))
                 .map(|key| key.code)

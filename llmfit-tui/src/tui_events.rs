@@ -11,7 +11,7 @@ use crate::tui_app::{App, InputMode};
 /// Also used once at startup, before the first frame is drawn.
 pub fn update_model_viewport(app: &mut App, terminal_area: ratatui::layout::Rect) {
     if app.show_bench && app.bench_view_mode == crate::tui_app::BenchViewMode::Results {
-        let table_area = crate::tui_ui::main_layout(terminal_area)[2];
+        let table_area = crate::tui_ui::app_layout(app, terminal_area)[2];
         let (table_area, _) =
             crate::tui_ui::bench_results_layout(table_area, app.bench_show_detail);
         let viewport = crate::tui_ui::model_table_viewport(
@@ -35,7 +35,7 @@ pub fn update_model_viewport(app: &mut App, terminal_area: ratatui::layout::Rect
     {
         return;
     }
-    let table_area = crate::tui_ui::main_layout(terminal_area)[2];
+    let table_area = crate::tui_ui::app_layout(app, terminal_area)[2];
     let viewport = crate::tui_ui::model_table_viewport(
         app.filtered_fits.len(),
         app.selected_row,
@@ -193,7 +193,7 @@ fn handle_mouse_at(app: &mut App, mouse: MouseEvent, terminal_area: Rect, now: I
         return false;
     }
     let position = Position::new(mouse.column, mouse.row);
-    let layout = crate::tui_ui::main_layout(terminal_area);
+    let layout = crate::tui_ui::app_layout(app, terminal_area);
     let click = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
     // The visible footer belongs to the active mode, including subdialogs
     let keys_area = crate::tui_ui::status_key_area(app, layout[3]);
@@ -1924,10 +1924,10 @@ mod tests {
     #[test]
     fn click_queued_behind_a_wheel_burst_waits_for_the_next_frame() {
         let area = Rect::new(0, 0, 160, 24);
-        let table = crate::tui_ui::main_layout(area)[2];
         let mut app = normal_mode_app();
         app.filtered_fits = (0..app.all_fits.len().min(100)).collect();
         app.selected_row = 0;
+        let table = crate::tui_ui::app_layout(&app, area)[2];
         update_model_viewport(&mut app, area);
 
         let wheel = Event::Mouse(mouse(MouseEventKind::ScrollDown, table.x + 4, table.y + 2));
@@ -1955,7 +1955,7 @@ mod tests {
     #[test]
     fn wheel_burst_without_frames_scrolls_as_far_as_one_per_frame() {
         let area = Rect::new(0, 0, 160, 24);
-        let table = crate::tui_ui::main_layout(area)[2];
+        let table = crate::tui_ui::app_layout(&normal_mode_app(), area)[2];
         let wheel = mouse(MouseEventKind::ScrollDown, table.x + 4, table.y + 2);
         let fresh = || {
             let mut app = normal_mode_app();
@@ -1994,7 +1994,7 @@ mod tests {
 
         // A resize between frames must not leave hit testing on the old offset
         let area = Rect::new(0, 0, 160, 20);
-        let table = crate::tui_ui::main_layout(area)[2];
+        let table = crate::tui_ui::app_layout(&app, area)[2];
         let capacity = usize::from(table.height - 3);
         let click = mouse(
             MouseEventKind::Down(MouseButton::Left),
@@ -2072,7 +2072,7 @@ mod tests {
                 app.sort_ascending = false;
                 let area = Rect::new(0, 0, width, 24);
                 update_model_viewport(&mut app, area);
-                let y = crate::tui_ui::main_layout(area)[2].y + 1;
+                let y = crate::tui_ui::app_layout(&app, area)[2].y + 1;
                 let x = rendered_position_in(&mut app, area, "Score", y..y + 1).x;
                 assert!(
                     click_at(&mut app, area, x, y),
@@ -2093,7 +2093,7 @@ mod tests {
         app.filtered_fits = vec![0, 1, 2];
         app.selected_row = 0;
         let area = Rect::new(0, 0, 160, 24);
-        let table = crate::tui_ui::main_layout(area)[2];
+        let table = crate::tui_ui::app_layout(&app, area)[2];
         let click = mouse(
             MouseEventKind::Down(MouseButton::Left),
             table.x + 4,
@@ -2251,7 +2251,7 @@ mod tests {
         let use_cases = app.selected_use_cases.clone();
         let fit = app.fit_filter;
         let availability = app.availability_filter;
-        let y = crate::tui_ui::main_layout(area)[2].y + 1;
+        let y = crate::tui_ui::app_layout(&app, area)[2].y + 1;
         for (column, label) in [
             (1, "Inst"),
             (2, "Model"),
@@ -2391,7 +2391,7 @@ mod tests {
         app.filtered_fits = (0..app.all_fits.len().min(100)).collect();
         app.selected_row = 0;
         let area = Rect::new(0, 0, 160, 24);
-        let table = crate::tui_ui::main_layout(area)[2];
+        let table = crate::tui_ui::app_layout(&app, area)[2];
         let click = mouse(MouseEventKind::Down(MouseButton::Left), 10, table.y + 2);
         let now = Instant::now();
         assert!(handle_mouse_at(&mut app, click, area, now));
@@ -2484,7 +2484,8 @@ mod tests {
         app.show_downloads = true;
         app.input_mode = InputMode::DownloadManager;
         app.dm_focus = DownloadManagerFocus::Config;
-        let config = crate::tui_ui::download_manager_layout(crate::tui_ui::main_layout(area)[2])[1];
+        let config =
+            crate::tui_ui::download_manager_layout(crate::tui_ui::app_layout(&app, area)[2])[1];
         assert!(!handle_mouse(
             &mut app,
             mouse(MouseEventKind::Moved, config.x + 2, config.y),
@@ -2563,7 +2564,7 @@ mod tests {
     fn mouse_status_shortcuts_and_simulation_respect_popups() {
         let area = Rect::new(0, 0, 160, 30);
         let mut app = normal_mode_app();
-        let footer = crate::tui_ui::main_layout(area)[3];
+        let footer = crate::tui_ui::app_layout(&app, area)[3];
         app.table_follow_selection = false;
         *app.table_state.offset_mut() = 10;
         let click = mouse(
@@ -2645,7 +2646,7 @@ mod tests {
         for width in [80, 160] {
             let area = Rect::new(0, 0, width, 60);
             let p = rendered_position(&mut app, area, "press d");
-            let table = crate::tui_ui::main_layout(area)[2];
+            let table = crate::tui_ui::app_layout(&app, area)[2];
             assert!(crate::tui_ui::detail_pull_at(&app, table, p));
             let text = rendered_position(&mut app, area, "Installed:");
             assert!(!click_at(&mut app, area, text.x, text.y));
@@ -2697,7 +2698,7 @@ mod tests {
             now + Duration::from_millis(900)
         ));
         assert!(app.bench_show_detail);
-        let y = crate::tui_ui::main_layout(area)[2].y;
+        let y = crate::tui_ui::app_layout(&app, area)[2].y;
         let p = rendered_position_in(&mut app, area, "Enter/q=close detail", y..y + 1);
         assert!(click_at(&mut app, area, p.x, p.y));
         assert!(!app.bench_show_detail);
@@ -2707,7 +2708,7 @@ mod tests {
         let p = rendered_position_in(&mut app, area, "r=results", y..y + 1);
         assert!(click_at(&mut app, area, p.x, p.y));
         assert_eq!(app.bench_view_mode, BenchViewMode::Results);
-        let y = crate::tui_ui::main_layout(area)[2].y;
+        let y = crate::tui_ui::app_layout(&app, area)[2].y;
         let p = rendered_position_in(&mut app, area, "Quality", y..y + 1);
         assert!(!click_at(&mut app, area, p.x, p.y));
         assert!(!app.should_quit);
@@ -2939,7 +2940,7 @@ mod tests {
                 );
             }
             let cursor = app.bench_cursor;
-            let table = crate::tui_ui::main_layout(area)[2];
+            let table = crate::tui_ui::app_layout(&app, area)[2];
             let _ = click_at(&mut app, area, table.x + 1, table.y + 2);
             assert_eq!(app.bench_cursor, cursor);
         }
@@ -3023,7 +3024,7 @@ mod tests {
         let query = "no match";
         app.bench_search_query = query.to_owned();
         let visible = rendered_position(&mut app, wide, label);
-        let dy = visible.y - crate::tui_ui::main_layout(wide)[2].y;
+        let dy = visible.y - crate::tui_ui::app_layout(&app, wide)[2].y;
         let mut hidden_hits = Vec::new();
         for (width, height) in [(71, 24), (60, 15), (120, 6), (72, 7)] {
             app.bench_search_query = query.to_owned();
@@ -3049,7 +3050,7 @@ mod tests {
                 assert!(screen.contains("Not enough space for leaderboard"));
             }
             // Use the offset of the real visible action in the full-size frame.
-            let y = crate::tui_ui::main_layout(area)[2].y + dy;
+            let y = crate::tui_ui::app_layout(&app, area)[2].y + dy;
             let hit = click_at(&mut app, area, visible.x, y);
             if hit || app.bench_search_query != query || !app.bench_search_active {
                 hidden_hits.push(format!(
@@ -3089,7 +3090,7 @@ mod tests {
             assert!(!app.bench_hw_picker_open);
             app.bench_error = Some("Example error".to_string());
             let p = rendered_position(&mut app, area, "r:retry");
-            let table = crate::tui_ui::main_layout(area)[2];
+            let table = crate::tui_ui::app_layout(&app, area)[2];
             let (notice_area, lines, key) =
                 crate::tui_ui::leaderboard_notice(&app, table).expect("error notice");
             assert_eq!(key, "r");
@@ -3150,13 +3151,13 @@ mod tests {
         app.selected_row = app.filtered_fits.len() - 1;
         let area = Rect::new(0, 0, 160, 24);
         update_model_viewport(&mut app, area);
-        let capacity = usize::from(crate::tui_ui::main_layout(area)[2].height - 3);
+        let capacity = usize::from(crate::tui_ui::app_layout(&app, area)[2].height - 3);
         assert_eq!(app.table_state.offset(), app.selected_row + 1 - capacity);
 
         // Resizing changes persistent scrolling only during event handling.
         let resized = Rect::new(0, 0, 160, 20);
         update_model_viewport(&mut app, resized);
-        let capacity = usize::from(crate::tui_ui::main_layout(resized)[2].height - 3);
+        let capacity = usize::from(crate::tui_ui::app_layout(&app, resized)[2].height - 3);
         assert_eq!(app.table_state.offset(), app.selected_row + 1 - capacity);
         let state = app.table_state.clone();
         let selected = app.selected_row;
@@ -3186,7 +3187,7 @@ mod tests {
         terminal
             .draw(|f| crate::tui_ui::draw(f, &mut app))
             .expect("empty table");
-        let footer = crate::tui_ui::main_layout(resized)[3];
+        let footer = crate::tui_ui::app_layout(&app, resized)[3];
         let text = (0..resized.width)
             .map(|x| terminal.backend().buffer()[(x, footer.y)].symbol())
             .collect::<String>();
