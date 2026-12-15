@@ -67,12 +67,18 @@ does not change the envelope.
 ```sh
 llmfit recommend --limit 5
 llmfit recommend --use-case coding --min-fit good
+llmfit recommend --models 'Qwen/Qwen3-8B,Llama-3.1-8B'
 llmfit recommend --output-llamacpp
 ```
 
 The array is the top `limit` models (default 5) after ranking. Default
 `--min-fit marginal` drops `Too Tight` rows, and `too_tight` is not a legal
 `--min-fit` value, so `recommend` does not return models that do not fit.
+`--models` overrides both defaults for the listed models: each name is
+resolved against the loaded catalog (including `custom_models.json`), a
+duplicate is ranked once, an unknown name is an error (exit 1, `unknown_model`),
+and every listed model is returned — even a `too_tight` one — unless `-n` or
+`--min-fit` is passed.
 Backend-incompatible and sanitization-demoted catalog rows are removed before
 ranking. On machines that are not Apple Silicon unified memory, MLX-only
 models are removed. An unknown `--capability` token matches nothing and
