@@ -44,6 +44,7 @@ Enthält eine interaktive TUI (Standard) und einen klassischen CLI-Modus. Unters
 
 ## Verwandte Projekte
 
+- [narsil](https://github.com/AlexsJones/narsil) — eine Agent-Session-Engine, die Agenten über Abstürze, Neustarts und geschlossene Terminals hinweg weiterarbeiten lässt, mit jedem Modell.
 - [sympozium](https://github.com/sympozium-ai/sympozium/) — Agenten in Kubernetes verwalten.
 - [llmserve](https://github.com/AlexsJones/llmserve) — eine einfache TUI zum Bereitstellen lokaler LLMs. Modell wählen, Backend wählen, starten.
 - [llama-panel](https://github.com/AlexsJones/llama-panel) — eine native macOS-App zum Verwalten lokaler llama-server-Instanzen.

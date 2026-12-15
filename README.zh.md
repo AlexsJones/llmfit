@@ -44,6 +44,7 @@
 
 ## 姐妹项目
 
+- [narsil](https://github.com/AlexsJones/narsil) — Agent 会话引擎：崩溃、重启或关闭终端后，Agent 仍继续工作，支持任意模型。
 - [sympozium](https://github.com/sympozium-ai/sympozium/) — 在 Kubernetes 中管理 Agent。
 - [llmserve](https://github.com/AlexsJones/llmserve) — 用于服务本地 LLM 模型的简单 TUI。选择模型、选择后端、开启服务。
 - [llama-panel](https://github.com/AlexsJones/llama-panel) — 用于管理本地 llama-server 实例的原生 macOS 应用。
