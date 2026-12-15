@@ -65,7 +65,8 @@ Source modules in `llmfit-core/src/`:
 - `hwprofile.rs`: Loads embedded and user hardware profiles (schema v1). Applies
   capacity to `SystemSpecs` and bandwidth/efficiency overrides to `CalcConfig`.
 - `kube.rs`: Builds a cluster config from `kubectl get nodes` and `get pods`
-  JSON (GPU Feature Discovery labels, free GPUs per node).
+  JSON (GPU Feature Discovery labels, free GPUs per node). It leaves out nodes
+  whose GPUs are MIG slices or shared by time-slicing or MPS.
 - `models.rs`: Defines model metadata. It loads embedded HF and ONNX catalogs,
   custom models, and the update cache.
 - `plan.rs`: Estimates memory, throughput, run paths, and hardware upgrade needs
