@@ -6379,8 +6379,7 @@ mod tests {
         sourced.gguf_sources = vec![models::GgufSource {
             repo: "example/Qwen3-8B-GGUF".to_string(),
             provider: "example".to_string(),
-            has_mmproj: None,
-            quantizations: None,
+            ..Default::default()
         }];
         assert!(!sourced.is_prequantized());
 
