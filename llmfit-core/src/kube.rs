@@ -1606,6 +1606,58 @@ mod tests {
         assert!(note.contains("t4-2 (mps)"), "{note}");
     }
 
+    /// Each sharing signal is enough alone: a cluster may carry only one of
+    /// them, depending on the GPU Feature Discovery version and its config.
+    #[test]
+    fn each_sharing_signal_alone_marks_a_node_as_shared() {
+        let only = |key: &'static str, value: &'static str| {
+            nvidia_partitioning(&move |k: &str| (k == key).then(|| value.to_string()))
+        };
+        let shared = |how: &str| Some(Partitioning::Shared(how.to_string()));
+        assert_eq!(
+            only("nvidia.com/gpu.replicas", "4"),
+            shared("shared, 4 replicas per GPU")
+        );
+        assert_eq!(
+            only("nvidia.com/gpu.product", "Tesla-T4-SHARED"),
+            shared("shared")
+        );
+        assert_eq!(
+            only("nvidia.com/gpu.sharing-strategy", "time-slicing"),
+            shared("time-slicing")
+        );
+        assert_eq!(
+            only("nvidia.com/gpu.sharing-strategy", "mps"),
+            shared("mps")
+        );
+        // The values an unshared node carries.
+        assert_eq!(only("nvidia.com/gpu.replicas", "1"), None);
+        assert_eq!(only("nvidia.com/gpu.replicas", "0"), None);
+        assert_eq!(only("nvidia.com/gpu.sharing-strategy", "none"), None);
+        assert_eq!(only("nvidia.com/gpu.product", "Tesla-T4"), None);
+
+        // Through discovery, with nothing but the one signal on the node.
+        let mut by_replicas = b200_node("t4-1", "10.0.0.1");
+        by_replicas["metadata"]["labels"]["nvidia.com/gpu.replicas"] = json!("4");
+        let mut by_product = b200_node("t4-2", "10.0.0.2");
+        by_product["metadata"]["labels"]["nvidia.com/gpu.product"] = json!("Tesla-T4-SHARED");
+        let nodes = list(vec![
+            b200_node("b200-1", "10.0.0.3"),
+            by_replicas,
+            by_product,
+        ]);
+        let found = cluster_from_kube(&nodes, None, "ctx").unwrap();
+        assert_eq!(found.cluster.nodes.len(), 1);
+        assert_eq!(found.cluster.nodes[0].hostname, "b200-1");
+        let note = found
+            .notes
+            .iter()
+            .find(|n| n.contains("time-slicing or MPS"))
+            .unwrap_or_else(|| panic!("{:?}", found.notes));
+        assert!(note.contains("t4-1 (shared, 4 replicas per GPU)"), "{note}");
+        assert!(note.contains("t4-2 (shared)"), "{note}");
+    }
+
     #[test]
     fn clusters_without_usable_gpus_are_errors() {
         let err = cluster_from_kube(&list(vec![cpu_node("cp-1")]), None, "ctx").unwrap_err();
