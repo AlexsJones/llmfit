@@ -1185,8 +1185,11 @@ pub struct App {
     download_capability_inflight: HashSet<String>,
     download_capability_tx: mpsc::Sender<(String, DownloadCapability)>,
     download_capability_rx: mpsc::Receiver<(String, DownloadCapability)>,
-    /// Animation frame counter, incremented every tick while pulling.
+    /// Animation frame counter. Advances at most once per 50 ms of elapsed
+    /// time (see `advance_tick`), so input-event bursts such as mouse
+    /// movement cannot speed animations up (#1406).
     pub tick_count: u64,
+    last_tick_at: Option<std::time::Instant>,
     /// When true, the next 'd' press will confirm and start the download.
     pub confirm_download: bool,
 
@@ -1846,6 +1849,7 @@ impl App {
             download_capability_tx,
             download_capability_rx,
             tick_count: 0,
+            last_tick_at: None,
             confirm_download: false,
             show_downloads: false,
             dm_focus: DownloadManagerFocus::History,
@@ -5816,12 +5820,30 @@ impl App {
         }
     }
 
+    /// Advance the animation counter, throttled to the 50 ms event-poll
+    /// cadence. The event loop can iterate far faster than that when input
+    /// events are queued (e.g. mouse motion), and animations keyed to
+    /// `tick_count` must track elapsed time, not loop iterations (#1406).
+    fn advance_tick(&mut self) {
+        self.advance_tick_at(std::time::Instant::now());
+    }
+
+    fn advance_tick_at(&mut self, now: std::time::Instant) {
+        let due = self
+            .last_tick_at
+            .is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_millis(50));
+        if due {
+            self.last_tick_at = Some(now);
+            self.tick_count = self.tick_count.wrapping_add(1);
+        }
+    }
+
     /// Poll the active pull for progress. Called each TUI tick.
     pub fn tick_pull(&mut self) {
         self.tick_provider_detection();
         self.enqueue_capability_probes_for_visible(24);
         self.tick_download_capability();
-        self.tick_count = self.tick_count.wrapping_add(1);
+        self.advance_tick();
         let Some(handle) = &self.pull_active else {
             return;
         };
@@ -6787,7 +6809,7 @@ impl App {
 
     pub fn tick_bench(&mut self) {
         if self.show_bench {
-            self.tick_count = self.tick_count.wrapping_add(1);
+            self.advance_tick();
         }
         if self.bench_rx.is_some() {
             while let Some(msg) = self.bench_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -7664,6 +7686,25 @@ mod tests {
         assert!(app.bench_fetch_rx.is_none());
         // Either the embedded cache or an error message — never stuck loading.
         assert!(app.bench_error.is_some() || !app.bench_entries.is_empty());
+    }
+
+    #[test]
+    fn tick_count_tracks_elapsed_time_not_event_bursts() {
+        // #1406: mouse-motion events make the loop iterate faster than the
+        // 50 ms poll timeout; the marquee must not accelerate with them.
+        let mut app = test_app();
+        let start = std::time::Instant::now();
+
+        for _ in 0..100 {
+            app.advance_tick_at(start);
+        }
+        assert_eq!(app.tick_count, 1);
+
+        app.advance_tick_at(start + std::time::Duration::from_millis(49));
+        assert_eq!(app.tick_count, 1);
+
+        app.advance_tick_at(start + std::time::Duration::from_millis(50));
+        assert_eq!(app.tick_count, 2);
     }
 
     #[test]
