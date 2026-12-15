@@ -293,13 +293,25 @@ const NVIDIA_MIG_RESOURCE_PREFIX: &str = "nvidia.com/mig-";
 /// no TP group can be built from them). Under time-slicing or MPS the
 /// resource count is physical GPUs times replicas, and a replica has no
 /// memory of its own. Either way the count is not a number of GPUs.
+///
+/// MIG is read from the product label, which describes the devices the
+/// plugin advertises, and not from the `nvidia.com/mig.*` labels:
+/// - `mig.strategy` is the configured strategy. It reads `single` on every
+///   node of a cluster with MIG switched off.
+/// - `mig.config` is the layout asked of the MIG manager. Its names come
+///   from a ConfigMap the operator can rewrite (`all-disabled` is only the
+///   default), it can be pending or failed, and it is absent when MIG was
+///   set up without the manager.
 fn nvidia_partitioning(label: &dyn Fn(&str) -> Option<String>) -> Option<Partitioning> {
     let product = label("nvidia.com/gpu.product").unwrap_or_default();
     let upper = product.to_uppercase();
-    if let Some(at) = upper.find("-MIG-") {
-        // `A100-SXM4-40GB-MIG-1g.5gb`: the profile follows the marker.
+    if let Some(at) = upper.rfind("-MIG-") {
+        // `A100-SXM4-40GB-MIG-1g.5gb`: the profile follows the marker. A
+        // product that merely has a `MIG` segment in its name is not sliced.
         let profile = product[at + "-MIG-".len()..].trim_end_matches("-SHARED");
-        return Some(Partitioning::Mig(profile.to_string()));
+        if is_mig_profile(profile) {
+            return Some(Partitioning::Mig(profile.to_string()));
+        }
     }
     let strategy = label("nvidia.com/gpu.sharing-strategy")
         .map(|s| s.trim().to_lowercase())
@@ -315,6 +327,26 @@ fn nvidia_partitioning(label: &dyn Fn(&str) -> Option<String>) -> Option<Partiti
         Some(n) => format!("{how}, {n} replicas per GPU"),
         None => how,
     }))
+}
+
+/// Whether `text` is a MIG profile name: GPU slices and memory, optionally
+/// led by compute slices and followed by attributes (`1g.5gb`, `3g.20gb`,
+/// `1c.3g.20gb`, `1g.5gb+me`).
+fn is_mig_profile(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let name = lower.split('+').next().unwrap_or("");
+    let number_then = |part: &str, unit: &str| {
+        part.strip_suffix(unit)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let parts: Vec<&str> = name.split('.').collect();
+    match parts.as_slice() {
+        [gpu, memory] => number_then(gpu, "g") && number_then(memory, "gb"),
+        [compute, gpu, memory] => {
+            number_then(compute, "c") && number_then(gpu, "g") && number_then(memory, "gb")
+        }
+        _ => false,
+    }
 }
 
 /// How a node's GPUs are divided up when they are not handed out whole.
@@ -1429,6 +1461,68 @@ mod tests {
         )
         .unwrap_err();
         assert!(!err.contains("--total-capacity"), "{err}");
+    }
+
+    /// What GPU Feature Discovery puts on a MIG-capable node with MIG off,
+    /// as seen on real B200 pools (GPU Operator v26.7.0): the configured
+    /// strategy is reported whether or not any GPU is sliced.
+    #[test]
+    fn mig_capable_nodes_with_mig_disabled_are_planned() {
+        let mut node = b200_node("b200-1", "10.0.0.1");
+        for (key, value) in [
+            ("nvidia.com/gpu.sharing-strategy", "none"),
+            ("nvidia.com/gpu.replicas", "1"),
+            ("nvidia.com/mig.capable", "true"),
+            ("nvidia.com/mig.config", "all-disabled"),
+            ("nvidia.com/mig.config.state", "success"),
+            ("nvidia.com/mig.strategy", "single"),
+            ("nvidia.com/mps.capable", "false"),
+        ] {
+            node["metadata"]["labels"][key] = json!(value);
+        }
+        let found = cluster_from_kube(&list(vec![node]), None, "ctx").unwrap();
+        assert_eq!(found.cluster.total_gpu_count(), 8);
+        assert!(
+            !found.notes.iter().any(|n| n.contains("MIG")),
+            "{:?}",
+            found.notes
+        );
+    }
+
+    #[test]
+    fn only_a_mig_profile_after_the_marker_means_slices() {
+        for profile in [
+            "1g.5gb",
+            "3g.20gb",
+            "7g.80gb",
+            "1c.3g.20gb",
+            "1g.5gb+me",
+            "2G.45GB",
+        ] {
+            assert!(is_mig_profile(profile), "{profile}");
+        }
+        for other in [
+            "", "80GB", "g.5gb", "1g", "1g.5", "1g.5gb.x", "HBM3", "x.1g.5gb",
+        ] {
+            assert!(!is_mig_profile(other), "{other}");
+        }
+        let product = |name: &str| {
+            let name = name.to_string();
+            nvidia_partitioning(&move |key: &str| {
+                (key == "nvidia.com/gpu.product").then(|| name.clone())
+            })
+        };
+        assert_eq!(
+            product("A100-SXM4-40GB-MIG-1g.5gb"),
+            Some(Partitioning::Mig("1g.5gb".to_string()))
+        );
+        assert_eq!(
+            product("H100-80GB-MIG-1g.10gb-SHARED"),
+            Some(Partitioning::Mig("1g.10gb".to_string()))
+        );
+        // A name with a MIG segment that is not a profile: whole GPUs.
+        assert_eq!(product("NVIDIA-X-MIG-EDITION"), None);
+        assert_eq!(product("NVIDIA-B200"), None);
     }
 
     #[test]
