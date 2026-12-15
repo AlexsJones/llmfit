@@ -144,67 +144,90 @@ pub fn quant_bytes_per_param(quant: &str) -> f64 {
     }
 }
 
+/// Every quantization label [`quant_bpp`] sizes exactly, in canonical spelling.
+///
+/// This is the single source of truth for "a label the estimator can price".
+/// [`quant_is_recognized`] (case-sensitive, for catalog values) and
+/// `canonical_quant_label` (case-insensitive, for user-supplied `--quant`)
+/// both read it, so any label in this table can be asked for by name in any
+/// case. Catalog labels that deliberately keep the fallback sizing
+/// (`AutoRound-2bit`, `GPTQ-Int2`) are not in the table and stay rejected.
+pub(crate) const QUANT_LABELS: &[&str] = &[
+    "F32",
+    "F16",
+    "BF16",
+    "Q8_0",
+    "Q6_K",
+    "Q5_K_M",
+    "Q4_K_M",
+    "Q4_0",
+    "Q3_K_M",
+    "Q2_K",
+    "I2_S",
+    "TQ2_0",
+    "TQ1_0",
+    "MXFP4",
+    "MXFP8",
+    "FP8",
+    "UD-Q2_K_XL",
+    "UD-Q2_K_L",
+    "UD-Q2_K_M",
+    "UD-Q2_K_S",
+    "UD-Q3_K_XL",
+    "UD-Q3_K_L",
+    "UD-Q3_K_M",
+    "UD-Q3_K_S",
+    "UD-Q4_K_XL",
+    "UD-Q4_K_L",
+    "UD-Q4_K_M",
+    "UD-Q4_K_S",
+    "UD-Q5_K_XL",
+    "UD-Q5_K_L",
+    "UD-Q5_K_M",
+    "UD-Q5_K_S",
+    "UD-Q6_K_XL",
+    "UD-Q6_K_L",
+    "UD-Q6_K_M",
+    "UD-Q6_K_S",
+    "UD-Q8_K_XL",
+    "UD-Q8_K_L",
+    "UD-Q8_K_M",
+    "UD-Q8_K_S",
+    "mlx-4bit",
+    "mlx-8bit",
+    "AWQ-4bit",
+    "AWQ-8bit",
+    "GPTQ-Int4",
+    "GPTQ-Int8",
+    "AutoRound-4bit",
+    "AutoRound-8bit",
+    "AutoRound-6bit",
+    "NVFP4",
+];
+
 /// True when `quant` is a quantization label the memory-sizing path recognises
 /// exactly (case-sensitive). An unrecognised label silently takes the 0.58
 /// bytes/param fallback in [`quant_bpp`], which [`LlmModel::estimate_memory_gb`]
 /// and [`LlmModel::moe_active_vram_gb_at`] use for resident weights, so a caller
 /// that accepts a user-supplied quant should reject anything this returns false
-/// for rather than mis-sizing the model. Keep in sync with the arms of
-/// [`quant_bpp`].
+/// for rather than mis-sizing the model.
 pub fn quant_is_recognized(quant: &str) -> bool {
-    matches!(
-        quant,
-        "F32"
-            | "F16"
-            | "BF16"
-            | "Q8_0"
-            | "Q6_K"
-            | "Q5_K_M"
-            | "Q4_K_M"
-            | "Q4_0"
-            | "Q3_K_M"
-            | "Q2_K"
-            | "I2_S"
-            | "TQ2_0"
-            | "TQ1_0"
-            | "MXFP4"
-            | "MXFP8"
-            | "FP8"
-            | "UD-Q2_K_XL"
-            | "UD-Q2_K_L"
-            | "UD-Q2_K_M"
-            | "UD-Q2_K_S"
-            | "UD-Q3_K_XL"
-            | "UD-Q3_K_L"
-            | "UD-Q3_K_M"
-            | "UD-Q3_K_S"
-            | "UD-Q4_K_XL"
-            | "UD-Q4_K_L"
-            | "UD-Q4_K_M"
-            | "UD-Q4_K_S"
-            | "UD-Q5_K_XL"
-            | "UD-Q5_K_L"
-            | "UD-Q5_K_M"
-            | "UD-Q5_K_S"
-            | "UD-Q6_K_XL"
-            | "UD-Q6_K_L"
-            | "UD-Q6_K_M"
-            | "UD-Q6_K_S"
-            | "UD-Q8_K_XL"
-            | "UD-Q8_K_L"
-            | "UD-Q8_K_M"
-            | "UD-Q8_K_S"
-            | "mlx-4bit"
-            | "mlx-8bit"
-            | "AWQ-4bit"
-            | "AWQ-8bit"
-            | "GPTQ-Int4"
-            | "GPTQ-Int8"
-            | "AutoRound-4bit"
-            | "AutoRound-8bit"
-            | "AutoRound-6bit"
-            | "NVFP4"
-    )
+    QUANT_LABELS.contains(&quant)
+}
+
+/// Canonical spelling of a user-supplied quantization label, or `None` when no
+/// [`quant_bpp`] arm sizes it (it would silently take the fallback
+/// bytes/param). Matching ignores ASCII case so `q4_k_m`, `Q4_K_M` and
+/// `MLX-8BIT` all resolve to the label the catalog and the estimator use.
+pub(crate) fn canonical_quant_label(quant: &str) -> Option<&'static str> {
+    let trimmed = quant.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    QUANT_LABELS
+        .iter()
+        .find(|label| label.eq_ignore_ascii_case(trimmed))
+        .copied()
 }
 
 /// Quality penalty for quantization (lower quant = lower quality).
