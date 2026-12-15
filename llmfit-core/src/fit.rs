@@ -3326,6 +3326,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -4585,6 +4586,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         };
@@ -4630,6 +4632,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         };
@@ -6477,6 +6480,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -6765,6 +6769,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -7051,6 +7056,7 @@ mod tests {
             hidden_size: Some(hidden_size),
             moe_intermediate_size: Some(moe_intermediate_size),
             vocab_size: Some(vocab_size),
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: if shared_expert_intermediate_size > 0 {
                 Some(shared_expert_intermediate_size)
             } else {
