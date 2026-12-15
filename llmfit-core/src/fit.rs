@@ -1891,7 +1891,13 @@ fn cpu_path(
     notes.push("CPU-only: model loaded into system RAM".to_string());
     if model.is_moe {
         // All experts stay in RAM; size them at the selected quant.
-        notes.push("MoE architecture, but expert offloading requires a GPU".to_string());
+        notes.push(if system.has_gpu {
+            // The GPU is there but this run does not use it, such as for a
+            // model too large for a unified pool below RAM.
+            "MoE: all experts stay in system RAM, expert offloading is not used".to_string()
+        } else {
+            "MoE architecture, but expert offloading requires a GPU".to_string()
+        });
     }
 
     if let Some((_, best_mem)) = best_quant_for_runtime_budget(
@@ -4384,6 +4390,39 @@ mod tests {
             "a CPU run does not use the shared pool; notes: {:?}",
             fit.notes
         );
+    }
+
+    #[test]
+    fn test_moe_cpu_note_only_asks_for_a_gpu_when_there_is_none() {
+        // The MoE model is larger than the 16 GB pool and fits the 25.6 GB of
+        // available RAM, so it runs on the CPU with and without the GPU. Only
+        // the machine without one may be told that offloading requires a GPU.
+        let requires_gpu = |fit: &ModelFit| {
+            fit.notes
+                .iter()
+                .any(|n| n.contains("expert offloading requires a GPU"))
+        };
+        let mut model = test_model("50B", 30.0, Some(30.0));
+        model.is_moe = true;
+        model.num_experts = Some(64);
+        model.active_experts = Some(8);
+        model.active_parameters = Some(5_000_000_000);
+
+        let with_gpu = ModelFit::analyze(&model, &unified_system_with_pool(32.0, 16.0));
+        assert_eq!(with_gpu.run_mode, RunMode::CpuOnly);
+        assert!(!requires_gpu(&with_gpu), "notes: {:?}", with_gpu.notes);
+        assert!(
+            with_gpu
+                .notes
+                .iter()
+                .any(|n| n.contains("all experts stay in system RAM")),
+            "notes: {:?}",
+            with_gpu.notes
+        );
+
+        let without_gpu = ModelFit::analyze(&model, &test_system(32.0, false, None));
+        assert_eq!(without_gpu.run_mode, RunMode::CpuOnly);
+        assert!(requires_gpu(&without_gpu), "notes: {:?}", without_gpu.notes);
     }
 
     #[test]
