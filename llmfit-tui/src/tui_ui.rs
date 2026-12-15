@@ -109,16 +109,29 @@ pub(crate) fn selection_popup(
 }
 
 /// Shared geometry for drawing and event-driven viewport updates.
-pub(crate) fn main_layout(area: Rect) -> [Rect; 4] {
+pub(crate) fn main_layout_with_header(area: Rect, header_height: u16) -> [Rect; 4] {
     Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4), // system info bar (2 rows)
-            Constraint::Length(3), // search + filters
-            Constraint::Min(10),   // main table
-            Constraint::Length(2), // status bar (model name + keybindings)
+            Constraint::Length(header_height), // system info bar, wrapped to the terminal width
+            Constraint::Length(3),             // search + filters
+            Constraint::Min(10),               // main table
+            Constraint::Length(2),             // status bar (model name + keybindings)
         ])
         .areas(area)
+}
+
+/// The layout of a frame: the system header grows with the rows its wrapped content needs.
+pub(crate) fn app_layout(app: &App, area: Rect) -> [Rect; 4] {
+    // The cluster plan page is dense and has to keep its summary on short terminals, so it keeps the compact header.
+    let wanted = if app.show_cluster_plan {
+        4
+    } else {
+        system_bar_height(app, area.width)
+    };
+    // Keep room for the search row, the table and the footer on short terminals.
+    let header_height = wanted.min(area.height.saturating_sub(5).max(4));
+    main_layout_with_header(area, header_height)
 }
 
 /// Shared geometry for the inference-bench results table and detail pane.
@@ -151,7 +164,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         frame.render_widget(bg_block, frame.area());
     }
 
-    let outer = main_layout(frame.area());
+    let outer = app_layout(app, frame.area());
 
     draw_system_bar(frame, app, outer[0], &tc);
 
@@ -224,7 +237,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 }
 
-fn draw_system_bar(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
+const SYSTEM_BAR_SEPARATOR: &str = "  │  ";
+const MAX_SYSTEM_BAR_CONTENT_ROWS: usize = 6;
+
+type SystemBarItem = (Vec<Span<'static>>, usize);
+
+fn bar_item(spans: Vec<Span<'static>>, text: &str) -> SystemBarItem {
+    (spans, UnicodeWidthStr::width(text))
+}
+
+/// The hardware and runtime-provider items of the system bar, each kept whole (label with its value).
+fn system_bar_items(app: &App, tc: &ThemeColors) -> (Vec<SystemBarItem>, Vec<SystemBarItem>) {
     // Browsing another card's leaderboard: temporarily stand in for the real
     // GPU string so the bar can't be mistaken for the board being shown.
     // Session-only state — never persisted, so it always resets on restart.
@@ -370,81 +393,154 @@ fn draw_system_bar(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
         tc.muted
     };
 
-    let mut hw_spans = Vec::new();
+    let mut hardware = Vec::new();
     if app.sim_active {
-        hw_spans.push(Span::styled(
+        hardware.push(bar_item(
+            vec![Span::styled(
+                " SIM ",
+                Style::default().fg(tc.bg).bg(tc.warning).bold(),
+            )],
             " SIM ",
-            Style::default().fg(tc.bg).bg(tc.warning).bold(),
         ));
     }
-    hw_spans.extend([
-        Span::styled(" CPU: ", Style::default().fg(tc.muted)),
-        Span::styled(
-            format!(
-                "{} ({} cores)",
-                app.specs.cpu_name, app.specs.total_cpu_cores
-            ),
-            Style::default().fg(tc.fg),
-        ),
-        Span::styled("  │  ", Style::default().fg(tc.muted)),
-        Span::styled("RAM: ", Style::default().fg(tc.muted)),
-        Span::styled(
-            format!(
-                "{:.1} GB avail / {:.1} GB total{}",
-                app.specs.available_ram_gb,
-                app.specs.total_ram_gb,
-                if is_running_in_wsl() { " (WSL)" } else { "" }
-            ),
-            Style::default().fg(tc.accent),
-        ),
-        Span::styled("  │  ", Style::default().fg(tc.muted)),
-        Span::styled(
-            gpu_info,
-            if app.bench_hw_label.is_some() {
-                Style::default().fg(tc.warning).bold()
-            } else {
-                Style::default().fg(tc.accent_secondary)
-            },
-        ),
-    ]);
-    let hardware_line = Line::from(hw_spans);
+    let cpu_value = format!(
+        "{} ({} cores)",
+        app.specs.cpu_name, app.specs.total_cpu_cores
+    );
+    let cpu_text = format!(" CPU: {}", cpu_value);
+    hardware.push(bar_item(
+        vec![
+            Span::styled(" CPU: ", Style::default().fg(tc.muted)),
+            Span::styled(cpu_value, Style::default().fg(tc.fg)),
+        ],
+        &cpu_text,
+    ));
+    let ram_value = format!(
+        "{:.1} GB avail / {:.1} GB total{}",
+        app.specs.available_ram_gb,
+        app.specs.total_ram_gb,
+        if is_running_in_wsl() { " (WSL)" } else { "" }
+    );
+    let ram_text = format!("RAM: {}", ram_value);
+    hardware.push(bar_item(
+        vec![
+            Span::styled("RAM: ", Style::default().fg(tc.muted)),
+            Span::styled(ram_value, Style::default().fg(tc.accent)),
+        ],
+        &ram_text,
+    ));
+    let gpu_style = if app.bench_hw_label.is_some() {
+        Style::default().fg(tc.warning).bold()
+    } else {
+        Style::default().fg(tc.accent_secondary)
+    };
+    hardware.push(bar_item(
+        vec![Span::styled(gpu_info.clone(), gpu_style)],
+        &gpu_info,
+    ));
 
-    let mut provider_spans = vec![
-        Span::styled(" ", Style::default()),
-        Span::styled(ollama_info, Style::default().fg(ollama_color)),
-        Span::styled("  │  ", Style::default().fg(tc.muted)),
-        Span::styled(mlx_info, Style::default().fg(mlx_color)),
-        Span::styled("  │  ", Style::default().fg(tc.muted)),
-        Span::styled(llamacpp_info, Style::default().fg(llamacpp_color)),
-        Span::styled("  │  ", Style::default().fg(tc.muted)),
-        Span::styled(docker_mr_info, Style::default().fg(docker_mr_color)),
-        Span::styled("  │  ", Style::default().fg(tc.muted)),
-        Span::styled(lmstudio_info, Style::default().fg(lmstudio_color)),
-        Span::styled("  │  ", Style::default().fg(tc.muted)),
-        Span::styled(vllm_info, Style::default().fg(vllm_color)),
-        Span::styled("  │  ", Style::default().fg(tc.muted)),
-        Span::styled(ramalama_info, Style::default().fg(ramalama_color)),
-    ];
-
+    let mut providers = Vec::new();
+    for (info, color) in [
+        (ollama_info, ollama_color),
+        (mlx_info, mlx_color),
+        (llamacpp_info, llamacpp_color),
+        (docker_mr_info, docker_mr_color),
+        (lmstudio_info, lmstudio_color),
+        (vllm_info, vllm_color),
+        (ramalama_info, ramalama_color),
+    ] {
+        providers.push(bar_item(
+            vec![Span::styled(info.clone(), Style::default().fg(color))],
+            &info,
+        ));
+    }
     if app.backend_hidden_count > 0 {
-        provider_spans.push(Span::styled("  │  ", Style::default().fg(tc.muted)));
-        provider_spans.push(Span::styled(
-            format!(
-                "{} model{} hidden (incompatible backend)",
-                app.backend_hidden_count,
-                if app.backend_hidden_count == 1 {
-                    ""
-                } else {
-                    "s"
-                }
-            ),
-            Style::default().fg(tc.muted),
+        let hidden = format!(
+            "{} model{} hidden (incompatible backend)",
+            app.backend_hidden_count,
+            if app.backend_hidden_count == 1 {
+                ""
+            } else {
+                "s"
+            }
+        );
+        providers.push(bar_item(
+            vec![Span::styled(hidden.clone(), Style::default().fg(tc.muted))],
+            &hidden,
         ));
     }
+    (hardware, providers)
+}
 
-    let provider_line = Line::from(provider_spans);
+/// Packs items into rows of at most `width` columns, breaking only between items and never splitting one.
+fn wrap_system_bar_items(
+    items: &[SystemBarItem],
+    width: usize,
+    separator_style: Style,
+    indent: Option<&Span<'static>>,
+) -> Vec<Vec<Span<'static>>> {
+    let sep_width = UnicodeWidthStr::width(SYSTEM_BAR_SEPARATOR);
+    let indent_width = indent.map_or(0, |span| UnicodeWidthStr::width(span.content.as_ref()));
+    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut row: Vec<Span<'static>> = Vec::new();
+    let mut row_width = 0usize;
+    if let Some(span) = indent {
+        row.push(span.clone());
+        row_width = indent_width;
+    }
+    let mut items_in_row = 0usize;
+    for (spans, item_width) in items {
+        if items_in_row > 0 && row_width + sep_width + item_width > width {
+            rows.push(std::mem::take(&mut row));
+            row_width = 0;
+            if let Some(span) = indent {
+                row.push(span.clone());
+                row_width = indent_width;
+            }
+            items_in_row = 0;
+        }
+        if items_in_row > 0 {
+            row.push(Span::styled(SYSTEM_BAR_SEPARATOR, separator_style));
+            row_width += sep_width;
+        }
+        row.extend(spans.iter().cloned());
+        row_width += item_width;
+        items_in_row += 1;
+    }
+    if items_in_row > 0 {
+        rows.push(row);
+    }
+    rows
+}
 
-    let text = Text::from(vec![hardware_line, provider_line]);
+fn system_bar_lines(app: &App, tc: &ThemeColors, inner_width: usize) -> Vec<Line<'static>> {
+    let (hardware, providers) = system_bar_items(app, tc);
+    let separator_style = Style::default().fg(tc.muted);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for row in wrap_system_bar_items(&hardware, inner_width, separator_style, None) {
+        lines.push(Line::from(row));
+    }
+    let indent = Span::raw(" ");
+    for row in wrap_system_bar_items(&providers, inner_width, separator_style, Some(&indent)) {
+        lines.push(Line::from(row));
+    }
+    lines
+}
+
+fn system_bar_height(app: &App, width: u16) -> u16 {
+    let tc = app.theme.colors();
+    let inner_width = width.saturating_sub(2) as usize;
+    let rows = system_bar_lines(app, &tc, inner_width)
+        .len()
+        .clamp(2, MAX_SYSTEM_BAR_CONTENT_ROWS);
+    rows as u16 + 2
+}
+
+fn draw_system_bar(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let mut lines = system_bar_lines(app, tc, inner_width);
+    lines.truncate(area.height.saturating_sub(2) as usize);
+    let text = Text::from(lines);
 
     let block = Block::default()
         .borders(Borders::ALL)
