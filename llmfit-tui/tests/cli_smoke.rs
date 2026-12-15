@@ -2235,6 +2235,39 @@ fn recommend_models_rejects_an_unknown_name_and_ignores_duplicates() {
 }
 
 #[test]
+fn recommend_models_rejects_a_list_with_no_names() {
+    for empty in ["", ",", " , "] {
+        let output = Command::cargo_bin("llmfit")
+            .expect("failed to locate llmfit test binary")
+            .args([
+                "--no-dashboard",
+                "--json",
+                "--profile",
+                "nvidia-rtx-4090",
+                "recommend",
+                "--models",
+            ])
+            .arg(empty)
+            .output()
+            .expect("failed to run llmfit");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "--models {empty:?} must fail instead of ranking the whole catalog"
+        );
+        let error: Value =
+            serde_json::from_slice(&output.stdout).expect("error path did not emit JSON");
+        assert_eq!(error["error"]["kind"], "empty_model_list");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("--models")),
+            "the error should name the flag it rejected: {error}"
+        );
+    }
+}
+
+#[test]
 fn recommend_models_shows_a_too_tight_model_unless_min_fit_is_given() {
     let baseline = recommend_on_rtx_4090(&["recommend", "-n", "1"]);
     let baseline: Value = serde_json::from_slice(&baseline).expect("recommend did not emit JSON");

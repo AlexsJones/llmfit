@@ -822,7 +822,7 @@ AGENT USAGE:
   llmfit recommend --runtime mlx --capability vision
   llmfit recommend --force-runtime llamacpp  # get llama.cpp results on Apple Silicon
   llmfit recommend --license apache-2.0,mit
-  llmfit recommend --models 'Qwen3-8B,Llama-3.1-8B'  # only an approved list
+  llmfit recommend --models 'Qwen/Qwen3-8B,meta-llama/Llama-3.1-8B'  # only an approved list
   llmfit recommend --output-llamacpp  # include llama.cpp commands in output
   llmfit --cluster recommend --family GLM-5.3  # best GLM-5.3 variant for the cluster
 
@@ -2675,6 +2675,19 @@ fn run_recommend(
                 std::process::exit(1);
             }
         }
+    }
+
+    // An explicit `--models` that names nothing (`--models ''`, `--models ','`)
+    // is a caller mistake, not an omitted flag: treating it as "no filter"
+    // would rank the whole catalog for a caller who meant to restrict it.
+    if models.is_some() && listed.is_empty() {
+        let message = "--models needs at least one model name";
+        if json && !csv {
+            display::display_json_error("empty_model_list", message);
+        } else {
+            eprintln!("Error: {}", message);
+        }
+        std::process::exit(1);
     }
 
     if let Some(family) = family {
