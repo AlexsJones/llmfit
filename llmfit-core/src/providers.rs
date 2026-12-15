@@ -218,33 +218,37 @@ impl OllamaProvider {
         }
     }
 
-    /// Probe each `/api/tags` endpoint once during startup.
-    /// Returns `(available, installed_models, count)`.
-    /// Try the fallback when the primary endpoint has no valid model list.
-    /// Save the fallback URL only after it returns a valid model list.
-    pub fn detect_with_installed(&mut self) -> (bool, HashSet<String>, usize) {
+    /// Probe each `/api/tags` endpoint at most once during startup. Adopt the
+    /// fallback only if it returns a valid list, then build both the runnable
+    /// tags and the catalog-matching names from the same response.
+    pub fn detect_with_installed_snapshot(&mut self) -> (bool, OllamaInstalledSnapshot) {
         let timeout = std::time::Duration::from_millis(800);
         let tags = if let Some(tags) = Self::fetch_tags(&self.base_url, timeout) {
             tags
         } else {
             let Some(fallback) = self.fallback_url.as_deref() else {
-                return (false, HashSet::new(), 0);
+                return (false, OllamaInstalledSnapshot::default());
             };
             let Some(tags) = Self::fetch_tags(fallback, timeout) else {
-                return (false, HashSet::new(), 0);
+                return (false, OllamaInstalledSnapshot::default());
             };
             self.base_url = fallback.to_string();
             self.fallback_url = None;
             tags
         };
-        let (set, count) = build_installed_set(tags.models);
-        (true, set, count)
+        (true, build_installed_snapshot(tags.models))
     }
 
-    /// Like `installed_models`, but also returns the true model count.
-    /// The HashSet may have fewer entries than 2*count due to family-name deduplication,
-    /// so `len() / 2` is unreliable for counting models.
-    pub fn installed_models_counted(&self) -> (HashSet<String>, usize) {
+    /// Compatibility helper for callers that use installed names only for
+    /// catalog matching. Inferred size aliases remain available here.
+    pub fn detect_with_installed(&mut self) -> (bool, HashSet<String>, usize) {
+        let (available, snapshot) = self.detect_with_installed_snapshot();
+        (available, snapshot.matching_names, snapshot.count)
+    }
+
+    /// Read actual Ollama tags and their catalog-matching names from the
+    /// first endpoint that returns a valid model list.
+    pub fn installed_snapshot(&self) -> OllamaInstalledSnapshot {
         let timeout = std::time::Duration::from_secs(5);
         let tags = Self::fetch_tags(&self.base_url, timeout).or_else(|| {
             self.fallback_url
@@ -252,9 +256,15 @@ impl OllamaProvider {
                 .and_then(|url| Self::fetch_tags(url, timeout))
         });
         let Some(tags) = tags else {
-            return (HashSet::new(), 0);
+            return OllamaInstalledSnapshot::default();
         };
-        build_installed_set(tags.models)
+        build_installed_snapshot(tags.models)
+    }
+
+    /// Return only real locally installed Ollama tags and their count.
+    pub fn installed_models_counted(&self) -> (HashSet<String>, usize) {
+        let snapshot = self.installed_snapshot();
+        (snapshot.tags, snapshot.count)
     }
 
     /// Best-effort check that a tag exists in Ollama's remote registry.
@@ -295,6 +305,20 @@ struct OllamaModelDetails {
     /// "8.2B" for `qwen3:latest`. Empty when the daemon omits it.
     #[serde(default)]
     parameter_size: String,
+}
+
+/// Actual Ollama tags plus the broader names used to match catalog entries.
+/// `tags` is safe to send back to Ollama; `matching_names` also contains
+/// inferred aliases and must not be treated as runnable tags.
+#[derive(Debug, Default)]
+pub struct OllamaInstalledSnapshot {
+    pub tags: HashSet<String>,
+    pub matching_names: HashSet<String>,
+    /// Names inferred from each actual tag, keyed by the exact `/api/tags`
+    /// name. This lets callers match a runnable tag to catalog entries without
+    /// mixing aliases from unrelated installed models.
+    pub matching_names_by_tag: HashMap<String, HashSet<String>>,
+    pub count: usize,
 }
 
 impl OllamaModel {
@@ -348,8 +372,10 @@ fn size_tokens_from_parameter_size(parameter_size: &str) -> Vec<String> {
 /// Only an untagged / `:latest` install, where the size genuinely is unknown,
 /// contributes a family stem — plus the sized alias its parameter count implies,
 /// so `qwen3:latest` still matches `Qwen/Qwen3-8B` specifically.
-fn build_installed_set(models: Vec<OllamaModel>) -> (HashSet<String>, usize) {
-    let mut set = HashSet::new();
+fn build_installed_snapshot(models: Vec<OllamaModel>) -> OllamaInstalledSnapshot {
+    let mut tags = HashSet::new();
+    let mut matching_names = HashSet::new();
+    let mut matching_names_by_tag = HashMap::new();
     let mut count = 0;
     for m in models {
         if m.is_cloud() {
@@ -357,20 +383,33 @@ fn build_installed_set(models: Vec<OllamaModel>) -> (HashSet<String>, usize) {
         }
         count += 1;
         let lower = m.name.to_lowercase();
-        set.insert(lower.clone());
+        tags.insert(lower.clone());
+        let mut tag_matching_names = HashSet::from([lower.clone()]);
 
         let (family, tag) = lower
             .split_once(':')
             .unwrap_or((lower.as_str(), OLLAMA_DEFAULT_TAG));
-        if tag != OLLAMA_DEFAULT_TAG {
-            continue;
+        if tag == OLLAMA_DEFAULT_TAG {
+            tag_matching_names.insert(family.to_string());
+            for size in size_tokens_from_parameter_size(&m.details.parameter_size) {
+                tag_matching_names.insert(format!("{family}:{size}"));
+            }
         }
-        set.insert(family.to_string());
-        for size in size_tokens_from_parameter_size(&m.details.parameter_size) {
-            set.insert(format!("{family}:{size}"));
-        }
+        matching_names.extend(tag_matching_names.iter().cloned());
+        matching_names_by_tag.insert(lower, tag_matching_names);
     }
-    (set, count)
+    OllamaInstalledSnapshot {
+        tags,
+        matching_names,
+        matching_names_by_tag,
+        count,
+    }
+}
+
+#[cfg(test)]
+fn build_installed_set(models: Vec<OllamaModel>) -> (HashSet<String>, usize) {
+    let snapshot = build_installed_snapshot(models);
+    (snapshot.matching_names, snapshot.count)
 }
 
 #[derive(serde::Deserialize)]
@@ -8142,6 +8181,31 @@ mod tests {
     }
 
     #[test]
+    fn test_ollama_validated_fallback_keeps_inferred_aliases_out_of_installed_tags() {
+        let primary = serve_fixture(r#"{"models":[{"name":"stale:7b","size":1},{"name":" "}]}"#);
+        let fallback = serve_fixture(
+            r#"{"models":[{"name":"qwen3:latest","size":1,"details":{"parameter_size":"8.2B"}}]}"#,
+        );
+        let mut provider = OllamaProvider {
+            base_url: primary,
+            fallback_url: Some(fallback.clone()),
+        };
+
+        let tags = HashSet::from(["qwen3:latest".to_string()]);
+        assert_eq!(provider.installed_models(), tags);
+        let (available, snapshot) = provider.detect_with_installed_snapshot();
+        assert!(available);
+        assert_eq!(provider.base_url, fallback);
+        assert_eq!(snapshot.count, 1);
+        assert_eq!(snapshot.tags, tags);
+        assert!(snapshot.matching_names.contains("qwen3:8b"));
+        assert_eq!(
+            snapshot.matching_names_by_tag["qwen3:latest"],
+            snapshot.matching_names
+        );
+    }
+
+    #[test]
     fn test_ollama_pull_uses_available_fallback() {
         let provider = OllamaProvider {
             base_url: serve_fixture("<html>not Ollama</html>"),
@@ -8918,6 +8982,18 @@ mod tests {
         assert!(installed.contains("qwen3:8b"));
         assert!(is_model_installed("Qwen/Qwen3-8B", &installed));
         assert!(!is_model_installed("Qwen/Qwen3-32B", &installed));
+    }
+
+    #[test]
+    fn latest_install_keeps_inferred_names_linked_to_its_real_tag() {
+        let snapshot = build_installed_snapshot(vec![ollama_entry_sized("qwen3:latest", "8.2B")]);
+        let names = snapshot.matching_names_by_tag.get("qwen3:latest").unwrap();
+
+        assert!(names.contains("qwen3:latest"));
+        assert!(names.contains("qwen3"));
+        assert!(names.contains("qwen3:8b"));
+        assert!(names.contains("qwen3:8.2b"));
+        assert!(!names.contains("qwen3:32b"));
     }
 
     #[test]
