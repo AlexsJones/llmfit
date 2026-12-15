@@ -822,6 +822,7 @@ AGENT USAGE:
   llmfit recommend --runtime mlx --capability vision
   llmfit recommend --force-runtime llamacpp  # get llama.cpp results on Apple Silicon
   llmfit recommend --license apache-2.0,mit
+  llmfit recommend --models 'Qwen3-8B,Llama-3.1-8B'  # only an approved list
   llmfit recommend --output-llamacpp  # include llama.cpp commands in output
   llmfit --cluster recommend --family GLM-5.3  # best GLM-5.3 variant for the cluster
 
@@ -836,17 +837,24 @@ AGENT USAGE:
   (deprecated). Add --codes for the machine codes; the next major release
   makes them the default.")]
     Recommend {
-        /// Limit number of recommendations
-        #[arg(short = 'n', long, default_value = "5")]
-        limit: usize,
+        /// Limit number of recommendations (default 5; every listed model
+        /// when --models is given)
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
 
         /// Filter by use case: general, coding, reasoning, chat, multimodal, embedding
         #[arg(long, value_name = "CATEGORY")]
         use_case: Option<String>,
 
+        /// Restrict the ranking to a comma-separated list of model names.
+        /// Every listed model is shown unless you pass --min-fit yourself
+        #[arg(long, value_name = "MODELS", conflicts_with = "family")]
+        models: Option<String>,
+
         /// Filter by minimum fit level: perfect, good, marginal
-        #[arg(long, default_value = "marginal")]
-        min_fit: String,
+        /// (default marginal, or none with --models)
+        #[arg(long)]
+        min_fit: Option<String>,
 
         /// Filter by inference runtime: mlx, llamacpp, vllm, bitnetcpp, any
         #[arg(long, default_value = "any")]
@@ -2615,10 +2623,22 @@ fn draw_boot_screen(
     Ok(())
 }
 
+/// Split a `--models a,b,c` value. Empty entries are dropped so a trailing
+/// comma or stray spaces are not an error.
+fn split_model_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn run_recommend(
-    limit: usize,
+    limit: Option<usize>,
     use_case: Option<String>,
-    min_fit: String,
+    models: Option<String>,
+    min_fit: Option<String>,
     runtime_filter: String,
     force_runtime: Option<String>,
     capability: Option<String>,
@@ -2633,6 +2653,29 @@ fn run_recommend(
 ) {
     let (specs, config) = detect_specs_and_config(overrides);
     let db = ModelDatabase::new();
+
+    // `--models` narrows the run to a caller-supplied list, so resolve the
+    // names against the catalog up front: an unknown name has to fail loudly
+    // rather than quietly rank nothing.
+    let mut listed: Vec<String> = Vec::new();
+    for name in models.as_deref().map(split_model_list).unwrap_or_default() {
+        match llmfit_core::plan::resolve_model_selector(db.get_all_models(), &name) {
+            Ok(model) => {
+                // A duplicate is not an error: rank each model once.
+                if !listed.iter().any(|seen| *seen == model.name) {
+                    listed.push(model.name.clone());
+                }
+            }
+            Err(message) => {
+                if json && !csv {
+                    display::display_json_error("unknown_model", &message);
+                } else {
+                    eprintln!("Error: {}", message);
+                }
+                std::process::exit(1);
+            }
+        }
+    }
 
     if let Some(family) = family {
         // The family ranking sizes every repo for vLLM and takes no profile
@@ -2649,8 +2692,8 @@ fn run_recommend(
         }
         run_recommend_family(
             &family,
-            limit,
-            &min_fit,
+            limit.unwrap_or(5),
+            min_fit.as_deref().unwrap_or("marginal"),
             &runtime_filter,
             capability.as_deref(),
             license.as_deref(),
@@ -2708,29 +2751,37 @@ fn run_recommend(
         ),
     };
 
-    // Filter by minimum fit level
-    let min_level = match min_fit.to_lowercase().as_str() {
-        "perfect" => llmfit_core::fit::FitLevel::Perfect,
-        "good" => llmfit_core::fit::FitLevel::Good,
-        "marginal" => llmfit_core::fit::FitLevel::Marginal,
-        other => {
-            eprintln!(
-                "Unknown --min-fit '{}'. Valid options: perfect, good, marginal",
-                other
-            );
-            std::process::exit(1);
-        }
+    // Filter by minimum fit level. `--min-fit` defaults to `marginal`, but a
+    // caller who listed models explicitly gets to see them even when they are
+    // too tight, so the default only applies without `--models`.
+    let min_level = match min_fit.as_deref().map(str::to_lowercase) {
+        None if listed.is_empty() => Some(llmfit_core::fit::FitLevel::Marginal),
+        None => None,
+        Some(value) => Some(match value.as_str() {
+            "perfect" => llmfit_core::fit::FitLevel::Perfect,
+            "good" => llmfit_core::fit::FitLevel::Good,
+            "marginal" => llmfit_core::fit::FitLevel::Marginal,
+            other => {
+                eprintln!(
+                    "Unknown --min-fit '{}'. Valid options: perfect, good, marginal",
+                    other
+                );
+                std::process::exit(1);
+            }
+        }),
     };
-    fits.retain(|f| match (min_level, f.fit_level) {
-        (llmfit_core::fit::FitLevel::Marginal, llmfit_core::fit::FitLevel::TooTight) => false,
-        (
-            llmfit_core::fit::FitLevel::Good,
-            llmfit_core::fit::FitLevel::TooTight | llmfit_core::fit::FitLevel::Marginal,
-        ) => false,
-        (llmfit_core::fit::FitLevel::Perfect, llmfit_core::fit::FitLevel::Perfect) => true,
-        (llmfit_core::fit::FitLevel::Perfect, _) => false,
-        _ => true,
-    });
+    if let Some(min_level) = min_level {
+        fits.retain(|f| match (min_level, f.fit_level) {
+            (llmfit_core::fit::FitLevel::Marginal, llmfit_core::fit::FitLevel::TooTight) => false,
+            (
+                llmfit_core::fit::FitLevel::Good,
+                llmfit_core::fit::FitLevel::TooTight | llmfit_core::fit::FitLevel::Marginal,
+            ) => false,
+            (llmfit_core::fit::FitLevel::Perfect, llmfit_core::fit::FitLevel::Perfect) => true,
+            (llmfit_core::fit::FitLevel::Perfect, _) => false,
+            _ => true,
+        });
+    }
 
     // Hide MLX-only models on non-Apple Silicon systems
     let is_apple_silicon =
@@ -2816,8 +2867,14 @@ fn run_recommend(
         fits.retain(|f| llmfit_core::models::matches_license_filter(&f.model.license, lic_str));
     }
 
+    // Rank within the listed set: every listed model survives unless `-n` or
+    // `--min-fit` asked for less.
+    if !listed.is_empty() {
+        fits.retain(|f| listed.iter().any(|name| *name == f.model.name));
+    }
+
     fits = llmfit_core::fit::rank_models_by_fit(fits);
-    fits.truncate(limit);
+    fits.truncate(limit.unwrap_or(if listed.is_empty() { 5 } else { usize::MAX }));
 
     if csv {
         display::display_csv_fits(&fits);
@@ -5023,6 +5080,7 @@ fn main() {
             Commands::Recommend {
                 limit,
                 use_case,
+                models,
                 min_fit,
                 runtime,
                 force_runtime,
@@ -5035,6 +5093,7 @@ fn main() {
                 run_recommend(
                     limit,
                     use_case,
+                    models,
                     min_fit,
                     runtime,
                     force_runtime,
