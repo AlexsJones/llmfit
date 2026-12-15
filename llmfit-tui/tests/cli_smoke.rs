@@ -1022,12 +1022,64 @@ fn concurrency_honors_global_context_cap() {
 #[cfg(unix)]
 #[test]
 fn list_into_a_closed_pipe_exits_without_a_panic() {
+    assert_quiet_on_closed_pipe(&["list"], &[]);
+}
+
+/// With no subcommand, `--cli`, `--json` and `--csv` print the fit table
+/// instead of opening the TUI, so they must end quietly on a closed pipe too.
+#[cfg(unix)]
+#[test]
+fn classic_table_into_a_closed_pipe_exits_without_a_panic() {
+    for flag in ["--cli", "--json", "--csv"] {
+        assert_quiet_on_closed_pipe(&["--no-dashboard", flag], &[]);
+    }
+}
+
+/// The classic table only prints, so it must not start the dashboard: a
+/// closed pipe ends the process before the dashboard could be stopped,
+/// leaving `serve` running and `dashboard.pid` behind.
+/// Linux-only: the data directory is redirected with XDG_DATA_HOME.
+#[cfg(target_os = "linux")]
+#[test]
+fn classic_table_does_not_start_the_dashboard() {
+    let data = std::env::temp_dir().join(format!("llmfit-no-dashboard-{}", std::process::id()));
+    std::fs::create_dir_all(&data).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let pid_file = data.join("llmfit").join("dashboard.pid");
+    for flag in ["--cli", "--csv"] {
+        assert_quiet_on_closed_pipe(
+            &[flag],
+            &[
+                ("XDG_DATA_HOME", data.to_str().unwrap()),
+                ("LLMFIT_DASHBOARD_HOST", "127.0.0.1"),
+                ("LLMFIT_DASHBOARD_PORT", &port),
+            ],
+        );
+        let started = std::fs::read_to_string(&pid_file).ok();
+        if let Some(pid) = &started {
+            // Stop the orphaned server before failing.
+            let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+            let _ = std::fs::remove_file(&pid_file);
+        }
+        assert_eq!(started, None, "{flag} started the dashboard");
+    }
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[cfg(unix)]
+fn assert_quiet_on_closed_pipe(args: &[&str], envs: &[(&str, &str)]) {
     use std::io::{BufRead, BufReader};
     use std::os::unix::process::ExitStatusExt;
     use std::process::Stdio;
 
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_llmfit"))
-        .arg("list")
+        .args(args)
+        .envs(envs.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1040,8 +1092,11 @@ fn list_into_a_closed_pipe_exits_without_a_panic() {
     let output = child.wait_with_output().expect("failed to wait for llmfit");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!stderr.contains("panicked"), "llmfit panicked: {stderr}");
-    assert_eq!(output.status.signal(), Some(libc::SIGPIPE));
+    assert!(
+        !stderr.contains("panicked"),
+        "{args:?}: llmfit panicked: {stderr}"
+    );
+    assert_eq!(output.status.signal(), Some(libc::SIGPIPE), "{args:?}");
 }
 
 /// `--cluster` with `--json` (or under `recommend`, which prints JSON by

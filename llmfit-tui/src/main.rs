@@ -4831,7 +4831,12 @@ fn main() {
             .error(clap::error::ErrorKind::ArgumentConflict, message)
             .exit();
     }
-    if !cli.tui && cli.command.as_ref().is_some_and(is_readonly_subcommand) {
+    let prints_only = match &cli.command {
+        Some(command) => is_readonly_subcommand(command),
+        // With no subcommand, --cli, --json and --csv print the fit table.
+        None => cli.cli || cli.json || cli.csv,
+    };
+    if !cli.tui && prints_only {
         restore_default_sigpipe();
     }
     configure_llama_cpp_path(cli.llama_cpp_path.as_deref());
@@ -4860,11 +4865,14 @@ fn main() {
                 Some(Commands::Recommend { json: true, .. })
             ),
     };
+    // Output that only prints must not start the dashboard: it would be
+    // killed as soon as the table is printed, and with the default SIGPIPE
+    // a closed pipe ends the process before `DashboardGuard` can clean up.
     let auto_dashboard = !cli.no_dashboard
         && (cli.tui
             || (!cli.json
                 && !matches!(cli.command.as_ref(), Some(Commands::Serve { .. }))
-                && !cli.command.as_ref().is_some_and(is_readonly_subcommand)))
+                && !prints_only))
         && !matches!(cli.command.as_ref(), Some(Commands::Cluster { .. }));
 
     let _dashboard_guard = if auto_dashboard {
