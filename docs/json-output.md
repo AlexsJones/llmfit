@@ -11,8 +11,9 @@ This describes the CLI documents printed by the current source
 `llmfit-tui/src/display.rs`, and the `bench` printers in
 `llmfit-tui/src/main.rs`). It is not the REST or MCP document. `llmfit serve`
 and the MCP tools emit machine codes for `fit_level`, `run_mode`, `runtime`,
-and `capabilities`. The CLI overlays display strings on those four keys.
-See [CLI display strings](#cli-display-strings).
+and `capabilities`. By default the CLI overlays display strings on those four
+keys. `--codes` turns the overlays off. See
+[CLI display strings](#cli-display-strings).
 
 `fit --json` and `info --json` reuse the same `system` object and the same
 model object as `recommend`. Their filters and envelopes differ; only the
@@ -229,13 +230,23 @@ model with no GPU is `CPU` and uses `min_ram_gb`.
 
 ### CLI display strings
 
-On this CLI document the following keys are display text. The REST API and
-MCP tools use the machine codes instead, and keep the display text under
-`fit_label`, `run_mode_label`, `runtime_label`, and capability labels. The
-CLI copies are load-bearing for existing scripts and stay as they are until
-an explicit deprecation.
+On this CLI document the following keys are display text by default. The
+REST API and MCP tools use the machine codes instead, and keep the display
+text under `fit_label`, `run_mode_label`, and `runtime_label`.
 
-| Key | CLI value | Machine code (not printed on this CLI key) |
+Add `--codes` to `fit`, `recommend`, or `info` with JSON output to get the
+machine codes on this document too (and to `concurrency`, see below). With `--codes`, the shared keys use the
+REST/MCP vocabulary, and `capabilities` carries the codes, the same as
+`capability_ids`. The CLI-only keys (`runnable`, `llamacpp_command`) stay.
+`--codes` with any other command, or without JSON output, is a usage error
+(exit 2).
+
+**Deprecation:** the display strings on these keys are deprecated. The next
+major release prints the machine codes by default. Read the display text
+from the `*_label` keys, or pass `--codes` now. See
+[#803](https://github.com/AlexsJones/llmfit/issues/803).
+
+| Key | CLI value | Machine code (printed on this key with `--codes`) |
 | --- | --- | --- |
 | `fit_level`, `fit_label` | `Perfect`, `Good`, `Marginal`, `Too Tight` | `perfect`, `good`, `marginal`, `too_tight` |
 | `run_mode`, `run_mode_label` | `GPU`, `TP`, `MoE`, `CPU+GPU`, `CPU` | `gpu`, `tensor_parallel`, `moe_offload`, `cpu_offload`, `cpu_only` |
@@ -248,6 +259,38 @@ because of `--min-fit`. `fit --json --show-incompatible` can emit
 
 Use `capability_ids` and `estimate_confidence` when you need a stable code.
 Do not switch on `fit_level` with the API's `too_tight` spelling.
+
+#### `concurrency --json`
+
+`llmfit concurrency --json` prints `fit_level` and `run_mode` as Rust variant
+names, a third vocabulary. These values are deprecated on the same schedule.
+Add `--codes` to get the machine codes above, with the display text under
+`fit_label` and `run_mode_label`. See
+[#1302](https://github.com/AlexsJones/llmfit/issues/1302).
+
+| Key | Default value | With `--codes` |
+| --- | --- | --- |
+| `fit_level` | `Perfect`, `Good`, `Marginal`, `TooTight` | `perfect`, `good`, `marginal`, `too_tight` |
+| `run_mode` | `Gpu`, `TensorParallel`, `MoeOffload`, `CpuOffload`, `CpuOnly` | `gpu`, `tensor_parallel`, `moe_offload`, `cpu_offload`, `cpu_only` |
+
+#### `concurrency --instances --json`
+
+`--instances` counts separate instances, each with its own weights and KV
+cache, instead of sessions sharing one copy
+([#542](https://github.com/AlexsJones/llmfit/issues/542)). The document is
+`{"model", "mode": "instances", "instances"}`, with no `fit_level` or
+`run_mode`, so `--codes` is refused with `--instances`. `instances` holds:
+
+| Key | Meaning |
+| --- | --- |
+| `requested_context`, `effective_context`, `clamped` | Context asked for and used, as in the session ladder |
+| `native_context` | Model's native window |
+| `kv_quant` | KV cache representation |
+| `pool_kind` | `gpu_cards` (one pool per card), `unified_memory` (one per machine, one per GPU in cluster mode) or `system_ram` (available RAM, wherever `fit` runs the model on the CPU only: no GPU with a known size, bitnet.cpp, or a model too large for a shared GPU pool smaller than RAM) |
+| `pool_basis` | `free` (free VRAM or available RAM) or `capacity` (free VRAM not reported for every card, or a hardware override) |
+| `pools_gb` | Size of each pool in GB |
+| `pooled_fallback` | Whether a row may count an instance against the pools' sum, split across GPUs: true on one machine with several cards, false in cluster mode (a split there must be a tensor-parallel layout) |
+| `rows[]` | One per quantization: `quant`, `per_instance_gb`, `instances`, `per_pool` (instances on each pool, empty when `pooled`), `pooled` (no single card holds one instance, so it is split across the cards), `left_over_gb` |
 
 ### Exit codes
 
@@ -336,7 +379,7 @@ A single target:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `ttft_ms` | number or null | Ollama: `prompt_eval_duration` converted from nanoseconds to milliseconds. OpenAI-compatible providers (vLLM, Ferrum, MLX, llama.cpp, LM Studio): always `null`. Streaming is not used. |
+| `ttft_ms` | number or null | Legacy key for Ollama prompt eval (`prompt_eval_duration` converted from nanoseconds to milliseconds). OpenAI-compatible providers (vLLM, Ferrum, MLX, llama.cpp, LM Studio): always `null`. |
 | `tps` | number | Output tokens per second for that run. Not pre-rounded. May exceed the plausible range; see `summary`. |
 | `total_ms` | number | Ollama prefers native `total_duration`; otherwise wall time. OpenAI-compatible providers use wall time after the body is read. |
 | `prompt_tokens` | number | Prompt tokens. Integer. |
@@ -347,12 +390,14 @@ A single target:
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `num_runs` | number | `runs.length`. Integer. |
-| `avg_ttft_ms` | number or null | Mean of the runs that reported `ttft_ms`. `null` when none did. |
+| `avg_ttft_ms` | number or null | Legacy key for mean prompt eval across runs that reported `ttft_ms`. `null` when none did. |
 | `avg_tps` | number | Mean of runs whose `tps` is finite, `> 0`, and `<= 10000`. `0.0` when none qualify. |
 | `min_tps` | number | Minimum plausible `tps`, or `0.0`. |
 | `max_tps` | number | Maximum plausible `tps`, or `0.0`. |
 | `avg_total_ms` | number | Mean of `total_ms`, including implausible runs. |
 | `avg_output_tokens` | number | Mean of `output_tokens`. |
+
+The standard benchmark uses non-streaming requests. Its legacy timing keys remain available for compatibility, including `avgTtftMs` in saved and shared community results. Historical community values may use other measurement methods. See [Benchmarking](benchmarking.md#step-3--run-the-benchmark) for the prompt eval measurement boundary.
 
 Implausible per-run `tps` values stay in `runs`. They are left out of
 `avg_tps`, `min_tps`, and `max_tps` only.

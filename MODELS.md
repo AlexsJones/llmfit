@@ -63,6 +63,14 @@ stay in the catalog for lookup/search — they just don't rank as a fit. See
 |-------|-----------|--------------|---------|----------|
 | [allenai/OLMo-2-0325-32B-Instruct](https://huggingface.co/allenai/OLMo-2-0325-32B-Instruct) | 32B | Q4_K_M | 4k | Fully open-source, instruction following |
 
+### Amazon
+
+| Model | Parameters | Quantization | Context | Use Case |
+|-------|-----------|--------------|---------|----------|
+| [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) | 1105.6B (MoE) | MXFP4 | 1M | Software engineering and agentic coding |
+| [Amazon-FMR/Ergo-mxfp8](https://huggingface.co/Amazon-FMR/Ergo-mxfp8) | 1105.6B (MoE) | MXFP8 | 1M | Software engineering and agentic coding |
+| [Amazon-FMR/Ergo-bf16](https://huggingface.co/Amazon-FMR/Ergo-bf16) | 1105.6B (MoE) | BF16 | 1M | Software engineering and agentic coding |
+
 ### Ant Group
 
 | Model | Parameters | Quantization | Context | Use Case |

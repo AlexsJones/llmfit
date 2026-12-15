@@ -114,7 +114,7 @@ Example response shape:
 
 `gpu_available_gb` is the VRAM free right now, pooled across discrete GPUs (from `nvidia-smi memory.free` and amdgpu's `mem_info_vram_used`); each `gpus[]` entry carries its own `free_vram_gb`. Both are `null` when a backend does not report it (Intel, Windows, older drivers) or after a hardware override. On Apple Silicon `gpu_available_gb` is instead Metal's wiring cap for the unified pool. `plan` grades GPU run paths against the free figure when it is known and against total VRAM otherwise.
 
-Each `gpus[]` entry also has `pcie_links`, one per card: its `nvidia-smi` `index`, the negotiated `generation` and `width`, and the card's `max_generation` and `max_width`. It is empty when not detected (non-NVIDIA GPUs, older drivers). GPUs lower the generation at idle, so only a `width` below `max_width` means a narrow link.
+Each `gpus[]` entry also has `pcie_links`, one per card: its `nvidia-smi` `index`, the negotiated `generation` and `width`, and the card's `max_generation` and `max_width`. NVIDIA links come from `nvidia-smi`; AMD and discrete Intel links come from Linux sysfs, with the width only and no `index`. It is empty when not detected (Intel integrated GPUs, other platforms, older drivers). GPUs lower the generation at idle, so only a `width` below `max_width` means a narrow link.
 
 ---
 
@@ -442,8 +442,11 @@ Add to your MCP client config (e.g. `claude_desktop_config.json`):
 | `recommend_models` | Top models for this hardware | `limit?`, `use_case?`, `min_fit?`, `runtime?`, `license?`, `sort?` |
 | `search_models` | Free-text model search | `query`, `limit?` |
 | `plan_hardware` | Hardware requirements for a model | `model`, `context?`, `quant?`, `target_tps?` |
+| `estimate_storage` | SSD size for a library of runnable models, same as `GET /api/v1/storage` | `keep?`, `selection?`, `os_reserve?`, `scratch?`, `headroom?`, `perfect?`, `search?` |
 | `get_runtimes` | Installed inference runtimes | None |
 | `get_installed_models` | Models in local runtimes | None |
+| `estimate_concurrency` | Sessions that fit per context length, or the largest context for a user count | `model`, `quant?`, `kv_quant?`, `context?`, `users?` |
+| `get_model_info` | One model's details and fit, by name or a part of it that matches one model | `model` |
 
 `plan_hardware` and `POST /api/v1/plan` return the shared plan estimate,
 including `disk_size_gb`: estimated weight storage in decimal GB at the

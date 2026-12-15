@@ -6,6 +6,7 @@ import datetime
 import email.message
 import http.client
 import io
+import json
 import sys
 import urllib.error
 from pathlib import Path
@@ -38,6 +39,7 @@ def test_preserves_architecture_when_config_fetch_misses():
         "num_attention_heads": 24,
         "num_key_value_heads": 8,
         "num_hidden_layers": 28,
+        "tie_word_embeddings": False,
         "context_length": 4194304,
         "hf_downloads": 89,
     }
@@ -46,6 +48,7 @@ def test_preserves_architecture_when_config_fetch_misses():
         "num_attention_heads": None,
         "num_key_value_heads": None,
         "num_hidden_layers": None,
+        "tie_word_embeddings": None,
         "context_length": 4096,
         "hf_downloads": 0,
     }
@@ -53,6 +56,8 @@ def test_preserves_architecture_when_config_fetch_misses():
     assert fresh["num_attention_heads"] == 24, restored
     assert fresh["num_key_value_heads"] == 8, restored
     assert fresh["num_hidden_layers"] == 28, restored
+    # False is a value, not a miss: an untied model must stay untied.
+    assert fresh["tie_word_embeddings"] is False, restored
     assert fresh["context_length"] == 4194304, restored
     assert fresh["license"] == "mit", restored
     assert "num_attention_heads" in restored
@@ -473,6 +478,12 @@ def test_detects_moe_under_family_specific_key_names():
     assert moe["is_moe"] and moe["num_experts"] == 288 and moe["active_experts"] == 8
     assert moe["active_parameters"] == 11_000_000_000
 
+    # Ergo: 256 routed experts, top-8, published 55B active (the estimate is ~88B).
+    ergo = {"num_experts": 256, "num_experts_per_tok": 8}
+    moe = detect_moe("Amazon-FMR/Ergo", ergo, "ergo", 1_105_550_933_760)
+    assert moe["is_moe"] and moe["num_experts"] == 256 and moe["active_experts"] == 8
+    assert moe["active_parameters"] == 55_000_000_000
+
 
 def test_arch_metadata_drops_unset_sentinels():
     # inclusionAI/LLaDA-UI: -1 failed the u32 parse of the whole catalog.
@@ -495,6 +506,22 @@ def test_arch_metadata_drops_unset_sentinels():
     # hidden_size < heads would derive 0 again; leave it null instead.
     arch = extract_arch_metadata({"hidden_size": 8, "num_attention_heads": 16, "head_dim": 0})
     assert arch["head_dim"] is None
+
+
+def test_arch_metadata_reads_tie_word_embeddings():
+    # #1339: Qwen3.8-27B is untied, so the GPU plan leaves its input
+    # embedding in RAM.
+    untied = {"tie_word_embeddings": False, "text_config": {"tie_word_embeddings": False}}
+    assert extract_arch_metadata(untied)["tie_word_embeddings"] is False
+    # A True at either level keeps the table on the GPU side of the estimate.
+    for top, text in [(True, False), (False, True)]:
+        mixed = {"tie_word_embeddings": top, "text_config": {"tie_word_embeddings": text}}
+        assert extract_arch_metadata(mixed)["tie_word_embeddings"] is True
+    # A config that does not say must not read as untied, which would shrink
+    # the GPU estimate on a guess.
+    assert extract_arch_metadata({})["tie_word_embeddings"] is None
+    # A string is not a flag: "false" must not read as untied either.
+    assert extract_arch_metadata({"tie_word_embeddings": "false"})["tie_word_embeddings"] is None
 
 
 def test_param_estimate_sees_the_same_experts_as_detection():
@@ -1178,6 +1205,163 @@ def test_native_fp4_repos_are_labelled_not_given_llamacpp_quants():
         }
     }
     assert shm.detect_quant_format("RedHatAI/Model-W4A16", w4)[1] not in ("NVFP4", "MXFP4")
+    # Amazon Ergo's primary repo is quant_method=mxfp4 but the name does not
+    # say so. gpt-oss keeps the llama.cpp placeholder.
+    ergo = {"quantization_config": {"quant_method": "mxfp4"}}
+    assert shm.detect_quant_format("Amazon-FMR/Ergo", ergo) == ("gguf", "MXFP4")
+    assert shm.detect_quant_format("openai/gpt-oss-20b", ergo) == ("gguf", "Q4_K_M")
+
+
+def test_ergo_checkpoint_metadata():
+    # MXFP8 safetensors.total counts one U8 scale per 32 FP8 weights.
+    mxfp8 = {
+        "parameters": {
+            "F32": 2_283_306_752,
+            "BF16": 20_935_868_416,
+            "F8_E4M3": 1_082_331_758_592,
+            "U8": 33_822_867_456,
+        },
+        "total": 1_139_373_801_216,
+    }
+    assert shm.safetensors_param_count(mxfp8) == 1_105_550_933_760
+    # No aggregate total: sum the dtype counts and drop the scales once.
+    # max(dtype) minus scales would be 1,048,508,891,136.
+    missing_total = {"parameters": mxfp8["parameters"]}
+    assert shm.safetensors_param_count(missing_total) == 1_105_550_933_760
+    # MXFP4's U8 figure is the packed expert count, not a 1/32 scale.
+    mxfp4 = {
+        "parameters": {"F32": 2_283_306_752, "BF16": 20_935_868_416, "U8": 1_082_331_758_592},
+        "total": 1_105_550_933_760,
+    }
+    assert shm.safetensors_param_count(mxfp4) == 1_105_550_933_760
+
+    arch = shm.extract_arch_metadata({
+        "hidden_size": 8192, "num_hidden_layers": 64, "num_attention_heads": 64,
+        "num_key_value_heads": 8, "head_dim": 128, "vocab_size": 262144,
+        "moe_intermediate_size": 4096, "shared_intermediate_size": 8192,
+        "max_position_embeddings": 1_048_576,
+    })
+    assert arch["shared_expert_intermediate_size"] == 8192
+    assert arch["num_hidden_layers"] == 64
+    assert shm.infer_context_length({
+        "max_position_embeddings": 1_048_576,
+    }) == 1_048_576
+
+    fmt, quant = shm.published_quant("Amazon-FMR/Ergo-bf16", "gguf", "Q4_K_M")
+    assert (fmt, quant) == ("gguf", "BF16")
+    fmt, quant = shm.published_quant("Amazon-FMR/Ergo-mxfp8", "gguf", "Q4_K_M")
+    assert (fmt, quant) == ("gguf", "MXFP8")
+    # Other MXFP8 siblings keep the Q4 estimate.
+    assert shm.published_quant("MiniMaxAI/MiniMax-M3-MXFP8", "gguf", "Q4_K_M") == (
+        "gguf", "Q4_K_M",
+    )
+    ram, rec = shm.estimate_ram(1_105_550_933_760, "MXFP8")
+    assert ram > 1200 and rec > ram
+    bf16_vram = shm.estimate_vram(1_105_550_933_760, "BF16")
+    assert bf16_vram > shm.estimate_vram(1_105_550_933_760, "MXFP8")
+
+
+_ERGO_MXFP4_CONFIG = {
+    "model_type": "ergo", "hidden_size": 8192, "num_hidden_layers": 64,
+    "vocab_size": 262144, "num_attention_heads": 64, "num_key_value_heads": 8,
+    "head_dim": 128, "num_experts": 256, "num_experts_per_tok": 8,
+    "moe_intermediate_size": 4096, "shared_intermediate_size": 8192,
+    "quantization_config": {"quant_method": "mxfp4"},
+}
+
+
+def test_ergo_reupload_is_capped_at_its_base_model_count():
+    base_repo = "Amazon-FMR/Ergo-bf16"
+    full_count = 1_105_550_933_760
+    metadata = {
+        "cardData": {"base_model": base_repo},
+        "config": {"model_type": "ergo"}, "pipeline_tag": "text-generation",
+        "downloads": 278, "likes": 0,
+    }
+
+    def response(payload):
+        return _FakeResponse(json.dumps(payload).encode(), None)
+
+    shm._REPO_PARAMS_CACHE.clear()
+    try:
+        with _FakeHF([
+            response({**metadata, "safetensors": {"total": full_count}}),
+            response(_ERGO_MXFP4_CONFIG),
+            response(_ERGO_MXFP4_CONFIG),
+            response({"safetensors": {"total": full_count}}),
+        ]) as hf:
+            original = shm.scrape_model("Amazon-FMR/Ergo")
+            mirror = shm._build_discovered_model({
+                **metadata, "id": "ml-resources/Ergo",
+                "_total_params": 598_207_921_920,
+            })
+        assert original["parameters_raw"] == full_count, original["parameter_count"]
+        assert mirror["parameters_raw"] == full_count, mirror["parameter_count"]
+        assert hf.requests.count(f"{shm.HF_API}/{base_repo}") == 1, hf.requests
+    finally:
+        shm._REPO_PARAMS_CACHE.clear()
+
+
+def test_param_estimate_reads_ergo_shared_intermediate_size():
+    assert estimate_params_from_arch(_ERGO_MXFP4_CONFIG) == 1_676_245_204_992
+
+
+def test_packed_count_rescue_survives_unavailable_base_metadata():
+    repo_id = "ml-resources/Ergo"
+    reported = 598_207_921_920
+    fallback = correct_packed_param_count(repo_id, reported, _ERGO_MXFP4_CONFIG)
+    base = "Amazon-FMR/Ergo-bf16"
+    url = f"{shm.HF_API}/{base}"
+    shm._REPO_PARAMS_CACHE.clear()
+    try:
+        with _FakeHF([
+            _http_error(url, 503),
+            _FakeResponse(b'{"safetensors": {"total": 1105550933760}}', None),
+            _FakeResponse(b'{"safetensors": {"total": 500000000000}}', None),
+        ]) as hf:
+            for unfit in ([base, "Amazon-FMR/Ergo"], {"id": base}, repo_id.upper()):
+                assert correct_packed_param_count(
+                    repo_id, reported, _ERGO_MXFP4_CONFIG, card_data={"base_model": unfit},
+                ) == fallback
+            assert not hf.requests
+
+            card = {"base_model": [base]}
+            assert correct_packed_param_count(
+                repo_id, reported, _ERGO_MXFP4_CONFIG, card_data=card,
+            ) == fallback
+            for _ in range(2):
+                assert correct_packed_param_count(
+                    repo_id, reported, _ERGO_MXFP4_CONFIG, card_data=card,
+                ) == 1_105_550_933_760
+            assert hf.requests == [url, url]
+
+            assert correct_packed_param_count(
+                repo_id, reported, _ERGO_MXFP4_CONFIG,
+                card_data={"base_model": "org/smaller-base"},
+            ) == fallback
+    finally:
+        shm._REPO_PARAMS_CACHE.clear()
+
+
+def test_packed_base_model_count_does_not_cap_the_rescue():
+    # A base that also stores packed weights reports the same understated
+    # count, so it says nothing about the logical size.
+    repo_id = "org/Qwen3.8-27B-AWQ-reupload"
+    reported = 7_839_289_360
+    quantized = {"text_config": _QWEN38_27B_TEXT,
+                 "quantization_config": {"quant_method": "compressed-tensors"}}
+    fallback = correct_packed_param_count(repo_id, reported, quantized)
+    shm._REPO_PARAMS_CACHE.clear()
+    try:
+        with _FakeHF([
+            _FakeResponse(b'{"safetensors": {"total": 7839289360}}', None),
+        ]):
+            assert correct_packed_param_count(
+                repo_id, reported, quantized,
+                card_data={"base_model": "TelperionAI/Qwen3.8-27B-INT4-AWQ-GPTQ"},
+            ) == fallback
+    finally:
+        shm._REPO_PARAMS_CACHE.clear()
 
 
 def test_preserve_keeps_moe_fields_when_the_config_fetch_drops():
@@ -1245,6 +1429,7 @@ if __name__ == "__main__":
         test_llama3_rope_scaling_keeps_the_stated_window,
         test_detects_moe_under_family_specific_key_names,
         test_arch_metadata_drops_unset_sentinels,
+        test_arch_metadata_reads_tie_word_embeddings,
         test_param_estimate_sees_the_same_experts_as_detection,
         test_revalidation_ranks_uncorrectable_packed_counts_first,
         test_revalidation_flags_suspect_context_but_not_a_missing_date,
@@ -1277,6 +1462,11 @@ if __name__ == "__main__":
         test_hf_migration_timestamp_04_is_no_date,
         test_hf_migration_timestamp_05_is_no_date,
         test_native_fp4_repos_are_labelled_not_given_llamacpp_quants,
+        test_ergo_checkpoint_metadata,
+        test_ergo_reupload_is_capped_at_its_base_model_count,
+        test_param_estimate_reads_ergo_shared_intermediate_size,
+        test_packed_count_rescue_survives_unavailable_base_metadata,
+        test_packed_base_model_count_does_not_cap_the_rescue,
         test_preserve_keeps_moe_fields_when_the_config_fetch_drops,
         test_gated_llama_405b_gets_real_head_counts,
     ]

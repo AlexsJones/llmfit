@@ -11,6 +11,7 @@ The scoring model, speed estimation, and the model database.
    - **AMD** -- Detected via `rocm-smi`.
    - **Intel Arc** -- Discrete VRAM via sysfs, integrated via `lspci`.
    - **Apple Silicon** -- Unified memory via `system_profiler`. VRAM = system RAM.
+   - **Apple Silicon on Asahi Linux** -- Detected by the `asahi` DRM driver in sysfs and reported as a Vulkan GPU. VRAM = system RAM.
    - **Ascend** -- Detected via `npu-smi`.
    - **Backend detection** -- Automatically identifies the acceleration backend (CUDA, Metal, ROCm, SYCL, CPU ARM, CPU x86, Ascend) for speed estimation.
 
@@ -41,6 +42,8 @@ The scoring model, speed estimation, and the model database.
 
    The bandwidth lookup table covers ~80 GPUs across NVIDIA (consumer + datacenter), AMD (RDNA + CDNA), and Apple Silicon families. Bandwidth resolves in one place, in this order: an explicit `gpu_bandwidth_gbps_override`, then the GPU-name table, then nothing -- in which case the per-backend constant below is used. Setting the override is how you get a roofline estimate for a card the table doesn't know, or reproduce someone else's number on hardware you don't have. Whichever value was used is reported back in `estimate_basis.gpu_bandwidth_gbps`, so any estimate can be checked.
 
+   The Apple Silicon entries describe llama.cpp and MLX on Metal. Under Asahi Linux the same GPU runs through Mesa's Vulkan driver, which is much slower on the larger chips, so there it gets the Vulkan constant below, or the chip's bandwidth estimate when that is lower.
+
    For unrecognized GPUs, llmfit falls back to per-backend speed constants:
 
    | Backend      | Speed constant |
@@ -48,6 +51,7 @@ The scoring model, speed estimation, and the model database.
    | CUDA         | 220            |
    | Metal        | 160            |
    | ROCm         | 180            |
+   | Vulkan       | 150            |
    | SYCL         | 100            |
    | CPU (ARM)    | 90             |
    | CPU (x86)    | 70             |

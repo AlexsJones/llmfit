@@ -9,7 +9,7 @@ use llmfit_core::providers::{
 };
 use llmfit_core::quality;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::{cmp, thread};
@@ -133,6 +133,7 @@ pub enum InputMode {
     FilterPopup,
     Benchmarks,
     BenchOffer,
+    ClusterPlan,
 }
 
 /// Fields in the Filter Popup modal.
@@ -316,10 +317,12 @@ pub enum BenchViewMode {
 pub enum BenchMsg {
     Progress(String),
     ModelStarted(String),
+    /// One test finished: its result as the cache keeps it, and the whole
+    /// response, which the result only previews.
     TestDone {
         model: String,
-        role: String,
-        test_name: String,
+        result: quality::QualityResult,
+        response: String,
     },
     RoleDone {
         model: String,
@@ -337,16 +340,58 @@ pub enum BenchMsg {
 /// What the live-bench cache on disk allows when the view opens.
 #[derive(Debug, PartialEq, Eq)]
 enum BenchCacheLoad {
-    /// No cache, unreadable, or written for a different set of installed models.
+    /// No cache, or one that can't be read.
     Unusable,
     /// Every installed model has a result.
     Complete,
-    /// The run was stopped or the app quit before it finished: these
-    /// installed models have no result yet.
+    /// These installed models have no result yet: the run was stopped, the
+    /// app quit before it finished, or they were installed since.
     Partial(Vec<String>),
 }
 
-/// Bench `models` one after another, reporting progress on `tx`.
+/// How many characters of a response a bench result keeps as its preview,
+/// the only part of it that is saved in the cache.
+pub(crate) const BENCH_PREVIEW_CHARS: usize = 150;
+
+/// Rows the bench detail pane shows above the tests of a model that is
+/// still running: its name and how many tests are done.
+pub(crate) const BENCH_LIVE_SUMMARY_ROWS: usize = 2;
+
+/// Rows the bench detail pane shows above the tests of a finished model:
+/// name, overall scores, a blank row, the header and rule of the role
+/// table, then one row per role.
+pub(crate) fn bench_summary_rows(roles: usize) -> usize {
+    5 + roles
+}
+
+/// Two JSON values are the same but for the last digits of their numbers.
+/// A number written to the cache and read back can come out a hair off, so
+/// a result is compared to its saved copy with this, not with `==`. Scores
+/// and timings of another run differ by far more.
+fn json_same_but_for_rounding(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => match (x.as_f64(), y.as_f64()) {
+            (Some(x), Some(y)) => (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0),
+            _ => x == y,
+        },
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y)
+                    .all(|(x, y)| json_same_but_for_rounding(x, y))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(key, x)| y.get(key).is_some_and(|y| json_same_but_for_rounding(x, y)))
+        }
+        _ => a == b,
+    }
+}
+
+/// Bench `models` one after another, reporting progress on `tx`. Every
+/// finished test is sent with its whole response.
 ///
 /// `cancel` is checked before every test. Once it is set the worker sends
 /// `BenchMsg::Stopped` and returns: the model in flight is dropped, the ones
@@ -377,13 +422,13 @@ fn run_bench_worker<G>(
                 }
                 let max_tok = test_def.max_tokens.unwrap_or(1024);
                 let temp = test_def.temperature.unwrap_or(0.3);
-                let result = match generate(model, &test_def.prompt, max_tok, temp) {
+                let (result, response) = match generate(model, &test_def.prompt, max_tok, temp) {
                     Ok(resp) => {
                         let q = quality::evaluate_response(&resp.text, &test_def.rules);
                         let sw = test_def.speed_weight.unwrap_or(1.0);
                         let sn = (resp.tok_per_sec / 3.0).min(10.0);
                         let comp = (q * 2.0 + sn * sw) / (2.0 + sw);
-                        quality::QualityResult {
+                        let result = quality::QualityResult {
                             test_name: test_def.name.clone(),
                             role: role_name.clone(),
                             quality: q,
@@ -392,27 +437,31 @@ fn run_bench_worker<G>(
                             wall_time_sec: resp.wall_time_sec,
                             ttft_ms: resp.ttft_ms,
                             composite: comp,
-                            response_preview: resp.text.chars().take(150).collect(),
+                            response_preview: resp.text.chars().take(BENCH_PREVIEW_CHARS).collect(),
                             error: None,
-                        }
+                        };
+                        (result, resp.text)
                     }
-                    Err(e) => quality::QualityResult {
-                        test_name: test_def.name.clone(),
-                        role: role_name.clone(),
-                        quality: 0.0,
-                        tok_per_sec: 0.0,
-                        eval_tokens: 0,
-                        wall_time_sec: 0.0,
-                        ttft_ms: None,
-                        composite: 0.0,
-                        response_preview: String::new(),
-                        error: Some(e),
-                    },
+                    Err(e) => (
+                        quality::QualityResult {
+                            test_name: test_def.name.clone(),
+                            role: role_name.clone(),
+                            quality: 0.0,
+                            tok_per_sec: 0.0,
+                            eval_tokens: 0,
+                            wall_time_sec: 0.0,
+                            ttft_ms: None,
+                            composite: 0.0,
+                            response_preview: String::new(),
+                            error: Some(e),
+                        },
+                        String::new(),
+                    ),
                 };
                 let _ = tx.send(BenchMsg::TestDone {
                     model: model.clone(),
-                    role: role_name.clone(),
-                    test_name: test_def.name.clone(),
+                    result: result.clone(),
+                    response,
                 });
                 role_results.push(result);
             }
@@ -502,6 +551,14 @@ pub enum BenchOfferState {
 /// stem into the Ollama candidate heuristics would match whole families.
 fn bench_target_matches(target_model: &str, hf_name: &str) -> bool {
     llmfit_core::providers::tag_matches_model(target_model, hf_name)
+}
+
+/// Does a main-list row show this installed Ollama tag? Matched like the
+/// Installed column, parameter count included, so a row for the 671B
+/// DeepSeek-R1 doesn't take in an installed `deepseek-r1:14b`.
+fn listed_row_matches_tag(model: &LlmModel, tag: &str) -> bool {
+    let tag = HashSet::from([tag.to_lowercase()]);
+    llmfit_core::providers::is_model_installed_sized(&model.name, model.known_params_b(), &tag)
 }
 
 /// Body of the bench-offer worker thread: find the selected model on a running
@@ -599,10 +656,10 @@ fn bench_offer_worker(
         }
     };
 
-    let ttft = result
+    let prompt_eval = result
         .summary
         .avg_ttft_ms
-        .map(|v| format!("{:.0} ms TTFT, ", v))
+        .map(|v| format!("{:.0} ms prompt eval, ", v))
         .unwrap_or_default();
     let summary = format!(
         "{}: {:.1} tok/s avg ({:.1}–{:.1}), {}{} runs via {}",
@@ -610,7 +667,7 @@ fn bench_offer_worker(
         result.summary.avg_tps,
         result.summary.min_tps,
         result.summary.max_tps,
-        ttft,
+        prompt_eval,
         result.summary.num_runs,
         provider,
     );
@@ -996,6 +1053,43 @@ pub(crate) fn matched_gguf_provider<'a>(
         .map(|gs| gs.provider.as_str())
 }
 
+/// A Cluster Plan setting that Tab can move to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClusterPlanField {
+    Models,
+    Layout,
+    Tp,
+    Precision,
+    Nodes,
+    Fit,
+    Context,
+    Kv,
+    Users,
+}
+
+impl ClusterPlanField {
+    pub const ALL: [ClusterPlanField; 9] = [
+        ClusterPlanField::Models,
+        ClusterPlanField::Layout,
+        ClusterPlanField::Tp,
+        ClusterPlanField::Precision,
+        ClusterPlanField::Nodes,
+        ClusterPlanField::Fit,
+        ClusterPlanField::Context,
+        ClusterPlanField::Kv,
+        ClusterPlanField::Users,
+    ];
+}
+
+/// How a key changes a setting: the letter keys cycle and wrap, the arrow
+/// keys go up or down and stop at the ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Cycle,
+    Up,
+    Down,
+}
+
 pub struct App {
     pub should_quit: bool,
     pub input_mode: InputMode,
@@ -1026,6 +1120,9 @@ pub struct App {
     pub table_state: TableState,
     pub table_follow_selection: bool,
     pub last_model_click: Option<(std::time::Instant, usize, u16)>,
+    /// A key or click read while draining a wheel burst. It waits for the
+    /// next frame, so it acts on the screen the user saw.
+    pub deferred_event: Option<crossterm::event::Event>,
     // TUI-only sort columns
     pub header_sort_column: Option<usize>,
 
@@ -1208,7 +1305,19 @@ pub struct App {
     // Live inference-bench view (llmfit bench — distinct from community benchmarks above)
     pub show_bench: bool,
     pub bench_model_status: Vec<BenchModelStatus>,
+    /// Installed models left out of bench runs: Space in the bench view, or
+    /// `o` to keep only the ones the main list shows. Saved in the cache.
+    pub bench_skipped: BTreeSet<String>,
     pub bench_results: Vec<quality::ModelQualityResult>,
+    /// The model the running bench is on, empty between models.
+    pub bench_live_model: String,
+    /// Tests that model has finished, shown in its detail pane until
+    /// `ModelDone` brings the full result.
+    pub bench_live_tests: Vec<quality::QualityResult>,
+    /// Whole responses of the tests run in this session, per model, in the
+    /// order of the model's test results. Kept in memory only: the cache
+    /// saves the preview of each result.
+    pub bench_responses: HashMap<String, Vec<String>>,
     pub bench_routing: Vec<quality::RoutingRecommendation>,
     pub bench_runner_ups: Vec<quality::RoutingRecommendation>,
     pub bench_running: bool,
@@ -1224,8 +1333,6 @@ pub struct App {
     bench_rx: Option<mpsc::Receiver<BenchMsg>>,
     /// Set to stop the running bench worker after its current test.
     bench_cancel: Option<Arc<AtomicBool>>,
-    /// The view was reopened while a stop was pending: resume on `Stopped`.
-    bench_resume_after_stop: bool,
     /// In-flight leaderboard fetch; the HTTP call runs on a worker thread so
     /// a slow or unreachable API can't freeze the UI.
     bench_fetch_rx:
@@ -1252,6 +1359,68 @@ pub struct App {
     pub bench_offer_share_note: Option<String>,
     pub bench_offer_error: Option<String>,
     bench_offer_rx: Option<mpsc::Receiver<BenchOfferMsg>>,
+
+    // Cluster plan view (`K`): rank a model family against the saved
+    // cluster.toml, with a GPU grid showing the chosen TP/PP shard.
+    pub show_cluster_plan: bool,
+    /// The family being planned; empty until the user types one.
+    pub cluster_plan_family: String,
+    /// True while `cluster_plan_family` is capturing keystrokes.
+    pub cluster_plan_family_active: bool,
+    /// The text before the current edit, which Esc puts back.
+    cluster_plan_family_before: String,
+    /// Catalog family names the picker searches. Filled on the first edit.
+    cluster_plan_names: llmfit_core::family::FamilyIndex,
+    /// Names matching the model being typed, best first.
+    cluster_plan_suggestions: Vec<String>,
+    /// The highlighted suggestion. `None` keeps the text as typed.
+    cluster_plan_suggestion: Option<usize>,
+    /// The setting Tab has moved to; the arrow keys change it.
+    pub cluster_plan_focus: ClusterPlanField,
+    /// Loaded once on entry and replaced wholesale by `r` (refresh).
+    cluster_plan_config: Option<llmfit_core::cluster::ClusterConfig>,
+    /// The pool the last plan was made against: the saved cluster, or its
+    /// first `cluster_plan_nodes` GPU nodes. The GPU grid draws this.
+    cluster_plan_planned: Option<llmfit_core::cluster::ClusterConfig>,
+    /// Last-computed ranking + concurrency for `cluster_plan_family`.
+    cluster_plan_variants: Vec<llmfit_core::family::PlannedVariant>,
+    /// The model catalog the plans are ranked from. Parsed on the first plan
+    /// and kept, so a settings key does not re-parse it.
+    cluster_plan_db: Option<ModelDatabase>,
+    /// Per-GPU VRAM from `--memory` at launch. It stands in for a saved
+    /// cluster's missing `gpu_vram_gb`, as it does for `cluster plan`.
+    pub cluster_plan_gpu_memory_gb: Option<f64>,
+    pub cluster_plan_cursor: usize,
+    /// Set when there is no saved cluster, or the family has no match; shown
+    /// in the view instead of an empty grid.
+    pub cluster_plan_error: Option<String>,
+    // Planning settings, the same knobs `llmfit cluster plan` takes. Each
+    // defaults to what the CLI does without its flag.
+    /// `None` ranks every served precision (`--precision`).
+    pub cluster_plan_precision: Option<llmfit_core::family::ServedPrecision>,
+    /// `None` plans against every GPU node (`--nodes`).
+    pub cluster_plan_nodes: Option<usize>,
+    /// Lowest fit level shown (`--min-fit`).
+    pub cluster_plan_min_fit: llmfit_core::fit::FitLevel,
+    /// `None` uses the default context ladder (`--context`).
+    pub cluster_plan_context: Option<u32>,
+    /// KV cache quantization (`--kv-quant`).
+    pub cluster_plan_kv: llmfit_core::models::KvQuant,
+    /// `None` shows no concurrency-for-users line (`--users`).
+    pub cluster_plan_users: Option<u32>,
+    /// True lays the family out as replicas (`cluster plan --replicas max`);
+    /// false sizes one copy over the widest split that fits.
+    pub cluster_plan_replicas: bool,
+    /// The replicas' tensor-parallel size (`--tp`). `None` gives each
+    /// variant the narrowest group that holds it on one node.
+    pub cluster_plan_tp: Option<u32>,
+    /// With `cluster_plan_replicas`: each variant's placement, in the order
+    /// of `cluster_plan_variants`, and why a narrower group was not used.
+    cluster_plan_packings: Vec<(llmfit_core::placement::Packing, Option<String>)>,
+    /// Set when the family box names several models joined by `+`: where
+    /// they all go (`cluster place`). `cluster_plan_variants` then holds one
+    /// entry per model, in the order typed.
+    cluster_plan_placement: Option<llmfit_core::placement::MultiPacking>,
 
     // Background provider detection
     provider_detection_rx: mpsc::Receiver<ProviderDetectionMsg>,
@@ -1481,6 +1650,9 @@ impl App {
             "MoE".to_string(),
             "CPU+GPU".to_string(),
             "CPU".to_string(),
+            "TP".to_string(),
+            "PP".to_string(),
+            "TP+PP".to_string(),
         ];
         let mut selected_run_modes = vec![true; model_run_modes.len()];
 
@@ -1611,6 +1783,7 @@ impl App {
             table_state: TableState::default(),
             table_follow_selection: true,
             last_model_click: None,
+            deferred_event: None,
             header_sort_column: match saved.sort_column.as_deref() {
                 Some("Inst") => Some(1),
                 Some("Model") => Some(2),
@@ -1765,7 +1938,11 @@ impl App {
             // Live inference-bench view
             show_bench: false,
             bench_model_status: Vec::new(),
+            bench_skipped: BTreeSet::new(),
             bench_results: Vec::new(),
+            bench_live_model: String::new(),
+            bench_live_tests: Vec::new(),
+            bench_responses: HashMap::new(),
             bench_routing: Vec::new(),
             bench_runner_ups: Vec::new(),
             bench_running: false,
@@ -1780,7 +1957,6 @@ impl App {
             bench_tests_total: 0,
             bench_rx: None,
             bench_cancel: None,
-            bench_resume_after_stop: false,
             bench_fetch_rx: None,
             // Bench-offer modal
             bench_offer_state: BenchOfferState::Offer,
@@ -1796,6 +1972,31 @@ impl App {
             bench_offer_share_note: None,
             bench_offer_error: None,
             bench_offer_rx: None,
+            show_cluster_plan: false,
+            cluster_plan_family: String::new(),
+            cluster_plan_family_active: false,
+            cluster_plan_family_before: String::new(),
+            cluster_plan_names: llmfit_core::family::FamilyIndex::default(),
+            cluster_plan_suggestions: Vec::new(),
+            cluster_plan_suggestion: None,
+            cluster_plan_focus: ClusterPlanField::Models,
+            cluster_plan_config: None,
+            cluster_plan_planned: None,
+            cluster_plan_variants: Vec::new(),
+            cluster_plan_db: None,
+            cluster_plan_gpu_memory_gb: None,
+            cluster_plan_cursor: 0,
+            cluster_plan_error: None,
+            cluster_plan_precision: None,
+            cluster_plan_nodes: None,
+            cluster_plan_min_fit: llmfit_core::fit::FitLevel::Marginal,
+            cluster_plan_context: None,
+            cluster_plan_kv: llmfit_core::models::KvQuant::Fp16,
+            cluster_plan_users: None,
+            cluster_plan_replicas: false,
+            cluster_plan_tp: None,
+            cluster_plan_packings: Vec::new(),
+            cluster_plan_placement: None,
             provider_detection_rx,
             providers_loading: true,
         };
@@ -3082,15 +3283,904 @@ impl App {
         self.fetch_benchmarks();
     }
 
+    // ── Cluster plan view (`K`) ─────────────────────────────────────────────
+
+    /// Load the saved `cluster.toml`. `Ok(None)` and `Err` both clear the
+    /// config and set `cluster_plan_error`; the view still opens either way
+    /// so the message is visible rather than a silent empty screen.
+    fn load_cluster_plan_config(&mut self) {
+        match llmfit_core::cluster::ClusterConfig::load() {
+            Ok(Some(cfg)) => {
+                self.cluster_plan_config = Some(cfg);
+                self.cluster_plan_error = None;
+            }
+            Ok(None) => {
+                self.cluster_plan_config = None;
+                self.cluster_plan_error = Some(
+                    "No cluster configured. Run `llmfit cluster init` to set one up, then press r to refresh."
+                        .to_string(),
+                );
+            }
+            Err(e) => {
+                self.cluster_plan_config = None;
+                self.cluster_plan_error = Some(format!("Invalid cluster config: {e}"));
+            }
+        }
+    }
+
+    /// Re-rank `cluster_plan_family` against the loaded cluster config.
+    /// Clears the ranking (without an error) when there is no cluster or no
+    /// family typed yet — those are blank states the view renders as such,
+    /// not failures.
+    fn recompute_cluster_plan(&mut self) {
+        self.cluster_plan_lift_single_model_options();
+        self.cluster_plan_variants.clear();
+        self.cluster_plan_packings.clear();
+        self.cluster_plan_placement = None;
+        self.cluster_plan_cursor = 0;
+        self.cluster_plan_planned = None;
+        let Some(saved) = self.cluster_plan_config.clone() else {
+            return; // cluster_plan_error already set by load_cluster_plan_config
+        };
+        // The pool to plan against: the whole saved cluster, or its first N
+        // GPU nodes, the same way `cluster plan --nodes N` does it.
+        let planned = match self.cluster_plan_nodes {
+            None => saved.clone(),
+            Some(n) => match saved.first_gpu_nodes(n) {
+                Some(sub) => sub,
+                None => {
+                    self.cluster_plan_error = Some(format!(
+                        "The saved cluster has {} GPU-bearing node{}, not {n}.",
+                        saved.gpu_node_count(),
+                        if saved.gpu_node_count() == 1 { "" } else { "s" }
+                    ));
+                    return;
+                }
+            },
+        };
+        self.cluster_plan_planned = Some(planned.clone());
+        self.cluster_plan_error = None;
+        if self.cluster_plan_family.trim().is_empty() {
+            return;
+        }
+        // The checks `--cluster` and `cluster plan` make: a pool that mixes
+        // backends or has no VRAM figure cannot be planned.
+        let backends = planned.conflicting_backends();
+        if !backends.is_empty() {
+            self.cluster_plan_error = Some(format!(
+                "The cluster's GPU nodes name different backends ({}); tensor parallelism cannot span them. Use one backend in cluster.toml, then press r.",
+                backends.join(", ")
+            ));
+            return;
+        }
+        let unset_vram = match self.cluster_plan_gpu_memory_gb {
+            Some(_) => 0,
+            None => planned.zero_vram_gpu_nodes().len(),
+        };
+        if unset_vram > 0 {
+            self.cluster_plan_error = Some(format!(
+                "{unset_vram} GPU node{} in cluster.toml {} no gpu_vram_gb, so nothing can be sized. Set it per node and press r, or start llmfit with --memory <per-GPU VRAM>.",
+                if unset_vram == 1 { "" } else { "s" },
+                if unset_vram == 1 { "has" } else { "have" }
+            ));
+            return;
+        }
+        let mut specs = planned.to_system_specs();
+        if let Some(gb) = self.cluster_plan_gpu_memory_gb {
+            specs = specs.with_gpu_memory_override(gb);
+        }
+        if !matches!(
+            specs.backend,
+            llmfit_core::hardware::GpuBackend::Cuda | llmfit_core::hardware::GpuBackend::Rocm
+        ) || !specs.has_gpu
+        {
+            self.cluster_plan_error = Some(
+                "The saved cluster needs NVIDIA (CUDA) or AMD (ROCm) GPU nodes to rank vLLM variants."
+                    .to_string(),
+            );
+            return;
+        }
+        // Same calls as `run_cluster_plan`: `--context` both caps the fit and
+        // narrows the ladder to that one length.
+        let contexts: Vec<u32> = match self.cluster_plan_context {
+            Some(c) => vec![c],
+            None => llmfit_core::concurrency::DEFAULT_CONTEXT_LADDER.to_vec(),
+        };
+        let db = self.cluster_plan_db.get_or_insert_with(ModelDatabase::new);
+        // The page's context setting, capped by the launch `--max-context`
+        // as `cluster plan` caps `--context`.
+        let fit_context = match (self.cluster_plan_context, self.context_limit) {
+            (Some(c), Some(cap)) => Some(c.min(cap)),
+            (c, cap) => c.or(cap),
+        };
+        if (self.cluster_plan_replicas || self.cluster_plan_family.contains('+'))
+            && !planned.duplicate_gpu_hostnames().is_empty()
+        {
+            self.cluster_plan_error = Some(format!(
+                "More than one GPU node in cluster.toml is named {}, so a placement could not say which node a GPU is on. Give each node its own hostname, then press r.",
+                planned.duplicate_gpu_hostnames().join(", ")
+            ));
+            return;
+        }
+        // Several models joined by `+`: `cluster place`, one row per model.
+        if self.cluster_plan_family.contains('+') {
+            use llmfit_core::family::{WorkloadError, WorkloadSpec};
+            let mut workloads = Vec::new();
+            for part in self.cluster_plan_family.split('+') {
+                match WorkloadSpec::parse(part) {
+                    Ok(spec) => workloads.push(spec),
+                    Err(why) => {
+                        self.cluster_plan_error = Some(format!(
+                            "'{}': {why}. Write each model as FAMILY[,precision=8bit][,tp=N][,replicas=N|max], joined by +.",
+                            part.trim()
+                        ));
+                        return;
+                    }
+                }
+            }
+            let memory = self.cluster_plan_gpu_memory_gb;
+            match llmfit_core::family::place_workloads(
+                db.get_all_models(),
+                &planned,
+                &|pool| {
+                    let specs = pool.to_system_specs();
+                    match memory {
+                        Some(gb) => specs.with_gpu_memory_override(gb),
+                        None => specs,
+                    }
+                },
+                fit_context,
+                self.cluster_plan_min_fit,
+                &contexts,
+                self.cluster_plan_kv,
+                &workloads,
+            ) {
+                Ok(plan) => {
+                    self.cluster_plan_variants =
+                        plan.workloads.into_iter().map(|w| w.variant).collect();
+                    self.cluster_plan_placement = Some(plan.packing);
+                }
+                Err((index, error)) => {
+                    let family = workloads[index].family.trim();
+                    self.cluster_plan_error = Some(match error {
+                        WorkloadError::Ambiguous(names) => format!(
+                            "'{family}' names several different models. Name one, for example: {}.",
+                            names.join(", ")
+                        ),
+                        WorkloadError::NotFound(close) if close.is_empty() => {
+                            format!("No catalog model is named '{family}'.")
+                        }
+                        WorkloadError::NotFound(close) => format!(
+                            "No catalog model is named '{family}'. Close names: {}.",
+                            close.join(", ")
+                        ),
+                        WorkloadError::NoNodeLocalVariant => format!(
+                            "No {family} variant runs on a single node of this pool, and placing several models keeps every replica on one node. Try another precision or tp=."
+                        ),
+                    });
+                }
+            }
+            return;
+        }
+        let plan = if self.cluster_plan_replicas {
+            // `cluster plan --replicas max [--tp N]`: each variant sized for
+            // one replica's GPUs, then packed onto the nodes.
+            let memory = self.cluster_plan_gpu_memory_gb;
+            let layout = llmfit_core::family::plan_family_layout(
+                db.get_all_models(),
+                &self.cluster_plan_family,
+                &planned,
+                &|pool| {
+                    let specs = pool.to_system_specs();
+                    match memory {
+                        Some(gb) => specs.with_gpu_memory_override(gb),
+                        None => specs,
+                    }
+                },
+                fit_context,
+                self.cluster_plan_min_fit,
+                self.cluster_plan_precision,
+                &contexts,
+                self.cluster_plan_kv,
+                llmfit_core::family::LayoutRequest {
+                    tp: self.cluster_plan_tp,
+                    pp: None,
+                    replicas: llmfit_core::placement::ReplicaRequest::Max,
+                },
+            );
+            let mut variants = Vec::new();
+            for v in layout.variants {
+                variants.push(v.variant);
+                self.cluster_plan_packings.push((v.packing, v.narrower));
+            }
+            llmfit_core::family::ClusterPlan {
+                selection_reference: layout.selection_reference,
+                variants,
+                analysed: layout.analysed,
+                skipped: layout.skipped,
+                suggestions: layout.suggestions,
+                ambiguous: layout.ambiguous,
+            }
+        } else {
+            llmfit_core::family::plan_family(
+                db.get_all_models(),
+                &self.cluster_plan_family,
+                &specs,
+                fit_context,
+                self.cluster_plan_min_fit,
+                self.cluster_plan_precision,
+                &contexts,
+                self.cluster_plan_kv,
+            )
+        };
+        self.cluster_plan_error = if !plan.ambiguous.is_empty() {
+            Some(format!(
+                "'{}' names several different models, so there is no one family to rank. Name one, for example: {}.",
+                self.cluster_plan_family.trim(),
+                plan.ambiguous.join(", ")
+            ))
+        } else if plan.variants.is_empty() && plan.analysed > 0 && self.cluster_plan_replicas {
+            // The family matched, but no variant runs as a replica.
+            Some(match self.cluster_plan_tp {
+                Some(tp) => format!(
+                    "No {} variant runs as a TP={tp} replica on this pool: the split is not one vLLM accepts for the model, the pool cannot supply the GPUs, or {tp} GPU{} do not hold it. Press t for another size or m for one copy.",
+                    self.cluster_plan_family.trim(),
+                    if tp == 1 { "" } else { "s" }
+                ),
+                None => format!(
+                    "No {} variant fits on a single node of this pool, so there is no node-local replica to place. Press t to state a wider group (it will span nodes) or m for one copy over the pool.",
+                    self.cluster_plan_family.trim()
+                ),
+            })
+        } else if plan.variants.is_empty() && plan.analysed > 0 {
+            // The family matched, but nothing survives the settings.
+            Some(format!(
+                "No {} variant fits this pool with these settings. Try another precision, a lower min fit, or more nodes.",
+                self.cluster_plan_family.trim()
+            ))
+        } else if plan.variants.is_empty() && !plan.skipped.is_empty() {
+            // The name matched, but vLLM serves none of the repos.
+            let count = |reason| plan.skipped.iter().filter(|(_, r)| *r == reason).count();
+            let mut left_out = Vec::new();
+            for reason in llmfit_core::family::SkipReason::ALL {
+                let n = count(reason);
+                if n > 0 {
+                    left_out.push(format!("{n} {}", reason.label()));
+                }
+            }
+            Some(format!(
+                "The catalog has no vLLM-servable {} repo. Left out: {}.",
+                self.cluster_plan_family.trim(),
+                left_out.join("; ")
+            ))
+        } else if plan.variants.is_empty() {
+            Some(if plan.suggestions.is_empty() {
+                format!(
+                    "No catalog model is named '{}'.",
+                    self.cluster_plan_family.trim()
+                )
+            } else {
+                format!(
+                    "No catalog model is named '{}'. Close names: {}.",
+                    self.cluster_plan_family.trim(),
+                    plan.suggestions.join(", ")
+                )
+            })
+        } else {
+            None
+        };
+        self.cluster_plan_variants = plan.variants;
+    }
+
+    pub fn open_cluster_plan(&mut self) {
+        self.show_detail = false;
+        self.show_compare = false;
+        self.show_multi_compare = false;
+        self.show_plan = false;
+        self.show_downloads = false;
+        self.show_benchmarks = false;
+        self.show_bench = false;
+        self.show_cluster_plan = true;
+        self.input_mode = InputMode::ClusterPlan;
+        self.cluster_plan_family_active = false;
+        self.load_cluster_plan_config();
+        self.recompute_cluster_plan();
+    }
+
+    pub fn close_cluster_plan(&mut self) {
+        self.show_cluster_plan = false;
+        self.input_mode = InputMode::Normal;
+    }
+
+    /// `r`: reload `cluster.toml` from disk and re-rank. A fast local file
+    /// read, not a background kubectl re-invocation — `cluster.toml` does
+    /// not record which kubeconfig/context produced it, so re-running
+    /// discovery from inside the TUI isn't possible yet; re-run `llmfit
+    /// cluster init` in another terminal, then press `r` here to pick it up.
+    pub fn refresh_cluster_plan(&mut self) {
+        self.load_cluster_plan_config();
+        self.recompute_cluster_plan();
+    }
+
+    pub fn cluster_plan_move_up(&mut self) {
+        if self.cluster_plan_cursor > 0 {
+            self.cluster_plan_cursor -= 1;
+        }
+    }
+
+    pub fn cluster_plan_move_down(&mut self) {
+        if self.cluster_plan_cursor + 1 < self.cluster_plan_row_count() {
+            self.cluster_plan_cursor += 1;
+        }
+    }
+
+    /// `/`: edit the model text, with a list of matching catalog families.
+    pub fn cluster_plan_family_start(&mut self) {
+        self.cluster_plan_family_before = self.cluster_plan_family.clone();
+        self.cluster_plan_family_active = true;
+        self.cluster_plan_focus = ClusterPlanField::Models;
+        if self.cluster_plan_names.is_empty() {
+            let db = self.cluster_plan_db.get_or_insert_with(ModelDatabase::new);
+            self.cluster_plan_names = llmfit_core::family::FamilyIndex::new(db.get_all_models());
+        }
+        self.cluster_plan_refresh_suggestions();
+    }
+
+    /// `a`: add another model beside the ones already planned, to share the
+    /// same GPUs. The first model keeps the page's precision and replica
+    /// settings by having them written into its text.
+    pub fn cluster_plan_add_model(&mut self) {
+        let before = self.cluster_plan_family.clone();
+        if before.trim().is_empty() {
+            self.cluster_plan_family_start();
+            return;
+        }
+        if !self.cluster_plan_is_several()
+            && let Ok(mut spec) = llmfit_core::family::WorkloadSpec::parse(&before)
+        {
+            spec.precision = spec.precision.or(self.cluster_plan_precision);
+            if self.cluster_plan_replicas {
+                spec.tp = spec.tp.or(self.cluster_plan_tp);
+                if !before.contains("replicas=") {
+                    spec.replicas = llmfit_core::placement::ReplicaRequest::Max;
+                }
+            }
+            self.cluster_plan_family = spec.to_text();
+        }
+        self.cluster_plan_family.push_str(" + ");
+        self.cluster_plan_family_start();
+        self.cluster_plan_family_before = before;
+    }
+
+    /// `x`: take the selected model out. With one model, clear it.
+    pub fn cluster_plan_remove_model(&mut self) {
+        let mut parts = self.cluster_plan_parts();
+        if parts.len() <= 1 {
+            self.cluster_plan_family_clear();
+            return;
+        }
+        let index = self.cluster_plan_cursor.min(parts.len() - 1);
+        parts.remove(index);
+        self.cluster_plan_family = parts.join(" + ");
+        // Back to one model: the page's settings become that model's own.
+        if let [only] = parts.as_slice()
+            && let Ok(spec) = llmfit_core::family::WorkloadSpec::parse(only)
+        {
+            self.cluster_plan_apply_single_model(spec);
+        }
+        self.recompute_cluster_plan_keeping_cursor();
+    }
+
+    /// Enter: take the highlighted suggestion, if any, and plan.
+    pub fn cluster_plan_family_accept(&mut self) {
+        self.cluster_plan_family_complete();
+        self.cluster_plan_family_active = false;
+        self.cluster_plan_suggestions.clear();
+        self.cluster_plan_suggestion = None;
+        // A model left unfinished after a `+` is dropped.
+        let parts = self.cluster_plan_parts();
+        self.cluster_plan_family = parts.join(" + ");
+        self.recompute_cluster_plan();
+        // Several models: land on the one just typed, the last.
+        if self.cluster_plan_is_several() {
+            self.cluster_plan_cursor = parts.len().saturating_sub(1);
+        }
+    }
+
+    /// Esc: leave the edit and put back the text from before it.
+    pub fn cluster_plan_family_cancel(&mut self) {
+        self.cluster_plan_family_active = false;
+        self.cluster_plan_suggestions.clear();
+        self.cluster_plan_suggestion = None;
+        self.cluster_plan_family = std::mem::take(&mut self.cluster_plan_family_before);
+    }
+
+    /// `X`: clear every model.
+    pub fn cluster_plan_family_clear(&mut self) {
+        self.cluster_plan_family_active = false;
+        self.cluster_plan_suggestions.clear();
+        self.cluster_plan_suggestion = None;
+        self.cluster_plan_family.clear();
+        self.recompute_cluster_plan();
+    }
+
+    pub fn cluster_plan_family_input(&mut self, c: char) {
+        if c.is_ascii_graphic() || c == ' ' {
+            self.cluster_plan_family.push(c);
+            self.cluster_plan_refresh_suggestions();
+        }
+    }
+
+    pub fn cluster_plan_family_backspace(&mut self) {
+        self.cluster_plan_family.pop();
+        self.cluster_plan_refresh_suggestions();
+    }
+
+    /// Where the model being typed starts: after the last `+`.
+    fn cluster_plan_typing_start(&self) -> usize {
+        self.cluster_plan_family.rfind('+').map_or(0, |i| i + 1)
+    }
+
+    /// Search the catalog for the model being typed. Once its options are
+    /// being typed (after a comma) the name is settled and the list closes.
+    fn cluster_plan_refresh_suggestions(&mut self) {
+        let typing = &self.cluster_plan_family[self.cluster_plan_typing_start()..];
+        self.cluster_plan_suggestions = if typing.contains(',') {
+            Vec::new()
+        } else {
+            self.cluster_plan_names.search(typing, 8)
+        };
+        // The top match is highlighted, so Enter takes it. Text that is
+        // already a catalog repo's own name (`GLM-5.3-FP8`) is kept unless
+        // the user moves into the list.
+        let typed_is_repo = self.cluster_plan_names.is_repo_name(typing)
+            && self
+                .cluster_plan_suggestions
+                .first()
+                .is_none_or(|top| !top.eq_ignore_ascii_case(typing.trim()));
+        self.cluster_plan_suggestion = if self.cluster_plan_suggestions.is_empty() || typed_is_repo
+        {
+            None
+        } else {
+            Some(0)
+        };
+    }
+
+    /// ↓ in the picker. From the typed text it enters the list.
+    pub fn cluster_plan_suggestion_down(&mut self) {
+        let last = self.cluster_plan_suggestions.len().saturating_sub(1);
+        self.cluster_plan_suggestion = match self.cluster_plan_suggestion {
+            _ if self.cluster_plan_suggestions.is_empty() => None,
+            None => Some(0),
+            Some(i) => Some((i + 1).min(last)),
+        };
+    }
+
+    /// ↑ in the picker. Past the first suggestion it returns to the typed
+    /// text, so Enter can plan a name the list does not offer.
+    pub fn cluster_plan_suggestion_up(&mut self) {
+        self.cluster_plan_suggestion = match self.cluster_plan_suggestion {
+            None | Some(0) => None,
+            Some(i) => Some(i - 1),
+        };
+    }
+
+    /// Tab in the picker: write the highlighted suggestion into the text
+    /// and keep editing, to add `,tp=2` or ` + ` and another model.
+    pub fn cluster_plan_family_complete(&mut self) {
+        let Some(name) = self
+            .cluster_plan_suggestion
+            .and_then(|i| self.cluster_plan_suggestions.get(i))
+            .cloned()
+        else {
+            return;
+        };
+        let start = self.cluster_plan_typing_start();
+        self.cluster_plan_family.truncate(start);
+        if start > 0 {
+            self.cluster_plan_family.push(' ');
+        }
+        self.cluster_plan_family.push_str(&name);
+        self.cluster_plan_refresh_suggestions();
+    }
+
+    /// The picker's list and which entry is highlighted.
+    pub fn cluster_plan_suggestions(&self) -> (&[String], Option<usize>) {
+        (&self.cluster_plan_suggestions, self.cluster_plan_suggestion)
+    }
+
+    /// One model written with options (`GLM-5.3,precision=8bit`, typed, or
+    /// left when the others were removed) is planned by the single-model
+    /// view, whose settings line holds those options. Move them there and
+    /// keep only the family name. A replica count above one turns replicas
+    /// on; that view places as many as fit.
+    fn cluster_plan_lift_single_model_options(&mut self) {
+        if self.cluster_plan_is_several() || !self.cluster_plan_family.contains(',') {
+            return;
+        }
+        let Ok(spec) = llmfit_core::family::WorkloadSpec::parse(&self.cluster_plan_family) else {
+            return;
+        };
+        self.cluster_plan_apply_single_model(spec);
+    }
+
+    /// Make `spec` the one model the page plans. Precision, TP and replicas
+    /// all come from it, defaults included, so nothing is left over from a
+    /// model that was there before.
+    fn cluster_plan_apply_single_model(&mut self, spec: llmfit_core::family::WorkloadSpec) {
+        self.cluster_plan_precision = spec.precision;
+        self.cluster_plan_tp = spec.tp;
+        self.cluster_plan_replicas = spec.tp.is_some()
+            || spec.replicas != llmfit_core::placement::ReplicaRequest::Exactly(1);
+        self.cluster_plan_family = spec.family;
+    }
+
+    /// True when several models are typed, joined by `+`.
+    pub fn cluster_plan_is_several(&self) -> bool {
+        self.cluster_plan_family.contains('+')
+    }
+
+    /// Each model's text, in order, without the `+` between them.
+    pub fn cluster_plan_parts(&self) -> Vec<String> {
+        self.cluster_plan_family
+            .split('+')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Rows the cursor can sit on: one per model when several are typed
+    /// (even when they could not be placed), else one per ranked variant.
+    fn cluster_plan_row_count(&self) -> usize {
+        if self.cluster_plan_is_several() {
+            self.cluster_plan_parts().len()
+        } else {
+            self.cluster_plan_variants.len()
+        }
+    }
+
+    /// With several models: which one the cursor is on.
+    pub fn cluster_plan_selected_model(&self) -> usize {
+        self.cluster_plan_cursor
+            .min(self.cluster_plan_parts().len().saturating_sub(1))
+    }
+
+    /// With several models: the selected model's own options.
+    pub fn cluster_plan_selected_spec(&self) -> Option<llmfit_core::family::WorkloadSpec> {
+        let parts = self.cluster_plan_parts();
+        let part = parts.get(self.cluster_plan_selected_model())?;
+        llmfit_core::family::WorkloadSpec::parse(part).ok()
+    }
+
+    /// With several models: change the selected model's options and plan
+    /// again. Text that does not parse is left for the user to fix.
+    fn cluster_plan_edit_selected_model(
+        &mut self,
+        edit: impl FnOnce(&mut llmfit_core::family::WorkloadSpec),
+    ) {
+        let index = self.cluster_plan_selected_model();
+        let mut parts = self.cluster_plan_parts();
+        let Some(mut spec) = parts
+            .get(index)
+            .and_then(|part| llmfit_core::family::WorkloadSpec::parse(part).ok())
+        else {
+            return;
+        };
+        edit(&mut spec);
+        parts[index] = spec.to_text();
+        self.cluster_plan_family = parts.join(" + ");
+        self.recompute_cluster_plan_keeping_cursor();
+    }
+
+    /// Tab: move to the next setting.
+    pub fn cluster_plan_focus_next(&mut self) {
+        self.cluster_plan_focus =
+            Self::step_option(&ClusterPlanField::ALL, self.cluster_plan_focus, Step::Cycle);
+    }
+
+    /// Shift-Tab: move to the previous setting.
+    pub fn cluster_plan_focus_prev(&mut self) {
+        let all = ClusterPlanField::ALL;
+        let at = all
+            .iter()
+            .position(|field| *field == self.cluster_plan_focus)
+            .unwrap_or(0);
+        self.cluster_plan_focus = all[(at + all.len() - 1) % all.len()];
+    }
+
+    /// ←/→: lower or raise the setting Tab is on.
+    pub fn cluster_plan_step_focused(&mut self, step: Step) {
+        self.cluster_plan_step(self.cluster_plan_focus, step);
+    }
+
+    /// The pool the ranking was made against, for the view to render the GPU
+    /// grid and totals from. With a node limit this is only those nodes.
+    pub fn cluster_plan_cluster(&self) -> Option<&llmfit_core::cluster::ClusterConfig> {
+        self.cluster_plan_planned.as_ref()
+    }
+
+    /// Step `current` through `options`. `Cycle` goes to the next entry and
+    /// wraps; `Up` and `Down` stop at the ends. A value not in the list (a
+    /// node count from before the cluster changed, say) goes to the first.
+    fn step_option<T: Copy + PartialEq>(options: &[T], current: T, step: Step) -> T {
+        let last = options.len() - 1;
+        let index = match (options.iter().position(|o| *o == current), step) {
+            (None, _) => 0,
+            (Some(at), Step::Cycle) => (at + 1) % options.len(),
+            (Some(at), Step::Up) => (at + 1).min(last),
+            (Some(at), Step::Down) => at.saturating_sub(1),
+        };
+        options[index]
+    }
+
+    #[cfg(test)]
+    fn next_in_cycle<T: Copy + PartialEq>(options: &[T], current: T) -> T {
+        Self::step_option(options, current, Step::Cycle)
+    }
+
+    /// Re-rank after a setting changed, keeping the cursor on the same row
+    /// position where the new list is long enough.
+    fn recompute_cluster_plan_keeping_cursor(&mut self) {
+        let cursor = self.cluster_plan_cursor;
+        self.recompute_cluster_plan();
+        let last = self.cluster_plan_row_count().saturating_sub(1);
+        self.cluster_plan_cursor = cursor.min(last);
+    }
+
+    /// Replica group sizes on offer: automatic, then each power of two up
+    /// to the pool's GPU count.
+    fn cluster_plan_tp_options(&self) -> Vec<Option<u32>> {
+        let gpus = self
+            .cluster_plan_planned
+            .as_ref()
+            .or(self.cluster_plan_config.as_ref())
+            .map_or(0, |cluster| cluster.total_gpu_count());
+        let mut options: Vec<Option<u32>> = vec![None];
+        let mut tp = 1u32;
+        while tp as usize <= gpus {
+            options.push(Some(tp));
+            tp = tp.saturating_mul(2);
+        }
+        options
+    }
+
+    /// Change one setting. The letter keys pass `Step::Cycle`; the arrow
+    /// keys pass `Up` or `Down`. With several models typed, layout, TP and
+    /// precision belong to the selected model and are written into its text.
+    pub fn cluster_plan_step(&mut self, field: ClusterPlanField, step: Step) {
+        use llmfit_core::family::ServedPrecision::{EightBit, FourBit, Full};
+        use llmfit_core::placement::ReplicaRequest;
+        const PRECISIONS: [Option<llmfit_core::family::ServedPrecision>; 4] =
+            [None, Some(Full), Some(EightBit), Some(FourBit)];
+        let several = self.cluster_plan_is_several();
+        match field {
+            ClusterPlanField::Models => return,
+            // Several models: the selected model's replica count, 1 up to
+            // one per GPU, then "max" (whatever is left over).
+            ClusterPlanField::Layout if several => {
+                let gpus = self
+                    .cluster_plan_planned
+                    .as_ref()
+                    .or(self.cluster_plan_config.as_ref())
+                    .map_or(1, |cluster| cluster.total_gpu_count().max(1));
+                let mut options: Vec<ReplicaRequest> =
+                    (1..=gpus as u32).map(ReplicaRequest::Exactly).collect();
+                options.push(ReplicaRequest::Max);
+                // ← from "max" goes to one fewer than max placed, so the
+                // first press frees a group of GPUs for another model.
+                let placed = self
+                    .cluster_plan_placement
+                    .as_ref()
+                    .and_then(|p| p.workloads.get(self.cluster_plan_selected_model()))
+                    .map(|w| w.replicas.len() as u32);
+                self.cluster_plan_edit_selected_model(|spec| {
+                    spec.replicas = match (spec.replicas, step, placed) {
+                        (ReplicaRequest::Max, Step::Down, Some(n)) => {
+                            ReplicaRequest::Exactly(n.saturating_sub(1).max(1))
+                        }
+                        (now, _, _) => Self::step_option(&options, now, step),
+                    };
+                });
+                return;
+            }
+            ClusterPlanField::Layout => {
+                self.cluster_plan_replicas =
+                    Self::step_option(&[false, true], self.cluster_plan_replicas, step);
+            }
+            ClusterPlanField::Tp if several => {
+                let options = self.cluster_plan_tp_options();
+                self.cluster_plan_edit_selected_model(|spec| {
+                    spec.tp = Self::step_option(&options, spec.tp, step);
+                });
+                return;
+            }
+            // A TP size only means something for replicas, so the first
+            // press turns them on.
+            ClusterPlanField::Tp if !self.cluster_plan_replicas => {
+                if step != Step::Down {
+                    self.cluster_plan_replicas = true;
+                }
+            }
+            ClusterPlanField::Tp => {
+                let options = self.cluster_plan_tp_options();
+                self.cluster_plan_tp = Self::step_option(&options, self.cluster_plan_tp, step);
+            }
+            ClusterPlanField::Precision if several => {
+                self.cluster_plan_edit_selected_model(|spec| {
+                    spec.precision = Self::step_option(&PRECISIONS, spec.precision, step);
+                });
+                return;
+            }
+            ClusterPlanField::Precision => {
+                self.cluster_plan_precision =
+                    Self::step_option(&PRECISIONS, self.cluster_plan_precision, step);
+            }
+            // The letter key goes all, 1, 2, … and wraps. The arrows count
+            // nodes up and down between 1 and all of them.
+            ClusterPlanField::Nodes => {
+                let gpu_nodes = self
+                    .cluster_plan_config
+                    .as_ref()
+                    .map_or(0, |cluster| cluster.gpu_node_count());
+                if step == Step::Cycle {
+                    let mut options: Vec<Option<usize>> = vec![None];
+                    options.extend((1..=gpu_nodes).map(Some));
+                    self.cluster_plan_nodes =
+                        Self::step_option(&options, self.cluster_plan_nodes, step);
+                } else if gpu_nodes > 0 {
+                    let now = self.cluster_plan_nodes.unwrap_or(gpu_nodes).min(gpu_nodes);
+                    let next = if step == Step::Up {
+                        (now + 1).min(gpu_nodes)
+                    } else {
+                        now.saturating_sub(1).max(1)
+                    };
+                    self.cluster_plan_nodes = (next < gpu_nodes).then_some(next);
+                }
+            }
+            ClusterPlanField::Fit => {
+                use llmfit_core::fit::FitLevel::{Good, Marginal, Perfect};
+                self.cluster_plan_min_fit =
+                    Self::step_option(&[Perfect, Good, Marginal], self.cluster_plan_min_fit, step);
+            }
+            ClusterPlanField::Context => {
+                const OPTIONS: [Option<u32>; 8] = [
+                    None,
+                    Some(4_096),
+                    Some(8_192),
+                    Some(16_384),
+                    Some(32_768),
+                    Some(65_536),
+                    Some(131_072),
+                    Some(262_144),
+                ];
+                self.cluster_plan_context =
+                    Self::step_option(&OPTIONS, self.cluster_plan_context, step);
+            }
+            ClusterPlanField::Kv => {
+                use llmfit_core::models::KvQuant::{Fp8, Fp16, Q4_0, Q8_0, TurboQuant};
+                self.cluster_plan_kv = Self::step_option(
+                    &[Fp16, Fp8, Q8_0, Q4_0, TurboQuant],
+                    self.cluster_plan_kv,
+                    step,
+                );
+            }
+            // Users change only the footer line, so nothing is recomputed.
+            ClusterPlanField::Users => {
+                const OPTIONS: [Option<u32>; 8] = [
+                    None,
+                    Some(1),
+                    Some(2),
+                    Some(4),
+                    Some(8),
+                    Some(16),
+                    Some(32),
+                    Some(64),
+                ];
+                self.cluster_plan_users =
+                    Self::step_option(&OPTIONS, self.cluster_plan_users, step);
+                return;
+            }
+        }
+        self.recompute_cluster_plan_keeping_cursor();
+    }
+
+    /// `p`: cycle the served precision (any, 16-bit, 8-bit, 4-bit).
+    pub fn cluster_plan_cycle_precision(&mut self) {
+        self.cluster_plan_step(ClusterPlanField::Precision, Step::Cycle);
+    }
+
+    /// `n`: cycle the node count: every GPU node, then 1 up to the number of
+    /// GPU nodes the saved cluster has.
+    pub fn cluster_plan_cycle_nodes(&mut self) {
+        self.cluster_plan_step(ClusterPlanField::Nodes, Step::Cycle);
+    }
+
+    /// `f`: cycle the lowest fit level shown.
+    pub fn cluster_plan_cycle_min_fit(&mut self) {
+        self.cluster_plan_step(ClusterPlanField::Fit, Step::Cycle);
+    }
+
+    /// `c`: cycle the context length: the default ladder, or one length.
+    pub fn cluster_plan_cycle_context(&mut self) {
+        self.cluster_plan_step(ClusterPlanField::Context, Step::Cycle);
+    }
+
+    /// `v`: cycle the KV cache quantization, as `--kv-quant` takes it.
+    pub fn cluster_plan_cycle_kv(&mut self) {
+        self.cluster_plan_step(ClusterPlanField::Kv, Step::Cycle);
+    }
+
+    /// `u`: cycle the concurrent-user count shown in the footer.
+    pub fn cluster_plan_cycle_users(&mut self) {
+        self.cluster_plan_step(ClusterPlanField::Users, Step::Cycle);
+    }
+
+    /// Tests in other modules set the cluster the page plans against.
+    #[cfg(test)]
+    pub(crate) fn set_cluster_plan_config_for_test(
+        &mut self,
+        cluster: llmfit_core::cluster::ClusterConfig,
+    ) {
+        self.cluster_plan_config = Some(cluster);
+    }
+
+    /// Tests in other modules recompute the page without reloading the
+    /// saved cluster from disk.
+    #[cfg(test)]
+    pub(crate) fn refresh_cluster_plan_for_test(&mut self) {
+        self.recompute_cluster_plan();
+    }
+
+    /// `m`: switch between one copy over the widest split and replicas.
+    pub fn cluster_plan_toggle_replicas(&mut self) {
+        self.cluster_plan_step(ClusterPlanField::Layout, Step::Cycle);
+    }
+
+    /// `t`: cycle the replicas' tensor-parallel size: automatic (the
+    /// narrowest group that holds each variant on one node), then each power
+    /// of two up to the pool's GPU count. Turns replicas on.
+    pub fn cluster_plan_cycle_tp(&mut self) {
+        self.cluster_plan_step(ClusterPlanField::Tp, Step::Cycle);
+    }
+
+    /// With replicas on: where the selected variant's replicas go, and why
+    /// a narrower group was not used.
+    pub fn cluster_plan_selected_packing(
+        &self,
+    ) -> Option<&(llmfit_core::placement::Packing, Option<String>)> {
+        self.cluster_plan_packings.get(self.cluster_plan_cursor)
+    }
+
+    /// With several models typed: where they all go. Entry `i` of its
+    /// `workloads` belongs to row `i` of the list.
+    pub fn cluster_plan_placement(&self) -> Option<&llmfit_core::placement::MultiPacking> {
+        self.cluster_plan_placement.as_ref()
+    }
+
+    /// With replicas on: every variant's placement, in ranking order.
+    pub fn cluster_plan_packings(&self) -> &[(llmfit_core::placement::Packing, Option<String>)] {
+        &self.cluster_plan_packings
+    }
+
+    /// The currently selected ranked variant, if any.
+    pub fn cluster_plan_selected(&self) -> Option<&llmfit_core::family::PlannedVariant> {
+        self.cluster_plan_variants.get(self.cluster_plan_cursor)
+    }
+
+    /// Every ranked variant, for the ranking list.
+    pub fn cluster_plan_variants(&self) -> &[llmfit_core::family::PlannedVariant] {
+        &self.cluster_plan_variants
+    }
+
     /// Try to find cached benchmark data matching the user's detected hardware.
     fn find_cached_for_specs(&self) -> Option<llmfit_core::benchmarks::LeaderboardResponse> {
         let gpu_name = self.specs.gpu_name.as_deref().unwrap_or("");
-        let lower = gpu_name.to_lowercase();
 
         // Try each preset and see if the GPU name matches
         for preset in llmfit_core::benchmarks::HardwarePreset::all() {
             if let Some(hw_name) = preset.hardware_name
-                && lower.contains(&hw_name.to_lowercase())
+                && llmfit_core::benchmarks::gpu_matches_hardware_name(gpu_name, hw_name)
                 && let Some(cached) =
                     llmfit_core::benchmarks::cached_leaderboard_for_preset(preset.label)
                 && !cached.rows.is_empty()
@@ -5125,9 +6215,9 @@ impl App {
 
     // ── Live inference-bench view ─────────────────────────────────────────
 
-    /// Open the live bench view. Loads the cache if available and resumes a
-    /// run that was stopped or interrupted; with no usable cache, starts a
-    /// fresh run against all installed Ollama models.
+    /// Open the live bench view. Loads the cache if available and shows its
+    /// results; with no usable cache, starts a fresh run against the included
+    /// Ollama models.
     pub fn open_bench(&mut self) {
         self.show_bench = true;
         self.live_bench_scroll = 0;
@@ -5135,53 +6225,224 @@ impl App {
         self.bench_view_mode = BenchViewMode::Results;
 
         if self.bench_running {
-            // Reopened while a stop is still finishing the test in flight:
-            // resume as soon as the worker reports `Stopped`.
-            if self.bench_stop_pending() {
-                self.bench_resume_after_stop = true;
-            }
             return;
         }
         if self.ollama_available {
-            self.resume_or_start_bench();
+            let load = self.load_bench_cache();
+            self.show_or_start_bench(load);
         }
     }
 
-    /// Resume a partial cache, show a complete one, or start a fresh run.
-    fn resume_or_start_bench(&mut self) {
-        match self.load_bench_cache() {
+    /// Show the cached results, or start a full run when there are none. A
+    /// partial cache is only shown: `c` runs the models without a result.
+    fn show_or_start_bench(&mut self, load: BenchCacheLoad) {
+        match load {
             BenchCacheLoad::Complete => {}
-            BenchCacheLoad::Partial(pending) => self.start_bench(pending, true),
-            BenchCacheLoad::Unusable => {
-                let models = self.installed_bench_models();
+            BenchCacheLoad::Partial(pending) => {
+                self.bench_progress = format!(
+                    "{} of {} models have no result{} (c to run them, {})",
+                    pending.len(),
+                    self.bench_included_models().len(),
+                    self.bench_skipped_note(),
+                    self.bench_rerun_hint()
+                );
+            }
+            BenchCacheLoad::Unusable => self.rerun_bench(),
+        }
+    }
+
+    /// Bench only the models that have no result yet (`c` in the bench
+    /// view), keeping the results already there.
+    pub fn run_pending_bench(&mut self) {
+        if self.bench_running || !self.ollama_available || self.bench_model_status.is_empty() {
+            return;
+        }
+        let pending = self.bench_pending_models();
+        if pending.is_empty() {
+            self.bench_progress = if self.bench_included_models().is_empty() {
+                "Every model is skipped (Space to include one)".to_string()
+            } else if self.bench_skipped.is_empty() {
+                "Every model has a result (I to re-run)".to_string()
+            } else {
+                "Every included model has a result (I to re-run)".to_string()
+            };
+        } else {
+            self.start_bench(pending, true);
+        }
+    }
+
+    /// Some included model in the bench view has no result yet.
+    pub(crate) fn bench_has_pending(&self) -> bool {
+        self.bench_model_status
+            .iter()
+            .any(|m| m.state != BenchModelState::Complete && !self.bench_skipped.contains(&m.name))
+    }
+
+    /// Included models in the bench view that have no result yet.
+    pub(crate) fn bench_pending_models(&self) -> Vec<String> {
+        self.bench_model_status
+            .iter()
+            .filter(|m| {
+                m.state != BenchModelState::Complete && !self.bench_skipped.contains(&m.name)
+            })
+            .map(|m| m.name.clone())
+            .collect()
+    }
+
+    /// Installed models that bench runs include (not skipped).
+    pub(crate) fn bench_included_models(&self) -> Vec<String> {
+        self.installed_bench_models()
+            .into_iter()
+            .filter(|m| !self.bench_skipped.contains(m))
+            .collect()
+    }
+
+    /// ", N skipped" for the status messages, empty when nothing is skipped.
+    fn bench_skipped_note(&self) -> String {
+        match self.bench_skipped.len() {
+            0 => String::new(),
+            n => format!(", {n} skipped"),
+        }
+    }
+
+    /// What `I` does, for the status messages: it leaves skipped models out.
+    fn bench_rerun_hint(&self) -> &'static str {
+        if self.bench_skipped.is_empty() {
+            "I to re-run all"
+        } else {
+            "I to re-run all included"
+        }
+    }
+
+    /// Re-run every included model (`I` in the bench view). Skipped models
+    /// keep the result they have.
+    pub fn rerun_bench(&mut self) {
+        if !self.bench_running && self.ollama_available {
+            let models = self.bench_included_models();
+            if models.is_empty() {
+                self.bench_progress = "Every model is skipped (Space to include one)".to_string();
+            } else {
                 self.start_bench(models, false);
             }
         }
     }
 
-    /// Force a full re-run of every installed model (`I` in the bench view).
-    pub fn rerun_bench(&mut self) {
-        if !self.bench_running && self.ollama_available {
-            let models = self.installed_bench_models();
-            self.start_bench(models, false);
+    /// Space in the bench view: leave the selected model out of runs, or
+    /// include it again.
+    pub fn toggle_bench_skip(&mut self) {
+        if self.toggle_selected_bench_skip() {
+            self.save_bench_cache();
         }
+    }
+
+    /// Toggle the selected model in the skip list; false when nothing changed
+    /// (no model, or a run in progress).
+    fn toggle_selected_bench_skip(&mut self) -> bool {
+        if self.bench_running {
+            self.bench_progress = "Stop the run to change which models are benched".to_string();
+            return false;
+        }
+        let Some(name) = self
+            .bench_model_status
+            .get(self.bench_selected_row)
+            .map(|m| m.name.clone())
+        else {
+            return false;
+        };
+        let action = if self.bench_skipped.remove(&name) {
+            "included"
+        } else {
+            self.bench_skipped.insert(name.clone());
+            "skipped"
+        };
+        self.bench_progress = format!(
+            "{name} {action}: {} of {} models included",
+            self.bench_included_models().len(),
+            self.bench_model_status.len()
+        );
+        true
+    }
+
+    /// Installed models the main list shows when a search or a filter
+    /// narrows it, matched with the installed-column heuristics; `None` when
+    /// the list shows every model.
+    pub(crate) fn bench_listed_models(&self) -> Option<Vec<String>> {
+        if !self.main_list_is_narrowed() {
+            return None;
+        }
+        let listed: Vec<&LlmModel> = self
+            .filtered_fits
+            .iter()
+            .filter_map(|&i| self.all_fits.get(i))
+            .filter(|fit| fit.installed)
+            .map(|fit| &fit.model)
+            .collect();
+        Some(
+            self.bench_model_status
+                .iter()
+                .map(|m| m.name.clone())
+                .filter(|tag| {
+                    listed
+                        .iter()
+                        .any(|model| listed_row_matches_tag(model, tag))
+                })
+                .collect(),
+        )
+    }
+
+    /// A search or a filter narrows the main list. Comparing row counts would
+    /// not do: MLX-only models are hidden outside Apple Silicon without any
+    /// filter.
+    fn main_list_is_narrowed(&self) -> bool {
+        self.has_advanced_filters_active()
+            || self.fit_filter != FitFilter::All
+            || self.availability_filter != AvailabilityFilter::All
+            || self.tp_filter != TpFilter::All
+    }
+
+    /// `o` in the bench view: include only the installed models the main
+    /// list shows and skip the others, replacing the Space choices.
+    pub fn bench_only_listed_models(&mut self) {
+        if self.include_only_listed_models() {
+            self.save_bench_cache();
+        }
+    }
+
+    /// Replace the skip list from the main list; false when nothing changed.
+    fn include_only_listed_models(&mut self) -> bool {
+        if self.bench_running {
+            self.bench_progress = "Stop the run to change which models are benched".to_string();
+            return false;
+        }
+        let Some(listed) = self.bench_listed_models() else {
+            self.bench_progress =
+                "The main list shows every model: o needs a search or a filter".to_string();
+            return false;
+        };
+        if listed.is_empty() {
+            self.bench_progress = "The main list shows no installed Ollama model".to_string();
+            return false;
+        }
+        self.bench_skipped = self
+            .bench_model_status
+            .iter()
+            .map(|m| m.name.clone())
+            .filter(|name| !listed.contains(name))
+            .collect();
+        self.bench_progress = format!(
+            "{} of {} models included, the ones the list shows (Space to change, c to run those without a result)",
+            listed.len(),
+            self.bench_model_status.len()
+        );
+        true
     }
 
     pub fn close_bench(&mut self) {
         self.show_bench = false;
-        self.bench_resume_after_stop = false;
-    }
-
-    /// A stop was requested and the worker has not reported `Stopped` yet.
-    fn bench_stop_pending(&self) -> bool {
-        self.bench_cancel
-            .as_ref()
-            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
     }
 
     /// Ask the running bench to stop after the test in flight. Models that
-    /// already finished are in the cache, so reopening the view resumes the
-    /// rest.
+    /// already finished are in the cache; `c` runs the rest later.
     pub fn stop_bench(&mut self) {
         if let Some(cancel) = &self.bench_cancel {
             cancel.store(true, Ordering::Relaxed);
@@ -5267,6 +6528,7 @@ impl App {
             "results": self.bench_results,
             "routing": self.bench_routing,
             "runner_ups": self.bench_runner_ups,
+            "skipped": self.bench_skipped,
         });
         let tmp = path.with_extension("json.tmp");
         if std::fs::write(
@@ -5295,20 +6557,18 @@ impl App {
             return BenchCacheLoad::Unusable;
         };
 
-        // Check if installed models match
-        let cached_hash = cache
+        // Results are per model, so a cache written for another set of
+        // installed models still holds for the models that are left.
+        let models_changed = cache
             .get("models_hash")
             .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if self.bench_models_hash() != cached_hash {
-            self.bench_progress = "Models changed — re-running benchmarks...".to_string();
-            return BenchCacheLoad::Unusable;
-        }
+            .is_none_or(|cached| cached != self.bench_models_hash());
 
         if let Some(results) = cache.get("results")
             && let Ok(r) =
                 serde_json::from_value::<Vec<quality::ModelQualityResult>>(results.clone())
         {
+            self.keep_responses_of_unchanged_results(&r);
             self.bench_results = r;
         }
         if let Some(routing) = cache.get("routing")
@@ -5322,25 +6582,42 @@ impl App {
         {
             self.bench_runner_ups = r;
         }
+        // A cache written before models could be skipped includes them all.
+        self.bench_skipped = cache
+            .get("skipped")
+            .and_then(|s| serde_json::from_value::<BTreeSet<String>>(s.clone()).ok())
+            .unwrap_or_default();
+
+        if models_changed {
+            let installed: HashSet<String> = self.installed_bench_models().into_iter().collect();
+            self.bench_results.retain(|r| installed.contains(&r.model));
+            self.bench_responses.retain(|m, _| installed.contains(m));
+            self.bench_skipped.retain(|m| installed.contains(m));
+            self.bench_routing.clear();
+            self.bench_runner_ups.clear();
+        }
+        // A cache written before the routing was computed (after a model, a
+        // stop, or a change of installed models) still has every result.
+        if self.bench_routing.is_empty() && !self.bench_results.is_empty() {
+            self.bench_routing = quality::compute_routing(&self.bench_results);
+            self.bench_runner_ups = quality::compute_runner_ups(&self.bench_results);
+        }
+        if models_changed {
+            // Save the merge for the current set, so a removed model's result
+            // does not come back if it is installed again.
+            self.write_bench_cache(path);
+        }
 
         let roles_total = quality::default_quality_config().roles.len();
         self.bench_model_status = self.bench_status_rows(roles_total);
         self.bench_running = false;
 
-        let pending: Vec<String> = self
-            .bench_model_status
-            .iter()
-            .filter(|m| m.state != BenchModelState::Complete)
-            .map(|m| m.name.clone())
-            .collect();
+        let pending = self.bench_pending_models();
         if pending.is_empty() {
-            // A cache written after the last model but before the routing
-            // was computed still has every result.
-            if self.bench_routing.is_empty() && !self.bench_results.is_empty() {
-                self.bench_routing = quality::compute_routing(&self.bench_results);
-                self.bench_runner_ups = quality::compute_runner_ups(&self.bench_results);
-            }
-            self.bench_progress = "Loaded from cache (I to re-run)".to_string();
+            self.bench_progress = format!(
+                "Loaded from cache{} (I to re-run)",
+                self.bench_skipped_note()
+            );
             BenchCacheLoad::Complete
         } else {
             BenchCacheLoad::Partial(pending)
@@ -5357,11 +6634,13 @@ impl App {
 
     /// Bench `models`. With `resume`, results already loaded from the cache
     /// are kept and only `models` (the ones without a result) are run.
+    /// Without it, every result is cleared first except those of installed
+    /// models that are skipped.
     fn start_bench(&mut self, models: Vec<String>, resume: bool) {
         self.bench_running = true;
         self.bench_confirm_quit = false;
         if !resume {
-            self.bench_results.clear();
+            self.keep_only_skipped_results(&models);
         }
         self.bench_routing.clear();
         self.bench_runner_ups.clear();
@@ -5380,10 +6659,16 @@ impl App {
             format!(
                 "Resuming: {} of {} models left...",
                 models.len(),
+                self.bench_included_models().len()
+            )
+        } else if self.bench_skipped.is_empty() {
+            "Starting benchmarks...".to_string()
+        } else {
+            format!(
+                "Starting benchmarks on {} of {} models...",
+                models.len(),
                 self.bench_model_status.len()
             )
-        } else {
-            "Starting benchmarks...".to_string()
         };
 
         // Compute total tests across the models to run
@@ -5410,13 +6695,102 @@ impl App {
         });
     }
 
+    /// Before a full run of `models`: keep the results of installed models
+    /// that are skipped (and not in `models`), drop the rest, as a full run
+    /// did before models could be skipped.
+    fn keep_only_skipped_results(&mut self, models: &[String]) {
+        let keep: HashSet<String> = self
+            .installed_bench_models()
+            .into_iter()
+            .filter(|m| self.bench_skipped.contains(m) && !models.contains(m))
+            .collect();
+        self.bench_results.retain(|r| keep.contains(&r.model));
+        self.bench_responses.retain(|m, _| keep.contains(m));
+    }
+
+    /// Whole responses belong to the result they came with. Before `loaded`
+    /// replaces the results in memory, drop the responses of every model
+    /// whose result is not the same in both: another llmfit rewrote the
+    /// cache, and its scores are not those of the answers kept here. The
+    /// result in memory may itself have been read from the cache, so the
+    /// two are compared but for the rounding of their numbers.
+    fn keep_responses_of_unchanged_results(&mut self, loaded: &[quality::ModelQualityResult]) {
+        let current = &self.bench_results;
+        self.bench_responses.retain(|model, _| {
+            let ours = current.iter().find(|r| &r.model == model);
+            let theirs = loaded.iter().find(|r| &r.model == model);
+            match (ours, theirs) {
+                (Some(ours), Some(theirs)) => {
+                    match (serde_json::to_value(ours), serde_json::to_value(theirs)) {
+                        (Ok(ours), Ok(theirs)) => json_same_but_for_rounding(&ours, &theirs),
+                        _ => false,
+                    }
+                }
+                _ => false,
+            }
+        });
+    }
+
+    /// The whole response of test `index` of `model`, when that test ran in
+    /// this session. `None` when only the saved preview is left: results
+    /// loaded from the cache, or a response that does not start with
+    /// `preview`.
+    pub(crate) fn bench_full_response(
+        &self,
+        model: &str,
+        index: usize,
+        preview: &str,
+    ) -> Option<&str> {
+        let response = self.bench_responses.get(model)?.get(index)?;
+        response
+            .chars()
+            .take(BENCH_PREVIEW_CHARS)
+            .eq(preview.chars())
+            .then_some(response.as_str())
+    }
+
+    /// The detail pane is open on `model`.
+    fn bench_detail_shows(&self, model: &str) -> bool {
+        self.show_bench
+            && self.bench_show_detail
+            && self.bench_view_mode == BenchViewMode::Results
+            && self
+                .bench_model_status
+                .get(self.bench_selected_row)
+                .is_some_and(|m| m.name == model)
+    }
+
+    /// A model finished: its result replaces the tests shown while it ran.
+    pub(crate) fn bench_model_done(&mut self, result: quality::ModelQualityResult) {
+        // The finished pane has a longer summary above the same tests. When
+        // the pane is open on this model and scrolled into them, move with
+        // them so the text being read stays where it is.
+        if self.bench_detail_shows(&result.model)
+            && self.live_bench_scroll >= BENCH_LIVE_SUMMARY_ROWS
+        {
+            self.live_bench_scroll +=
+                bench_summary_rows(result.roles.len()) - BENCH_LIVE_SUMMARY_ROWS;
+        }
+        self.bench_progress = format!("Completed: {}", result.model);
+        if let Some(ms) = self
+            .bench_model_status
+            .iter_mut()
+            .find(|m| m.name == result.model)
+        {
+            ms.state = BenchModelState::Complete;
+            ms.current_role = "done".to_string();
+        }
+        self.bench_live_model.clear();
+        self.bench_live_tests.clear();
+        self.bench_results.push(result);
+    }
+
     pub fn tick_bench(&mut self) {
         if self.show_bench {
             self.tick_count = self.tick_count.wrapping_add(1);
         }
-        let mut resume_now = false;
-        if let Some(rx) = &self.bench_rx {
-            while let Ok(msg) = rx.try_recv() {
+        if self.bench_rx.is_some() {
+            while let Some(msg) = self.bench_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
                 match msg {
                     BenchMsg::Progress(s) => self.bench_progress = s,
                     BenchMsg::ModelStarted(name) => {
@@ -5426,17 +6800,34 @@ impl App {
                         {
                             ms.state = BenchModelState::Running;
                         }
+                        // Its pane starts over from the first test.
+                        if self.bench_detail_shows(&name) {
+                            self.live_bench_scroll = 0;
+                        }
+                        self.bench_live_tests.clear();
+                        self.bench_responses.insert(name.clone(), Vec::new());
+                        self.bench_live_model = name;
                     }
                     BenchMsg::TestDone {
-                        model: _,
-                        role,
-                        test_name,
+                        model,
+                        result,
+                        response,
                     } => {
                         self.bench_tests_done += 1;
                         self.bench_progress = format!(
                             "{}/{} tests [{} > {}]",
-                            self.bench_tests_done, self.bench_tests_total, role, test_name
+                            self.bench_tests_done,
+                            self.bench_tests_total,
+                            result.role,
+                            result.test_name
                         );
+                        if model == self.bench_live_model {
+                            self.bench_live_tests.push(result);
+                            self.bench_responses
+                                .entry(model)
+                                .or_default()
+                                .push(response);
+                        }
                     }
                     BenchMsg::RoleDone {
                         model,
@@ -5455,21 +6846,21 @@ impl App {
                         }
                     }
                     BenchMsg::ModelDone(result) => {
-                        self.bench_progress = format!("Completed: {}", result.model);
-                        if let Some(ms) = self
-                            .bench_model_status
-                            .iter_mut()
-                            .find(|m| m.name == result.model)
-                        {
-                            ms.state = BenchModelState::Complete;
-                            ms.current_role = "done".to_string();
-                        }
-                        self.bench_results.push(result);
+                        self.bench_model_done(result);
                         self.save_bench_cache();
                     }
                     BenchMsg::Stopped => {
                         self.bench_running = false;
                         self.bench_cancel = None;
+                        // The model in flight gets no result and is run in
+                        // full later, so what it had answered goes with it.
+                        let in_flight = std::mem::take(&mut self.bench_live_model);
+                        if self.bench_detail_shows(&in_flight) {
+                            // Its pane is back to one line: show it.
+                            self.live_bench_scroll = 0;
+                        }
+                        self.bench_responses.remove(&in_flight);
+                        self.bench_live_tests.clear();
                         for ms in &mut self.bench_model_status {
                             if ms.state == BenchModelState::Running {
                                 ms.state = BenchModelState::Pending;
@@ -5479,13 +6870,18 @@ impl App {
                         }
                         self.bench_routing = quality::compute_routing(&self.bench_results);
                         self.bench_runner_ups = quality::compute_runner_ups(&self.bench_results);
+                        let included = self.bench_included_models();
+                        let done = included
+                            .iter()
+                            .filter(|m| self.bench_results.iter().any(|r| &r.model == *m))
+                            .count();
                         self.bench_progress = format!(
-                            "Stopped: {}/{} models done (reopen to resume, I to re-run)",
-                            self.bench_results.len(),
-                            self.bench_model_status.len()
+                            "Stopped: {}/{} models done{} (c to run the rest, {})",
+                            done,
+                            included.len(),
+                            self.bench_skipped_note(),
+                            self.bench_rerun_hint()
                         );
-                        resume_now = self.bench_resume_after_stop && self.show_bench;
-                        self.bench_resume_after_stop = false;
                     }
                     BenchMsg::AllDone => {
                         self.bench_running = false;
@@ -5497,9 +6893,6 @@ impl App {
                     }
                 }
             }
-        }
-        if resume_now && self.ollama_available {
-            self.resume_or_start_bench();
         }
     }
 }
@@ -5529,6 +6922,7 @@ mod tests {
                 gpus: Vec::new(),
                 cluster_mode: false,
                 cluster_node_count: 0,
+                cluster_node_gpu_counts: Vec::new(),
             },
             None,
             None,
@@ -5554,7 +6948,23 @@ mod tests {
             gpus: Vec::new(),
             cluster_mode: false,
             cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
         }
+    }
+
+    fn cached_rows_for_gpu(gpu: &str) -> Option<usize> {
+        let mut specs = unified_specs();
+        specs.gpu_name = Some(gpu.to_string());
+        let app = App::with_specs_context_and_config(specs, None, None);
+        app.find_cached_for_specs().map(|c| c.rows.len())
+    }
+
+    #[test]
+    fn cached_bench_lookup_matches_gpu_names_on_token_boundaries() {
+        assert!(cached_rows_for_gpu("Tesla T4").is_some_and(|n| n > 0));
+        assert!(cached_rows_for_gpu("NVIDIA GeForce RTX 4090 (x2)").is_some_and(|n| n > 0));
+        assert_eq!(cached_rows_for_gpu("NVIDIA T400 4GB"), None);
+        assert_eq!(cached_rows_for_gpu("NVIDIA T4G"), None);
     }
 
     /// The TUI builds its own sweep, so the sanitization gate has to hold here
@@ -5649,6 +7059,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -5682,6 +7093,7 @@ mod tests {
             estimate_basis: Default::default(),
             measured_tps: None,
             tp_size: None,
+            pp_size: None,
             layout_refusal: None,
             tp_layout_invalid: false,
             estimate_confidence: llmfit_core::EstimateConfidence::Estimated,
@@ -6091,6 +7503,59 @@ mod tests {
     }
 
     #[test]
+    fn cluster_run_modes_are_available_in_filter() {
+        let app = test_app();
+        for label in ["GPU", "MoE", "CPU+GPU", "CPU", "TP", "PP", "TP+PP"] {
+            assert!(
+                app.run_modes.iter().any(|mode| mode == label),
+                "missing run-mode filter: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn cluster_run_mode_filter_matches_each_layout_independently() {
+        let mut app = test_app();
+        clear_persisted_filters(&mut app);
+        let mut gpu = test_fit("gpu", FitLevel::Good, 90.0);
+        gpu.run_mode = RunMode::Gpu;
+        let mut tp = test_fit("tp", FitLevel::Good, 80.0);
+        tp.run_mode = RunMode::TensorParallel;
+        tp.tp_size = Some(2);
+        tp.pp_size = Some(1);
+        let mut pp = tp.clone();
+        pp.model.name = "pp".to_string();
+        pp.tp_size = Some(1);
+        pp.pp_size = Some(3);
+        let mut combined = pp.clone();
+        combined.model.name = "combined".to_string();
+        combined.tp_size = Some(2);
+        app.all_fits = vec![gpu, tp, pp, combined];
+        app.providers = vec!["Test".to_string()];
+        app.selected_providers = vec![true];
+        app.apply_filters();
+        assert_eq!(app.filtered_fits.len(), 4);
+
+        for (label, expected) in [
+            ("GPU", "gpu"),
+            ("TP", "tp"),
+            ("PP", "pp"),
+            ("TP+PP", "combined"),
+        ] {
+            for (mode, selected) in app.run_modes.iter().zip(&mut app.selected_run_modes) {
+                *selected = mode == label;
+            }
+            app.apply_filters();
+            let actual: Vec<&str> = app
+                .filtered_fits
+                .iter()
+                .map(|&index| app.all_fits[index].model.name.as_str())
+                .collect();
+            assert_eq!(actual, [expected], "filter {label}");
+        }
+    }
+
+    #[test]
     fn changing_search_query_resets_selection_to_top() {
         let mut app = test_app();
         clear_persisted_filters(&mut app);
@@ -6312,6 +7777,410 @@ mod tests {
                 username: Some(user.to_string()),
                 verified: None,
             }),
+        }
+    }
+
+    #[test]
+    fn leaderboard_preserves_context_and_verified_user_at_72_columns() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = test_app();
+        app.show_benchmarks = true;
+        app.bench_entries = [32768, 131072]
+            .into_iter()
+            .map(|context| {
+                let mut entry = bench_entry("external", "Model", "ollama", "verified-contributor");
+                entry.context_length = Some(context);
+                entry.user.as_mut().unwrap().verified = Some(true);
+                entry
+            })
+            .collect();
+        let mut terminal = Terminal::new(TestBackend::new(72, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::tui_ui::draw(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = buffer
+            .content
+            .chunks(72)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        let header_y = rows.iter().position(|row| row.contains("Ctx")).unwrap();
+        let header = &buffer.content[header_y * 72..(header_y + 1) * 72];
+        let column = |label: &str| {
+            header
+                .windows(label.len())
+                .position(|cells| {
+                    cells
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .eq(label.split("").filter(|s| !s.is_empty()))
+                })
+                .unwrap()
+        };
+        let ctx_x = column("Ctx");
+        let user_x = column("User");
+        let mut failures = Vec::new();
+        for (i, expected) in ["32768", "131072"].into_iter().enumerate() {
+            let y = header_y + 2 + i;
+            let context: String = buffer.content[y * 72 + ctx_x..y * 72 + user_x]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            let user: String = buffer.content[y * 72 + user_x..(y + 1) * 72 - 1]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            if context.trim() != expected || !user.trim().ends_with(" *") {
+                failures.push(format!(
+                    "expected context {expected} and verified marker, got {context:?} and {user:?}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{}\n{}",
+            failures.join("\n"),
+            rows.join("\n")
+        );
+    }
+
+    #[test]
+    fn leaderboard_explains_prompt_eval_without_relabeling_external_values() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = test_app();
+        app.show_benchmarks = true;
+        let mut local = bench_entry("local:fixture", "Native", "ollama", "you");
+        local.ttft_ms = Some(17.0);
+        let mut external = bench_entry("external", "External", "llamacpp", "someone");
+        external.ttft_ms = Some(34.0);
+        external.engine.as_mut().unwrap().quantization = "UD-Q4_K_XL".to_string();
+        let missing = bench_entry("external:missing", "Missing", "vllm", "sam");
+        app.bench_entries = vec![local, external, missing];
+        for width in [72, 80, 100, 120] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal
+                .draw(|frame| crate::tui_ui::draw(frame, &mut app))
+                .unwrap();
+            let rows: Vec<String> = terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(usize::from(width))
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+                .collect();
+            let header = rows.iter().position(|row| row.contains("TTFT /")).unwrap();
+            if width < 120 {
+                assert!(rows[header + 1].contains("prompt eval"));
+            } else {
+                assert!(rows[header].contains("TTFT / prompt eval"));
+            }
+            for (model, value) in [("Native", "17ms"), ("External", "34ms"), ("Missing", "—")] {
+                assert!(
+                    rows.iter()
+                        .any(|row| row.contains(model) && row.contains(value))
+                );
+            }
+            let screen = rows.join("\n");
+            assert!(screen.contains("Current Ollama: server prompt eval."));
+            assert!(screen.contains("External: may be client TTFT."));
+            assert!(rows.iter().filter(|row| row.contains("Q4_K_M")).count() >= 2);
+            let external = rows
+                .iter()
+                .find(|row| row.contains("External") && row.contains("34ms"))
+                .unwrap();
+            assert!(external.contains("llamacpp"));
+            assert!(
+                external.contains(if width >= 100 {
+                    "UD-Q4_K_XL"
+                } else {
+                    "UD-Q4…"
+                }),
+                "{width}: {external}"
+            );
+            assert!(screen.contains("Historical records may have an unknown measurement method."));
+        }
+    }
+
+    #[test]
+    fn leaderboard_renders_complete_numeric_cells_across_widths() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = test_app();
+        app.show_benchmarks = true;
+        let theme = app.theme.colors();
+        let fixtures = [
+            (
+                Some(2048),
+                Some(0.0),
+                Some(0.0),
+                Some(17.0),
+                Some(0.0),
+                ["0.0", "0.0", "17ms", "0.0G", "2048"],
+            ),
+            (
+                Some(4096),
+                Some(99.9),
+                Some(100.0),
+                Some(34.0),
+                Some(99.9),
+                ["99.9", "100.0", "34ms", "99.9G", "4096"],
+            ),
+            (
+                Some(8192),
+                Some(100.0),
+                Some(999.9),
+                Some(512.4),
+                Some(100.0),
+                ["100.0", "999.9", "512ms", "100.0G", "8192"],
+            ),
+            (
+                Some(16384),
+                Some(999.9),
+                Some(1000.0),
+                Some(12345678.0),
+                Some(999.9),
+                ["999.9", "1000.0", "12345678ms", "999.9G", "16384"],
+            ),
+            (
+                Some(32768),
+                Some(1000.0),
+                Some(9999.9),
+                Some(0.0),
+                Some(1000.0),
+                ["1000.0", "9999.9", "0ms", "1000.0G", "32768"],
+            ),
+            (
+                Some(65536),
+                None,
+                None,
+                None,
+                None,
+                ["", "", "—", "", "65536"],
+            ),
+            (
+                Some(131072),
+                Some(999.96),
+                None,
+                None,
+                Some(9.96),
+                ["1000.0", "", "—", "10.0G", "131072"],
+            ),
+            (
+                Some(262144),
+                None,
+                None,
+                None,
+                None,
+                ["", "", "—", "", "262144"],
+            ),
+            (
+                Some(1_048_576),
+                None,
+                None,
+                None,
+                None,
+                ["", "", "—", "", "1048576"],
+            ),
+            (
+                Some(u32::MAX),
+                None,
+                None,
+                None,
+                None,
+                ["", "", "—", "", "4294967295"],
+            ),
+            (
+                None,
+                Some(f64::MAX),
+                None,
+                None,
+                None,
+                ["…", "", "—", "", ""],
+            ),
+            (
+                None,
+                Some(123456.0),
+                None,
+                Some(1234567890.0),
+                None,
+                ["123456.0", "", "1234567890ms", "", ""],
+            ),
+            (
+                None,
+                Some(1234567.0),
+                None,
+                None,
+                None,
+                ["1234567.0", "", "—", "", ""],
+            ),
+            (
+                None,
+                Some(12345678.0),
+                None,
+                None,
+                None,
+                ["12345678.0", "", "—", "", ""],
+            ),
+        ];
+        app.bench_entries = fixtures
+            .iter()
+            .enumerate()
+            .map(|(i, &(ctx, out, total, timing, vram, _))| {
+                let (id, model, engine, user, verified) = match i {
+                    0 => ("local:run", "Native", "ollama", "you", true),
+                    1 => (
+                        "community:run",
+                        "組織/模型模型模型模型模型模型模型模型模型模型",
+                        "llamacpp",
+                        "合作使用者很長",
+                        true,
+                    ),
+                    2 => (
+                        "external",
+                        "org/Historical",
+                        "vllm",
+                        "ordinary-contributor",
+                        false,
+                    ),
+                    3 => ("external", "Sized", "ollama", "exactly8", false),
+                    _ => ("external", "Missing", "vllm", "", false),
+                };
+                let mut entry = bench_entry(id, model, engine, user);
+                entry.user.as_mut().unwrap().verified = Some(verified);
+                if i >= 4 {
+                    entry.user = None;
+                }
+                if i == 4 {
+                    entry.engine.as_mut().unwrap().quantization = "ＡＢＣＤ".to_owned();
+                }
+                entry.context_length = ctx;
+                entry.tok_s_out = out;
+                entry.tok_s_total = total;
+                entry.ttft_ms = timing;
+                entry.peak_vram_gb = vram;
+                entry
+            })
+            .collect();
+
+        for width in 72..=160 {
+            let mut term = Terminal::new(TestBackend::new(width, 30)).unwrap();
+            term.draw(|frame| crate::tui_ui::draw(frame, &mut app))
+                .unwrap();
+            let buffer = term.backend().buffer();
+            // Match each header in terminal cells, independent of the column allocator.
+            let find = |row: &[ratatui::buffer::Cell], label: &str| {
+                row.windows(label.len()).position(|cells| {
+                    cells
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .eq(label.split("").filter(|s| !s.is_empty()))
+                })
+            };
+            let row_width = usize::from(width);
+            let (header_y, header) = buffer
+                .content
+                .chunks(row_width)
+                .enumerate()
+                .find(|(_, row)| find(row, "Ctx").is_some() && find(row, "TTFT /").is_some())
+                .unwrap_or_else(|| panic!("leaderboard header at {width} columns"));
+            let starts = [
+                "Model", "Eng", "Quant", "tok/s", "Tot/s", "TTFT /", "VRAM", "Ctx", "User",
+            ]
+            .map(|label| {
+                find(header, label).unwrap_or_else(|| panic!("{label} at {width} columns"))
+            });
+            let first_y = header_y + if width < 120 { 2 } else { 1 };
+            for (i, (_, _, _, _, _, expected)) in fixtures.iter().enumerate() {
+                let y = first_y + i;
+                let row = &buffer.content[y * row_width..(y + 1) * row_width];
+                let cell = |column: usize| {
+                    let end = starts
+                        .get(column + 1)
+                        .map_or(row_width - 1, |next| next - 1);
+                    row[starts[column]..end]
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .collect::<String>()
+                };
+                for (j, value) in expected.iter().enumerate() {
+                    let value = match (i, j) {
+                        (11..=13, 0) if usize::from(width) < 74 + i - 11 => "…",
+                        (11, 2) if width == 72 || (74..77).contains(&width) => "…",
+                        _ => *value,
+                    };
+                    assert_eq!(
+                        cell(j + 3).trim(),
+                        value,
+                        "width {width}, row {i}, numeric column {j}: {}",
+                        row.iter().map(|cell| cell.symbol()).collect::<String>(),
+                    );
+                }
+                let quant = cell(2);
+                if i == 4 {
+                    let rendered: String = quant.chars().filter(|c| *c != ' ').collect();
+                    assert_eq!(
+                        rendered,
+                        if width < 100 {
+                            "ＡＢ…"
+                        } else {
+                            "ＡＢＣＤ"
+                        }
+                    );
+                } else {
+                    assert_eq!(
+                        quant.trim(),
+                        "Q4_K_M",
+                        "quantization at width {width}, row {i}"
+                    );
+                }
+                let name = match i {
+                    0 | 3 => "ollama",
+                    1 => "llamacpp",
+                    _ => "vllm",
+                };
+                let engine_width = starts[2] - starts[1] - 1;
+                let engine = cell(1);
+                if name.len() <= engine_width {
+                    assert_eq!(engine.trim(), name);
+                } else {
+                    assert_eq!(engine.trim(), format!("{}…", &name[..engine_width - 1]));
+                }
+                let user = cell(8);
+                match i {
+                    0 => {
+                        assert_eq!(user.trim(), "you *");
+                        assert_eq!(row[starts[8]].fg, theme.accent);
+                    }
+                    1 => {
+                        assert!(
+                            user.trim().ends_with(" *"),
+                            "verified user at {width}: {user:?}"
+                        );
+                        assert_eq!(row[starts[8]].fg, theme.info);
+                        assert!(cell(0).starts_with("組"), "wide character at {width}");
+                    }
+                    2 => {
+                        assert!(user.starts_with("ord") && user.trim().ends_with('…'));
+                        assert_eq!(row[starts[8]].fg, theme.fg);
+                    }
+                    3 => assert_eq!(user.trim(), "exactly8"),
+                    _ => assert_eq!(user.trim(), "anon"),
+                }
+                assert_eq!(
+                    row[row_width - 1].symbol(),
+                    "│",
+                    "right border at width {width}"
+                );
+                for &x in &starts[1..] {
+                    assert_eq!(
+                        row[x - 1].symbol(),
+                        " ",
+                        "column separator at width {width}"
+                    );
+                }
+            }
         }
     }
 
@@ -6662,19 +8531,126 @@ mod tests {
         assert!(reader.bench_progress.contains("I to re-run"));
     }
 
+    fn result_models(app: &App) -> Vec<&str> {
+        app.bench_results.iter().map(|r| r.model.as_str()).collect()
+    }
+
     #[test]
-    fn bench_cache_for_other_installed_models_is_unusable() {
-        let path = bench_cache_test_path("other-models");
+    fn installing_a_model_keeps_the_results_and_leaves_it_pending() {
+        let path = bench_cache_test_path("model-added");
         let mut writer = app_with_ollama_models(&["a", "b"]);
-        writer.bench_results = vec![bench_result("a")];
+        writer.bench_results = vec![bench_result("a"), bench_result("b")];
         writer.write_bench_cache(&path);
 
         let mut reader = app_with_ollama_models(&["a", "b", "c"]);
         let loaded = reader.read_bench_cache(&path);
         let _ = std::fs::remove_file(&path);
 
+        assert_eq!(loaded, BenchCacheLoad::Partial(vec!["c".to_string()]));
+        assert_eq!(result_models(&reader), vec!["a", "b"]);
+        assert!(!reader.bench_routing.is_empty());
+    }
+
+    #[test]
+    fn removing_a_model_drops_its_result_and_its_routing() {
+        let path = bench_cache_test_path("model-removed");
+        let mut best = bench_result("b");
+        best.roles[0].composite = 9.0;
+        best.overall_composite = 9.0;
+        let mut writer = app_with_ollama_models(&["a", "b", "c"]);
+        writer.bench_results = vec![bench_result("a"), best, bench_result("c")];
+        writer.bench_routing = quality::compute_routing(&writer.bench_results);
+        writer.bench_runner_ups = quality::compute_runner_ups(&writer.bench_results);
+        assert_eq!(writer.bench_routing[0].model, "b");
+        writer.write_bench_cache(&path);
+
+        let mut reader = app_with_ollama_models(&["a", "c"]);
+        let loaded = reader.read_bench_cache(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(loaded, BenchCacheLoad::Complete);
+        assert_eq!(result_models(&reader), vec!["a", "c"]);
+        assert!(!reader.bench_routing.is_empty());
+        assert!(reader.bench_routing.iter().all(|r| r.model != "b"));
+        assert!(reader.bench_runner_ups.iter().all(|r| r.model != "b"));
+    }
+
+    #[test]
+    fn a_removed_model_installed_again_has_no_result() {
+        let path = bench_cache_test_path("model-reinstalled");
+        let mut writer = app_with_ollama_models(&["a", "b"]);
+        writer.bench_results = vec![bench_result("a"), bench_result("b")];
+        writer.write_bench_cache(&path);
+
+        let mut without_b = app_with_ollama_models(&["a"]);
+        assert_eq!(without_b.read_bench_cache(&path), BenchCacheLoad::Complete);
+
+        let mut with_b_again = app_with_ollama_models(&["a", "b"]);
+        let loaded = with_b_again.read_bench_cache(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(loaded, BenchCacheLoad::Partial(vec!["b".to_string()]));
+        assert_eq!(result_models(&with_b_again), vec!["a"]);
+    }
+
+    #[test]
+    fn swapping_models_keeps_the_rest_and_leaves_the_new_one_pending() {
+        let path = bench_cache_test_path("model-swapped");
+        let mut writer = app_with_ollama_models(&["a", "b"]);
+        writer.bench_results = vec![bench_result("a"), bench_result("b")];
+        writer.write_bench_cache(&path);
+
+        let mut reader = app_with_ollama_models(&["a:latest", "c"]);
+        let loaded = reader.read_bench_cache(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(loaded, BenchCacheLoad::Partial(vec!["c".to_string()]));
+        assert_eq!(result_models(&reader), vec!["a"]);
+    }
+
+    #[test]
+    fn missing_or_unreadable_bench_cache_is_unusable() {
+        let path = bench_cache_test_path("unreadable");
+        let _ = std::fs::remove_file(&path);
+        let mut app = app_with_ollama_models(&["a"]);
+        assert_eq!(app.read_bench_cache(&path), BenchCacheLoad::Unusable);
+
+        std::fs::write(&path, "not json").unwrap();
+        let loaded = app.read_bench_cache(&path);
+        let _ = std::fs::remove_file(&path);
         assert_eq!(loaded, BenchCacheLoad::Unusable);
-        assert!(reader.bench_results.is_empty());
+    }
+
+    #[test]
+    fn opening_with_pending_models_shows_them_without_starting_a_run() {
+        let mut app = app_with_ollama_models(&["a", "b", "c"]);
+        app.bench_results = vec![bench_result("a")];
+        app.bench_model_status = app.bench_status_rows(1);
+
+        app.show_or_start_bench(BenchCacheLoad::Partial(vec!["b".into(), "c".into()]));
+
+        assert!(!app.bench_running);
+        assert!(app.bench_rx.is_none());
+        assert!(
+            app.bench_progress
+                .starts_with("2 of 3 models have no result (c to run them")
+        );
+        assert_eq!(app.bench_pending_models(), vec!["b", "c"]);
+        assert!(app.bench_has_pending());
+    }
+
+    #[test]
+    fn run_pending_with_every_result_starts_nothing() {
+        let mut app = app_with_ollama_models(&["a"]);
+        app.bench_results = vec![bench_result("a")];
+        app.bench_model_status = app.bench_status_rows(1);
+
+        assert!(!app.bench_has_pending());
+        app.run_pending_bench();
+
+        assert!(!app.bench_running);
+        assert!(app.bench_rx.is_none());
+        assert_eq!(app.bench_progress, "Every model has a result (I to re-run)");
     }
 
     #[test]
@@ -6710,32 +8686,28 @@ mod tests {
         assert_eq!(app.bench_model_status[1].state, BenchModelState::Pending);
         assert_eq!(app.bench_model_status[1].roles_done, 0);
         assert!(app.bench_progress.starts_with("Stopped: 1/2"));
+        assert!(app.bench_progress.contains("c to run the rest"));
+        assert_eq!(app.bench_pending_models(), vec!["b"]);
     }
 
     #[test]
-    fn reopening_during_a_pending_stop_queues_a_resume_until_closed() {
+    fn reopening_during_a_pending_stop_does_not_restart_the_run() {
         let mut app = app_with_ollama_models(&["a", "b"]);
+        app.bench_results = vec![bench_result("a")];
+        app.bench_model_status = app.bench_status_rows(1);
         app.bench_running = true;
         app.bench_cancel = Some(Arc::new(AtomicBool::new(true)));
+        let (tx, rx) = mpsc::channel();
+        app.bench_rx = Some(rx);
 
         app.open_bench();
         assert!(app.show_bench);
-        assert!(app.bench_resume_after_stop);
+        tx.send(BenchMsg::Stopped).unwrap();
+        app.tick_bench();
 
-        app.close_bench();
-        assert!(!app.bench_resume_after_stop);
-    }
-
-    #[test]
-    fn reopening_a_running_bench_without_a_stop_queues_nothing() {
-        let mut app = app_with_ollama_models(&["a", "b"]);
-        app.bench_running = true;
-        app.bench_cancel = Some(Arc::new(AtomicBool::new(false)));
-
-        app.open_bench();
-
-        assert!(app.show_bench);
-        assert!(!app.bench_resume_after_stop);
+        assert!(!app.bench_running);
+        assert!(app.bench_cancel.is_none());
+        assert_eq!(app.bench_pending_models(), vec!["b"]);
     }
 
     #[test]
@@ -6754,5 +8726,1424 @@ mod tests {
 
         assert_eq!(loaded, BenchCacheLoad::Complete);
         assert!(!tmp_left);
+    }
+
+    fn bench_rows_app(models: &[&str], with_results: &[&str]) -> App {
+        let mut app = app_with_ollama_models(models);
+        app.bench_results = with_results.iter().map(|m| bench_result(m)).collect();
+        app.bench_model_status = app.bench_status_rows(1);
+        app
+    }
+
+    #[test]
+    fn space_skips_the_selected_model_and_c_leaves_it_out() {
+        let mut app = bench_rows_app(&["a", "b", "c"], &["a"]);
+        app.bench_selected_row = 1;
+
+        assert!(app.toggle_selected_bench_skip());
+        assert_eq!(app.bench_skipped, BTreeSet::from(["b".to_string()]));
+        assert_eq!(app.bench_pending_models(), vec!["c"]);
+        assert_eq!(app.bench_included_models(), vec!["a", "c"]);
+        assert_eq!(app.bench_progress, "b skipped: 2 of 3 models included");
+
+        assert!(app.toggle_selected_bench_skip());
+        assert!(app.bench_skipped.is_empty());
+        assert_eq!(app.bench_pending_models(), vec!["b", "c"]);
+        assert_eq!(app.bench_progress, "b included: 3 of 3 models included");
+    }
+
+    #[test]
+    fn the_selection_does_not_change_during_a_run() {
+        let mut app = bench_rows_app(&["a", "b"], &[]);
+        app.bench_running = true;
+        app.bench_selected_row = 1;
+
+        assert!(!app.toggle_selected_bench_skip());
+        assert!(!app.include_only_listed_models());
+        assert!(app.bench_skipped.is_empty());
+        assert!(app.bench_progress.starts_with("Stop the run"));
+    }
+
+    #[test]
+    fn rerun_runs_the_included_models_and_skipped_ones_keep_their_result() {
+        let mut app = bench_rows_app(&["a", "b", "c"], &["a", "b"]);
+        app.bench_skipped.insert("b".to_string());
+        // A result left in memory for a model that is no longer installed,
+        // and a skip entry for it, as when the cache could not be read.
+        app.bench_results.push(bench_result("gone"));
+        app.bench_skipped.insert("gone".to_string());
+
+        let included = app.bench_included_models();
+        assert_eq!(included, vec!["a", "c"]);
+        app.keep_only_skipped_results(&included);
+        assert_eq!(result_models(&app), vec!["b"]);
+    }
+
+    #[test]
+    fn status_messages_say_that_i_leaves_skipped_models_out() {
+        let mut app = bench_rows_app(&["a", "b", "c"], &["a"]);
+        app.show_or_start_bench(BenchCacheLoad::Partial(vec!["b".into(), "c".into()]));
+        assert!(
+            app.bench_progress
+                .ends_with("(c to run them, I to re-run all)")
+        );
+
+        app.bench_skipped.insert("c".to_string());
+        app.bench_model_status[1].state = BenchModelState::Running;
+        app.bench_running = true;
+        app.bench_cancel = Some(Arc::new(AtomicBool::new(true)));
+        let (tx, rx) = mpsc::channel();
+        app.bench_rx = Some(rx);
+        tx.send(BenchMsg::Stopped).unwrap();
+        app.tick_bench();
+        assert_eq!(
+            app.bench_progress,
+            "Stopped: 1/2 models done, 1 skipped (c to run the rest, I to re-run all included)"
+        );
+    }
+
+    #[test]
+    fn with_every_model_skipped_nothing_runs() {
+        let mut app = bench_rows_app(&["a", "b"], &[]);
+        app.bench_skipped = BTreeSet::from(["a".to_string(), "b".to_string()]);
+
+        assert!(!app.bench_has_pending());
+        app.run_pending_bench();
+        assert_eq!(
+            app.bench_progress,
+            "Every model is skipped (Space to include one)"
+        );
+        app.rerun_bench();
+        assert!(!app.bench_running);
+        assert!(app.bench_rx.is_none());
+        assert_eq!(
+            app.bench_progress,
+            "Every model is skipped (Space to include one)"
+        );
+    }
+
+    #[test]
+    fn run_pending_with_every_included_result_names_the_included_models() {
+        let mut app = bench_rows_app(&["a", "b"], &["a"]);
+        app.bench_skipped.insert("b".to_string());
+
+        app.run_pending_bench();
+        assert!(!app.bench_running);
+        assert_eq!(
+            app.bench_progress,
+            "Every included model has a result (I to re-run)"
+        );
+    }
+
+    #[test]
+    fn skipped_models_round_trip_through_the_cache() {
+        let path = bench_cache_test_path("skipped");
+        let mut writer = app_with_ollama_models(&["a", "b", "c"]);
+        writer.bench_results = vec![bench_result("a")];
+        writer.bench_skipped.insert("b".to_string());
+        writer.write_bench_cache(&path);
+
+        let mut reader = app_with_ollama_models(&["a", "b", "c"]);
+        let loaded = reader.read_bench_cache(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(reader.bench_skipped, BTreeSet::from(["b".to_string()]));
+        assert_eq!(loaded, BenchCacheLoad::Partial(vec!["c".to_string()]));
+        reader.show_or_start_bench(loaded);
+        assert_eq!(
+            reader.bench_progress,
+            "1 of 2 models have no result, 1 skipped (c to run them, I to re-run all included)"
+        );
+    }
+
+    #[test]
+    fn a_cache_written_before_skipping_includes_every_model() {
+        let path = bench_cache_test_path("no-skipped-field");
+        let mut writer = app_with_ollama_models(&["a", "b"]);
+        writer.bench_results = vec![bench_result("a"), bench_result("b")];
+        writer.write_bench_cache(&path);
+        let mut cache: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        cache.as_object_mut().unwrap().remove("skipped");
+        std::fs::write(&path, cache.to_string()).unwrap();
+
+        let mut reader = app_with_ollama_models(&["a", "b"]);
+        reader.bench_skipped.insert("a".to_string());
+        let loaded = reader.read_bench_cache(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(loaded, BenchCacheLoad::Complete);
+        assert!(reader.bench_skipped.is_empty());
+        assert_eq!(reader.bench_progress, "Loaded from cache (I to re-run)");
+    }
+
+    #[test]
+    fn an_uninstalled_skipped_model_leaves_the_skip_list() {
+        let path = bench_cache_test_path("skipped-uninstalled");
+        let mut writer = app_with_ollama_models(&["a", "b"]);
+        writer.bench_results = vec![bench_result("a")];
+        writer.bench_skipped.insert("b".to_string());
+        writer.write_bench_cache(&path);
+
+        let mut reader = app_with_ollama_models(&["a"]);
+        let loaded = reader.read_bench_cache(&path);
+        let rewritten: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(loaded, BenchCacheLoad::Complete);
+        assert!(reader.bench_skipped.is_empty());
+        assert_eq!(rewritten["skipped"], serde_json::json!([]));
+    }
+
+    /// Two installed Ollama models; the catalog has the llama row (installed)
+    /// and an unrelated one. No search or filter is set.
+    fn bench_app_with_list() -> App {
+        let mut app = bench_rows_app(&["llama3.1:8b", "qwen2.5:7b"], &[]);
+        clear_persisted_filters(&mut app);
+        let mut llama = test_fit("test/llama-3.1-8b", FitLevel::Good, 90.0);
+        llama.installed = true;
+        let other = test_fit("test/other-model", FitLevel::Good, 80.0);
+        app.all_fits = vec![llama, other];
+        app.filtered_fits = vec![0, 1];
+        app
+    }
+
+    #[test]
+    fn o_needs_a_search_or_a_filter() {
+        let mut app = bench_app_with_list();
+        // Fewer rows than the catalog without any filter, as when MLX-only
+        // models are hidden outside Apple Silicon.
+        app.filtered_fits = vec![0];
+
+        assert_eq!(app.bench_listed_models(), None);
+        assert!(!app.include_only_listed_models());
+        assert!(app.bench_skipped.is_empty());
+        assert!(app.bench_progress.contains("o needs a search or a filter"));
+    }
+
+    #[test]
+    fn o_includes_only_the_installed_models_the_list_shows() {
+        let mut app = bench_app_with_list();
+        app.search_query = "llama".to_string();
+        app.filtered_fits = vec![0];
+        // A Space choice that `o` replaces.
+        app.bench_skipped.insert("llama3.1:8b".to_string());
+
+        assert_eq!(
+            app.bench_listed_models(),
+            Some(vec!["llama3.1:8b".to_string()])
+        );
+        assert!(app.include_only_listed_models());
+        assert_eq!(
+            app.bench_skipped,
+            BTreeSet::from(["qwen2.5:7b".to_string()])
+        );
+        assert_eq!(app.bench_included_models(), vec!["llama3.1:8b"]);
+        assert!(
+            app.bench_progress
+                .starts_with("1 of 2 models included, the ones the list shows")
+        );
+    }
+
+    #[test]
+    fn o_ignores_rows_that_are_not_installed() {
+        let mut app = bench_app_with_list();
+        app.all_fits[0].installed = false;
+        app.fit_filter = FitFilter::Good;
+        app.filtered_fits = vec![0];
+
+        assert_eq!(app.bench_listed_models(), Some(Vec::new()));
+        assert!(!app.include_only_listed_models());
+        assert!(app.bench_skipped.is_empty());
+        assert_eq!(
+            app.bench_progress,
+            "The main list shows no installed Ollama model"
+        );
+    }
+
+    #[test]
+    fn o_leaves_out_an_installed_size_the_list_does_not_show() {
+        // `deepseek-r1` is both the 671B model's tag and the family prefix of
+        // the 14B distill; the Installed column tells them apart by size.
+        let mut app = bench_rows_app(&["deepseek-r1:14b", "deepseek-r1:671b"], &[]);
+        clear_persisted_filters(&mut app);
+        let mut r1 = test_fit("deepseek-ai/DeepSeek-R1", FitLevel::Good, 90.0);
+        r1.model.parameters_raw = Some(684_500_000_000);
+        r1.installed = true;
+        let mut distill = test_fit(
+            "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
+            FitLevel::Good,
+            80.0,
+        );
+        distill.model.parameters_raw = Some(14_800_000_000);
+        distill.installed = true;
+        app.all_fits = vec![r1, distill];
+        app.search_query = "deepseek".to_string();
+
+        app.filtered_fits = vec![0];
+        assert_eq!(
+            app.bench_listed_models(),
+            Some(vec!["deepseek-r1:671b".to_string()])
+        );
+        app.filtered_fits = vec![1];
+        assert_eq!(
+            app.bench_listed_models(),
+            Some(vec!["deepseek-r1:14b".to_string()])
+        );
+    }
+
+    #[test]
+    fn the_row_above_the_key_bar_names_space_and_how_many_models_o_would_include() {
+        let mut app = bench_app_with_list();
+        app.show_bench = true;
+        let keys = crate::tui_ui::bench_selection_keys(&app).expect("selection keys");
+        assert!(keys.contains("Space:skip"), "{keys}");
+        assert!(keys.contains("c:run pending"), "{keys}");
+        assert!(!keys.contains("o:"), "{keys}");
+        let (bar, _) = crate::tui_ui::status_keys_and_mode(&app);
+        assert_eq!(bar, " j/k:select  Enter:detail  r:routing  I:rerun  q:back");
+
+        app.search_query = "llama".to_string();
+        app.filtered_fits = vec![0];
+        app.bench_skipped.insert("llama3.1:8b".to_string());
+        let keys = crate::tui_ui::bench_selection_keys(&app).expect("selection keys");
+        assert!(keys.contains("Space:include"), "{keys}");
+        assert!(keys.contains("o:only the 1 listed"), "{keys}");
+
+        // Once only the listed model is included, `o` would change nothing.
+        app.bench_skipped = BTreeSet::from(["qwen2.5:7b".to_string()]);
+        let keys = crate::tui_ui::bench_selection_keys(&app).expect("selection keys");
+        assert!(!keys.contains("o:"), "{keys}");
+
+        // Not during a run, nor outside the results table.
+        app.bench_running = true;
+        assert_eq!(crate::tui_ui::bench_selection_keys(&app), None);
+        app.bench_running = false;
+        app.bench_show_detail = true;
+        assert_eq!(crate::tui_ui::bench_selection_keys(&app), None);
+        app.bench_show_detail = false;
+        app.bench_view_mode = BenchViewMode::Routing;
+        assert_eq!(crate::tui_ui::bench_selection_keys(&app), None);
+        app.bench_view_mode = BenchViewMode::Results;
+        app.bench_confirm_quit = true;
+        assert_eq!(crate::tui_ui::bench_selection_keys(&app), None);
+    }
+
+    #[test]
+    fn the_selection_keys_show_in_full_at_80_columns_and_can_be_clicked() {
+        use crossterm::event::KeyCode;
+        use ratatui::{
+            Terminal,
+            backend::TestBackend,
+            layout::{Position, Rect},
+        };
+        let mut app = bench_app_with_list();
+        app.show_bench = true;
+        app.search_query = "llama".to_string();
+        app.filtered_fits = vec![0];
+        // The longest line: Space:include, c:run pending and o together.
+        app.bench_selected_row = 0;
+        app.bench_skipped.insert("llama3.1:8b".to_string());
+
+        let area = Rect::new(0, 0, 80, 24);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+        terminal
+            .draw(|f| crate::tui_ui::draw(f, &mut app))
+            .expect("frame");
+        let buffer = terminal.backend().buffer().clone();
+        let find = |label: &str| -> Option<Position> {
+            let cells = label.chars().count() as u16;
+            (0..area.height).find_map(|y| {
+                (0..=area.width - cells).find_map(|x| {
+                    let text: String = (x..x + cells).map(|x| buffer[(x, y)].symbol()).collect();
+                    (text == label).then_some(Position::new(x, y))
+                })
+            })
+        };
+        for label in [
+            "Space:include",
+            "c:run pending",
+            "o:only the 1 listed",
+            "Enter:detail",
+            "I:rerun",
+            "q:back",
+        ] {
+            assert!(
+                find(label).is_some(),
+                "{label} is not visible at 80 columns"
+            );
+        }
+
+        let footer = crate::tui_ui::main_layout(area)[3];
+        let hint = |label: &str| {
+            crate::tui_events::selection_hint_at(&app, footer, find(label).expect(label))
+                .map(|key| key.code)
+        };
+        assert_eq!(hint("o:only the 1 listed"), Some(KeyCode::Char('o')));
+        assert_eq!(hint("Space:include"), Some(KeyCode::Char(' ')));
+        assert_eq!(hint("c:run pending"), Some(KeyCode::Char('c')));
+        assert_eq!(hint("I:rerun"), None);
+    }
+
+    /// A response longer than the preview, with a tail the preview cuts.
+    fn long_response() -> String {
+        format!("{}THE-END", "word ".repeat(60))
+    }
+
+    fn test_result(role: &str, name: &str, response: &str) -> quality::QualityResult {
+        quality::QualityResult {
+            test_name: name.to_string(),
+            role: role.to_string(),
+            quality: 8.0,
+            tok_per_sec: 40.0,
+            composite: 8.0,
+            response_preview: response.chars().take(BENCH_PREVIEW_CHARS).collect(),
+            ttft_ms: None,
+            wall_time_sec: 0.2,
+            eval_tokens: 8,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn bench_worker_sends_each_test_with_its_whole_response() {
+        let config = quality::default_quality_config();
+        let tests_per_model: usize = config.roles.values().map(|r| r.tests.len()).sum();
+        let cancel = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        let full = long_response();
+        assert!(full.chars().count() > BENCH_PREVIEW_CHARS);
+
+        run_bench_worker(&["a".to_string()], &config, &cancel, &tx, |_, _, _, _| {
+            Ok(quality::InferenceResponse {
+                text: full.clone(),
+                ..fake_response()
+            })
+        });
+
+        let msgs: Vec<BenchMsg> = rx.try_iter().collect();
+        let sent: Vec<(&quality::QualityResult, &String)> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                BenchMsg::TestDone {
+                    result, response, ..
+                } => Some((result, response)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent.len(), tests_per_model);
+        for (result, response) in &sent {
+            assert_eq!(**response, full);
+            assert_eq!(result.response_preview.chars().count(), BENCH_PREVIEW_CHARS);
+            assert!(!result.response_preview.contains("THE-END"));
+        }
+        // The model's result lists the same tests in the same order, still
+        // with the preview only.
+        let done = msgs
+            .iter()
+            .find_map(|m| match m {
+                BenchMsg::ModelDone(r) => Some(r),
+                _ => None,
+            })
+            .expect("model result");
+        let sent_names: Vec<(&str, &str)> = sent
+            .iter()
+            .map(|(r, _)| (r.role.as_str(), r.test_name.as_str()))
+            .collect();
+        let done_names: Vec<(&str, &str)> = done
+            .test_results
+            .iter()
+            .map(|r| (r.role.as_str(), r.test_name.as_str()))
+            .collect();
+        assert_eq!(sent_names, done_names);
+        assert!(
+            done.test_results
+                .iter()
+                .all(|r| !r.response_preview.contains("THE-END"))
+        );
+    }
+
+    #[test]
+    fn bench_worker_sends_a_failed_test_without_a_response() {
+        let config = quality::default_quality_config();
+        let cancel = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+
+        run_bench_worker(&["a".to_string()], &config, &cancel, &tx, |_, _, _, _| {
+            Err("boom".to_string())
+        });
+
+        let failed = rx
+            .try_iter()
+            .find_map(|m| match m {
+                BenchMsg::TestDone {
+                    result, response, ..
+                } => Some((result, response)),
+                _ => None,
+            })
+            .expect("a finished test");
+        assert_eq!(failed.0.error.as_deref(), Some("boom"));
+        assert!(failed.1.is_empty());
+    }
+
+    #[test]
+    fn finished_tests_fill_the_model_in_flight_and_keep_their_responses() {
+        let mut app = app_with_ollama_models(&["a", "b"]);
+        app.bench_model_status = app.bench_status_rows(1);
+        app.bench_running = true;
+        let (tx, rx) = mpsc::channel();
+        app.bench_rx = Some(rx);
+        let full = long_response();
+        let first = test_result("coding", "one", &full);
+        let second = test_result("coding", "two", "short answer");
+
+        tx.send(BenchMsg::ModelStarted("a".to_string())).unwrap();
+        tx.send(BenchMsg::TestDone {
+            model: "a".to_string(),
+            result: first.clone(),
+            response: full.clone(),
+        })
+        .unwrap();
+        app.tick_bench();
+
+        assert_eq!(app.bench_live_model, "a");
+        assert_eq!(app.bench_live_tests.len(), 1);
+        assert_eq!(
+            app.bench_full_response("a", 0, &first.response_preview),
+            Some(full.as_str())
+        );
+        assert_eq!(app.bench_full_response("a", 1, ""), None);
+        assert_eq!(
+            app.bench_full_response("b", 0, &first.response_preview),
+            None
+        );
+
+        tx.send(BenchMsg::TestDone {
+            model: "a".to_string(),
+            result: second.clone(),
+            response: "short answer".to_string(),
+        })
+        .unwrap();
+        app.tick_bench();
+        assert_eq!(app.bench_live_tests.len(), 2);
+
+        // The model's result takes over from the live tests, and the whole
+        // responses stay with it.
+        let mut done = bench_result("a");
+        done.test_results = vec![first.clone(), second.clone()];
+        app.bench_model_done(done);
+        assert!(app.bench_live_model.is_empty());
+        assert!(app.bench_live_tests.is_empty());
+        assert_eq!(app.bench_model_status[0].state, BenchModelState::Complete);
+        assert_eq!(app.bench_results.len(), 1);
+        assert_eq!(
+            app.bench_full_response("a", 0, &first.response_preview),
+            Some(full.as_str())
+        );
+        assert_eq!(
+            app.bench_full_response("a", 1, &second.response_preview),
+            Some("short answer")
+        );
+    }
+
+    #[test]
+    fn a_test_of_another_model_does_not_fill_the_model_in_flight() {
+        let mut app = app_with_ollama_models(&["a", "b"]);
+        app.bench_model_status = app.bench_status_rows(1);
+        let (tx, rx) = mpsc::channel();
+        app.bench_rx = Some(rx);
+        tx.send(BenchMsg::ModelStarted("b".to_string())).unwrap();
+        tx.send(BenchMsg::TestDone {
+            model: "a".to_string(),
+            result: test_result("coding", "one", "late"),
+            response: "late".to_string(),
+        })
+        .unwrap();
+
+        app.tick_bench();
+
+        assert_eq!(app.bench_live_model, "b");
+        assert!(app.bench_live_tests.is_empty());
+        assert_eq!(app.bench_full_response("a", 0, "late"), None);
+        assert_eq!(app.bench_tests_done, 1);
+    }
+
+    #[test]
+    fn starting_a_model_again_drops_the_responses_of_its_last_run() {
+        let mut app = app_with_ollama_models(&["a"]);
+        app.bench_model_status = app.bench_status_rows(1);
+        app.bench_responses
+            .insert("a".to_string(), vec!["old answer".to_string()]);
+        let (tx, rx) = mpsc::channel();
+        app.bench_rx = Some(rx);
+        tx.send(BenchMsg::ModelStarted("a".to_string())).unwrap();
+
+        app.tick_bench();
+
+        assert_eq!(app.bench_full_response("a", 0, "old answer"), None);
+    }
+
+    #[test]
+    fn stopping_drops_the_responses_of_the_model_in_flight() {
+        let mut app = app_with_ollama_models(&["a", "b"]);
+        app.bench_results = vec![bench_result("a")];
+        app.bench_responses
+            .insert("a".to_string(), vec!["kept".to_string()]);
+        app.bench_model_status = app.bench_status_rows(1);
+        app.bench_running = true;
+        let (tx, rx) = mpsc::channel();
+        app.bench_rx = Some(rx);
+        tx.send(BenchMsg::ModelStarted("b".to_string())).unwrap();
+        tx.send(BenchMsg::TestDone {
+            model: "b".to_string(),
+            result: test_result("coding", "one", "partial"),
+            response: "partial".to_string(),
+        })
+        .unwrap();
+        tx.send(BenchMsg::Stopped).unwrap();
+
+        app.tick_bench();
+
+        assert!(app.bench_live_model.is_empty());
+        assert!(app.bench_live_tests.is_empty());
+        assert_eq!(app.bench_full_response("b", 0, "partial"), None);
+        assert_eq!(app.bench_full_response("a", 0, "kept"), Some("kept"));
+    }
+
+    #[test]
+    fn a_full_run_keeps_only_the_responses_of_skipped_models() {
+        let mut app = app_with_ollama_models(&["a", "b"]);
+        app.bench_results = vec![bench_result("a"), bench_result("b")];
+        for m in ["a", "b"] {
+            app.bench_responses
+                .insert(m.to_string(), vec![format!("answer of {m}")]);
+        }
+        app.bench_skipped.insert("b".to_string());
+
+        app.keep_only_skipped_results(&["a".to_string()]);
+
+        assert_eq!(app.bench_full_response("a", 0, "answer of a"), None);
+        assert_eq!(
+            app.bench_full_response("b", 0, "answer of b"),
+            Some("answer of b")
+        );
+    }
+
+    #[test]
+    fn whole_response_is_not_used_when_it_does_not_match_the_preview() {
+        let mut app = app_with_ollama_models(&["a"]);
+        app.bench_responses
+            .insert("a".to_string(), vec![long_response()]);
+
+        assert_eq!(app.bench_full_response("a", 0, "another answer"), None);
+        let preview: String = long_response().chars().take(BENCH_PREVIEW_CHARS).collect();
+        assert!(app.bench_full_response("a", 0, &preview).is_some());
+    }
+
+    #[test]
+    fn bench_cache_keeps_the_preview_and_not_the_whole_response() {
+        let path = bench_cache_test_path("preview-only");
+        let full = long_response();
+        let mut writer = app_with_ollama_models(&["a", "b"]);
+        let mut result = bench_result("a");
+        result.test_results = vec![test_result("coding", "one", &full)];
+        writer.bench_results = vec![result, bench_result("b")];
+        writer
+            .bench_responses
+            .insert("a".to_string(), vec![full.clone()]);
+        writer
+            .bench_responses
+            .insert("b".to_string(), vec!["b answer".to_string()]);
+        writer.write_bench_cache(&path);
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("THE-END"));
+        assert!(!on_disk.contains("b answer"));
+
+        // Reopening the view in the same session reloads the cache: the
+        // responses in memory still belong to the results it holds.
+        let preview = writer.bench_results[0].test_results[0]
+            .response_preview
+            .clone();
+        assert_eq!(writer.read_bench_cache(&path), BenchCacheLoad::Complete);
+        assert_eq!(
+            writer.bench_full_response("a", 0, &preview),
+            Some(full.as_str())
+        );
+
+        // A restart has only the cache, and so only the preview.
+        let mut restarted = app_with_ollama_models(&["a", "b"]);
+        assert_eq!(restarted.read_bench_cache(&path), BenchCacheLoad::Complete);
+        assert_eq!(
+            restarted.bench_results[0].test_results[0].response_preview,
+            preview
+        );
+        assert_eq!(restarted.bench_full_response("a", 0, &preview), None);
+
+        // An uninstalled model takes its responses with it.
+        writer.installed.ollama = ["a".to_string()].into_iter().collect();
+        let _ = writer.read_bench_cache(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(!writer.bench_responses.contains_key("b"));
+        assert!(writer.bench_responses.contains_key("a"));
+    }
+
+    /// Two models, the bench view open with the detail pane on `selected`,
+    /// scrolled down.
+    fn app_with_detail_on(selected: usize) -> (App, mpsc::Sender<BenchMsg>) {
+        let mut app = app_with_ollama_models(&["a", "b"]);
+        app.bench_model_status = app.bench_status_rows(1);
+        app.show_bench = true;
+        app.bench_show_detail = true;
+        app.bench_selected_row = selected;
+        app.live_bench_scroll = 40;
+        app.bench_running = true;
+        let (tx, rx) = mpsc::channel();
+        app.bench_rx = Some(rx);
+        (app, tx)
+    }
+
+    #[test]
+    fn a_model_that_starts_shows_its_pane_from_the_top() {
+        // The pane open on the model that starts goes back to the top...
+        let (mut app, tx) = app_with_detail_on(0);
+        tx.send(BenchMsg::ModelStarted("a".to_string())).unwrap();
+        app.tick_bench();
+        assert_eq!(app.live_bench_scroll, 0);
+
+        // ...and one open on another model is left where it is, as is the
+        // scroll of a closed pane or of the routing view.
+        let (mut app, tx) = app_with_detail_on(1);
+        tx.send(BenchMsg::ModelStarted("a".to_string())).unwrap();
+        app.tick_bench();
+        assert_eq!(app.live_bench_scroll, 40);
+
+        let (mut app, tx) = app_with_detail_on(0);
+        app.bench_show_detail = false;
+        tx.send(BenchMsg::ModelStarted("a".to_string())).unwrap();
+        app.tick_bench();
+        assert_eq!(app.live_bench_scroll, 40);
+
+        let (mut app, tx) = app_with_detail_on(0);
+        app.bench_view_mode = BenchViewMode::Routing;
+        tx.send(BenchMsg::ModelStarted("a".to_string())).unwrap();
+        app.tick_bench();
+        assert_eq!(app.live_bench_scroll, 40);
+    }
+
+    #[test]
+    fn stopping_shows_the_pane_of_the_model_in_flight_from_the_top() {
+        let (mut app, tx) = app_with_detail_on(1);
+        tx.send(BenchMsg::ModelStarted("b".to_string())).unwrap();
+        app.tick_bench();
+        app.live_bench_scroll = 40;
+        tx.send(BenchMsg::Stopped).unwrap();
+        app.tick_bench();
+        assert_eq!(app.live_bench_scroll, 0);
+
+        // The pane of a finished model keeps its place.
+        let (mut app, tx) = app_with_detail_on(0);
+        tx.send(BenchMsg::ModelStarted("b".to_string())).unwrap();
+        tx.send(BenchMsg::Stopped).unwrap();
+        app.tick_bench();
+        assert_eq!(app.live_bench_scroll, 40);
+    }
+
+    #[test]
+    fn a_cache_rewritten_elsewhere_drops_the_responses_of_changed_results() {
+        let path = bench_cache_test_path("rewritten");
+        let answer = long_response();
+        // Another llmfit benched "a" again: same opening, so the same
+        // preview, but other scores. "b" is as this session left it, and
+        // "c" has no result there.
+        let ours = |model: &str| {
+            let mut r = bench_result(model);
+            r.test_results = vec![test_result("coding", "one", &answer)];
+            r
+        };
+        let mut theirs = ours("a");
+        theirs.test_results[0].quality = 2.0;
+        theirs.test_results[0].wall_time_sec = 0.9;
+        assert_eq!(
+            theirs.test_results[0].response_preview,
+            ours("a").test_results[0].response_preview
+        );
+        let mut other = app_with_ollama_models(&["a", "b", "c"]);
+        other.bench_results = vec![theirs, ours("b")];
+        other.write_bench_cache(&path);
+
+        let mut app = app_with_ollama_models(&["a", "b", "c"]);
+        app.bench_results = vec![ours("a"), ours("b"), ours("c")];
+        for m in ["a", "b", "c"] {
+            app.bench_responses
+                .insert(m.to_string(), vec![answer.clone()]);
+        }
+        let preview = app.bench_results[0].test_results[0]
+            .response_preview
+            .clone();
+
+        assert_eq!(
+            app.read_bench_cache(&path),
+            BenchCacheLoad::Partial(vec!["c".to_string()])
+        );
+        let _ = std::fs::remove_file(&path);
+
+        // The new scores of "a" show with their preview, not with the
+        // answer of the run they replaced.
+        assert_eq!(app.bench_results[0].test_results[0].quality, 2.0);
+        assert_eq!(app.bench_full_response("a", 0, &preview), None);
+        assert_eq!(
+            app.bench_full_response("b", 0, &preview),
+            Some(answer.as_str())
+        );
+        // "c" lost its result, and its answers with it.
+        assert!(!app.bench_responses.contains_key("c"));
+    }
+
+    #[test]
+    fn reopening_keeps_responses_when_saved_numbers_come_back_rounded() {
+        let path = bench_cache_test_path("rounded");
+        let answer = long_response();
+        // Timings as a run gives them: not round, and of the kind that can
+        // come back from the cache a last digit off.
+        let numbers = [
+            1.4598592875526901,
+            3.4644730582369934,
+            10.146605827737277,
+            11.148937269885531,
+            11.483048418822799,
+            12.485383870302835,
+        ];
+        let mut result = bench_result("a");
+        result.overall_speed = numbers[0];
+        result.test_results = numbers
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let mut t = test_result("coding", &format!("t{i}"), &answer);
+                t.tok_per_sec = *n;
+                t.wall_time_sec = n / 7.0;
+                t.ttft_ms = Some(n * 3.0);
+                t
+            })
+            .collect();
+        let mut app = app_with_ollama_models(&["a"]);
+        app.bench_results = vec![result];
+        app.bench_responses
+            .insert("a".to_string(), vec![answer.clone(); numbers.len()]);
+        app.write_bench_cache(&path);
+        let preview = app.bench_results[0].test_results[0]
+            .response_preview
+            .clone();
+
+        // Reopening the view reloads the cache, as often as the view is
+        // reopened: the responses stay with their results every time.
+        for _ in 0..3 {
+            assert_eq!(app.read_bench_cache(&path), BenchCacheLoad::Complete);
+            for i in 0..numbers.len() {
+                assert_eq!(
+                    app.bench_full_response("a", i, &preview),
+                    Some(answer.as_str()),
+                    "test {i}"
+                );
+            }
+        }
+        // The cache is written again from what was read, and read again.
+        app.write_bench_cache(&path);
+        assert_eq!(app.read_bench_cache(&path), BenchCacheLoad::Complete);
+        assert!(app.bench_full_response("a", 0, &preview).is_some());
+
+        // A timing that really changed is another run.
+        let mut other = app_with_ollama_models(&["a"]);
+        other.bench_results = app.bench_results.clone();
+        other.bench_results[0].test_results[2].wall_time_sec += 0.001;
+        other.write_bench_cache(&path);
+        let _ = app.read_bench_cache(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(app.bench_full_response("a", 0, &preview), None);
+    }
+
+    #[test]
+    fn json_comparison_allows_rounding_and_nothing_else() {
+        use serde_json::json;
+        let a = json!({"n": 1.4598592875526901, "list": [1, 2.5, "x"], "none": null});
+        let rounded = json!({"n": 1.45985928755269, "list": [1, 2.5, "x"], "none": null});
+        assert!(json_same_but_for_rounding(&a, &rounded));
+        assert!(json_same_but_for_rounding(&json!(0.0), &json!(0.0)));
+
+        for other in [
+            json!({"n": 1.4598593, "list": [1, 2.5, "x"], "none": null}),
+            json!({"n": 1.4598592875526901, "list": [1, 2.5], "none": null}),
+            json!({"n": 1.4598592875526901, "list": [1, 2.5, "y"], "none": null}),
+            json!({"n": 1.4598592875526901, "list": [1, 2.5, "x"]}),
+            json!({"n": 1.4598592875526901, "list": [1, 2.5, "x"], "none": 0}),
+            json!({"n": 1.4598592875526901, "list": [1, 2.5, "x"], "nope": null}),
+            json!({"n": "1.4598592875526901", "list": [1, 2.5, "x"], "none": null}),
+        ] {
+            assert!(!json_same_but_for_rounding(&a, &other), "{other}");
+            assert!(!json_same_but_for_rounding(&other, &a), "{other}");
+        }
+    }
+
+    #[test]
+    fn cluster_plan_family_edit_appends_removes_and_clears() {
+        let mut app = test_app();
+        app.cluster_plan_family_start();
+        assert!(app.cluster_plan_family_active);
+        for c in "GLM".chars() {
+            app.cluster_plan_family_input(c);
+        }
+        app.cluster_plan_family_backspace();
+        assert_eq!(app.cluster_plan_family, "GL");
+        app.cluster_plan_family_clear();
+        assert!(app.cluster_plan_family.is_empty());
+        assert!(!app.cluster_plan_family_active);
+    }
+
+    #[test]
+    fn cluster_plan_cursor_stays_put_on_an_empty_ranking() {
+        let mut app = test_app();
+        app.cluster_plan_move_down();
+        app.cluster_plan_move_up();
+        assert_eq!(app.cluster_plan_cursor, 0);
+        assert!(app.cluster_plan_selected().is_none());
+    }
+
+    #[test]
+    fn close_cluster_plan_restores_normal_mode() {
+        let mut app = test_app();
+        app.show_cluster_plan = true;
+        app.input_mode = InputMode::ClusterPlan;
+        app.close_cluster_plan();
+        assert!(!app.show_cluster_plan);
+        assert_eq!(app.input_mode, InputMode::Normal);
+    }
+
+    #[test]
+    fn cluster_plan_settings_cycle_and_wrap() {
+        use llmfit_core::family::ServedPrecision;
+        use llmfit_core::fit::FitLevel;
+        use llmfit_core::models::KvQuant;
+
+        let mut app = test_app();
+        // No cluster is loaded, so these only move the settings and never
+        // touch the disk.
+        assert_eq!(app.cluster_plan_precision, None);
+        app.cluster_plan_cycle_precision();
+        assert_eq!(app.cluster_plan_precision, Some(ServedPrecision::Full));
+        app.cluster_plan_cycle_precision();
+        app.cluster_plan_cycle_precision();
+        app.cluster_plan_cycle_precision();
+        assert_eq!(app.cluster_plan_precision, None, "wraps back to any");
+
+        assert_eq!(app.cluster_plan_min_fit, FitLevel::Marginal);
+        app.cluster_plan_cycle_min_fit();
+        assert_eq!(
+            app.cluster_plan_min_fit,
+            FitLevel::Perfect,
+            "wraps past the end"
+        );
+
+        assert_eq!(app.cluster_plan_kv, KvQuant::Fp16);
+        app.cluster_plan_cycle_kv();
+        assert_eq!(app.cluster_plan_kv, KvQuant::Fp8);
+
+        assert_eq!(app.cluster_plan_context, None);
+        app.cluster_plan_cycle_context();
+        assert_eq!(app.cluster_plan_context, Some(4_096));
+
+        assert_eq!(app.cluster_plan_users, None);
+        app.cluster_plan_cycle_users();
+        assert_eq!(app.cluster_plan_users, Some(1));
+    }
+
+    #[test]
+    fn cluster_plan_node_cycle_is_empty_without_a_cluster() {
+        let mut app = test_app();
+        app.cluster_plan_cycle_nodes();
+        assert_eq!(app.cluster_plan_nodes, None, "no GPU nodes to step through");
+    }
+
+    /// `m` lays the family out as replicas and `t` steps the group size;
+    /// both keep the page's variants and placements in step.
+    #[test]
+    fn cluster_plan_replicas_toggle_and_tp_cycle() {
+        use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+        use llmfit_core::family::ServedPrecision;
+        use llmfit_core::hardware::GpuBackend;
+
+        let node = |host: &str, gpus: u32| ClusterNode {
+            hostname: host.to_string(),
+            ip: "10.0.0.1".to_string(),
+            gpu_name: "NVIDIA B200".to_string(),
+            gpu_vram_gb: 179.06,
+            total_ram_gb: 2015.5,
+            cpu_cores: 224,
+            gpu_count: gpus,
+            allocatable_gpu_count: Some(8),
+            unified_memory: false,
+            is_head: false,
+            backend: Some(GpuBackend::Cuda),
+        };
+        let mut app = test_app();
+        app.cluster_plan_config = Some(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![node("b200-1", 8), node("b200-2", 7)],
+        ));
+        app.cluster_plan_family = "GLM-5.3".to_string();
+        app.cluster_plan_precision = Some(ServedPrecision::EightBit);
+        app.recompute_cluster_plan();
+        assert!(app.cluster_plan_selected_packing().is_none(), "one copy");
+        assert!(!app.cluster_plan_variants().is_empty());
+
+        app.cluster_plan_toggle_replicas();
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        assert_eq!(
+            app.cluster_plan_packings().len(),
+            app.cluster_plan_variants().len()
+        );
+        let (packing, narrower) = app.cluster_plan_selected_packing().expect("placement");
+        assert_eq!(packing.shape.label(), "TP=8");
+        assert_eq!(packing.replicas.len(), 1);
+        assert!(narrower.is_some());
+        assert_eq!(app.cluster_plan_selected().unwrap().fit.tp_size, Some(8));
+
+        // auto -> 1: an 8-bit GLM-5.3 does not fit one GPU, and the page
+        // says which keys change that.
+        app.cluster_plan_cycle_tp();
+        assert_eq!(app.cluster_plan_tp, Some(1));
+        assert!(app.cluster_plan_packings().is_empty());
+        let error = app
+            .cluster_plan_error
+            .clone()
+            .expect("nothing runs at TP=1");
+        assert!(
+            error.contains("TP=1") && error.contains("Press t"),
+            "{error}"
+        );
+        // 1 -> 2 -> 4 -> 8, then past the 15 GPUs back to auto.
+        for expected in [Some(2), Some(4), Some(8), None] {
+            app.cluster_plan_cycle_tp();
+            assert_eq!(app.cluster_plan_tp, expected);
+        }
+
+        // `t` from one copy turns replicas on without stepping the size.
+        app.cluster_plan_toggle_replicas();
+        assert!(app.cluster_plan_packings().is_empty());
+        app.cluster_plan_cycle_tp();
+        assert!(app.cluster_plan_replicas);
+        assert_eq!(app.cluster_plan_tp, None);
+        assert!(!app.cluster_plan_packings().is_empty());
+    }
+
+    /// Models joined by `+` in the family box are placed together, and a
+    /// bad or unplaceable entry is explained on the page.
+    /// The whole flow without typing any syntax: search for a model, add a
+    /// second, change the second's replicas, take it out again.
+    #[test]
+    fn cluster_plan_picks_adds_edits_and_removes_models() {
+        use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+        use llmfit_core::hardware::GpuBackend;
+
+        let node = |host: &str| ClusterNode {
+            hostname: host.to_string(),
+            ip: "10.0.0.1".to_string(),
+            gpu_name: "NVIDIA B200".to_string(),
+            gpu_vram_gb: 179.06,
+            total_ram_gb: 2015.5,
+            cpu_cores: 224,
+            gpu_count: 8,
+            allocatable_gpu_count: Some(8),
+            unified_memory: false,
+            is_head: false,
+            backend: Some(GpuBackend::Cuda),
+        };
+        let mut app = test_app();
+        app.cluster_plan_config = Some(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![node("b200-1"), node("b200-2")],
+        ));
+
+        // Loose typing finds the family; Enter takes the top match.
+        app.cluster_plan_family_start();
+        for c in "glm53".chars() {
+            app.cluster_plan_family_input(c);
+        }
+        let (names, highlighted) = app.cluster_plan_suggestions();
+        assert_eq!(names.first().map(String::as_str), Some("GLM-5.3"));
+        assert_eq!(highlighted, Some(0));
+        app.cluster_plan_family_accept();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3");
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        assert!(!app.cluster_plan_variants.is_empty());
+
+        // Esc puts back what was there.
+        app.cluster_plan_family_start();
+        app.cluster_plan_family_input('z');
+        app.cluster_plan_family_cancel();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3");
+
+        // ↑ past the first suggestion keeps the text as typed.
+        app.cluster_plan_family_start();
+        app.cluster_plan_family_input('-');
+        app.cluster_plan_suggestion_up();
+        assert_eq!(app.cluster_plan_suggestions().1, None);
+        app.cluster_plan_family_cancel();
+
+        // `a` with nothing typed after it changes nothing.
+        app.cluster_plan_add_model();
+        assert!(app.cluster_plan_family_active);
+        app.cluster_plan_family_accept();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3");
+
+        // `a` carries the page's precision into the first model's text.
+        app.cluster_plan_precision = Some(llmfit_core::family::ServedPrecision::EightBit);
+        app.cluster_plan_add_model();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3,precision=8bit + ");
+        for c in "gemma-3-27b-it".chars() {
+            app.cluster_plan_family_input(c);
+        }
+        app.cluster_plan_family_accept();
+        assert_eq!(
+            app.cluster_plan_family,
+            "GLM-5.3,precision=8bit + gemma-3-27b-it"
+        );
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        assert_eq!(app.cluster_plan_cursor, 1, "lands on the model just added");
+
+        // →  on the replicas setting raises the selected model's count.
+        app.cluster_plan_step(ClusterPlanField::Layout, Step::Up);
+        assert_eq!(
+            app.cluster_plan_family,
+            "GLM-5.3,precision=8bit + gemma-3-27b-it,replicas=2"
+        );
+        let placed = app.cluster_plan_placement().expect("placement");
+        assert_eq!(placed.workloads[1].replicas.len(), 2);
+        // The first model's text is untouched, and TP edits the same way.
+        app.cluster_plan_step(ClusterPlanField::Tp, Step::Up);
+        app.cluster_plan_step(ClusterPlanField::Tp, Step::Up);
+        assert!(
+            app.cluster_plan_family
+                .ends_with("gemma-3-27b-it,tp=2,replicas=2"),
+            "{}",
+            app.cluster_plan_family
+        );
+
+        // `x` takes the selected model out; with one left it is no longer
+        // a several-model plan.
+        // The model left is planned by the single-model view, with its
+        // options moved to the settings line.
+        app.cluster_plan_precision = None;
+        app.cluster_plan_remove_model();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3");
+        assert_eq!(
+            app.cluster_plan_precision,
+            Some(llmfit_core::family::ServedPrecision::EightBit)
+        );
+        assert!(app.cluster_plan_placement().is_none());
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        assert!(!app.cluster_plan_variants.is_empty());
+
+        // Removing the first of two leaves the second with its own
+        // settings, not the first one's.
+        app.cluster_plan_family = "GLM-5.3,precision=8bit,tp=8 + gemma-3-27b-it".to_string();
+        app.recompute_cluster_plan();
+        app.cluster_plan_cursor = 0;
+        app.cluster_plan_remove_model();
+        assert_eq!(app.cluster_plan_family, "gemma-3-27b-it");
+        assert_eq!(app.cluster_plan_precision, None);
+        assert_eq!(app.cluster_plan_tp, None);
+        assert!(!app.cluster_plan_replicas);
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+
+        // Options typed for one model are lifted the same way.
+        app.cluster_plan_family = "GLM-5.3,precision=4bit,tp=4,replicas=max".to_string();
+        app.recompute_cluster_plan();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3");
+        assert_eq!(app.cluster_plan_tp, Some(4));
+        assert!(app.cluster_plan_replicas);
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        app.cluster_plan_tp = None;
+        app.cluster_plan_replicas = false;
+        app.cluster_plan_precision = None;
+
+        // A repo's own name is planned as typed, not swapped for the top
+        // match; a GGUF-only name is never offered.
+        app.cluster_plan_family_start();
+        app.cluster_plan_family.clear();
+        for c in "GLM-5.3-FP8".chars() {
+            app.cluster_plan_family_input(c);
+        }
+        assert_eq!(app.cluster_plan_suggestions().1, None);
+        app.cluster_plan_family_accept();
+        assert_eq!(app.cluster_plan_family, "GLM-5.3-FP8");
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        app.cluster_plan_family_start();
+        app.cluster_plan_family.clear();
+        for c in "gguf".chars() {
+            app.cluster_plan_family_input(c);
+        }
+        assert!(
+            app.cluster_plan_suggestions()
+                .0
+                .iter()
+                .all(|name| !name.to_lowercase().contains("gguf")),
+            "{:?}",
+            app.cluster_plan_suggestions().0
+        );
+        app.cluster_plan_family_cancel();
+        app.cluster_plan_family = "GLM-5.3".to_string();
+        app.recompute_cluster_plan();
+        app.cluster_plan_remove_model();
+        assert!(app.cluster_plan_family.is_empty());
+    }
+
+    /// Tab walks every setting and wraps; the arrows count nodes down and up
+    /// between 1 and all, and stop at the ends.
+    #[test]
+    fn cluster_plan_tab_focus_and_arrows_change_settings() {
+        use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+        use llmfit_core::hardware::GpuBackend;
+
+        let node = |host: &str| ClusterNode {
+            hostname: host.to_string(),
+            ip: "10.0.0.1".to_string(),
+            gpu_name: "NVIDIA B200".to_string(),
+            gpu_vram_gb: 179.06,
+            total_ram_gb: 2015.5,
+            cpu_cores: 224,
+            gpu_count: 8,
+            allocatable_gpu_count: Some(8),
+            unified_memory: false,
+            is_head: false,
+            backend: Some(GpuBackend::Cuda),
+        };
+        let mut app = test_app();
+        app.cluster_plan_config = Some(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![node("a"), node("b"), node("c")],
+        ));
+
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Models);
+        app.cluster_plan_focus_prev();
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Users);
+        app.cluster_plan_focus_next();
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Models);
+        for _ in 0..4 {
+            app.cluster_plan_focus_next();
+        }
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Nodes);
+
+        assert_eq!(app.cluster_plan_nodes, None);
+        app.cluster_plan_step_focused(Step::Up);
+        assert_eq!(app.cluster_plan_nodes, None, "already every node");
+        app.cluster_plan_step_focused(Step::Down);
+        assert_eq!(app.cluster_plan_nodes, Some(2));
+        app.cluster_plan_step_focused(Step::Down);
+        app.cluster_plan_step_focused(Step::Down);
+        assert_eq!(app.cluster_plan_nodes, Some(1), "stops at one node");
+        app.cluster_plan_step_focused(Step::Up);
+        app.cluster_plan_step_focused(Step::Up);
+        assert_eq!(app.cluster_plan_nodes, None, "back to every node");
+
+        // Other settings stop at their ends too.
+        app.cluster_plan_step(ClusterPlanField::Users, Step::Down);
+        assert_eq!(app.cluster_plan_users, None);
+        app.cluster_plan_step(ClusterPlanField::Users, Step::Up);
+        assert_eq!(app.cluster_plan_users, Some(1));
+        app.cluster_plan_step(ClusterPlanField::Tp, Step::Down);
+        assert!(!app.cluster_plan_replicas, "← does not turn replicas on");
+        app.cluster_plan_step(ClusterPlanField::Tp, Step::Up);
+        assert!(app.cluster_plan_replicas);
+    }
+
+    #[test]
+    fn cluster_plan_places_several_models_typed_with_plus() {
+        use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+        use llmfit_core::hardware::GpuBackend;
+        use llmfit_core::placement::ExactOutcome;
+
+        let node = |host: &str| ClusterNode {
+            hostname: host.to_string(),
+            ip: "10.0.0.1".to_string(),
+            gpu_name: "NVIDIA B200".to_string(),
+            gpu_vram_gb: 179.06,
+            total_ram_gb: 2015.5,
+            cpu_cores: 224,
+            gpu_count: 8,
+            allocatable_gpu_count: Some(8),
+            unified_memory: false,
+            is_head: false,
+            backend: Some(GpuBackend::Cuda),
+        };
+        let mut app = test_app();
+        app.cluster_plan_config = Some(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![node("b200-1"), node("b200-2")],
+        ));
+        app.cluster_plan_family =
+            "GLM-5.3,precision=8bit + gemma-3-27b-it,replicas=max".to_string();
+        app.recompute_cluster_plan();
+        assert!(
+            app.cluster_plan_error.is_none(),
+            "{:?}",
+            app.cluster_plan_error
+        );
+        let placement = app.cluster_plan_placement().expect("placement");
+        assert_eq!(placement.exact, ExactOutcome::Placed);
+        assert_eq!(placement.workloads.len(), 2);
+        assert_eq!(app.cluster_plan_variants().len(), 2, "one row per model");
+        assert_eq!(placement.workloads[0].replicas.len(), 1);
+        assert_eq!(placement.workloads[1].replicas.len(), 8);
+        app.cluster_plan_move_down();
+        assert_eq!(app.cluster_plan_cursor, 1);
+
+        // Three whole-node replicas on two nodes: shown, and marked short.
+        app.cluster_plan_family = "GLM-5.3,precision=8bit,replicas=3 + gemma-3-27b-it".to_string();
+        app.recompute_cluster_plan();
+        let placement = app.cluster_plan_placement().expect("placement");
+        assert_eq!(placement.exact, ExactOutcome::Impossible);
+
+        app.cluster_plan_family = "GLM-5.3,gpus=2 + gemma-3-27b-it".to_string();
+        app.recompute_cluster_plan();
+        assert!(app.cluster_plan_placement().is_none());
+        let error = app.cluster_plan_error.clone().expect("bad option");
+        assert!(
+            error.contains("gpus=2") && error.contains("joined by +"),
+            "{error}"
+        );
+
+        // One family again: back to the ranking.
+        app.cluster_plan_family = "GLM-5.3".to_string();
+        app.recompute_cluster_plan();
+        assert!(app.cluster_plan_placement().is_none());
+        assert!(app.cluster_plan_variants().len() > 2);
+    }
+
+    #[test]
+    fn next_in_cycle_restarts_from_the_first_entry_for_an_unknown_value() {
+        assert_eq!(App::next_in_cycle(&[1u32, 2, 4], 9), 1);
+        assert_eq!(App::next_in_cycle(&[1u32, 2, 4], 4), 1);
+        assert_eq!(App::next_in_cycle(&[1u32, 2, 4], 1), 2);
+    }
+
+    #[test]
+    fn cluster_plan_says_when_settings_leave_nothing_to_rank() {
+        use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+        use llmfit_core::family::ServedPrecision;
+        use llmfit_core::hardware::GpuBackend;
+
+        let mut app = test_app();
+        // One 8-GPU B200 node. The 16-bit GLM-5.3 repos need the whole
+        // pool and more, so pinning 16-bit on one node leaves nothing.
+        app.cluster_plan_config = Some(ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![ClusterNode {
+                hostname: "b200-1".to_string(),
+                ip: "10.0.0.1".to_string(),
+                gpu_name: "NVIDIA B200".to_string(),
+                gpu_vram_gb: 179.06,
+                total_ram_gb: 2015.5,
+                cpu_cores: 224,
+                gpu_count: 8,
+                allocatable_gpu_count: Some(8),
+                unified_memory: false,
+                is_head: true,
+                backend: Some(GpuBackend::Cuda),
+            }],
+        ));
+        app.cluster_plan_family = "GLM-5.3".to_string();
+        app.cluster_plan_precision = Some(ServedPrecision::Full);
+        app.recompute_cluster_plan();
+
+        assert!(app.cluster_plan_variants().is_empty());
+        let error = app.cluster_plan_error.clone().unwrap_or_default();
+        assert!(error.contains("fits this pool"), "{error}");
+        assert!(!error.contains("No catalog model"), "{error}");
+    }
+
+    /// One 8-GPU B200 node whose saved config has no per-GPU VRAM, as
+    /// Kubernetes discovery leaves it when the memory label is missing.
+    fn cluster_without_vram() -> llmfit_core::cluster::ClusterConfig {
+        use llmfit_core::cluster::{ClusterConfig, ClusterNode};
+        ClusterConfig::from_nodes(
+            "10.0.0.1",
+            vec![ClusterNode {
+                hostname: "b200-1".to_string(),
+                ip: "10.0.0.1".to_string(),
+                gpu_name: "NVIDIA B200".to_string(),
+                gpu_vram_gb: 0.0,
+                total_ram_gb: 2015.5,
+                cpu_cores: 224,
+                gpu_count: 8,
+                allocatable_gpu_count: Some(8),
+                unified_memory: false,
+                is_head: true,
+                backend: Some(llmfit_core::hardware::GpuBackend::Cuda),
+            }],
+        )
+    }
+
+    #[test]
+    fn cluster_plan_takes_unset_vram_from_the_memory_flag() {
+        let mut app = test_app();
+        app.cluster_plan_config = Some(cluster_without_vram());
+        app.cluster_plan_family = "GLM-5.3".to_string();
+
+        // Without --memory there is nothing to size against.
+        app.recompute_cluster_plan();
+        assert!(app.cluster_plan_variants().is_empty());
+        let error = app.cluster_plan_error.clone().unwrap_or_default();
+        assert!(error.contains("no gpu_vram_gb"), "{error}");
+        assert!(error.contains("--memory"), "{error}");
+
+        // With it the page plans as `cluster plan --memory` does.
+        app.cluster_plan_gpu_memory_gb = Some(179.0);
+        app.recompute_cluster_plan();
+        assert_eq!(app.cluster_plan_error, None);
+        assert!(!app.cluster_plan_variants().is_empty());
+    }
+
+    #[test]
+    fn cluster_plan_refuses_a_name_shared_by_different_models() {
+        let mut app = test_app();
+        let mut cluster = cluster_without_vram();
+        cluster.nodes[0].gpu_vram_gb = 179.06;
+        app.cluster_plan_config = Some(cluster);
+        // No catalog repo is named exactly "Qwen3"; it prefixes many models.
+        app.cluster_plan_family = "Qwen3".to_string();
+        app.recompute_cluster_plan();
+
+        assert!(app.cluster_plan_variants().is_empty());
+        let error = app.cluster_plan_error.clone().unwrap_or_default();
+        assert!(error.contains("names several different models"), "{error}");
     }
 }

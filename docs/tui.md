@@ -178,7 +178,7 @@ For failed downloads (e.g. 404 errors), `x` removes the entry from history. For 
 
 ### Community Leaderboard (`b`)
 
-Press `b` to open the Community Leaderboard view. Instead of relying solely on llmfit's theoretical speed estimates, this view shows **real-world performance data** from other users with the same hardware — actual measured tok/s, time-to-first-token, and peak VRAM usage.
+Press `b` to open the Community Leaderboard view. Instead of relying solely on llmfit's theoretical speed estimates, this view shows **real-world performance data** from other users with the same hardware — measured tok/s, available timing, and peak VRAM usage.
 
 ![Community Leaderboard](../assets/benchmark.jpeg)
 
@@ -193,7 +193,7 @@ Where numbers disagree, llmfit trusts: your own runs > llmfit community on ident
 | **Quant**    | Quantization format (Q4_K_M, Q8_0, etc.)                |
 | **tok/s**    | Measured output token generation speed                   |
 | **Total t/s**| Total throughput (prompt + generation)                   |
-| **TTFT**     | Time to first token (latency)                            |
+| **TTFT / prompt eval**   | Milliseconds. Current standard Ollama runs report server prompt eval. External sources may report client-observed TTFT. Historical measurement methods may be unknown. |
 | **VRAM**     | Peak memory usage during inference                       |
 | **Ctx**      | Context length used in the benchmark                     |
 | **User**     | Submitter (verified users marked with `*`)               |
@@ -209,7 +209,7 @@ Press `H` to open the hardware picker — a scrollable list of 27 popular GPUs a
 
 #### Benchmark this model
 
-If the selected model is installed and its runtime provider is live when you press `b`, llmfit first offers to benchmark it — measuring real tok/s and TTFT with three live inference runs, with an optional share-as-PR step. See the [step-by-step benchmarking guide](benchmarking.md) for the full journey with screenshots.
+If the selected model is installed and its runtime provider is live when you press `b`, llmfit first offers to benchmark it — measuring tok/s and, for Ollama, prompt eval with three live inference runs, with an optional share-as-PR step. See the [step-by-step benchmarking guide](benchmarking.md) for the full journey with screenshots.
 
 | Key | Action |
 |-----|--------|
@@ -246,13 +246,18 @@ Unlike the Community Leaderboard (which shows crowd-sourced data from other user
 | Key | Action |
 |-----|--------|
 | `I` | Open inference bench (auto-detects provider and runs benchmarks) |
-| `I` (again) | Rerun benchmarks from within the bench view |
+| `I` (again) | Rerun the included models from within the bench view (skipped models keep their results) |
+| `c` | Run only the included models that have no result yet |
+| `Space` | Skip the selected model in runs, or include it again |
+| `o` | When a search or filter narrows the main list, include only the installed models it shows and skip the others (the line above the key bar shows how many) |
 | `j` / `k` or arrows | Navigate model results |
-| `Enter` | Open detail view for selected model |
+| `Enter` | Open detail view for selected model (during a run, the model in progress fills in test by test) |
 | `r` | Switch to routing matrix view |
 | `q` / `Esc` | Close bench view (during a run, `q` again stops it; finished models are kept) |
 
-Results are cached to `~/.config/llmfit/bench-cache.json` after each model and loaded instantly on subsequent opens. If a run was stopped or llmfit quit before it finished, reopening the view resumes it with the models that have no result yet.
+Results are cached to `~/.config/llmfit/bench-cache.json` after each model and loaded instantly on subsequent opens. Installing or removing models keeps the results of the models still installed. When some models have no result yet (a run was stopped, llmfit quit before it finished, or models were installed since), reopening the view shows the results so far and `c` runs the rest. A model re-pulled under the same name keeps its old numbers until `I` re-runs it. The models you skip are saved in the same cache; a skipped model keeps the result it has, and one that is uninstalled leaves the list.
+
+The detail view shows what the model answered to each test. Tests run since llmfit started show the whole response; the cache only keeps the first 150 characters of each one, so results loaded from it after a restart show a `Preview:` that ends with `…` until `I` re-runs the model.
 
 #### CLI usage
 
@@ -293,6 +298,7 @@ llmfit bench --quality --routing
 | Variable | Default | Description |
 |---|---|---|
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama API base URL |
+| `VLLM_HOST` | unset | vLLM API base URL; takes precedence over `VLLM_PORT` |
 | `VLLM_PORT` | `8000` | vLLM server port (used as `http://localhost:$VLLM_PORT`) |
 | `FERRUM_HOST` | `http://localhost:8000` | Ferrum API base URL |
 | `LMSTUDIO_HOST` | `http://127.0.0.1:1234` | LM Studio API base URL |

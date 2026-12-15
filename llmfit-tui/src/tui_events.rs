@@ -26,6 +26,7 @@ pub fn update_model_viewport(app: &mut App, terminal_area: ratatui::layout::Rect
     }
     if app.show_bench
         || app.show_benchmarks
+        || app.show_cluster_plan
         || app.show_downloads
         || app.show_plan
         || app.show_multi_compare
@@ -63,27 +64,83 @@ fn handle_pending_events(app: &mut App) -> std::io::Result<bool> {
     app.tick_bench_offer();
     app.tick_bench_fetch();
 
-    if event::poll(Duration::from_millis(50))? {
-        let key = match event::read()? {
-            Event::Key(key) => key,
-            Event::Mouse(mouse) => {
-                let (width, height) = crossterm::terminal::size()?;
-                return Ok(handle_mouse(app, mouse, Rect::new(0, 0, width, height)));
-            }
-            Event::Resize(_, _) => {
-                app.last_model_click = None;
-                return Ok(true);
-            }
-            _ => return Ok(false),
-        };
-        // Only handle Press events (ignore Release on some platforms)
-        if key.kind != KeyEventKind::Press {
-            return Ok(false);
+    let first = match app.deferred_event.take() {
+        Some(event) => event,
+        None if event::poll(Duration::from_millis(50))? => event::read()?,
+        None => return Ok(false),
+    };
+    let (width, height) = crossterm::terminal::size()?;
+    drain_events(app, first, Rect::new(0, 0, width, height), || {
+        Ok(if event::poll(Duration::ZERO)? {
+            Some(event::read()?)
+        } else {
+            None
+        })
+    })
+}
+
+/// Handle `first`, then every wheel or motion event already queued behind it.
+/// Inertial scrolling emits dozens of wheel events per flick; one per frame
+/// keeps the list scrolling long after the user stops. A key or click that
+/// ends the burst is deferred to the next call, after the frame is drawn, so
+/// it acts on the scroll position the user saw.
+fn drain_events(
+    app: &mut App,
+    first: Event,
+    terminal_area: Rect,
+    mut next: impl FnMut() -> std::io::Result<Option<Event>>,
+) -> std::io::Result<bool> {
+    let mut event = first;
+    let mut handled = false;
+    loop {
+        let burst = is_burst_event(&event);
+        handled |= handle_event(app, event, terminal_area);
+        if !burst || app.should_quit {
+            break;
         }
-        handle_key(app, key);
-        return Ok(true);
+        match next()? {
+            Some(queued) if is_burst_event(&queued) => event = queued,
+            Some(queued) => {
+                app.deferred_event = Some(queued);
+                break;
+            }
+            None => break,
+        }
     }
-    Ok(false)
+    Ok(handled)
+}
+
+/// Wheel and pointer-motion events: safe to apply several between two frames.
+fn is_burst_event(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight
+                | MouseEventKind::Moved,
+            ..
+        })
+    )
+}
+
+fn handle_event(app: &mut App, event: Event, terminal_area: Rect) -> bool {
+    let key = match event {
+        Event::Key(key) => key,
+        Event::Mouse(mouse) => return handle_mouse(app, mouse, terminal_area),
+        Event::Resize(_, _) => {
+            app.last_model_click = None;
+            return true;
+        }
+        _ => return false,
+    };
+    // Only handle Press events (ignore Release on some platforms)
+    if key.kind != KeyEventKind::Press {
+        return false;
+    }
+    handle_key(app, key);
+    true
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) {
@@ -110,6 +167,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         InputMode::FilterPopup => handle_filter_popup_mode(app, key),
         InputMode::Benchmarks => handle_benchmarks_mode(app, key),
         InputMode::BenchOffer => handle_bench_offer_mode(app, key),
+        InputMode::ClusterPlan => handle_cluster_plan_mode(app, key),
     }
 }
 
@@ -146,6 +204,10 @@ fn handle_mouse_at(app: &mut App, mouse: MouseEvent, terminal_area: Rect, now: I
             return true;
         }
         return false;
+    }
+    if click && let Some(key) = selection_hint_at(app, layout[3], position) {
+        handle_key(app, key);
+        return true;
     }
     if app.bench_confirm_quit {
         return false;
@@ -419,6 +481,17 @@ fn wheel_key(kind: MouseEventKind) -> Option<KeyEvent> {
         _ => return None,
     };
     Some(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+/// The bench selection key (Space, `c` or `o`) drawn at `position` on the
+/// footer row above the key bar, if any.
+pub(crate) fn selection_hint_at(app: &App, footer: Rect, position: Position) -> Option<KeyEvent> {
+    let area = crate::tui_ui::status_selection_area(app, footer)?;
+    if !area.contains(position) {
+        return None;
+    }
+    let text = crate::tui_ui::bench_selection_keys(app)?;
+    key_hint_at(&text, usize::from(position.x - area.x))
 }
 
 /// Hit-test only recognized key hints, measured in terminal cells, not bytes
@@ -879,13 +952,18 @@ fn handle_view_mouse(
             .min(len);
         return true;
     }
-    if app.show_benchmarks && !app.bench_loading && !app.bench_entries.is_empty() {
-        if row == 0 {
+    if app.show_benchmarks
+        && !app.bench_loading
+        && !app.bench_entries.is_empty()
+        && let Some([summary_area, table_area, _]) = crate::tui_ui::leaderboard_table_areas(area)
+    {
+        if summary_area.contains(position) {
             app.open_bench_hw_picker();
             return true;
         }
-        if row >= 2 {
-            let index = app.bench_scroll + usize::from(row - 2);
+        let first_row = table_area.y + crate::tui_ui::leaderboard_header_height(area);
+        if table_area.contains(position) && mouse.row >= first_row {
+            let index = app.bench_scroll + usize::from(mouse.row - first_row);
             if index < app.bench_visible_indices().len() {
                 app.bench_cursor = index;
                 return true;
@@ -993,6 +1071,25 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
         KeyCode::Char('r') if app.show_bench => {
             app.toggle_bench_view();
         }
+        KeyCode::Char('c') if app.show_bench => {
+            app.run_pending_bench();
+        }
+        // Choosing what gets benched works from the results table only, the
+        // view whose key bar names these keys.
+        KeyCode::Char(' ')
+            if app.show_bench
+                && !app.bench_show_detail
+                && app.bench_view_mode == crate::tui_app::BenchViewMode::Results =>
+        {
+            app.toggle_bench_skip();
+        }
+        KeyCode::Char('o')
+            if app.show_bench
+                && !app.bench_show_detail
+                && app.bench_view_mode == crate::tui_app::BenchViewMode::Results =>
+        {
+            app.bench_only_listed_models();
+        }
         KeyCode::Enter if app.show_bench => {
             if app.bench_show_detail {
                 app.bench_show_detail = false;
@@ -1067,17 +1164,7 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
         }
 
         // Download model via best provider (requires confirmation)
-        KeyCode::Char('d')
-            if app.ollama_available
-                || app.mlx_available
-                || app.llamacpp_available
-                || app.lmstudio_available
-                || app.vllm_available =>
-        {
-            if app.pull_active.is_none() {
-                app.start_download();
-            }
-        }
+        KeyCode::Char('d') if app.pull_active.is_none() => app.start_download(),
 
         // Refresh installed models
         KeyCode::Char('r')
@@ -1100,6 +1187,9 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
         // Live inference-bench view (llmfit bench — I=open, I again=rerun)
         KeyCode::Char('I') if app.show_bench => app.rerun_bench(),
         KeyCode::Char('I') => app.open_bench(),
+
+        // Cluster plan view: rank a model family against the saved cluster.toml
+        KeyCode::Char('K') => app.open_cluster_plan(),
 
         // Advanced Config popup
         KeyCode::Char('A') => app.open_advanced_config_popup(),
@@ -1663,6 +1753,58 @@ fn handle_benchmarks_mode(app: &mut App, key: KeyEvent) {
     }
 }
 
+fn handle_cluster_plan_mode(app: &mut App, key: KeyEvent) {
+    use crate::tui_app::{ClusterPlanField, Step};
+    // The model box captures keystrokes while active. ↑/↓ walk the list of
+    // matching families under it.
+    if app.cluster_plan_family_active {
+        match key.code {
+            KeyCode::Esc => app.cluster_plan_family_cancel(),
+            KeyCode::Enter => app.cluster_plan_family_accept(),
+            KeyCode::Tab => app.cluster_plan_family_complete(),
+            KeyCode::Up => app.cluster_plan_suggestion_up(),
+            KeyCode::Down => app.cluster_plan_suggestion_down(),
+            KeyCode::Backspace => app.cluster_plan_family_backspace(),
+            KeyCode::Char(c) if allows_search_text_input(key.modifiers) => {
+                app.cluster_plan_family_input(c)
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => app.close_cluster_plan(),
+        KeyCode::Char('/') => app.cluster_plan_family_start(),
+        KeyCode::Enter if app.cluster_plan_focus == ClusterPlanField::Models => {
+            app.cluster_plan_family_start()
+        }
+        // Several models on one cluster: add one, take one out, clear all.
+        KeyCode::Char('a') => app.cluster_plan_add_model(),
+        KeyCode::Char('x') => app.cluster_plan_remove_model(),
+        KeyCode::Char('X') => app.cluster_plan_family_clear(),
+        KeyCode::Up | KeyCode::Char('k') => app.cluster_plan_move_up(),
+        KeyCode::Down | KeyCode::Char('j') => app.cluster_plan_move_down(),
+        KeyCode::Char('r') => app.refresh_cluster_plan(),
+        // Tab walks the settings; the arrows lower and raise the one it is on.
+        KeyCode::Tab => app.cluster_plan_focus_next(),
+        KeyCode::BackTab => app.cluster_plan_focus_prev(),
+        KeyCode::Left | KeyCode::Char('h') => app.cluster_plan_step_focused(Step::Down),
+        KeyCode::Right | KeyCode::Char('l') => app.cluster_plan_step_focused(Step::Up),
+        // The same settings, one key each, the same knobs as `cluster plan`.
+        KeyCode::Char('p') => app.cluster_plan_cycle_precision(),
+        KeyCode::Char('n') => app.cluster_plan_cycle_nodes(),
+        KeyCode::Char('f') => app.cluster_plan_cycle_min_fit(),
+        KeyCode::Char('c') => app.cluster_plan_cycle_context(),
+        KeyCode::Char('v') => app.cluster_plan_cycle_kv(),
+        KeyCode::Char('u') => app.cluster_plan_cycle_users(),
+        // Replicas: `cluster plan --replicas max` and `--tp`.
+        KeyCode::Char('m') => app.cluster_plan_toggle_replicas(),
+        KeyCode::Char('t') => app.cluster_plan_cycle_tp(),
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1687,6 +1829,7 @@ mod tests {
                 gpus: Vec::new(),
                 cluster_mode: false,
                 cluster_node_count: 0,
+                cluster_node_gpu_counts: Vec::new(),
             },
             None,
             None,
@@ -1698,6 +1841,38 @@ mod tests {
 
     fn plain(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn space_and_o_only_act_on_the_bench_results_table() {
+        let mut app = plan_mode_app();
+        app.input_mode = InputMode::Normal;
+        app.show_plan = false;
+        app.show_bench = true;
+        app.bench_model_status = vec![crate::tui_app::BenchModelStatus {
+            name: "a".to_string(),
+            state: crate::tui_app::BenchModelState::Pending,
+            roles_done: 0,
+            roles_total: 1,
+            current_role: String::new(),
+            last_quality: 0.0,
+            last_speed: 0.0,
+        }];
+
+        app.bench_show_detail = true;
+        handle_key(&mut app, plain(' '));
+        handle_key(&mut app, plain('o'));
+        app.bench_show_detail = false;
+        app.bench_view_mode = crate::tui_app::BenchViewMode::Routing;
+        handle_key(&mut app, plain(' '));
+        handle_key(&mut app, plain('o'));
+        assert!(app.bench_skipped.is_empty());
+        assert!(app.bench_progress.is_empty());
+
+        // From the results table `o` answers (no search or filter here).
+        app.bench_view_mode = crate::tui_app::BenchViewMode::Results;
+        handle_key(&mut app, plain('o'));
+        assert!(app.bench_progress.contains("o needs a search or a filter"));
     }
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
@@ -1722,6 +1897,90 @@ mod tests {
         app.input_mode = InputMode::Normal;
         app.show_plan = false;
         app
+    }
+
+    #[test]
+    fn only_wheel_and_motion_events_are_drained_between_frames() {
+        for kind in [
+            MouseEventKind::ScrollUp,
+            MouseEventKind::ScrollDown,
+            MouseEventKind::ScrollLeft,
+            MouseEventKind::ScrollRight,
+            MouseEventKind::Moved,
+        ] {
+            assert!(is_burst_event(&Event::Mouse(mouse(kind, 1, 1))), "{kind:?}");
+        }
+        for event in [
+            Event::Mouse(mouse(MouseEventKind::Down(MouseButton::Left), 1, 1)),
+            Event::Mouse(mouse(MouseEventKind::Up(MouseButton::Left), 1, 1)),
+            Event::Mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 1, 1)),
+            Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            Event::Resize(80, 24),
+        ] {
+            assert!(!is_burst_event(&event), "{event:?}");
+        }
+    }
+
+    #[test]
+    fn click_queued_behind_a_wheel_burst_waits_for_the_next_frame() {
+        let area = Rect::new(0, 0, 160, 24);
+        let table = crate::tui_ui::main_layout(area)[2];
+        let mut app = normal_mode_app();
+        app.filtered_fits = (0..app.all_fits.len().min(100)).collect();
+        app.selected_row = 0;
+        update_model_viewport(&mut app, area);
+
+        let wheel = Event::Mouse(mouse(MouseEventKind::ScrollDown, table.x + 4, table.y + 2));
+        let click = Event::Mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            table.x + 4,
+            table.y + 2,
+        ));
+        let mut queue = vec![wheel.clone(), click.clone()].into_iter();
+        assert!(drain_events(&mut app, wheel, area, || Ok(queue.next())).unwrap());
+
+        // Both wheel events are applied, the click is kept for later.
+        assert_eq!(app.table_state.offset(), 6);
+        assert_eq!(app.selected_row, 0);
+        assert_eq!(app.deferred_event, Some(click));
+        assert_eq!(queue.next(), None);
+
+        // After the frame, the click selects the row drawn under the pointer.
+        update_model_viewport(&mut app, area);
+        let deferred = app.deferred_event.take().unwrap();
+        assert!(drain_events(&mut app, deferred, area, || Ok(None)).unwrap());
+        assert_eq!(app.selected_row, 6);
+    }
+
+    #[test]
+    fn wheel_burst_without_frames_scrolls_as_far_as_one_per_frame() {
+        let area = Rect::new(0, 0, 160, 24);
+        let table = crate::tui_ui::main_layout(area)[2];
+        let wheel = mouse(MouseEventKind::ScrollDown, table.x + 4, table.y + 2);
+        let fresh = || {
+            let mut app = normal_mode_app();
+            app.filtered_fits = (0..app.all_fits.len().min(100)).collect();
+            app.selected_row = 0;
+            update_model_viewport(&mut app, area);
+            app
+        };
+
+        // One event per frame: the viewport is refreshed between events.
+        let mut per_frame = fresh();
+        for _ in 0..5 {
+            assert!(handle_mouse(&mut per_frame, wheel, area));
+            update_model_viewport(&mut per_frame, area);
+        }
+        // Drained burst: five events, then a single refresh.
+        let mut drained = fresh();
+        for _ in 0..5 {
+            assert!(handle_mouse(&mut drained, wheel, area));
+        }
+        update_model_viewport(&mut drained, area);
+
+        assert!(per_frame.table_state.offset() > 0);
+        assert_eq!(drained.table_state.offset(), per_frame.table_state.offset());
+        assert_eq!(drained.selected_row, per_frame.selected_row);
     }
 
     #[test]
@@ -2347,6 +2606,27 @@ mod tests {
     }
 
     #[test]
+    fn download_key_reports_when_no_runtime_is_available() {
+        let mut app = normal_mode_app();
+        app.ollama_available = false;
+        app.mlx_available = false;
+        app.llamacpp_available = false;
+        app.docker_mr_available = false;
+        app.lmstudio_available = false;
+        app.vllm_available = false;
+
+        handle_key(&mut app, plain('d'));
+
+        assert!(
+            app.pull_status
+                .as_deref()
+                .is_some_and(|s| s.contains("No runtime available"))
+        );
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert!(app.pull_active.is_none());
+    }
+
+    #[test]
     fn mouse_detail_download_hint_follows_wrapping_without_starting_a_download() {
         let mut app = normal_mode_app();
         let index = app
@@ -2582,52 +2862,272 @@ mod tests {
     }
 
     #[test]
+    fn mouse_leaderboard_selects_only_rendered_data_rows() {
+        let mut app = normal_mode_app();
+        app.show_benchmarks = true;
+        app.input_mode = InputMode::Benchmarks;
+        app.bench_entries = (0..30)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "id": i.to_string(),
+                    "model": {"hfId": format!("row-{i:02}")}
+                }))
+                .expect("leaderboard fixture")
+            })
+            .collect();
+
+        app.bench_entries[29].tok_s_out = Some(1234567890123456.0);
+
+        // Reuse the same state as an actual terminal crosses layout thresholds.
+        for width in [160, 121, 120, 119, 101, 100, 99, 81, 80, 79, 73, 72, 120] {
+            let area = Rect::new(0, 0, width, 24);
+            app.bench_scroll = 0;
+            app.bench_cursor = 1;
+            let first = rendered_position(&mut app, area, "row-00");
+            let footer = rendered_position(&mut app, area, "Current Ollama:");
+            let count = usize::from(footer.y - first.y);
+            for label in ["TTFT /", "Current Ollama:", "Historical records"] {
+                let pos = rendered_position(&mut app, area, label);
+                assert!(!click_at(&mut app, area, pos.x, pos.y));
+            }
+            if width < 120 {
+                let header = rendered_position(&mut app, area, "prompt eval");
+                assert!(!click_at(&mut app, area, header.x, header.y));
+            }
+            assert!(!click_at(&mut app, area, first.x - 1, first.y));
+            assert_eq!(app.bench_cursor, 1, "non-data click at width {width}");
+
+            let summary = rendered_position(&mut app, area, "Hardware:");
+            assert!(click_at(&mut app, area, summary.x, summary.y));
+            assert!(app.bench_hw_picker_open);
+            assert_eq!(app.bench_cursor, 1);
+            handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+            for index in [0, count / 2, count - 1] {
+                click_label(&mut app, area, &format!("row-{index:02}"));
+                assert_eq!(app.bench_cursor, index, "data click at width {width}");
+            }
+            app.bench_scroll = 5;
+            app.bench_cursor = 6;
+            for index in [5, 5 + count - 1] {
+                click_label(&mut app, area, &format!("row-{index:02}"));
+                assert_eq!(app.bench_cursor, index, "scrolled click at width {width}");
+            }
+        }
+
+        for (width, height) in [(71, 24), (60, 15), (40, 10), (120, 6), (72, 2)] {
+            use ratatui::{Terminal, backend::TestBackend};
+            let area = Rect::new(0, 0, width, height);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| crate::tui_ui::draw(frame, &mut app))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let screen = buffer
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(
+                !screen.contains("row-"),
+                "{width}×{height} rendered a data row"
+            );
+            if height >= 10 {
+                assert!(
+                    screen.contains("Not enough space for leaderboard"),
+                    "{width}×{height}"
+                );
+            }
+            let cursor = app.bench_cursor;
+            let table = crate::tui_ui::main_layout(area)[2];
+            let _ = click_at(&mut app, area, table.x + 1, table.y + 2);
+            assert_eq!(app.bench_cursor, cursor);
+        }
+
+        let area = Rect::new(0, 0, 120, 24);
+        app.bench_cursor = 0;
+        app.bench_scroll = 0;
+        let initial_tps_width = rendered_position(&mut app, area, "Tot/s").x
+            - rendered_position(&mut app, area, "tok/s").x;
+        handle_key(&mut app, plain('k'));
+        assert_eq!(app.bench_cursor, 0);
+        for _ in 0..35 {
+            handle_key(&mut app, plain('j'));
+        }
+        assert_eq!(app.bench_cursor, 29);
+        let scrolled_tps_width = rendered_position(&mut app, area, "Tot/s").x
+            - rendered_position(&mut app, area, "tok/s").x;
+        assert!(
+            scrolled_tps_width > initial_tps_width,
+            "visible outlier widens Output TPS"
+        );
+        rendered_position(&mut app, area, "row-29");
+        assert!(app.bench_scroll > 0);
+        handle_key(&mut app, plain('k'));
+        assert_eq!(app.bench_cursor, 28);
+
+        handle_key(&mut app, plain('/'));
+        for c in "row-1".chars() {
+            handle_key(&mut app, plain(c));
+        }
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.bench_visible_indices().len(), 10);
+        assert_eq!((app.bench_cursor, app.bench_scroll), (0, 0));
+        click_label(&mut app, area, "row-14");
+        assert_eq!(app.bench_visible_indices()[app.bench_cursor], 14);
+        let search_position = (app.bench_cursor, app.bench_scroll);
+        let narrow = Rect::new(0, 0, 71, 24);
+        let fallback = rendered_position(&mut app, narrow, "Not enough space for leaderboard");
+        assert!(!click_at(&mut app, narrow, fallback.x, fallback.y));
+        assert_eq!(app.bench_search_query, "row-1");
+        assert_eq!((app.bench_cursor, app.bench_scroll), search_position);
+        assert!(!app.bench_hw_picker_open);
+        click_label(&mut app, area, "row-16");
+        assert_eq!(app.bench_visible_indices()[app.bench_cursor], 16);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // Simulate results from a different hardware preset without a live request.
+        app.bench_hw_label = Some("Fixture GPU".to_owned());
+        app.bench_entries.drain(..29);
+        app.bench_cursor = 14;
+        rendered_position(&mut app, area, "Fixture GPU");
+        click_label(&mut app, area, "row-29");
+        assert_eq!((app.bench_cursor, app.bench_scroll), (0, 0));
+        let row = rendered_position(&mut app, area, "row-29");
+        assert!(!click_at(&mut app, area, row.x, row.y + 1));
+        assert_eq!(app.bench_cursor, 0);
+
+        app.bench_loading = true;
+        rendered_position(&mut app, area, "Loading benchmarks");
+        app.bench_loading = false;
+        app.bench_search_query = "no such record".to_owned();
+        rendered_position(&mut app, area, "0/1 match");
+        assert!(!click_at(&mut app, area, row.x, row.y));
+    }
+
+    #[test]
+    fn mouse_leaderboard_clear_search_only_hits_a_rendered_notice() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = normal_mode_app();
+        app.show_benchmarks = true;
+        app.input_mode = InputMode::Benchmarks;
+        app.bench_entries = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "test", "model": {"hfId": "test/model"}
+            }))
+            .unwrap(),
+        ];
+        let wide = Rect::new(0, 0, 100, 24);
+        let label = "Esc:clear the search";
+        let query = "no match";
+        app.bench_search_query = query.to_owned();
+        let visible = rendered_position(&mut app, wide, label);
+        let dy = visible.y - crate::tui_ui::main_layout(wide)[2].y;
+        let mut hidden_hits = Vec::new();
+        for (width, height) in [(71, 24), (60, 15), (120, 6), (72, 7)] {
+            app.bench_search_query = query.to_owned();
+            app.bench_search_active = true;
+            app.bench_cursor = 0;
+            app.bench_scroll = 0;
+            let area = Rect::new(0, 0, width, height);
+            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+            term.draw(|frame| crate::tui_ui::draw(frame, &mut app))
+                .unwrap();
+            let screen = term
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(
+                !screen.contains(label),
+                "{width}x{height} unexpectedly shows the action"
+            );
+            if height >= 15 {
+                assert!(screen.contains("Not enough space for leaderboard"));
+            }
+            // Use the offset of the real visible action in the full-size frame.
+            let y = crate::tui_ui::main_layout(area)[2].y + dy;
+            let hit = click_at(&mut app, area, visible.x, y);
+            if hit || app.bench_search_query != query || !app.bench_search_active {
+                hidden_hits.push(format!(
+                    "{width}x{height} ({}, {y}): hit={hit}, query={:?}, active={}",
+                    visible.x, app.bench_search_query, app.bench_search_active
+                ));
+            }
+            assert_eq!((app.bench_cursor, app.bench_scroll), (0, 0));
+            assert!(!app.bench_hw_picker_open);
+        }
+        app.bench_search_query = query.to_owned();
+        app.bench_search_active = true;
+        let p = rendered_position(&mut app, wide, label);
+        assert!(click_at(&mut app, wide, p.x, p.y));
+        assert!(app.bench_search_query.is_empty());
+        assert!(!app.bench_search_active);
+        assert_eq!((app.bench_cursor, app.bench_scroll), (0, 0));
+        assert!(!app.bench_hw_picker_open);
+        click_label(&mut app, wide, "test/model");
+        assert_eq!(app.bench_cursor, 0);
+        assert!(hidden_hits.is_empty(), "hidden actions: {hidden_hits:?}");
+    }
+
+    #[test]
     fn mouse_leaderboard_notices_only_activate_the_visible_action() {
-        let area = Rect::new(0, 0, 100, 30);
         let mut app = plan_mode_app();
         app.show_plan = false;
         app.show_benchmarks = true;
         app.input_mode = InputMode::Benchmarks;
         app.bench_loading = false;
         app.bench_entries.clear();
-        click_label(&mut app, area, "H:pick");
-        assert!(app.bench_hw_picker_open);
-        click_label(&mut app, area, "Esc:");
-        assert!(!app.bench_hw_picker_open);
-        app.bench_error = Some("Example error".to_string());
-        let p = rendered_position(&mut app, area, "r:retry");
-        let table = crate::tui_ui::main_layout(area)[2];
-        let (notice_area, lines, key) =
-            crate::tui_ui::leaderboard_notice(&app, table).expect("error notice");
-        assert_eq!(key, "r");
-        // Check retry hit geometry without starting a network fetch in the test
-        assert!(crate::tui_ui::paragraph_action_at(
-            lines,
-            notice_area,
-            p,
-            false
-        ));
-        let p = rendered_position(&mut app, area, "LOCALMAXXING");
-        assert!(!click_at(&mut app, area, p.x, p.y));
-        assert!(!app.bench_loading);
-        app.open_bench_hw_picker();
-        click_label(&mut app, area, "Esc:");
-        assert!(
-            !app.bench_hw_picker_open,
-            "picker must also render above error notices"
-        );
-        app.bench_error = None;
-        app.bench_loading = true;
-        app.open_bench_hw_picker();
-        click_label(&mut app, area, "Esc:");
-        assert!(
-            !app.bench_hw_picker_open,
-            "picker must remain usable while loading"
-        );
-        app.bench_loading = false;
+        for width in [60, 100] {
+            let area = Rect::new(0, 0, width, 30);
+            click_label(&mut app, area, "H:pick");
+            assert!(app.bench_hw_picker_open);
+            click_label(&mut app, area, "Esc:");
+            assert!(!app.bench_hw_picker_open);
+            app.bench_error = Some("Example error".to_string());
+            let p = rendered_position(&mut app, area, "r:retry");
+            let table = crate::tui_ui::main_layout(area)[2];
+            let (notice_area, lines, key) =
+                crate::tui_ui::leaderboard_notice(&app, table).expect("error notice");
+            assert_eq!(key, "r");
+            // Check retry hit geometry without starting a network fetch in the test
+            assert!(crate::tui_ui::paragraph_action_at(
+                lines,
+                notice_area,
+                p,
+                false
+            ));
+            let p = rendered_position(&mut app, area, "LOCALMAXXING");
+            assert!(!click_at(&mut app, area, p.x, p.y));
+            assert!(!app.bench_loading);
+            assert_eq!((app.bench_cursor, app.bench_scroll), (0, 0));
+            app.open_bench_hw_picker();
+            click_label(&mut app, area, "Esc:");
+            assert!(
+                !app.bench_hw_picker_open,
+                "picker must also render above error notices"
+            );
+            app.bench_error = None;
+            app.bench_loading = true;
+            let loading = rendered_position(&mut app, area, "Loading benchmarks");
+            assert!(!click_at(&mut app, area, loading.x, loading.y));
+            assert!(app.bench_loading);
+            assert!(!app.bench_hw_picker_open);
+            app.open_bench_hw_picker();
+            click_label(&mut app, area, "Esc:");
+            assert!(
+                !app.bench_hw_picker_open,
+                "picker must remain usable while loading"
+            );
+            app.bench_loading = false;
+        }
+        let area = Rect::new(0, 0, 100, 30);
         app.bench_entries = vec![
             serde_json::from_value(serde_json::json!({
-                "id": "test", "model": {"hf_id": "test/model"}
+                "id": "test", "model": {"hfId": "test/model"}
             }))
             .expect("leaderboard fixture"),
         ];
@@ -2755,5 +3255,431 @@ mod tests {
         assert!(!is_plain_provider_filter_char('a', KeyModifiers::SUPER));
         assert!(!is_plain_provider_filter_char('e', KeyModifiers::SUPER));
         assert!(!is_plain_provider_filter_char('x', KeyModifiers::CONTROL));
+    }
+
+    /// The bench view drawn in a terminal 80 columns wide, one string per
+    /// row. At 24 rows the detail pane only has a few lines, so the tests
+    /// that read a whole pane ask for more.
+    fn bench_rows_80(app: &mut App, height: u16) -> Vec<String> {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut terminal = Terminal::new(TestBackend::new(80, height)).expect("terminal");
+        terminal
+            .draw(|frame| crate::tui_ui::draw(frame, app))
+            .expect("bench frame");
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect()
+    }
+
+    fn bench_test_result(name: &str, preview: &str) -> llmfit_core::quality::QualityResult {
+        llmfit_core::quality::QualityResult {
+            test_name: name.to_string(),
+            role: "coding".to_string(),
+            quality: 8.0,
+            tok_per_sec: 40.0,
+            composite: 8.0,
+            response_preview: preview.to_string(),
+            ttft_ms: None,
+            wall_time_sec: 0.2,
+            eval_tokens: 8,
+            error: None,
+        }
+    }
+
+    fn bench_detail_app(state: crate::tui_app::BenchModelState) -> App {
+        let mut app = normal_mode_app();
+        app.show_bench = true;
+        app.bench_show_detail = true;
+        app.bench_model_status = vec![crate::tui_app::BenchModelStatus {
+            name: "tiny".to_string(),
+            state,
+            roles_done: 0,
+            roles_total: 1,
+            current_role: String::new(),
+            last_quality: 0.0,
+            last_speed: 0.0,
+        }];
+        app
+    }
+
+    /// 150 characters, then a tail that only the whole response has.
+    fn bench_long_response() -> (String, String) {
+        let preview: String = "lorem ipsum "
+            .repeat(20)
+            .chars()
+            .take(crate::tui_app::BENCH_PREVIEW_CHARS)
+            .collect();
+        let full = format!("{preview}\nsecond line\n\tindented THE-END\n\n");
+        (preview, full)
+    }
+
+    #[test]
+    fn bench_detail_fills_in_while_the_model_runs() {
+        use crate::tui_app::BenchModelState;
+        let (preview, full) = bench_long_response();
+        let mut app = bench_detail_app(BenchModelState::Running);
+        app.bench_running = true;
+
+        // Nothing finished yet: the pane says so, as before.
+        let rows = bench_rows_80(&mut app, 60).join("\n");
+        assert!(rows.contains("pending or no results yet"));
+
+        app.bench_live_model = "tiny".to_string();
+        app.bench_live_tests = vec![bench_test_result("fizzbuzz", &preview)];
+        app.bench_responses.insert("tiny".to_string(), vec![full]);
+        let rows = bench_rows_80(&mut app, 60);
+        let text = rows.join("\n");
+        assert!(!text.contains("pending or no results yet"));
+        assert!(text.contains("Running: 1 test done so far"));
+        assert!(text.contains("fizzbuzz"));
+        assert!(text.contains("Response:"));
+        assert!(!text.contains("Preview:"));
+        // The whole response, past the preview, one row per line, the tab
+        // drawn as spaces.
+        assert!(text.contains("second line"));
+        let tail = rows
+            .iter()
+            .find(|r| r.contains("THE-END"))
+            .expect("tail of the response");
+        assert!(tail.contains("    indented THE-END"));
+
+        // The tests of another model in flight don't show under this one.
+        app.bench_live_model = "other".to_string();
+        let text = bench_rows_80(&mut app, 60).join("\n");
+        assert!(text.contains("pending or no results yet"));
+    }
+
+    #[test]
+    fn bench_detail_marks_cached_previews_and_shows_whole_responses() {
+        use crate::tui_app::BenchModelState;
+        let (preview, full) = bench_long_response();
+        let mut app = bench_detail_app(BenchModelState::Complete);
+        app.bench_results = vec![llmfit_core::quality::ModelQualityResult {
+            model: "tiny".to_string(),
+            provider: "ollama".to_string(),
+            roles: Vec::new(),
+            test_results: vec![
+                bench_test_result("cut", &preview),
+                bench_test_result("short", "all of it"),
+            ],
+            overall_quality: 8.0,
+            overall_speed: 40.0,
+            overall_composite: 8.0,
+        }];
+
+        // Loaded from the cache: a cut response is marked as a preview, one
+        // shorter than the preview is whole.
+        let rows = bench_rows_80(&mut app, 60);
+        let text = rows.join("\n");
+        assert!(text.contains("Preview: lorem ipsum"));
+        assert_eq!(text.matches("Preview:").count(), 1);
+        assert_eq!(text.matches('…').count(), 1);
+        assert!(!text.contains("THE-END"));
+        assert_eq!(text.matches("Response:").count(), 1);
+        assert!(text.contains("all of it"));
+
+        // Run in this session: the whole response, no preview mark.
+        app.bench_responses
+            .insert("tiny".to_string(), vec![full, "all of it".to_string()]);
+        let text = bench_rows_80(&mut app, 60).join("\n");
+        assert!(!text.contains("Preview:"));
+        assert!(!text.contains('…'));
+        assert_eq!(text.matches("Response:").count(), 2);
+        assert!(text.contains("THE-END"));
+    }
+
+    #[test]
+    fn bench_detail_scrolls_through_a_long_response() {
+        use crate::tui_app::BenchModelState;
+        let mut app = bench_detail_app(BenchModelState::Complete);
+        let response: String = (0..60).map(|i| format!("line-{i:02}\n")).collect();
+        app.bench_results = vec![llmfit_core::quality::ModelQualityResult {
+            model: "tiny".to_string(),
+            provider: "ollama".to_string(),
+            roles: Vec::new(),
+            test_results: vec![bench_test_result(
+                "long",
+                &response
+                    .chars()
+                    .take(crate::tui_app::BENCH_PREVIEW_CHARS)
+                    .collect::<String>(),
+            )],
+            overall_quality: 8.0,
+            overall_speed: 40.0,
+            overall_composite: 8.0,
+        }];
+        app.bench_responses
+            .insert("tiny".to_string(), vec![response]);
+
+        assert!(!bench_rows_80(&mut app, 24).join("\n").contains("line-59"));
+        for _ in 0..70 {
+            handle_normal_mode(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            );
+        }
+        assert!(bench_rows_80(&mut app, 24).join("\n").contains("line-59"));
+    }
+
+    fn bench_app_with_response(response: &str) -> App {
+        let mut app = bench_detail_app(crate::tui_app::BenchModelState::Complete);
+        app.bench_results = vec![llmfit_core::quality::ModelQualityResult {
+            model: "tiny".to_string(),
+            provider: "ollama".to_string(),
+            roles: Vec::new(),
+            test_results: vec![bench_test_result(
+                "long",
+                &response
+                    .chars()
+                    .take(crate::tui_app::BENCH_PREVIEW_CHARS)
+                    .collect::<String>(),
+            )],
+            overall_quality: 8.0,
+            overall_speed: 40.0,
+            overall_composite: 8.0,
+        }];
+        app.bench_responses
+            .insert("tiny".to_string(), vec![response.to_string()]);
+        app
+    }
+
+    #[test]
+    fn bench_detail_wraps_a_long_line_under_the_rubric_border() {
+        let words: Vec<String> = (0..80).map(|i| format!("word{i:02}")).collect();
+        let mut app = bench_app_with_response(&words.join(" "));
+
+        let rows = bench_rows_80(&mut app, 60);
+        // Every row of the response keeps the rubric border and its indent,
+        // inside the frame of the view.
+        let text_rows: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| r.strip_prefix("│  │        "))
+            .collect();
+        assert!(text_rows.len() > 5, "{text_rows:?}");
+        let shown: Vec<&str> = text_rows
+            .iter()
+            .flat_map(|r| r.trim_end_matches('│').split_whitespace())
+            .collect();
+        assert_eq!(shown, words.iter().map(String::as_str).collect::<Vec<_>>());
+        for row in &rows {
+            assert!(row.ends_with('│') || !row.starts_with('│'), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn bench_detail_scrolls_one_row_per_step_through_the_response() {
+        let response: String = (0..60).map(|i| format!("line-{i:02}\n")).collect();
+        let mut app = bench_app_with_response(&response);
+        let first_line = |app: &mut App| -> Option<usize> {
+            bench_rows_80(app, 24).iter().find_map(|r| {
+                let at = r.find("line-")?;
+                r[at + 5..at + 7].parse().ok()
+            })
+        };
+
+        // Scroll until the response fills the pane, then each step moves it
+        // by one line, down and up.
+        app.live_bench_scroll = 20;
+        let top = first_line(&mut app).expect("response on screen");
+        assert!(top > 0);
+        for step in 1..=5 {
+            handle_normal_mode(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            );
+            assert_eq!(first_line(&mut app), Some(top + step));
+        }
+        handle_normal_mode(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+        );
+        assert_eq!(first_line(&mut app), Some(top + 4));
+
+        // Scrolled past the end, the pane is empty and nothing panics.
+        app.live_bench_scroll = 10_000;
+        assert_eq!(first_line(&mut app), None);
+    }
+
+    #[test]
+    fn bench_detail_scroll_shifts_the_pane_by_one_row_from_summary_to_rubric() {
+        let response: String = (0..60).map(|i| format!("line-{i:02}\n")).collect();
+        let mut app = bench_app_with_response(&response);
+        let frame = bench_rows_80(&mut app, 40);
+        let top = frame
+            .iter()
+            .position(|r| r.contains("Model: tiny"))
+            .expect("detail pane");
+        let bottom = frame
+            .iter()
+            .rposition(|r| r.starts_with('└'))
+            .expect("view border");
+        assert!(bottom - top > 8);
+
+        // The summary scrolls away first and the rubric follows it: at
+        // every step each row moves up by one, with none skipped or shown
+        // twice where the two parts meet.
+        let mut before = frame;
+        for scroll in 1..=20 {
+            app.live_bench_scroll = scroll;
+            let after = bench_rows_80(&mut app, 40);
+            assert_eq!(
+                after[top..bottom - 1],
+                before[top + 1..bottom],
+                "scroll {scroll}"
+            );
+            before = after;
+        }
+        assert!(before[top].contains("line-"));
+    }
+
+    /// A model in flight with a few finished tests, its detail pane open.
+    fn bench_running_detail_app() -> (App, Vec<llmfit_core::quality::QualityResult>) {
+        use crate::tui_app::BenchModelState;
+        let mut app = bench_detail_app(BenchModelState::Running);
+        app.bench_running = true;
+        app.bench_live_model = "tiny".to_string();
+        let tests: Vec<_> = (0..8)
+            .map(|i| bench_test_result(&format!("test-{i}"), &format!("answer-{i}")))
+            .collect();
+        app.bench_live_tests = tests.clone();
+        app.bench_responses.insert(
+            "tiny".to_string(),
+            (0..8).map(|i| format!("answer-{i}")).collect(),
+        );
+        (app, tests)
+    }
+
+    #[test]
+    fn bench_detail_counts_one_test_in_the_singular() {
+        let (mut app, _) = bench_running_detail_app();
+        assert!(
+            bench_rows_80(&mut app, 40)
+                .join("\n")
+                .contains("Running: 8 tests done so far")
+        );
+        app.bench_live_tests.truncate(1);
+        let text = bench_rows_80(&mut app, 40).join("\n");
+        assert!(text.contains("Running: 1 test done so far"));
+        assert!(!text.contains("1 tests"));
+    }
+
+    #[test]
+    fn bench_detail_keeps_its_place_when_the_model_finishes() {
+        let (mut app, tests) = bench_running_detail_app();
+        let pane_top = |app: &mut App| -> String {
+            let rows = bench_rows_80(app, 24);
+            let table = rows
+                .iter()
+                .position(|r| r.contains("tiny"))
+                .expect("model row");
+            // The pane starts after the table and the gap under it.
+            rows[table + 1..]
+                .iter()
+                .find(|r| r.contains("test-") || r.contains("answer-"))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let result = |tests: &[llmfit_core::quality::QualityResult]| {
+            llmfit_core::quality::ModelQualityResult {
+                model: "tiny".to_string(),
+                provider: "ollama".to_string(),
+                roles: (0..3)
+                    .map(|i| llmfit_core::quality::RoleScore {
+                        role: format!("role-{i}"),
+                        quality: 7.0,
+                        speed: 40.0,
+                        composite: 7.0,
+                        test_count: 1,
+                    })
+                    .collect(),
+                test_results: tests.to_vec(),
+                overall_quality: 7.0,
+                overall_speed: 40.0,
+                overall_composite: 7.0,
+            }
+        };
+
+        // Scrolled into the tests: the same row stays at the top when the
+        // result, with its longer summary, takes over from the live tests.
+        app.live_bench_scroll = 9;
+        let before = pane_top(&mut app);
+        assert!(before.contains("test-") || before.contains("answer-"));
+        app.bench_model_done(result(&tests));
+        assert_eq!(pane_top(&mut app), before);
+        assert_eq!(
+            app.live_bench_scroll,
+            9 + crate::tui_app::bench_summary_rows(3) - crate::tui_app::BENCH_LIVE_SUMMARY_ROWS
+        );
+
+        // At the top of the pane, or with the pane on another model or
+        // closed, nothing moves.
+        for (scroll, row, detail) in [(1, 0, true), (9, 1, true), (9, 0, false)] {
+            let (mut app, tests) = bench_running_detail_app();
+            app.bench_model_status
+                .push(crate::tui_app::BenchModelStatus {
+                    name: "other".to_string(),
+                    state: crate::tui_app::BenchModelState::Pending,
+                    roles_done: 0,
+                    roles_total: 1,
+                    current_role: String::new(),
+                    last_quality: 0.0,
+                    last_speed: 0.0,
+                });
+            app.live_bench_scroll = scroll;
+            app.bench_selected_row = row;
+            app.bench_show_detail = detail;
+            app.bench_model_done(result(&tests));
+            assert_eq!(app.live_bench_scroll, scroll, "{scroll} {row} {detail}");
+        }
+    }
+
+    /// Cluster Plan keys: Tab moves between settings, the arrows change the
+    /// one in focus, and the model box takes Tab and the arrows for itself.
+    #[test]
+    fn cluster_plan_keys_move_focus_change_settings_and_drive_the_picker() {
+        use crate::tui_app::ClusterPlanField;
+        let press = |app: &mut App, code: KeyCode| {
+            handle_cluster_plan_mode(app, KeyEvent::new(code, KeyModifiers::NONE))
+        };
+        let mut app = App::with_specs_context_and_config(
+            llmfit_core::cluster::ClusterConfig::from_nodes("10.0.0.1", Vec::new())
+                .to_system_specs(),
+            None,
+            None,
+        );
+        app.input_mode = InputMode::ClusterPlan;
+
+        for _ in 0..8 {
+            press(&mut app, KeyCode::Tab);
+        }
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Users);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.cluster_plan_users, Some(2));
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.cluster_plan_users, Some(1));
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Kv);
+
+        // `/` opens the model box; there Tab and the arrows belong to the
+        // picker, and Esc leaves the box, not the page.
+        press(&mut app, KeyCode::Char('/'));
+        assert!(app.cluster_plan_family_active);
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Models);
+        for c in "glm53".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.cluster_plan_family, "GLM-5.3");
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Models);
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.cluster_plan_family_active);
+        assert!(app.cluster_plan_family.is_empty());
+        assert_eq!(app.input_mode, InputMode::ClusterPlan);
+
+        // Enter on the model line opens the box as well.
+        press(&mut app, KeyCode::Enter);
+        assert!(app.cluster_plan_family_active);
     }
 }

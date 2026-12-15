@@ -9,16 +9,20 @@
 //! previously fetched models without needing to rebuild the binary.
 
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use crate::models::{Capability, LlmModel, ModelFormat};
+use crate::models::{Capability, CatalogModel, LlmModel, ModelFormat};
 
 const HF_API: &str = "https://huggingface.co/api/models";
 
-/// Bump this when the `LlmModel` schema changes in a breaking way.
+/// Bump this when the `LlmModel` schema changes in a breaking way, or when
+/// cached entries must be fetched again to pick up a metadata fix (5: MoE
+/// fields for GGUF-only repos, #1325; `llmfit update` skips cached names.
+/// 6: parameter counts rounded instead of truncated, so sizes such as
+/// "4.1B" are no longer cached as 4,099,999,999 and labelled "4B").
 /// A cache written by an older version will be discarded and re-fetched.
-const CACHE_VERSION: u32 = 4;
+const CACHE_VERSION: u32 = 6;
 
 const ACCEPTED_PIPELINES: &[&str] = &[
     "text-generation",
@@ -38,7 +42,7 @@ const PRIMARY_UPDATE_PIPELINE: &str = "text-generation";
 /// made `is_accepted_pipeline()` reject every entry and cache nothing.
 ///
 /// `license` is deliberately absent: it is not an expandable property (the
-/// API rejects it), and `map_to_llm_model()` already recovers it from the
+/// API rejects it), and `catalog_model_from_hf()` already recovers it from the
 /// `license:` prefix in `tags`.
 const HF_LIST_EXPAND: &[&str] = &[
     "pipeline_tag",
@@ -47,6 +51,7 @@ const HF_LIST_EXPAND: &[&str] = &[
     "createdAt",
     "safetensors",
     "gguf",
+    "cardData",
 ];
 
 fn pipeline_query_limit(limit: usize, pipeline: &str) -> usize {
@@ -60,9 +65,9 @@ fn pipeline_query_limit(limit: usize, pipeline: &str) -> usize {
 // ── Cache helpers ─────────────────────────────────────────────────────────────
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct CacheEnvelope {
+struct CacheEnvelope<T> {
     version: u32,
-    models: Vec<LlmModel>,
+    models: T,
 }
 
 /// Returns the llmfit data directory.
@@ -81,6 +86,13 @@ pub fn cache_file() -> Option<PathBuf> {
 /// Returns an empty vec if the cache is missing, corrupt, or was written by
 /// a different schema version (triggering a silent re-fetch on next update).
 pub fn load_cache() -> Vec<LlmModel> {
+    load_catalog_cache()
+        .into_iter()
+        .map(|entry| entry.model)
+        .collect()
+}
+
+pub(crate) fn load_catalog_cache() -> Vec<CatalogModel> {
     let path = match cache_file() {
         Some(p) if p.exists() => p,
         _ => return vec![],
@@ -88,7 +100,7 @@ pub fn load_cache() -> Vec<LlmModel> {
     let Ok(content) = std::fs::read_to_string(&path) else {
         return vec![];
     };
-    match serde_json::from_str::<CacheEnvelope>(&content) {
+    match serde_json::from_str::<CacheEnvelope<Vec<CatalogModel>>>(&content) {
         Ok(env) if env.version == CACHE_VERSION => env.models,
         // Version mismatch or old unversioned format — discard stale cache.
         _ => vec![],
@@ -96,14 +108,30 @@ pub fn load_cache() -> Vec<LlmModel> {
 }
 
 /// Persist a model list to the cache file, creating the directory if needed.
+/// Retains recorded pipeline tags for models with the same exact name.
 pub fn save_cache(models: &[LlmModel]) -> Result<(), String> {
+    let tags: HashMap<_, _> = load_catalog_cache()
+        .into_iter()
+        .filter_map(|entry| Some((entry.model.name, entry.pipeline_tag?)))
+        .collect();
+    let entries: Vec<_> = models
+        .iter()
+        .map(|model| CatalogModel {
+            pipeline_tag: tags.get(&model.name).cloned(),
+            model: model.clone(),
+        })
+        .collect();
+    write_cache(&entries)
+}
+
+fn write_cache(models: &[CatalogModel]) -> Result<(), String> {
     let path = cache_file().ok_or_else(|| "Cannot determine cache directory".to_string())?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create cache dir: {e}"))?;
     }
     let envelope = CacheEnvelope {
         version: CACHE_VERSION,
-        models: models.to_vec(),
+        models,
     };
     let json =
         serde_json::to_string_pretty(&envelope).map_err(|e| format!("Serialize error: {e}"))?;
@@ -143,6 +171,28 @@ struct HfApiModel {
     /// GGUF metadata (parameter count, context length) for GGUF-only repos.
     #[serde(default)]
     gguf: Option<GgufInfo>,
+    /// Model-card metadata, including the base model for quantized repos.
+    #[serde(rename = "cardData", default)]
+    card_data: Option<HfCardData>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+struct HfCardData {
+    #[serde(default)]
+    base_model: Option<serde_json::Value>,
+}
+
+impl HfApiModel {
+    fn single_base_model_id(&self) -> Option<&str> {
+        let base_model = self.card_data.as_ref()?.base_model.as_ref()?;
+        match base_model {
+            serde_json::Value::String(id) if !id.is_empty() => Some(id),
+            serde_json::Value::Array(ids) if ids.len() == 1 => {
+                ids[0].as_str().filter(|id| !id.is_empty())
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -166,13 +216,13 @@ fn parse_param_str(s: &str) -> Option<u64> {
     if let Some(b) = s.strip_suffix('B') {
         let v: f64 = b.parse().ok()?;
         if (0.05..=2_000_000.0).contains(&v) {
-            return Some((v * 1_000_000_000.0) as u64);
+            return Some((v * 1_000_000_000.0).round() as u64);
         }
     }
     if let Some(m) = s.strip_suffix('M') {
         let v: f64 = m.parse().ok()?;
         if (1.0..=999_999.0).contains(&v) {
-            return Some((v * 1_000_000.0) as u64);
+            return Some((v * 1_000_000.0).round() as u64);
         }
     }
     None
@@ -457,6 +507,10 @@ struct HfConfig {
     max_position_embeddings: Option<u64>,
     #[serde(default)]
     rope_scaling: Option<serde_json::Value>,
+    // Untyped like `rope_scaling`: a value that is not a boolean must not
+    // fail the whole config parse.
+    #[serde(default)]
+    tie_word_embeddings: Option<serde_json::Value>,
     // Nested config (Qwen3.5 vision+text models store LLM params under text_config)
     #[serde(default)]
     text_config: Option<Box<HfConfig>>,
@@ -520,6 +574,19 @@ fn resolve_context_length(cfg: &HfConfig) -> Option<u32> {
         return Some(u32::try_from(effective).unwrap_or(u32::MAX));
     }
     None
+}
+
+/// Whether the output layer reuses the input embedding. Mirrors
+/// `extract_arch_metadata()` in `scripts/scrape_hf_models.py`: a `true` at the
+/// top level or in `text_config` counts as tied, the side that keeps the
+/// table in the GPU estimate. `None` when neither level says.
+fn resolve_tie_word_embeddings(cfg: &HfConfig) -> Option<bool> {
+    let sources = [Some(cfg), cfg.text_config.as_deref()];
+    sources
+        .into_iter()
+        .flatten()
+        .filter_map(|src| src.tie_word_embeddings.as_ref()?.as_bool())
+        .reduce(|a, b| a || b)
 }
 
 /// A positive count, or the first entry of a per-modality list of counts.
@@ -586,6 +653,16 @@ fn moe_from_config(
         })
         .or(from_name.3);
     (true, Some(experts), Some(active), active_params)
+}
+
+/// A config that holds only the expert counts read from a GGUF header, so
+/// they go through `moe_from_config` like the counts of a `config.json`.
+fn config_from_expert_counts(counts: crate::gguf_header::ExpertCounts) -> HfConfig {
+    HfConfig {
+        num_local_experts: Some(counts.experts),
+        num_experts_per_tok: Some(serde_json::Value::from(counts.used)),
+        ..HfConfig::default()
+    }
 }
 
 /// Resolve a `head_dim` value from a config. Prefers the explicit field,
@@ -673,14 +750,73 @@ fn is_accepted_pipeline(hf: &HfApiModel) -> bool {
             .any(|t| ACCEPTED_PIPELINES.contains(&t.as_str()))
 }
 
-/// Convert a raw HF API entry into an `LlmModel`.
-/// Returns `None` for models that cannot be characterised as text-generation.
+/// Convert a raw HF API entry into a `CatalogModel`.
+/// Returns `None` for models outside the accepted pipelines.
 ///
-/// When `token` is provided, also fetches `config.json` to populate the
-/// architecture metadata used by the precise KV cache formula
-/// (`num_hidden_layers`, `num_attention_heads`, `num_key_value_heads`,
-/// `head_dim`). The fetch is best-effort and silently degrades to `None`.
-fn map_to_llm_model(hf: HfApiModel, token: Option<&str>) -> Option<LlmModel> {
+/// Also fetches `config.json` to populate the architecture metadata used by
+/// the precise KV cache formula (`num_hidden_layers`, `num_attention_heads`,
+/// `num_key_value_heads`, `head_dim`). The fetch is best-effort and silently
+/// degrades to `None`.
+fn catalog_model_from_hf(hf: HfApiModel, token: Option<&str>) -> Option<CatalogModel> {
+    catalog_model_from_hf_with(
+        hf,
+        |repo_id| fetch_hf_config(repo_id, token),
+        |repo_id| crate::gguf_header::fetch_expert_counts(repo_id, token),
+    )
+}
+
+/// The metadata sources `catalog_model_from_hf` found for a repo.
+#[derive(Debug, Default)]
+struct ModelConfigs {
+    /// The repo's own `config.json`, else that of its single base model. It
+    /// feeds the expert counts, the architecture, the context window (after
+    /// the GGUF one) and the attention fields.
+    config: Option<HfConfig>,
+    /// Only the expert counts from a GGUF header, when no config was found.
+    header: Option<HfConfig>,
+}
+
+/// Find a repo's metadata in this order: its own `config.json`; for a GGUF
+/// repo without one, the `config.json` of its single base model; for a GGUF
+/// repo with neither, the expert counts in its GGUF header.
+///
+/// A config that is reachable but declares no experts means a dense model,
+/// so the header is not read then. The fetchers are passed in so that tests
+/// can pin this order without the network.
+fn resolve_model_configs(
+    hf: &HfApiModel,
+    mut fetch_config: impl FnMut(&str) -> Option<HfConfig>,
+    fetch_header: impl FnOnce(&str) -> Option<crate::gguf_header::ExpertCounts>,
+) -> ModelConfigs {
+    let is_gguf = hf.gguf.is_some();
+    let config = fetch_config(&hf.id).or_else(|| {
+        // GGUF-only quant repos often have no config.json of their own. Their
+        // model card can identify the base repo whose config declares the
+        // expert layout. Only follow a single base model to avoid mixing
+        // architectures from merges.
+        if is_gguf {
+            fetch_config(hf.single_base_model_id()?)
+        } else {
+            None
+        }
+    });
+    // No config.json at all for a GGUF-only repo (a gated base model, no
+    // `base_model`, or a merge of several bases): read the expert counts from
+    // the GGUF header itself.
+    let header = if config.is_none() && is_gguf {
+        fetch_header(&hf.id).map(config_from_expert_counts)
+    } else {
+        None
+    };
+    ModelConfigs { config, header }
+}
+
+/// `catalog_model_from_hf` with the network fetchers passed in.
+fn catalog_model_from_hf_with(
+    hf: HfApiModel,
+    fetch_config: impl FnMut(&str) -> Option<HfConfig>,
+    fetch_header: impl FnOnce(&str) -> Option<crate::gguf_header::ExpertCounts>,
+) -> Option<CatalogModel> {
     if !is_accepted_pipeline(&hf) {
         return None;
     }
@@ -742,7 +878,7 @@ fn map_to_llm_model(hf: HfApiModel, token: Option<&str>) -> Option<LlmModel> {
         .as_deref()
         .map(|s| s.get(..10).unwrap_or(s).to_string());
 
-    let license = hf.license.or_else(|| {
+    let license = hf.license.clone().or_else(|| {
         hf.tags
             .iter()
             .find_map(|t| t.strip_prefix("license:").map(|l| l.to_string()))
@@ -752,7 +888,10 @@ fn map_to_llm_model(hf: HfApiModel, token: Option<&str>) -> Option<LlmModel> {
     // a token because most public models allow anonymous config.json access;
     // the fetch returns None on failure and the precise KV formula falls
     // back to the linear approximation in that case.
-    let cfg = fetch_hf_config(&hf.id, token);
+    let ModelConfigs {
+        config: cfg,
+        header: header_cfg,
+    } = resolve_model_configs(&hf, fetch_config, fetch_header);
     // Prefer GGUF-reported context length (authoritative), then the window
     // config.json declares, and only then the name-based heuristic.
     let context_length = hf
@@ -811,11 +950,11 @@ fn map_to_llm_model(hf: HfApiModel, token: Option<&str>) -> Option<LlmModel> {
     let architecture = cfg.as_ref().and_then(|c| c.model_type.clone());
     let (is_moe, num_experts, active_experts, active_params) = moe_from_config(
         (is_moe, num_experts, active_experts, active_params),
-        cfg.as_ref(),
+        cfg.as_ref().or(header_cfg.as_ref()),
         params_raw,
     );
 
-    Some(LlmModel {
+    let model = LlmModel {
         name: hf.id.clone(),
         provider,
         parameter_count: param_str,
@@ -852,8 +991,13 @@ fn map_to_llm_model(hf: HfApiModel, token: Option<&str>) -> Option<LlmModel> {
         hidden_size,
         moe_intermediate_size,
         vocab_size,
+        tie_word_embeddings: cfg.as_ref().and_then(resolve_tie_word_embeddings),
         shared_expert_intermediate_size,
         architecture,
+    };
+    Some(CatalogModel {
+        model,
+        pipeline_tag: hf.pipeline_tag,
     })
 }
 
@@ -903,11 +1047,8 @@ pub fn update_model_cache(
         .collect();
 
     // Load the existing cache so we can append to it.
-    let mut cached = load_cache();
-    let already_cached: HashSet<String> = cached
-        .iter()
-        .map(|m| crate::models::canonical_slug(&m.name))
-        .collect();
+    let mut cached = load_catalog_cache();
+    let already_cached: HashSet<String> = cached.iter().map(CatalogModel::canonical_slug).collect();
 
     let token = opts.token.as_deref();
     let mut all_hf: Vec<HfApiModel> = Vec::new();
@@ -979,7 +1120,7 @@ pub fn update_model_cache(
         if embedded_names.contains(&id_slug) || already_cached.contains(&id_slug) {
             continue;
         }
-        if let Some(model) = map_to_llm_model(hf, token) {
+        if let Some(model) = catalog_model_from_hf(hf, token) {
             cached.push(model);
             new_count += 1;
         }
@@ -990,7 +1131,7 @@ pub fn update_model_cache(
         "Saving {} cached models ({} new)...",
         total, new_count
     ));
-    save_cache(&cached)?;
+    write_cache(&cached)?;
 
     Ok((new_count, total))
 }
@@ -999,12 +1140,99 @@ pub fn update_model_cache(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn public_cache_round_trip_preserves_pipeline_tags() {
+        const CHILD_DIR: &str = "LLMFIT_TEST_CACHE_ROUND_TRIP_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            assert_eq!(cache_dir().unwrap(), PathBuf::from(dir).join("llmfit"));
+            let mut models = load_cache();
+            assert_eq!(models.len(), 1);
+            let mut other = models[0].clone();
+            other.name = "another-publisher/fixture-model".into();
+            other.use_case = "Testing".into();
+            models.push(other);
+            save_cache(&models).unwrap();
+            let db = crate::ModelDatabase::new();
+            assert_eq!(
+                db.pipeline_tag("fixture/fixture-model"),
+                Some("translation")
+            );
+            assert_eq!(db.pipeline_tag("another-publisher/fixture-model"), None);
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("llmfit-cache-round-trip-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let cache = dir.join("llmfit");
+        std::fs::create_dir(&cache).unwrap();
+        let fixture = serde_json::json!({
+            "version": CACHE_VERSION,
+            "models": [{
+                "name": "fixture/fixture-model", "provider": "fixture", "parameter_count": "1B",
+                "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "quantization": "F16",
+                "context_length": 1024, "use_case": "General purpose", "pipeline_tag": "translation"
+            }]
+        });
+        std::fs::write(cache.join("hf_models_cache.json"), fixture.to_string()).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "update::tests::public_cache_round_trip_preserves_pipeline_tags",
+            ])
+            .env(CHILD_DIR, &dir)
+            .env("XDG_DATA_HOME", &dir)
+            .env_remove("LLMFIT_CUSTOM_MODELS")
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn pipeline_tag_round_trips_without_invalidating_older_caches() {
+        let legacy = serde_json::json!({
+            "version": CACHE_VERSION,
+            "models": [{
+                "name": "example/model", "provider": "example", "parameter_count": "1B",
+                "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "quantization": "F16",
+                "context_length": 1024, "use_case": "General purpose"
+            }]
+        });
+        let mut cache: CacheEnvelope<Vec<CatalogModel>> = serde_json::from_value(legacy).unwrap();
+        assert!(cache.models[0].pipeline_tag.is_none());
+        cache.models[0].pipeline_tag = Some("translation".into());
+        let json = serde_json::to_value(cache).unwrap();
+        assert_eq!(json["models"][0]["pipeline_tag"], "translation");
+        let old_reader: CacheEnvelope<Vec<LlmModel>> =
+            serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(old_reader.models[0].name, "example/model");
+        let reloaded: CacheEnvelope<Vec<CatalogModel>> = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            reloaded.models[0].pipeline_tag.as_deref(),
+            Some("translation")
+        );
+    }
+
     #[test]
     fn test_parse_param_str_billions() {
         assert_eq!(parse_param_str("7B"), Some(7_000_000_000));
         assert_eq!(parse_param_str("70B"), Some(70_000_000_000));
         assert_eq!(parse_param_str("1.5B"), Some(1_500_000_000));
         assert_eq!(parse_param_str("405B"), Some(405_000_000_000));
+    }
+
+    #[test]
+    fn test_parse_param_str_rounds_float_products() {
+        // 4.1 * 1e9 is 4099999999.9999995 in f64; truncating loses a parameter
+        // and the dense label drops the fraction ("4B" instead of "4.1B").
+        assert_eq!(parse_param_str("4.1B"), Some(4_100_000_000));
+        assert_eq!(parse_param_str("8.2B"), Some(8_200_000_000));
+        assert_eq!(parse_param_str("2.01M"), Some(2_010_000));
+        let (s, raw, ..) = extract_model_params("org/Model-4.1B-Instruct");
+        assert_eq!(s, "4.1B");
+        assert_eq!(raw, Some(4_100_000_000));
     }
 
     #[test]
@@ -1202,6 +1430,29 @@ mod tests {
     }
 
     #[test]
+    fn test_gguf_model_reads_a_single_base_model() {
+        for base_model in [
+            serde_json::json!("Qwen/Qwen3-30B-A3B"),
+            serde_json::json!(["Qwen/Qwen3-30B-A3B"]),
+        ] {
+            let hf: HfApiModel = serde_json::from_value(serde_json::json!({
+                "id": "unsloth/Qwen3-30B-A3B-GGUF",
+                "gguf": {"total": 30_000_000_000u64},
+                "cardData": {"base_model": base_model}
+            }))
+            .unwrap();
+            assert_eq!(hf.single_base_model_id(), Some("Qwen/Qwen3-30B-A3B"));
+        }
+
+        let multiple: HfApiModel = serde_json::from_value(serde_json::json!({
+            "id": "merged/model",
+            "cardData": {"base_model": ["one/model", "two/model"]}
+        }))
+        .unwrap();
+        assert_eq!(multiple.single_base_model_id(), None);
+    }
+
+    #[test]
     fn test_entry_tagged_without_a_pipeline_tag_is_accepted() {
         // Some repos carry no pipeline_tag but do tag the pipeline; that
         // fallback only works while `tags` is actually requested.
@@ -1386,6 +1637,31 @@ mod tests {
         assert_eq!(tc.num_key_value_heads, Some(2));
     }
 
+    #[test]
+    fn test_tie_word_embeddings_reads_both_levels() {
+        // #1339: a model added by `llmfit update` needs the flag for
+        // the GPU plan to leave an untied input embedding in RAM.
+        let tie = |json: &str| {
+            resolve_tie_word_embeddings(&serde_json::from_str::<HfConfig>(json).unwrap())
+        };
+        assert_eq!(tie(r#"{"tie_word_embeddings":false}"#), Some(false));
+        assert_eq!(
+            tie(r#"{"text_config":{"tie_word_embeddings":false}}"#),
+            Some(false)
+        );
+        // A true at either level keeps the table on the GPU side of the estimate.
+        for (top, text) in [(true, false), (false, true)] {
+            let json = format!(
+                r#"{{"tie_word_embeddings":{top},"text_config":{{"tie_word_embeddings":{text}}}}}"#
+            );
+            assert_eq!(tie(&json), Some(true));
+        }
+        // A config that does not say must not read as untied, and a string
+        // is not a flag.
+        assert_eq!(tie("{}"), None);
+        assert_eq!(tie(r#"{"tie_word_embeddings":"false"}"#), None);
+    }
+
     // ────────────────────────────────────────────────────────────────────
     // MoE from config.json: the "12B-A2.5B" naming has no name rule
     // ────────────────────────────────────────────────────────────────────
@@ -1429,6 +1705,250 @@ mod tests {
         assert_eq!(ae, Some(1));
         // Same estimate the bundled catalog has for this model's mirrors.
         assert_eq!(ap, Some(11_882_696_167));
+    }
+
+    #[test]
+    fn test_gguf_header_counts_classify_a_repo_with_a_gated_base() {
+        // unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF: the base repo is gated,
+        // so no config.json is reachable; the GGUF header declares 16 experts
+        // and 1 used per token.
+        let header = config_from_expert_counts(crate::gguf_header::ExpertCounts {
+            experts: 16,
+            used: 1,
+        });
+        let (_, _, moe, ne, ae, ap) =
+            extract_model_params("unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF");
+        let (moe, ne, ae, ap) =
+            moe_from_config((moe, ne, ae, ap), Some(&header), Some(108_641_793_536));
+        assert!(moe);
+        assert_eq!(ne, Some(16));
+        assert_eq!(ae, Some(1));
+        // The same estimate as from the base model's own config.json.
+        assert_eq!(ap, Some(11_882_696_167));
+
+        // A name without a MoE rule is classified from the header alone.
+        let header = config_from_expert_counts(crate::gguf_header::ExpertCounts {
+            experts: 128,
+            used: 8,
+        });
+        let (moe, ne, ae, ap) = moe_from_config(
+            (false, None, None, None),
+            Some(&header),
+            Some(30_532_122_624),
+        );
+        assert!(moe);
+        assert_eq!((ne, ae), (Some(128), Some(8)));
+        assert!(ap.is_some_and(|a| a < 5_000_000_000), "active {ap:?}");
+    }
+
+    /// A GGUF-only repo entry as the list API returns it.
+    fn gguf_repo(id: &str, total: u64, base_model: serde_json::Value) -> HfApiModel {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "pipeline_tag": "text-generation",
+            "gguf": {"total": total, "context_length": 40960},
+            "cardData": {"base_model": base_model}
+        }))
+        .unwrap()
+    }
+
+    /// Runs `catalog_model_from_hf_with` on fake fetchers. Returns the model,
+    /// the repos whose `config.json` was asked for, in order, and the repos
+    /// whose GGUF header was read.
+    fn catalog_model_offline(
+        hf: HfApiModel,
+        configs: &[(&str, &str)],
+        header: Option<crate::gguf_header::ExpertCounts>,
+    ) -> (LlmModel, Vec<String>, Vec<String>) {
+        let mut config_requests = Vec::new();
+        let mut header_reads = Vec::new();
+        let model = catalog_model_from_hf_with(
+            hf,
+            |repo_id| {
+                config_requests.push(repo_id.to_string());
+                configs
+                    .iter()
+                    .find(|(id, _)| *id == repo_id)
+                    .map(|(_, json)| serde_json::from_str(json).unwrap())
+            },
+            |repo_id| {
+                header_reads.push(repo_id.to_string());
+                header
+            },
+        )
+        .unwrap()
+        .model;
+        (model, config_requests, header_reads)
+    }
+
+    const QWEN3_MOE_CONFIG: &str = r#"{"model_type":"qwen3_moe","num_experts":128,
+        "num_experts_per_tok":8,"num_hidden_layers":48,"num_attention_heads":32,
+        "num_key_value_heads":4,"head_dim":128,"max_position_embeddings":32768}"#;
+
+    #[test]
+    fn test_base_model_config_wins_over_the_gguf_header() {
+        let repo = "unsloth/Qwen3-30B-A3B-GGUF";
+        let base = "Qwen/Qwen3-30B-A3B";
+        // The header would say something else; it must not be read at all.
+        let header = crate::gguf_header::ExpertCounts {
+            experts: 64,
+            used: 4,
+        };
+        let (model, configs, headers) = catalog_model_offline(
+            gguf_repo(repo, 30_532_122_624, serde_json::json!(base)),
+            &[(base, QWEN3_MOE_CONFIG)],
+            Some(header),
+        );
+        assert_eq!(configs, [repo, base]);
+        assert!(headers.is_empty());
+        assert!(model.is_moe);
+        assert_eq!(
+            (model.num_experts, model.active_experts),
+            (Some(128), Some(8))
+        );
+        // The base config also feeds the architecture and attention fields.
+        assert_eq!(model.architecture.as_deref(), Some("qwen3_moe"));
+        assert_eq!(model.num_key_value_heads, Some(4));
+        assert_eq!(model.num_hidden_layers, Some(48));
+        // The GGUF context length still comes before the config's window.
+        assert_eq!(model.context_length, 40960);
+    }
+
+    #[test]
+    fn test_a_reachable_dense_config_never_reads_the_gguf_header() {
+        let header = Some(crate::gguf_header::ExpertCounts {
+            experts: 128,
+            used: 8,
+        });
+        let dense = r#"{"model_type":"qwen3","num_hidden_layers":36}"#;
+
+        // The repo's own config.json.
+        let repo = "someone/Qwen3-8B-GGUF";
+        let (model, configs, headers) = catalog_model_offline(
+            gguf_repo(repo, 8_190_735_360, serde_json::json!("Qwen/Qwen3-8B")),
+            &[(repo, dense)],
+            header,
+        );
+        assert_eq!(configs, [repo]);
+        assert!(headers.is_empty());
+        assert!(!model.is_moe);
+        assert_eq!(model.num_experts, None);
+
+        // The base model's config.json.
+        let repo = "unsloth/Qwen3-8B-GGUF";
+        let base = "Qwen/Qwen3-8B";
+        let (model, configs, headers) = catalog_model_offline(
+            gguf_repo(repo, 8_190_735_360, serde_json::json!([base])),
+            &[(base, dense)],
+            header,
+        );
+        assert_eq!(configs, [repo, base]);
+        assert!(headers.is_empty());
+        assert!(!model.is_moe);
+        assert_eq!(model.architecture.as_deref(), Some("qwen3"));
+    }
+
+    #[test]
+    fn test_a_gated_base_falls_through_to_the_gguf_header() {
+        // meta-llama/Llama-4-Scout-17B-16E-Instruct answers 401 without a
+        // token, so no config.json is reachable.
+        let repo = "unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF";
+        let base = "meta-llama/Llama-4-Scout-17B-16E-Instruct";
+        let (model, configs, headers) = catalog_model_offline(
+            gguf_repo(repo, 108_641_793_536, serde_json::json!(base)),
+            &[],
+            Some(crate::gguf_header::ExpertCounts {
+                experts: 16,
+                used: 1,
+            }),
+        );
+        assert_eq!(configs, [repo, base]);
+        assert_eq!(headers, [repo]);
+        assert!(model.is_moe);
+        assert_eq!(
+            (model.num_experts, model.active_experts),
+            (Some(16), Some(1))
+        );
+        assert_eq!(model.active_parameters, Some(11_882_696_167));
+        // The header gives only the expert counts.
+        assert_eq!(model.architecture, None);
+        assert_eq!(model.num_hidden_layers, None);
+
+        // A name without a MoE rule turns from dense into MoE.
+        let repo = "someone/Qwen3-30B-A3B-GGUF";
+        assert!(!extract_model_params(repo).2);
+        let (model, configs, headers) = catalog_model_offline(
+            gguf_repo(
+                repo,
+                30_532_122_624,
+                serde_json::json!("gated/Qwen3-30B-A3B"),
+            ),
+            &[],
+            Some(crate::gguf_header::ExpertCounts {
+                experts: 128,
+                used: 8,
+            }),
+        );
+        assert_eq!(configs, [repo, "gated/Qwen3-30B-A3B"]);
+        assert_eq!(headers, [repo]);
+        assert!(model.is_moe);
+        assert_eq!(
+            (model.num_experts, model.active_experts),
+            (Some(128), Some(8))
+        );
+    }
+
+    #[test]
+    fn test_base_model_wiring_in_catalog_model_from_hf() {
+        // The list request asks the Hub for the model card.
+        assert!(HF_LIST_EXPAND.contains(&"cardData"));
+        // Other counts than QWEN3_MOE_CONFIG, so the source shows.
+        let header = Some(crate::gguf_header::ExpertCounts {
+            experts: 64,
+            used: 4,
+        });
+
+        // Several bases (a merge): no base config is fetched.
+        let repo = "someone/merged-MoE-GGUF";
+        let (model, configs, headers) = catalog_model_offline(
+            gguf_repo(
+                repo,
+                30_532_122_624,
+                serde_json::json!(["Qwen/Qwen3-30B-A3B", "other/model"]),
+            ),
+            &[("Qwen/Qwen3-30B-A3B", QWEN3_MOE_CONFIG)],
+            header,
+        );
+        assert_eq!(configs, [repo]);
+        assert_eq!(headers, [repo]);
+        assert!(model.is_moe);
+        assert_eq!(
+            (model.num_experts, model.active_experts),
+            (Some(64), Some(4))
+        );
+        assert_eq!(model.architecture, None);
+
+        // No `base_model` in the card: straight to the header.
+        let (_, configs, headers) = catalog_model_offline(
+            gguf_repo(repo, 30_532_122_624, serde_json::Value::Null),
+            &[],
+            header,
+        );
+        assert_eq!(configs, [repo]);
+        assert_eq!(headers, [repo]);
+
+        // A repo that is not GGUF-only follows neither the base nor a header.
+        let hf: HfApiModel = serde_json::from_value(serde_json::json!({
+            "id": "someone/Qwen3-30B-A3B-finetune",
+            "pipeline_tag": "text-generation",
+            "safetensors": {"total": 30_532_122_624u64},
+            "cardData": {"base_model": "Qwen/Qwen3-30B-A3B"}
+        }))
+        .unwrap();
+        let (_, configs, headers) =
+            catalog_model_offline(hf, &[("Qwen/Qwen3-30B-A3B", QWEN3_MOE_CONFIG)], header);
+        assert_eq!(configs, ["someone/Qwen3-30B-A3B-finetune"]);
+        assert!(headers.is_empty());
     }
 
     #[test]

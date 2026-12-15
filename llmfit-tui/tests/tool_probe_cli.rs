@@ -87,10 +87,8 @@ fn tool_calls_reports_broken_for_a_model_that_prints_its_call() {
 
 #[test]
 fn tool_calls_against_an_unreachable_server_fails() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let url = format!("http://{}", listener.local_addr().expect("addr"));
-    drop(listener);
-    let out = probe(&url, "1");
+    // Port zero cannot name a listening server, so another test cannot claim this endpoint.
+    let out = probe("http://127.0.0.1:0", "1");
     assert_eq!(out.status.code(), Some(1));
 }
 

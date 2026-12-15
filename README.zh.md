@@ -44,13 +44,10 @@
 
 ## 姐妹项目
 
+- [narsil](https://github.com/AlexsJones/narsil) — Agent 会话引擎：崩溃、重启或关闭终端后，Agent 仍继续工作，支持任意模型。
 - [sympozium](https://github.com/sympozium-ai/sympozium/) — 在 Kubernetes 中管理 Agent。
 - [llmserve](https://github.com/AlexsJones/llmserve) — 用于服务本地 LLM 模型的简单 TUI。选择模型、选择后端、开启服务。
 - [llama-panel](https://github.com/AlexsJones/llama-panel) — 用于管理本地 llama-server 实例的原生 macOS 应用。
-
-## 社区项目
-
-- [llmfit-gui](https://github.com/raiyyan729-cloud/llmfit-gui) — 社区维护的 Windows 测试版（PowerShell + WinForms）。llmfit 项目不维护它。可在桌面窗口中浏览推荐、下载到 LM Studio 或 Ollama，并运行基准测试。
 
 ---
 
@@ -68,6 +65,15 @@
 ## 安装
 
 ### Windows
+
+#### WinGet
+
+```sh
+winget install --exact --id AlexsJones.llmfit
+```
+
+#### Scoop
+
 ```sh
 scoop install llmfit
 ```
@@ -228,7 +234,7 @@ services:
 llmfit recommend              # 标准输出：硬件检测 + 最佳推荐表格
 llmfit recommend --json       # 以 JSON 格式输出推荐（供 Agent/脚本调用）
 llmfit info "<model>"         # 单个模型：适配分析、估算依据、验证命令
-llmfit bench                  # 针对当前运行的提供商实测真实 tok/s 和 TTFT
+llmfit bench                  # 测量当前提供商的 tok/s，以及 Ollama 的 prompt eval
 llmfit doctor                 # 硬件检测报告（用于提交 Issue 诊断）
 llmfit serve                  # 启动 API 与 Web 用户界面
 ```

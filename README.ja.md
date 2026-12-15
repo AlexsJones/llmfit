@@ -28,11 +28,12 @@ LLM モデルをシステムの RAM、CPU、GPU に合わせて最適化する�
 
 インタラクティブな TUI（デフォルト）と従来型の CLI モードを備えています。マルチ GPU 構成、MoE アーキテクチャ、動的な量子化選択、速度推定、ローカルランタイムプロバイダー（Ollama、llama.cpp、MLX、Docker Model Runner、LM Studio）に対応しています。
 
-**新機能: [コミュニティリーダーボード](#コミュニティリーダーボード-b)（`b`）** — 同じハードウェアを使う他のユーザーから集まった実環境の tok/s、TTFT、VRAM 使用量を確認できます。[localmaxxing.com](https://localmaxxing.com) を利用し、推定パフォーマンスと実測パフォーマンスの差を埋めます。
+**新機能: [コミュニティリーダーボード](#コミュニティリーダーボード-b)（`b`）** — 同じハードウェアを使う他のユーザーから集まった実環境の tok/s、計測時間、VRAM 使用量を確認できます。[localmaxxing.com](https://localmaxxing.com) を利用し、推定パフォーマンスと実測パフォーマンスの差を埋めます。
 
 その他: [ダウンロードマネージャー](#ダウンロードマネージャー-d)（`D`）、[詳細設定](#詳細設定-a)（`A`）、[ハードウェアシミュレーション](#ハードウェアシミュレーション-s) — `D` を押すとダウンロードの管理、履歴の閲覧、モデルの削除、ダウンロードディレクトリの設定ができます。`A` を押すと TPS 効率、実行モード係数、スコアリングの重みを調整できます。`S` を押すと別のハードウェアをシミュレーションできます。
 
 > **姉妹プロジェクト:**
+> - [narsil](https://github.com/AlexsJones/narsil) — クラッシュや再起動、ターミナルを閉じた後もエージェントを動かし続けるエージェントセッションエンジン。モデルを問わず動作。
 > - [sympozium](https://github.com/sympozium-ai/sympozium/) — Kubernetes でエージェントを管理。
 > - [llmserve](https://github.com/AlexsJones/llmserve) — ローカル LLM モデルをサーブするためのシンプルな TUI。モデルを選び、バックエンドを選び、サーブする。
 > - [llama-panel](https://github.com/AlexsJones/llama-panel) — ローカルの llama-server インスタンスを管理するネイティブ macOS アプリ。
@@ -44,6 +45,15 @@ LLM モデルをシステムの RAM、CPU、GPU に合わせて最適化する�
 ## インストール
 
 ### Windows
+
+#### WinGet
+
+```sh
+winget install --exact --id AlexsJones.llmfit
+```
+
+#### Scoop
+
 ```sh
 scoop install llmfit
 ```
@@ -296,7 +306,7 @@ Plan モードは以下の推定値を表示します:
 | **Quant**    | 量子化フォーマット（Q4_K_M、Q8_0 など）                  |
 | **tok/s**    | 実測の出力トークン生成速度                                |
 | **Total t/s**| 総スループット（プロンプト + 生成）                       |
-| **TTFT**     | 最初のトークンまでの時間（レイテンシ）                    |
+| **TTFT / prompt eval**   | ミリ秒。現在の Ollama 計測では prompt eval。過去のデータや外部データでは計測方法が異なる場合があります。 |
 | **VRAM**     | 推論中のピークメモリ使用量                                |
 | **Ctx**      | ベンチマークで使用されたコンテキスト長                    |
 | **User**     | 投稿者（認証済みユーザーは `*` でマーク）                 |
@@ -385,6 +395,7 @@ llmfit bench --quality --routing
 | 変数 | デフォルト | 説明 |
 |---|---|---|
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama API のベース URL |
+| `VLLM_HOST` | 未設定 | vLLM API のベース URL（`VLLM_PORT` より優先） |
 | `VLLM_PORT` | `8000` | vLLM サーバーのポート（`http://localhost:$VLLM_PORT` として使用） |
 | `FERRUM_HOST` | `http://localhost:8000` | Ferrum API のベース URL |
 | `LMSTUDIO_HOST` | `http://127.0.0.1:1234` | LM Studio API のベース URL |
