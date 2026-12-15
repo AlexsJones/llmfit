@@ -281,6 +281,69 @@ fn gpu_name(label: Option<&str>, vendor: &GpuVendor) -> String {
     }
 }
 
+/// Allocatable resources NVIDIA's device plugin names after a MIG profile
+/// under the `mixed` strategy, e.g. `nvidia.com/mig-3g.20gb`.
+const NVIDIA_MIG_RESOURCE_PREFIX: &str = "nvidia.com/mig-";
+
+/// Why a node's `nvidia.com/gpu` devices are not whole GPUs, from the labels
+/// GPU Feature Discovery sets; `None` when they are whole.
+///
+/// llmfit plans whole GPUs. Under MIG's `single` strategy every
+/// `nvidia.com/gpu` is one slice (and a process can use only one slice, so
+/// no TP group can be built from them). Under time-slicing or MPS the
+/// resource count is physical GPUs times replicas, and a replica has no
+/// memory of its own. Either way the count is not a number of GPUs.
+fn nvidia_partitioning(label: &dyn Fn(&str) -> Option<String>) -> Option<Partitioning> {
+    let product = label("nvidia.com/gpu.product").unwrap_or_default();
+    let upper = product.to_uppercase();
+    if let Some(at) = upper.find("-MIG-") {
+        // `A100-SXM4-40GB-MIG-1g.5gb`: the profile follows the marker.
+        let profile = product[at + "-MIG-".len()..].trim_end_matches("-SHARED");
+        return Some(Partitioning::Mig(profile.to_string()));
+    }
+    let strategy = label("nvidia.com/gpu.sharing-strategy")
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty() && s != "none");
+    let replicas = label("nvidia.com/gpu.replicas")
+        .and_then(|r| r.trim().parse::<u32>().ok())
+        .filter(|r| *r > 1);
+    if strategy.is_none() && replicas.is_none() && !upper.ends_with("-SHARED") {
+        return None;
+    }
+    let how = strategy.unwrap_or_else(|| "shared".to_string());
+    Some(Partitioning::Shared(match replicas {
+        Some(n) => format!("{how}, {n} replicas per GPU"),
+        None => how,
+    }))
+}
+
+/// How a node's GPUs are divided up when they are not handed out whole.
+#[derive(Debug, PartialEq)]
+enum Partitioning {
+    /// MIG slices of this profile (`1g.5gb`).
+    Mig(String),
+    /// Time-slicing or MPS, described for the note.
+    Shared(String),
+}
+
+/// MIG devices a node advertises under their own resource names (the `mixed`
+/// strategy), as `2 × mig-3g.20gb` items in name order.
+fn mig_resources(allocatable: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(map) = allocatable.and_then(|a| a.as_object()) else {
+        return Vec::new();
+    };
+    let mut found: Vec<String> = map
+        .iter()
+        .filter_map(|(key, value)| {
+            let profile = key.strip_prefix(NVIDIA_MIG_RESOURCE_PREFIX)?;
+            let count = device_count(Some(value));
+            (count > 0).then(|| format!("{count} × mig-{profile}"))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
 /// Per-GPU memory in GB from a memory label, or 0.0 when it is missing or
 /// unreadable. A bare number is in the vendor's unit (`183359` MiB for
 /// NVIDIA); a suffixed one (`192G`, `192Gi`) is read as that many GB, the
@@ -344,6 +407,11 @@ fn cluster_from_kube_rerun(
     let mut allocatable_total = 0u32;
     let mut unschedulable: Vec<String> = Vec::new();
     let mut busy: Vec<String> = Vec::new();
+    // Nodes left out because their GPUs are not handed out whole, and nodes
+    // kept whose MIG devices (beside whole GPUs) are not planned.
+    let mut mig_sliced: Vec<String> = Vec::new();
+    let mut shared: Vec<String> = Vec::new();
+    let mut mig_ignored: Vec<String> = Vec::new();
 
     for node in items {
         let name = node
@@ -362,17 +430,52 @@ fn cluster_from_kube_rerun(
         // reports no allocatable figure at all.
         let allocatable =
             |key: &str| status("allocatable", key).or_else(|| status("capacity", key));
+        let mig_devices = mig_resources(
+            node.pointer("/status/allocatable")
+                .or_else(|| node.pointer("/status/capacity")),
+        );
         let Some((vendor, gpus)) = GPU_VENDORS
             .iter()
             .map(|v| (v, device_count(allocatable(v.resource))))
             .find(|(_, n)| *n > 0)
         else {
+            // MIG `mixed` with every GPU sliced: no `nvidia.com/gpu` at all.
+            if !mig_devices.is_empty() {
+                gpu_node_count += 1;
+                if node_is_schedulable(node) {
+                    mig_sliced.push(format!("{name} ({})", mig_devices.join(", ")));
+                } else {
+                    unschedulable.push(name);
+                }
+            }
             continue;
         };
         gpu_node_count += 1;
         if !node_is_schedulable(node) {
             unschedulable.push(name);
             continue;
+        }
+        if vendor.resource == "nvidia.com/gpu" {
+            let node_label = |key: &str| {
+                node.pointer("/metadata/labels")
+                    .and_then(|l| l.get(key))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            };
+            match nvidia_partitioning(&node_label) {
+                Some(Partitioning::Mig(profile)) => {
+                    mig_sliced.push(format!("{name} ({gpus} × {profile})"));
+                    continue;
+                }
+                Some(Partitioning::Shared(how)) => {
+                    shared.push(format!("{name} ({how})"));
+                    continue;
+                }
+                None => {}
+            }
+        }
+        if !mig_devices.is_empty() {
+            mig_ignored.push(format!("{name} ({})", mig_devices.join(", ")));
         }
         allocatable_total += gpus;
         let in_use = held
@@ -428,6 +531,7 @@ fn cluster_from_kube_rerun(
         });
     }
 
+    let not_whole = mig_sliced.len() + shared.len();
     if gpu_node_count == 0 {
         return Err(format!(
             "no node advertises GPUs ({}); check that the GPU operator's device plugin is running, or widen --selector",
@@ -440,10 +544,23 @@ fn cluster_from_kube_rerun(
     }
     if found.is_empty() {
         return Err(format!(
-            "no GPU node has a GPU to give: {} fully allocated, {} cordoned or not Ready{}",
+            "no GPU node has a GPU to give: {} fully allocated, {} cordoned or not Ready{}{}",
             busy.len(),
             unschedulable.len(),
-            if pods.is_some() {
+            if not_whole > 0 {
+                format!(
+                    ", {not_whole} with GPUs split by MIG, time-slicing or MPS (llmfit plans whole GPUs only: {})",
+                    mig_sliced
+                        .iter()
+                        .chain(&shared)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            } else {
+                String::new()
+            },
+            if pods.is_some() && !busy.is_empty() {
                 "; pass --total-capacity to size against the hardware instead of what is free"
             } else {
                 ""
@@ -475,6 +592,27 @@ fn cluster_from_kube_rerun(
             "Left out {} that are cordoned or not Ready: {}",
             crate::cluster::nodes_label(unschedulable.len()),
             unschedulable.join(", ")
+        ));
+    }
+    if !mig_sliced.is_empty() {
+        notes.push(format!(
+            "Left out {} whose GPUs are MIG slices; llmfit plans whole GPUs only: {}",
+            crate::cluster::nodes_label(mig_sliced.len()),
+            mig_sliced.join(", ")
+        ));
+    }
+    if !shared.is_empty() {
+        notes.push(format!(
+            "Left out {} whose GPUs are shared by time-slicing or MPS, so the GPU count is replicas and no pod has a GPU's memory to itself: {}",
+            crate::cluster::nodes_label(shared.len()),
+            shared.join(", ")
+        ));
+    }
+    if !mig_ignored.is_empty() {
+        notes.push(format!(
+            "Ignored the MIG devices on {}; only its whole GPUs are planned: {}",
+            crate::cluster::nodes_label(mig_ignored.len()),
+            mig_ignored.join(", ")
         ));
     }
     let counts: Vec<u32> = found.iter().map(|n| n.gpu_count).collect();
@@ -1237,6 +1375,141 @@ mod tests {
         let found = cluster_from_kube(&list(vec![node]), None, "ctx").unwrap();
         assert_eq!(found.cluster.nodes[0].gpu_name, "NVIDIA GPU");
         assert_eq!(found.cluster.zero_vram_gpu_nodes(), vec![0]);
+    }
+
+    /// An A100 node under MIG's `single` strategy: every `nvidia.com/gpu` is
+    /// one slice, and GPU Feature Discovery names the profile in the product.
+    fn mig_single_node(name: &str) -> serde_json::Value {
+        let mut node = b200_node(name, "10.0.1.1");
+        node["metadata"]["labels"] = json!({
+            "nvidia.com/gpu.product": "A100-SXM4-40GB-MIG-1g.5gb",
+            "nvidia.com/gpu.memory": "4864",
+            "nvidia.com/gpu.count": "56",
+            "nvidia.com/mig.strategy": "single"
+        });
+        node["status"]["allocatable"]["nvidia.com/gpu"] = json!("56");
+        node
+    }
+
+    #[test]
+    fn mig_slices_are_not_counted_as_gpus() {
+        // 56 slices of 5 GB would otherwise plan as 56 GPUs and a TP group
+        // across slices, which one process cannot use.
+        let nodes = list(vec![
+            b200_node("b200-1", "10.0.0.1"),
+            mig_single_node("a100-mig"),
+        ]);
+        let found = cluster_from_kube(&nodes, Some(&list(vec![])), "ctx").unwrap();
+        assert_eq!(found.cluster.nodes.len(), 1);
+        assert_eq!(found.cluster.total_gpu_count(), 8);
+        assert!(
+            found.notes[0].starts_with("8 of 8 allocatable GPUs"),
+            "slices are not in the total: {:?}",
+            found.notes
+        );
+        assert!(
+            found
+                .notes
+                .iter()
+                .any(|n| n.contains("MIG slices") && n.contains("a100-mig (56 × 1g.5gb)")),
+            "{:?}",
+            found.notes
+        );
+
+        // Only MIG nodes: an error that says why, without the
+        // --total-capacity hint (it would not help).
+        let err =
+            cluster_from_kube(&list(vec![mig_single_node("a100-mig")]), None, "ctx").unwrap_err();
+        assert!(err.contains("1 with GPUs split by MIG"), "{err}");
+        assert!(err.contains("a100-mig (56 × 1g.5gb)"), "{err}");
+        let err = cluster_from_kube(
+            &list(vec![mig_single_node("a100-mig")]),
+            Some(&list(vec![])),
+            "ctx",
+        )
+        .unwrap_err();
+        assert!(!err.contains("--total-capacity"), "{err}");
+    }
+
+    #[test]
+    fn mixed_strategy_mig_devices_are_reported_not_planned() {
+        // Whole GPUs beside MIG devices: the whole ones are planned.
+        let mut both = b200_node("mix-1", "10.0.0.1");
+        both["status"]["allocatable"]["nvidia.com/gpu"] = json!("6");
+        both["status"]["allocatable"]["nvidia.com/mig-3g.90gb"] = json!("4");
+        both["status"]["allocatable"]["nvidia.com/mig-1g.23gb"] = json!("0");
+        // Every GPU sliced: the node advertises no `nvidia.com/gpu`.
+        let mut sliced = b200_node("mix-2", "10.0.0.2");
+        sliced["status"]["capacity"]
+            .as_object_mut()
+            .unwrap()
+            .remove("nvidia.com/gpu");
+        sliced["status"]["allocatable"]
+            .as_object_mut()
+            .unwrap()
+            .remove("nvidia.com/gpu");
+        sliced["status"]["allocatable"]["nvidia.com/mig-3g.90gb"] = json!("16");
+
+        let found = cluster_from_kube(&list(vec![both, sliced.clone()]), None, "ctx").unwrap();
+        assert_eq!(found.cluster.nodes.len(), 1);
+        assert_eq!(found.cluster.nodes[0].gpu_count, 6);
+        assert!(
+            found
+                .notes
+                .iter()
+                .any(|n| n.starts_with("Ignored the MIG devices on 1 node")
+                    && n.contains("mix-1 (4 × mig-3g.90gb)")),
+            "{:?}",
+            found.notes
+        );
+        assert!(
+            found
+                .notes
+                .iter()
+                .any(|n| n.contains("MIG slices") && n.contains("mix-2 (16 × mig-3g.90gb)")),
+            "{:?}",
+            found.notes
+        );
+
+        // A MIG-only cluster is "nothing to plan", not "no GPU operator".
+        let err = cluster_from_kube(&list(vec![sliced]), None, "ctx").unwrap_err();
+        assert!(err.contains("split by MIG"), "{err}");
+        assert!(!err.contains("no node advertises GPUs"), "{err}");
+    }
+
+    #[test]
+    fn time_sliced_and_mps_nodes_are_left_out() {
+        // 2 T4s at 4 replicas advertise 8 `nvidia.com/gpu`, each with the
+        // whole card's memory label: 8 GPUs that do not exist.
+        let mut sliced = b200_node("t4-1", "10.0.0.2");
+        sliced["metadata"]["labels"] = json!({
+            "nvidia.com/gpu.product": "Tesla-T4-SHARED",
+            "nvidia.com/gpu.memory": "15360",
+            "nvidia.com/gpu.count": "2",
+            "nvidia.com/gpu.replicas": "4",
+            "nvidia.com/gpu.sharing-strategy": "time-slicing"
+        });
+        let mut mps = b200_node("t4-2", "10.0.0.3");
+        mps["metadata"]["labels"]["nvidia.com/gpu.sharing-strategy"] = json!("mps");
+        // Unshared nodes carry these labels too.
+        let mut whole = b200_node("b200-1", "10.0.0.1");
+        whole["metadata"]["labels"]["nvidia.com/gpu.replicas"] = json!("1");
+        whole["metadata"]["labels"]["nvidia.com/gpu.sharing-strategy"] = json!("none");
+
+        let found = cluster_from_kube(&list(vec![whole, sliced, mps]), None, "ctx").unwrap();
+        assert_eq!(found.cluster.nodes.len(), 1);
+        assert_eq!(found.cluster.nodes[0].hostname, "b200-1");
+        let note = found
+            .notes
+            .iter()
+            .find(|n| n.contains("time-slicing or MPS"))
+            .unwrap_or_else(|| panic!("{:?}", found.notes));
+        assert!(note.starts_with("Left out 2 nodes"), "{note}");
+        assert!(
+            note.contains("t4-1 (time-slicing, 4 replicas per GPU)"),
+            "{note}"
+        );
+        assert!(note.contains("t4-2 (mps)"), "{note}");
     }
 
     #[test]
