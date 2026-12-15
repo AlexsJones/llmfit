@@ -126,7 +126,7 @@ uvx llmfit
 
 ### 预编译二进制文件
 
-直接从 [GitHub Releases](https://github.com/AlexsJones/llmfit/releases) 页面下载适用于 Linux、macOS 和 Windows 的发布二进制文件。仅当该版本的完整 `sign-windows` CI 任务成功（包括签名、重新打包、工件替换和校验和上传）时，Windows 二进制文件才会被数字签名；如果签名被跳过或失败，发布页面可能仍然提供未签名的 Windows 工件。如果需要已签名的二进制文件，请在运行前验证可执行文件签名。
+直接从 [GitHub Releases](https://github.com/AlexsJones/llmfit/releases) 页面下载适用于 Linux、macOS 和 Windows 的发布二进制文件。只有 `sign-windows` 任务完成签名、重新打包并重新生成校验和后，发布流程才会上传 Windows 二进制文件。如果签名被跳过或失败，Windows 文件会暂缓发布，待重新运行发布流程并批准新的签名请求后再补发，不会以未签名状态发布。v1.1.19 之前的版本没有这项限制；如果需要已签名的二进制文件，请在运行较早版本前验证可执行文件签名。
 
 ---
 
@@ -285,7 +285,7 @@ cargo fmt
 
 ## 代码签名
 
-llmfit 的 Windows 发布二进制文件旨在通过 [SignPath.io](https://about.signpath.io/) 进行数字签名（Authenticode），免费代码签名证书由 [SignPath Foundation](https://signpath.org/) 提供。仅当特定版本的完整 `sign-windows` 任务成功（包括签名、重新打包、工件替换和校验和上传）时，该版本才会被签名；如果签名被跳过或失败，发布中仍可能发布未签名的工件。在使用前请验证可执行文件签名。
+llmfit 的 Windows 发布二进制文件旨在通过 [SignPath.io](https://about.signpath.io/) 进行数字签名（Authenticode），免费代码签名证书由 [SignPath Foundation](https://signpath.org/) 提供。只有 `sign-windows` 任务完成签名、重新打包并重新生成校验和后，发布流程才会附加 Windows 文件。如果签名被跳过或失败，Windows ZIP 包和由它们构建的 PyPI Windows wheel 会暂缓发布，直到针对该标签重新运行发布流程，并批准新提交的签名请求。v1.1.19 之前的版本可能包含未签名文件，使用这些版本前请验证可执行文件签名。
 
 签名过程在[发布工作流](.github/workflows/release.yml)中自动进行：仅对由 GitHub Actions 在本仓库构建的工件提交签名，且签名请求需由项目维护者（[@AlexsJones](https://github.com/AlexsJones)）审批。
 
