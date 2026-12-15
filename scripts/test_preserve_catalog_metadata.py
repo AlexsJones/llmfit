@@ -950,7 +950,7 @@ def test_asr_refresh_matches_discovery():
     }
     config = {"model_type": "whisper", "max_target_positions": 448, "max_source_positions": 1500}
     with _FakeHF([_FakeResponse(json.dumps(data).encode(), None)
-                  for data in (info, config, config, {}, {"model_type": "wav2vec2"})]):
+                  for data in (info, config, config, info, {}, {"model_type": "wav2vec2"})]):
         refreshed = shm.scrape_model(info["id"])
         listing = {**info, "_total_params": info["safetensors"]["total"]}
         listing["_pipeline_tag"] = listing.pop("pipeline_tag")
@@ -963,7 +963,7 @@ def test_asr_refresh_matches_discovery():
         assert model["format"] == "safetensors" and model["quantization"] == "F16"
         assert model["min_vram_gb"] == shm.estimate_vram(760_000_000, "F16")
         assert "_audio_backends" not in model
-        assert shm._build_discovered_model(listing) is None
+        assert shm.scrape_model(info["id"]) is None
         other = shm._build_discovered_model({**listing, "id": "org/speech", "config": {}})
         assert other["architecture"] == "wav2vec2" and other["capabilities"] == ["audio"]
         assert "_audio_backends" not in other
@@ -972,6 +972,32 @@ def test_asr_refresh_matches_discovery():
              "_audio_vram_gb": 1.5, "use_case": "Audio transcription (English-only)"}
     preserve_existing_metadata(prior, model)
     assert prior.items() <= model.items()
+
+
+def test_whisper_discovery_reports_metadata_failures_only():
+    listing = {
+        "id": "org/whisper-finetune", "_pipeline_tag": "automatic-speech-recognition",
+        "config": {"model_type": "whisper"}, "_total_params": 760_000_000,
+        "downloads": 20_000, "likes": 42,
+    }
+    start = len(shm.DISCOVERY_SKIPPED)
+    try:
+        for response, reason in [
+            (_http_error(CONFIG_URL, 503), "config.json"),
+            (_FakeResponse(b"{}", None), "max_target_positions"),
+            (_FakeResponse(b'{"max_target_positions":0}', None), "max_target_positions"),
+        ]:
+            with _FakeHF([response]) as hf:
+                assert shm._build_discovered_model_safely(listing) is None
+            assert listing["id"] in hf.stderr.getvalue()
+            assert reason in hf.stderr.getvalue()
+
+        with _FakeHF([_FakeResponse(b'{"max_target_positions":448}', None)]):
+            packed = {**listing, "id": "org/whisper-4bit"}
+            assert shm._build_discovered_model_safely(packed) is None
+        assert shm.DISCOVERY_SKIPPED[start:] == [listing["id"]] * 3
+    finally:
+        del shm.DISCOVERY_SKIPPED[start:]
 
 
 def test_discovery_listing_expands_created_at():
@@ -1519,6 +1545,7 @@ if __name__ == "__main__":
         test_one_broken_repo_is_skipped_not_fatal,
         test_asr_discovery_has_its_own_quota,
         test_asr_refresh_matches_discovery,
+        test_whisper_discovery_reports_metadata_failures_only,
         test_discovery_listing_expands_created_at,
         test_gguf_header_count_beats_a_smaller_config_estimate,
         test_discovery_listing_expands_gguf,
