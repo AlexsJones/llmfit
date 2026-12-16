@@ -166,8 +166,10 @@ recommend models, compare them side-by-side, plan hardware upgrades, download
 GGUF weights, and launch inference — all from a single binary.
 
 GLOBAL FLAGS:
-  --json             Output structured JSON on every subcommand (for tool/agent
-                     integration). Always exits 0 on success, 1 on error.
+  --json             Output structured JSON (for tool/agent integration).
+                     Always exits 0 on success, 1 on error. doctor, download,
+                     hf-search, run, serve and update print text only and
+                     refuse it.
   --codes            With --json on fit, recommend, info or concurrency: print
                      machine codes (good, gpu, mlx) for fit_level, run_mode,
                      runtime and capabilities. The display strings are
@@ -228,7 +230,8 @@ struct Cli {
     #[arg(long)]
     cli: bool,
 
-    /// Output results as JSON (for tool integration). On fit, recommend,
+    /// Output results as JSON (for tool integration). doctor, download,
+    /// hf-search, run, serve and update refuse it. On fit, recommend,
     /// info and concurrency, the display strings in fit_level, run_mode,
     /// runtime and capabilities are deprecated: see --codes.
     #[arg(long, global = true)]
@@ -242,7 +245,8 @@ struct Cli {
     #[arg(long, global = true)]
     codes: bool,
 
-    /// Output results as CSV (for spreadsheet / data analysis)
+    /// Output results as CSV (for spreadsheet / data analysis). Applies to
+    /// fit, recommend and cluster plan; other commands refuse it.
     #[arg(long, global = true)]
     csv: bool,
 
@@ -4811,6 +4815,50 @@ fn opens_tui(cli: &Cli) -> bool {
         || (cli.command.is_none() && !(cli.cli || cli.json || cli.csv))
 }
 
+/// `--csv` prints model rows from `fit`, `recommend`, `cluster plan` and the
+/// classic table with no subcommand. `storage` refuses it with its own
+/// documented error. Every other command would print its usual text and
+/// exit 0, which a script reading CSV cannot tell apart from a result, so it
+/// is an error there. `--tui` ignores the subcommand and output flags, so it
+/// is never refused.
+fn csv_misuse(cli: &Cli) -> Option<&'static str> {
+    if !cli.csv || cli.tui {
+        return None;
+    }
+    match &cli.command {
+        None
+        | Some(Commands::Fit { .. })
+        | Some(Commands::Recommend { .. })
+        | Some(Commands::Storage(..))
+        | Some(Commands::Cluster {
+            action: cluster_cli::ClusterAction::Plan { .. },
+        }) => None,
+        Some(_) => Some("--csv applies only to fit, recommend and cluster plan"),
+    }
+}
+
+/// `doctor`, `download`, `hf-search`, `run`, `serve` and `update` only ever
+/// print text. With `--json` they would print it anyway and exit 0, which a
+/// script parsing JSON cannot tell apart from a result, so it is an error
+/// there. `--tui` ignores the subcommand and output flags, so it is never
+/// refused.
+fn json_misuse(cli: &Cli) -> Option<&'static str> {
+    if !cli.json || cli.tui {
+        return None;
+    }
+    match &cli.command {
+        Some(Commands::Doctor)
+        | Some(Commands::Download { .. })
+        | Some(Commands::HfSearch { .. })
+        | Some(Commands::Run { .. })
+        | Some(Commands::Serve { .. })
+        | Some(Commands::Update { .. }) => {
+            Some("--json is not supported by doctor, download, hf-search, run, serve or update")
+        }
+        _ => None,
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     if let Some(message) = agent_flag_error(&cli) {
@@ -4827,6 +4875,16 @@ fn main() {
             .exit();
     }
     if let Some(message) = codes_misuse(&cli) {
+        <Cli as clap::CommandFactory>::command()
+            .error(clap::error::ErrorKind::ArgumentConflict, message)
+            .exit();
+    }
+    if let Some(message) = csv_misuse(&cli) {
+        <Cli as clap::CommandFactory>::command()
+            .error(clap::error::ErrorKind::ArgumentConflict, message)
+            .exit();
+    }
+    if let Some(message) = json_misuse(&cli) {
         <Cli as clap::CommandFactory>::command()
             .error(clap::error::ErrorKind::ArgumentConflict, message)
             .exit();
@@ -5779,6 +5837,22 @@ mod tests {
         use clap::Parser;
         assert!(Cli::try_parse_from(["llmfit", "--profile", "x", "--cluster"]).is_err());
         assert!(Cli::try_parse_from(["llmfit", "--profile", "x", "--no-cluster"]).is_ok());
+    }
+
+    /// `--tui` opens the interactive view whatever subcommand or output flag
+    /// a baked-in Docker CMD carries, so the `--csv` and `--json` refusals
+    /// must not stop it.
+    #[test]
+    fn forced_tui_ignores_unsupported_output_flags() {
+        use clap::Parser;
+        let csv = Cli::try_parse_from(["llmfit", "--tui", "--csv", "system"]).unwrap();
+        assert_eq!(csv_misuse(&csv), None);
+        let json = Cli::try_parse_from(["llmfit", "--tui", "--json", "doctor"]).unwrap();
+        assert_eq!(json_misuse(&json), None);
+        let csv = Cli::try_parse_from(["llmfit", "--csv", "system"]).unwrap();
+        assert!(csv_misuse(&csv).is_some());
+        let json = Cli::try_parse_from(["llmfit", "--json", "doctor"]).unwrap();
+        assert!(json_misuse(&json).is_some());
     }
 
     /// `--users` asks for sessions sharing one copy of the weights, which
