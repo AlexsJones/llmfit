@@ -12,6 +12,7 @@ pub enum GpuBackend {
     CpuArm,
     CpuX86,
     Ascend,
+    Hailo, // Hailo Technologies NPUs (e.g. the Raspberry Pi AI HAT+ / AI HAT+ 2)
 }
 
 impl GpuBackend {
@@ -25,6 +26,7 @@ impl GpuBackend {
             GpuBackend::CpuArm => "CPU (ARM)",
             GpuBackend::CpuX86 => "CPU (x86)",
             GpuBackend::Ascend => "NPU (Ascend)",
+            GpuBackend::Hailo => "NPU (Hailo)",
         }
     }
 }
@@ -378,6 +380,9 @@ impl SystemSpecs {
         if !ascend.is_empty() {
             gpus.extend(ascend);
         }
+
+        // Hailo NPUs (RPi AI HAT+ and similar) via sysfs PCI enumeration
+        gpus.extend(Self::detect_hailo_npus());
 
         // Vulkan fallback (e.g. Android/Termux with Turnip). Earlier sources
         // keep priority because they provide better names and VRAM values.
@@ -2766,6 +2771,78 @@ impl SystemSpecs {
         }
 
         npu_infos
+    }
+
+    /// Hailo's PCI vendor ID (`PCI_VENDOR_ID_HAILO` in hailort-drivers).
+    const HAILO_PCI_VENDOR_ID: &str = "0x1e60";
+
+    /// Detect Hailo NPUs — the accelerators in the Raspberry Pi AI HAT+ /
+    /// AI HAT+ 2 and Hailo M.2 modules (issue #154).
+    ///
+    /// A Hailo device is a PCI co-processor, not a DRM render node, so none
+    /// of the GPU probes find it, and — unlike Ascend — there is no vendor
+    /// CLI that is guaranteed to be installed. The kernel lists every PCI
+    /// device under `/sys/bus/pci/devices`, so a sysfs scan works wherever
+    /// the card is visible at all.
+    ///
+    /// Detection is visibility only: sysfs exposes no memory size for these
+    /// devices and no runtime in llmfit serves Hailo yet, so `vram_gb` stays
+    /// `None` and fit scoring keeps grading the models against the CPU path
+    /// that actually runs them.
+    fn detect_hailo_npus() -> Vec<GpuInfo> {
+        Self::hailo_npus_from_sysfs(std::path::Path::new("/sys/bus/pci/devices"))
+    }
+
+    /// The pure half of [`Self::detect_hailo_npus`]: read `vendor`/`device`
+    /// from each entry of `pci_dir`, so the matching and naming stay
+    /// unit-testable without Hailo hardware.
+    fn hailo_npus_from_sysfs(pci_dir: &std::path::Path) -> Vec<GpuInfo> {
+        let Ok(entries) = std::fs::read_dir(pci_dir) else {
+            return Vec::new();
+        };
+
+        let mut npus = Vec::new();
+        for entry in entries.flatten() {
+            let dev_dir = entry.path();
+            let is_hailo = std::fs::read_to_string(dev_dir.join("vendor"))
+                .ok()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case(Self::HAILO_PCI_VENDOR_ID));
+            if !is_hailo {
+                continue;
+            }
+            let device = std::fs::read_to_string(dev_dir.join("device"))
+                .ok()
+                .map(|d| d.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            npus.push(GpuInfo {
+                name: Self::hailo_device_name(&device),
+                vram_gb: None,
+                backend: GpuBackend::Hailo,
+                count: 1,
+                unified_memory: false,
+                free_vram_gb: None,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: Vec::new(),
+            });
+        }
+        npus
+    }
+
+    /// Name a Hailo PCI device from the `device` ID it reports. The IDs the
+    /// Hailo driver stack names get their product name; anything else keeps
+    /// a generic name with the ID attached, so an unrecognised or future
+    /// part still reports as Hailo hardware without a wrong guess.
+    fn hailo_device_name(device_id: &str) -> String {
+        match device_id {
+            // `PCI_DEVICE_ID_HAILO_HAILO10H` in hailort-drivers; the AI
+            // HAT+ 2 chip, which `lspci` also names "Hailo-10H AI Processor".
+            "0x45c4" => "Hailo-10H AI Processor".to_string(),
+            // The legacy Hailo-8 part; the original AI HAT+ ships a
+            // Hailo-8L variant of it.
+            "0x2864" => "Hailo-8 AI Processor".to_string(),
+            other if !other.is_empty() => format!("Hailo AI Processor ({other})"),
+            _ => "Hailo AI Processor".to_string(),
+        }
     }
 
     /// Fallback for available RAM when sysinfo returns 0.
@@ -5847,6 +5924,62 @@ GPU id = 1 (Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU))
         assert_eq!(super::GpuBackend::CpuArm.label(), "CPU (ARM)");
         assert_eq!(super::GpuBackend::CpuX86.label(), "CPU (x86)");
         assert_eq!(super::GpuBackend::Ascend.label(), "NPU (Ascend)");
+        assert_eq!(super::GpuBackend::Hailo.label(), "NPU (Hailo)");
+    }
+
+    // ── Hailo NPU detection (issue #154) ────────────────────────────
+
+    // The fixture holds two Hailo devices (1e60:45c4, a Hailo-10H; and
+    // 1e60:43a2, an ID the name map does not know) beside a Broadcom PCIe
+    // bridge (14e4:2712). Only the Hailo-vendor entries are reported, the
+    // known ID gets its product name, and the unknown one keeps a generic
+    // name with its ID so it still reads as Hailo hardware.
+    #[test]
+    fn hailo_sysfs_scan_reports_only_hailo_devices() {
+        let root = sysfs_fixture("hailo-pci");
+        let npus = SystemSpecs::hailo_npus_from_sysfs(&root);
+
+        assert_eq!(npus.len(), 2, "the 14e4 bridge must be skipped");
+
+        let h10 = npus
+            .iter()
+            .find(|g| g.name == "Hailo-10H AI Processor")
+            .expect("1e60:45c4 should be named after the Hailo-10H");
+        assert_eq!(h10.backend, super::GpuBackend::Hailo);
+        assert_eq!(h10.vram_gb, None, "sysfs exposes no memory size");
+        assert!(!h10.unified_memory);
+        assert_eq!(h10.count, 1);
+
+        let unknown = npus
+            .iter()
+            .find(|g| g.name == "Hailo AI Processor (0x43a2)")
+            .expect("an unmapped Hailo ID keeps a generic name with the ID");
+        assert_eq!(unknown.backend, super::GpuBackend::Hailo);
+        assert_eq!(unknown.vram_gb, None);
+    }
+
+    #[test]
+    fn hailo_sysfs_missing_directory_is_empty() {
+        let root = std::env::temp_dir().join(format!(
+            "llmfit-test-hailo-missing-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        assert!(SystemSpecs::hailo_npus_from_sysfs(&root).is_empty());
+    }
+
+    // The iGPU filter in `prefer_discrete_gpus` classifies by name; an
+    // NPU-only system's accelerator must not be dropped by it (issue #638
+    // showed a generic name being misread the same way).
+    #[test]
+    fn hailo_name_is_not_treated_as_integrated_gpu() {
+        for name in ["Hailo-10H AI Processor", "Hailo AI Processor (0x43a2)"] {
+            assert!(
+                !SystemSpecs::is_integrated_gpu_name(name),
+                "{name} should count as discrete"
+            );
+            assert!(!SystemSpecs::is_integrated_gpu(name, None), "{name}");
+        }
     }
 
     // ── parse_memory_size ────────────────────────────────────────────

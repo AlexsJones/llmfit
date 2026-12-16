@@ -271,6 +271,8 @@ fn estimate_tps_with_gpu(
         GpuBackend::CpuArm => 90.0,
         GpuBackend::CpuX86 => 70.0,
         GpuBackend::Ascend => 390.0,
+        // Uncalibrated placeholder; see the matching arm in fit.rs.
+        GpuBackend::Hailo => 90.0,
     };
 
     let mut base = (k / params) * quant_speed_multiplier(quant);
