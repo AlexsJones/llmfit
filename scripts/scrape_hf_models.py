@@ -1429,6 +1429,11 @@ def infer_languages(info: dict | None, config: dict | None) -> list[str]:
             elif val is not None:
                 values.append((val, True))
     values.extend((tag, False) for tag in (info or {}).get("tags", []))
+    card = (info or {}).get("cardData")
+    if isinstance(card, dict):
+        language = card.get("language")
+        for item in language if isinstance(language, list) else [language]:
+            values.append((item, True))
 
     # Meta MMS per-language models (facebook/mms-tts-eng, facebook/mms-tts-deu,
     # ...) declare no language metadata via the API; the target language is
