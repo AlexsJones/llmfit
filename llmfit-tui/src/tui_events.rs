@@ -300,10 +300,13 @@ fn handle_mouse_at(app: &mut App, mouse: MouseEvent, terminal_area: Rect, now: I
             return true;
         }
     }
-    let top = crate::tui_ui::search_and_filter_layout(layout[1]);
-    if click && let Some(index) = top.iter().position(|rect| rect.contains(position)) {
+    if click && layout[1].contains(position) {
+        let top = crate::tui_ui::search_and_filter_layout(app, layout[1]);
+        let Some(key) = top.key_at(position) else {
+            return false;
+        };
         if app.input_mode == InputMode::Benchmarks {
-            if index == 0 {
+            if key == '/' {
                 app.bench_search_start();
                 return true;
             }
@@ -315,23 +318,20 @@ fn handle_mouse_at(app: &mut App, mouse: MouseEvent, terminal_area: Rect, now: I
         ) {
             return false;
         }
-        let search_cursor = crate::tui_ui::search_cursor_at(
-            &app.search_query,
-            app.cursor_position,
-            usize::from(top[0].width.saturating_sub(2)),
-            usize::from(mouse.column.saturating_sub(top[0].x + 1)),
-        );
+        let search_cursor = (key == '/').then(|| {
+            let input = top.search_input();
+            crate::tui_ui::search_cursor_at(
+                &app.search_query,
+                app.cursor_position,
+                usize::from(input.width),
+                usize::from(mouse.column.saturating_sub(input.x)),
+            )
+        });
         if app.input_mode == InputMode::Search {
             app.exit_search();
         }
-        let key = ['/', 'P', 'U', 'C', 's', 'f', 'a', 'T', 't'][index];
-        let key = if index == 5 && mouse.row == top[index].y && mouse.column >= top[index].x + 9 {
-            'F'
-        } else {
-            key
-        };
         handle_normal_mode(app, KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
-        if index == 0 {
+        if let Some(search_cursor) = search_cursor {
             app.cursor_position = search_cursor;
         }
         return true;
@@ -2193,7 +2193,7 @@ mod tests {
                 }
             }
         }
-        panic!("missing visible label: {label}");
+        panic!("missing visible label at {} columns: {label}", area.width);
     }
 
     fn click_label(app: &mut App, area: Rect, label: &str) {
@@ -2206,6 +2206,379 @@ mod tests {
             ),
             "label: {label}"
         );
+    }
+
+    fn rendered_filter_bar(
+        app: &mut App,
+        terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+        width: u16,
+    ) -> (String, String) {
+        let area = Rect::new(0, 0, width, 30);
+        terminal.backend_mut().resize(area.width, area.height);
+        let top = crate::tui_ui::app_layout(app, area)[1];
+        terminal
+            .draw(|frame| crate::tui_ui::draw(frame, app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = |y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        };
+        (row(top.y), row(top.y + 1))
+    }
+
+    #[test]
+    fn responsive_filter_bar_renders_complete_labels_and_values() {
+        use crate::theme::Theme;
+        use crate::tui_app::{AvailabilityFilter, FitFilter, TpFilter};
+        use llmfit_core::fit::SortColumn;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = normal_mode_app();
+        app.theme = Theme::Default;
+        app.providers.resize(1000, "fixture-provider".into());
+        app.selected_providers = vec![true; 1000];
+        app.selected_use_cases.fill(true);
+        app.selected_capabilities.fill(true);
+        app.fit_filter = FitFilter::All;
+        app.availability_filter = AvailabilityFilter::All;
+        app.tp_filter = TpFilter::All;
+        app.filter_params_max_input.clear();
+        app.filter_params_min_input.clear();
+        app.filter_mem_pct_max_input.clear();
+        app.filter_mem_pct_min_input.clear();
+        app.search_query.clear();
+        app.cursor_position = 0;
+        app.sort_column = SortColumn::Score;
+        app.sort_ascending = false;
+        let mut terminal = Terminal::new(TestBackend::new(220, 30)).unwrap();
+        let wide = rendered_filter_bar(&mut app, &mut terminal, 220);
+        for width in [
+            220, 200, 170, 169, 163, 162, 161, 160, 150, 120, 100, 98, 97, 96, 80,
+        ] {
+            let (titles, values) = rendered_filter_bar(&mut app, &mut terminal, width);
+            println!("default {width:3} {titles}\n            {values}");
+            if width < 97 {
+                assert!(titles.contains("Search") && !titles.contains("[F]"));
+                assert!(values.contains("Not enough space for filters. Widen the terminal."));
+                continue;
+            }
+            for label in [
+                "(P)",
+                "(U)",
+                "(C)",
+                "[s]",
+                "[a]",
+                "[T]",
+                "[t]",
+                "Search",
+                "Fit[f] Filter[F]",
+            ] {
+                assert!(
+                    titles.contains(label),
+                    "{width}: missing {label} in {titles}"
+                );
+            }
+            assert_eq!(
+                values
+                    .split('│')
+                    .filter(|value| value.trim() == "All")
+                    .count(),
+                6,
+                "{width}: {values}"
+            );
+            assert!(
+                values.contains("Default") && values.contains("Score ↓"),
+                "{values}"
+            );
+            if width == 97 {
+                assert!(titles.contains("Prov(P)") && titles.contains("Use Case(U)"));
+            }
+            if width >= 120 {
+                assert!(titles.contains("Providers (P)") && titles.contains("Use Case (U)"));
+            }
+        }
+        assert_eq!(rendered_filter_bar(&mut app, &mut terminal, 220), wide);
+
+        app.providers.resize(3, "provider".into());
+        app.use_cases.truncate(4);
+        app.selected_providers = vec![true, false, false];
+        app.selected_use_cases = vec![true, true, false, false];
+        app.selected_capabilities = vec![true, true, true, false];
+        app.tp_filter = TpFilter::Tp4;
+        app.availability_filter = AvailabilityFilter::HasGguf;
+        app.fit_filter = FitFilter::Good;
+        app.filter_params_max_input = "2".into();
+        app.filter_mem_pct_min_input = "50".into();
+        app.theme = Theme::CatppuccinMacchiato;
+        app.sort_column = SortColumn::Provider;
+        for width in [220, 170, 169, 168, 167, 160, 150, 120, 113, 112, 111] {
+            let (titles, values) = rendered_filter_bar(&mut app, &mut terminal, width);
+            println!("active  {width:3} {titles}\n            {values}");
+            if width == 111 {
+                assert!(
+                    !titles.contains("[F]") && values.contains("Not enough space for filters.")
+                );
+                continue;
+            }
+            assert_eq!(titles.starts_with("┌ Search "), width >= 169, "{titles}");
+            assert!(titles.contains("Fit[f] Filter[F]"), "{titles}");
+            for value in [
+                "1/3",
+                "2/4",
+                "3/4",
+                "TP=4",
+                "GGUF Avail",
+                "Provider ↑",
+                "Catppuccin Macchiato",
+                "Good ≤2B mem≥50%",
+            ] {
+                assert!(
+                    values.contains(value),
+                    "{width}: missing {value} in {values}"
+                );
+            }
+        }
+        app.filter_mem_pct_min_input = "50.123456".into();
+        let (_, values) = rendered_filter_bar(&mut app, &mut terminal, 120);
+        assert!(values.contains("Good F:on"), "{values}");
+        assert!(!values.contains("50.123"), "{values}");
+    }
+
+    #[test]
+    fn responsive_filter_bar_mouse_targets_follow_visible_titles() {
+        use crate::theme::Theme;
+        let mut app = normal_mode_app();
+        app.theme = Theme::Default;
+        for width in [220, 170, 169, 162, 161, 150, 120, 100] {
+            let area = Rect::new(0, 0, width, 30);
+            let y = crate::tui_ui::app_layout(&app, area)[1].y;
+            let click_title = |app: &mut App, label| {
+                let p = rendered_position_in(app, area, label, y..y + 1);
+                assert!(click_at(app, area, p.x, p.y), "{width}: {label}");
+            };
+            for (label, mode) in [
+                ("(P)", InputMode::ProviderPopup),
+                ("(U)", InputMode::UseCasePopup),
+                ("(C)", InputMode::CapabilityPopup),
+                ("Filter", InputMode::FilterPopup),
+                ("[F]", InputMode::FilterPopup),
+            ] {
+                let fit = app.fit_filter;
+                click_title(&mut app, label);
+                assert_eq!(app.input_mode, mode, "{width}: {label}");
+                assert_eq!(app.fit_filter, fit);
+                handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                assert_eq!(app.input_mode, InputMode::Normal, "{width}: {label}");
+            }
+            for label in ["Fit", "[f]"] {
+                let fit = app.fit_filter;
+                click_title(&mut app, label);
+                assert_eq!(app.input_mode, InputMode::Normal);
+                assert_eq!(app.fit_filter, fit.next());
+            }
+            let sort = app.sort_column;
+            let availability = app.availability_filter;
+            let tp = app.tp_filter;
+            click_title(&mut app, "[s]");
+            click_title(&mut app, "[a]");
+            click_title(&mut app, "[T]");
+            assert_eq!(app.sort_column, sort.next());
+            assert_eq!(app.availability_filter, availability.next());
+            assert_eq!(app.tp_filter, tp.next());
+
+            // Check the theme hit without persisting the test theme to disk.
+            let p = rendered_position_in(&mut app, area, "[t]", y..y + 1);
+            let top = crate::tui_ui::app_layout(&app, area)[1];
+            assert_eq!(
+                crate::tui_ui::search_and_filter_layout(&app, top).key_at(p),
+                Some('t')
+            );
+            click_title(&mut app, "Search");
+            assert_eq!(app.input_mode, InputMode::Search);
+            handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
+
+        app.sort_column = llmfit_core::fit::SortColumn::Score;
+        app.availability_filter = crate::tui_app::AvailabilityFilter::All;
+        let area = Rect::new(0, 0, 80, 30);
+        let y = crate::tui_ui::app_layout(&app, area)[1].y + 1;
+        let p = rendered_position_in(&mut app, area, "Not enough space for filters.", y..y + 1);
+        let fit = app.fit_filter;
+        assert!(!click_at(&mut app, area, p.x, p.y));
+        assert_eq!(app.fit_filter, fit);
+        handle_key(&mut app, plain('f'));
+        assert_eq!(app.fit_filter, fit.next());
+        handle_key(&mut app, plain('F'));
+        assert_eq!(app.input_mode, InputMode::FilterPopup);
+        assert_eq!(app.fit_filter, fit.next());
+    }
+
+    #[test]
+    fn responsive_filter_bar_resize_keeps_query_and_selection() {
+        use crate::tui_app::{FitFilter, TpFilter};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = normal_mode_app();
+        let query = "prefix-abcdefghijklmnopqrstuvwxyz-你好-tail";
+        app.search_query = query.into();
+        app.cursor_position = query.len();
+        app.fit_filter = FitFilter::Runnable;
+        app.tp_filter = TpFilter::Tp2;
+        app.filter_params_max_input = "2".into();
+        app.selected_row = 1;
+        let selected = app
+            .selected_fit()
+            .expect("selected model")
+            .model
+            .name
+            .clone();
+        app.enter_search();
+        let mut terminal = Terminal::new(TestBackend::new(220, 30)).unwrap();
+        for width in [220, 169, 120, 100, 80, 220] {
+            let area = Rect::new(0, 0, width, 30);
+            assert!(handle_event(&mut app, Event::Resize(width, 30), area));
+            update_model_viewport(&mut app, area);
+            let (_, values) = rendered_filter_bar(&mut app, &mut terminal, width);
+            assert!(values.contains("tail"), "{width}: {values}");
+            let top = crate::tui_ui::app_layout(&app, area)[1];
+            let search = crate::tui_ui::search_and_filter_layout(&app, top).search_input();
+            let backend = terminal.backend();
+            assert!(backend.cursor_visible() && search.contains(backend.cursor_position()));
+            assert_eq!(app.input_mode, InputMode::Search);
+            assert_eq!(app.search_query, query);
+            assert_eq!(app.cursor_position, query.len());
+            assert_eq!(app.fit_filter, FitFilter::Runnable);
+            assert_eq!(app.tp_filter, TpFilter::Tp2);
+            assert_eq!(app.filter_params_max_input, "2");
+            assert_eq!(app.selected_fit().unwrap().model.name, selected);
+
+            let p = rendered_position_in(&mut app, area, "tail", search.y..search.y + 1);
+            assert!(click_at(&mut app, area, p.x, p.y));
+            assert_eq!(app.cursor_position, query.len() - "tail".len());
+            for _ in "tail".chars() {
+                handle_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+            }
+        }
+        handle_key(&mut app, plain('x'));
+        assert_eq!(app.search_query, format!("{query}x"));
+    }
+
+    #[test]
+    fn responsive_filter_bar_ignores_unusable_mouse_targets_and_keeps_cursor_in_bounds() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = normal_mode_app();
+        app.search_query = "你好".into();
+        app.cursor_position = app.search_query.len();
+        for (width, height) in [(1, 1), (2, 24), (4, 30), (7, 8), (120, 2), (169, 4)] {
+            let area = Rect::new(0, 0, width, height);
+            let top = crate::tui_ui::app_layout(&app, area)[1];
+            for mode in [InputMode::Search, InputMode::Benchmarks] {
+                app.input_mode = mode;
+                app.bench_search_active = mode == InputMode::Benchmarks;
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| crate::tui_ui::draw(frame, &mut app))
+                    .unwrap();
+                let backend = terminal.backend();
+                if backend.cursor_visible() {
+                    let search = crate::tui_ui::search_and_filter_layout(&app, top).search_input();
+                    assert!(
+                        search.contains(backend.cursor_position()),
+                        "{width}×{height}"
+                    );
+                }
+            }
+            app.input_mode = InputMode::Normal;
+            let search = crate::tui_ui::search_and_filter_layout(&app, top).search_input();
+            for y in top.y..top.bottom() {
+                for x in top.x..top.right() {
+                    let visible_search = search.contains(Position::new(x, y));
+                    assert_eq!(
+                        click_at(&mut app, area, x, y),
+                        visible_search,
+                        "{width}×{height} at ({x}, {y})"
+                    );
+                    assert_eq!(
+                        app.input_mode,
+                        if visible_search {
+                            InputMode::Search
+                        } else {
+                            InputMode::Normal
+                        }
+                    );
+                    app.input_mode = InputMode::Normal;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn responsive_filter_bar_narrow_notice_preserves_search_in_both_views() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = normal_mode_app();
+        app.theme = crate::theme::Theme::Default;
+        app.search_query = "model-tail".into();
+        app.cursor_position = app.search_query.len();
+        app.enter_search();
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        for (width, hint) in [
+            (80, "Not enough space for filters. Widen the terminal."),
+            (50, "Widen terminal for filters."),
+            (28, "Widen for filters"),
+            (14, "Widen"),
+            (7, ""),
+        ] {
+            let area = Rect::new(0, 0, width, 30);
+            let (titles, values) = rendered_filter_bar(&mut app, &mut terminal, width);
+            println!("search {width:3} {titles}\n           {values}");
+            assert!(!titles.contains("[F]"));
+            assert!(values.contains("tail"), "{width}: {values}");
+            assert_eq!(
+                values.contains("Widen"),
+                !hint.is_empty(),
+                "{width}: {values}"
+            );
+            assert!(values.ends_with(hint), "{width}: {values}");
+            let top = crate::tui_ui::app_layout(&app, area)[1];
+            let search = crate::tui_ui::search_and_filter_layout(&app, top).search_input();
+            assert!(search.contains(terminal.backend().cursor_position()));
+            for y in top.y..top.bottom() {
+                for x in search.right() + 1..top.right() {
+                    assert!(!click_at(&mut app, area, x, y), "{width}: ({x}, {y})");
+                }
+            }
+            assert_eq!(app.search_query, "model-tail");
+        }
+        // At 7 columns the unboxed input still shows edits.
+        handle_key(&mut app, plain('x'));
+        assert_eq!(app.search_query, "model-tailx");
+        assert!(
+            rendered_filter_bar(&mut app, &mut terminal, 7)
+                .1
+                .contains("tailx")
+        );
+
+        app.show_benchmarks = true;
+        app.input_mode = InputMode::Benchmarks;
+        let main_query = std::mem::take(&mut app.search_query);
+        let (_, values) = rendered_filter_bar(&mut app, &mut terminal, 7);
+        assert!(values.starts_with('/'), "{values}");
+        app.search_query = main_query;
+        let area = Rect::new(0, 0, 60, 30);
+        click_label(&mut app, area, "Search");
+        for c in "bench-tail".chars() {
+            handle_key(&mut app, plain(c));
+        }
+        let (titles, values) = rendered_filter_bar(&mut app, &mut terminal, area.width);
+        assert!(!titles.contains("[F]") && values.contains("tail"));
+        assert_eq!(app.bench_search_query, "bench-tail");
+        assert_eq!(app.search_query, "model-tailx");
+        let (titles, values) = rendered_filter_bar(&mut app, &mut terminal, 170);
+        assert!(titles.contains("Fit[f] Filter[F]") && values.contains("bench-tail"));
     }
 
     #[test]
@@ -2967,13 +3340,19 @@ mod tests {
         handle_key(&mut app, plain('k'));
         assert_eq!(app.bench_cursor, 28);
 
-        handle_key(&mut app, plain('/'));
+        click_label(&mut app, area, "Search");
+        assert!(app.bench_search_active);
         for c in "row-1".chars() {
             handle_key(&mut app, plain(c));
         }
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.bench_visible_indices().len(), 10);
         assert_eq!((app.bench_cursor, app.bench_scroll), (0, 0));
+        let wide = Rect::new(0, 0, 169, 24);
+        click_label(&mut app, wide, "Search");
+        assert!(app.bench_search_active);
+        assert_eq!(app.bench_search_query, "row-1");
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         click_label(&mut app, area, "row-14");
         assert_eq!(app.bench_visible_indices()[app.bench_cursor], 14);
         let search_position = (app.bench_cursor, app.bench_scroll);
@@ -3451,6 +3830,8 @@ mod tests {
         let mut app = bench_app_with_response(&words.join(" "));
 
         let rows = bench_rows_80(&mut app, 60);
+        let pane = crate::tui_ui::app_layout(&app, Rect::new(0, 0, 80, 60))[2];
+        let rows = &rows[usize::from(pane.y)..usize::from(pane.bottom())];
         // Every row of the response keeps the rubric border and its indent,
         // inside the frame of the view.
         let text_rows: Vec<&str> = rows
@@ -3463,7 +3844,7 @@ mod tests {
             .flat_map(|r| r.trim_end_matches('│').split_whitespace())
             .collect();
         assert_eq!(shown, words.iter().map(String::as_str).collect::<Vec<_>>());
-        for row in &rows {
+        for row in rows {
             assert!(row.ends_with('│') || !row.starts_with('│'), "{row:?}");
         }
     }

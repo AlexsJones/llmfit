@@ -1,6 +1,6 @@
 use ratatui::{
     Frame,
-    layout::{Constraint, Direction, Flex, Layout, Margin, Rect},
+    layout::{Constraint, Direction, Flex, Layout, Margin, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{
@@ -593,7 +593,7 @@ fn visible_search_query(query: &str, cursor_position: usize, width: usize) -> (S
         start -= 1;
     }
 
-    let start_byte = graphemes.get(start).map(|(idx, _, _)| *idx).unwrap_or(0);
+    let start_byte = graphemes.get(start).map_or(query.len(), |(idx, _, _)| *idx);
     let mut end = start;
     let mut visible_cells = 0;
     while let Some((_, _, grapheme_width)) = graphemes.get(end) {
@@ -655,25 +655,197 @@ fn floor_grapheme_boundary(value: &str, index: usize) -> usize {
     index
 }
 
-pub(crate) fn search_and_filter_layout(area: Rect) -> [Rect; 9] {
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Min(30),    // search
-            Constraint::Length(18), // provider summary
-            Constraint::Length(18), // use-case summary
-            Constraint::Length(16), // capability summary
-            Constraint::Length(18), // sort column
-            Constraint::Length(20), // fit filter
-            Constraint::Length(20), // availability filter
-            Constraint::Length(14), // TP filter
-            Constraint::Length(16), // theme
-        ])
-        .areas(area)
+const SEARCH_HINT: &str = "Press / to search...";
+const COMPACT_SEARCH_HINT: &str = "/ search";
+const RANGE_ACTIVE_LABEL: &str = " F:on";
+const ADVANCED_FILTER_TITLE: &str = "Filter[F]";
+const FULL_FILTER_TITLES: [&str; 9] = [
+    " Search ",
+    " Providers (P) ",
+    " Use Case (U) ",
+    " Caps (C) ",
+    " Sort [s] ",
+    " Fit[f] Filter[F] ",
+    " Avail [a] ",
+    " TP [T] ",
+    " Theme [t] ",
+];
+const COMPACT_FILTER_TITLES: [&str; 9] = [
+    "Search",
+    "Prov(P)",
+    "Use Case(U)",
+    "Caps(C)",
+    "Sort[s]",
+    "Fit[f] Filter[F]",
+    "Avail[a]",
+    "TP[T]",
+    "Theme[t]",
+];
+const SHORT_FILTER_SPACE_HINT: &str = "Widen";
+const FILTER_SPACE_HINTS: [&str; 4] = [
+    "Not enough space for filters. Widen the terminal.",
+    "Widen terminal for filters.",
+    "Widen for filters",
+    SHORT_FILTER_SPACE_HINT,
+];
+
+pub(crate) struct SearchAndFilterLayout {
+    areas: [Rect; 9],
+    titles: [&'static str; 9],
+    advanced_filter: Rect,
+    compact: bool,
+    notice: Option<(Rect, &'static str)>,
+}
+
+impl SearchAndFilterLayout {
+    fn search_boxed(&self) -> bool {
+        let area = self.areas[0];
+        area.height >= 3 && usize::from(area.width.saturating_sub(2)) >= self.titles[0].width()
+    }
+
+    pub(crate) fn search_input(&self) -> Rect {
+        let area = self.areas[0];
+        if self.search_boxed() {
+            area.inner(Margin::new(1, 1))
+        } else {
+            Rect::new(
+                area.x,
+                area.y + area.height / 2,
+                area.width,
+                area.height.min(1),
+            )
+        }
+    }
+
+    pub(crate) fn key_at(&self, position: Position) -> Option<char> {
+        if self.search_input().contains(position)
+            || (self.search_boxed() && self.areas[0].contains(position))
+        {
+            return Some('/');
+        }
+        let index = self.areas[1..]
+            .iter()
+            .position(|area| area.contains(position))?;
+        if self.advanced_filter.contains(position) {
+            return Some('F');
+        }
+        Some(['P', 'U', 'C', 's', 'f', 'a', 'T', 't'][index])
+    }
+
+    fn search_only(area: Rect, search_minimum: u16, narrow: bool) -> Self {
+        let mut areas = [Rect::default(); 9];
+        areas[0] = area;
+        let mut notice = None;
+        if narrow && area.height > 0 {
+            // Prefer room for the bordered search box. At smaller sizes keep
+            // at least two input cells and a cursor cell next to the hint.
+            let minimum = if area.width > search_minimum + SHORT_FILTER_SPACE_HINT.width() as u16 {
+                search_minimum
+            } else {
+                3
+            };
+            if let Some((text, width)) = FILTER_SPACE_HINTS
+                .into_iter()
+                .map(|text| (text, text.width() as u16))
+                .find(|&(_, width)| minimum + 1 + width <= area.width)
+            {
+                areas[0].width -= width + 1;
+                let line = Rect::new(areas[0].right() + 1, area.y + area.height / 2, width, 1);
+                notice = Some((line, text));
+            }
+        }
+        Self {
+            areas,
+            titles: COMPACT_FILTER_TITLES,
+            advanced_filter: Rect::default(),
+            compact: true,
+            notice,
+        }
+    }
+}
+
+pub(crate) fn search_and_filter_layout(app: &App, area: Rect) -> SearchAndFilterLayout {
+    let cells = |text: &str| UnicodeWidthStr::width(text) as u16;
+    let theme_width = cells(app.theme.label());
+    let preferred_widths = [0, 18, 18, 16, 18, 20, 20, 14, (theme_width + 3).max(16)];
+    let filter_width: u16 = preferred_widths[1..].iter().sum();
+    let search_width = area.width.saturating_sub(filter_width);
+    let full_search_width = cells(SEARCH_HINT) + 2;
+    let compact = search_width < full_search_width;
+    let mut titles = FULL_FILTER_TITLES;
+    let mut widths = preferred_widths;
+    if compact {
+        // Allow the widest n/total count for each list, even when it displays All.
+        let count_width = |total: usize| cells(&total.to_string()) * 2 + 1;
+        let value_widths = [
+            cells(COMPACT_SEARCH_HINT),
+            count_width(app.providers.len()),
+            count_width(app.use_cases.len()),
+            count_width(app.capabilities.len()),
+            cells(app.table_sort_label()) + cells(" ↑"),
+            cells(app.fit_filter.label()) + cells(RANGE_ACTIVE_LABEL),
+            cells(app.availability_filter.label()),
+            cells(app.tp_filter.label()),
+            theme_width,
+        ];
+        titles = COMPACT_FILTER_TITLES;
+        widths = std::array::from_fn(|index| cells(titles[index]).max(value_widths[index]) + 2);
+        let minimum: u16 = widths.iter().sum();
+        if area.width < minimum || area.height < 3 {
+            return SearchAndFilterLayout::search_only(area, widths[0], area.width < minimum);
+        }
+        let mut remaining = area.width - minimum;
+        // Restore the unpadded full title wherever it fits before adding spare
+        // columns to search or padding the filter boxes.
+        for index in 1..titles.len() {
+            let full = FULL_FILTER_TITLES[index].trim();
+            let extra = (cells(full) + 2).saturating_sub(widths[index]);
+            if extra <= remaining {
+                titles[index] = full;
+                widths[index] += extra;
+                remaining -= extra;
+            }
+        }
+        for (index, width) in widths.iter_mut().enumerate() {
+            let preferred = if index == 0 {
+                full_search_width
+            } else {
+                preferred_widths[index]
+            };
+            let extra = preferred.saturating_sub(*width).min(remaining);
+            *width += extra;
+            remaining -= extra;
+        }
+    } else {
+        if area.height < 3 {
+            return SearchAndFilterLayout::search_only(area, 0, false);
+        }
+        widths[0] = search_width;
+    }
+
+    let areas: [Rect; 9] = Layout::horizontal(widths.map(Constraint::Length)).areas(area);
+    let fit = areas[5];
+    let advanced_filter =
+        titles[5]
+            .split_once(ADVANCED_FILTER_TITLE)
+            .map_or(Rect::default(), |(prefix, _)| {
+                let x = fit.x.saturating_add(1 + cells(prefix));
+                Rect::new(x, fit.y, fit.right().saturating_sub(x), 1)
+            });
+    SearchAndFilterLayout {
+        areas,
+        titles,
+        advanced_filter,
+        compact,
+        notice: None,
+    }
 }
 
 fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
-    let chunks = search_and_filter_layout(area);
+    let layout = search_and_filter_layout(app, area);
+    let chunks = layout.areas;
+    let titles = layout.titles;
+    let padding = if layout.compact { "" } else { " " };
 
     // Search box — in the leaderboard view it shows the `/` benchmark search
     let bench_search = app.input_mode == InputMode::Benchmarks
@@ -712,13 +884,25 @@ fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeC
     } else {
         (&app.search_query, app.cursor_position)
     };
-    let search_inner_width = chunks[0].width.saturating_sub(2) as usize;
+    let search_input = layout.search_input();
+    let search_inner_width = usize::from(search_input.width);
     let (visible_query, cursor_offset) =
         visible_search_query(query, query_cursor, search_inner_width);
 
-    let search_text = if app.search_query.is_empty() && app.input_mode == InputMode::Normal {
+    let search_boxed = layout.search_boxed();
+    let search_active =
+        app.input_mode == InputMode::Search || (bench_search && app.bench_search_active);
+    let search_text = if query.is_empty()
+        && (app.input_mode == InputMode::Normal || (!search_boxed && !search_active))
+    {
         Line::from(Span::styled(
-            "Press / to search...",
+            if search_inner_width >= SEARCH_HINT.width() {
+                SEARCH_HINT
+            } else if search_inner_width >= COMPACT_SEARCH_HINT.width() {
+                COMPACT_SEARCH_HINT
+            } else {
+                "/"
+            },
             Style::default().fg(tc.muted),
         ))
     } else {
@@ -728,14 +912,28 @@ fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeC
     let search_block = Block::default()
         .borders(Borders::ALL)
         .border_style(search_style)
-        .title(" Search ")
+        .title(titles[0])
         .title_style(search_style);
 
-    let search = Paragraph::new(search_text).block(search_block);
-    frame.render_widget(search, chunks[0]);
+    let search = Paragraph::new(search_text);
+    if search_boxed {
+        frame.render_widget(search.block(search_block), chunks[0]);
+    } else {
+        frame.render_widget(search, search_input);
+    }
 
-    if app.input_mode == InputMode::Search || (bench_search && app.bench_search_active) {
-        frame.set_cursor_position((chunks[0].x + cursor_offset + 1, chunks[0].y + 1));
+    if !search_input.is_empty() && search_active {
+        frame.set_cursor_position((search_input.x + cursor_offset, search_input.y));
+    }
+
+    if chunks[1].is_empty() {
+        if let Some((area, notice)) = layout.notice {
+            frame.render_widget(
+                Paragraph::new(notice).style(Style::default().fg(tc.muted)),
+                area,
+            );
+        }
+        return;
     }
 
     // Provider filter summary
@@ -757,11 +955,11 @@ fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeC
     let provider_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(tc.border))
-        .title(" Providers (P) ")
+        .title(titles[1])
         .title_style(Style::default().fg(tc.muted));
 
     let providers = Paragraph::new(Line::from(Span::styled(
-        format!(" {}", provider_text),
+        format!("{padding}{provider_text}"),
         Style::default().fg(provider_color),
     )))
     .block(provider_block);
@@ -786,11 +984,11 @@ fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeC
     let use_case_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(tc.border))
-        .title(" Use Case (U) ")
+        .title(titles[2])
         .title_style(Style::default().fg(tc.muted));
 
     let use_cases = Paragraph::new(Line::from(Span::styled(
-        format!(" {}", use_case_text),
+        format!("{padding}{use_case_text}"),
         Style::default().fg(use_case_color),
     )))
     .block(use_case_block);
@@ -815,11 +1013,11 @@ fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeC
     let cap_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(tc.border))
-        .title(" Caps (C) ")
+        .title(titles[3])
         .title_style(Style::default().fg(tc.muted));
 
     let caps = Paragraph::new(Line::from(Span::styled(
-        format!(" {}", cap_text),
+        format!("{padding}{cap_text}"),
         Style::default().fg(cap_color),
     )))
     .block(cap_block);
@@ -829,12 +1027,12 @@ fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeC
     let sort_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(tc.border))
-        .title(" Sort [s] ")
+        .title(titles[4])
         .title_style(Style::default().fg(tc.muted));
 
     let sort_text = Paragraph::new(Line::from(Span::styled(
         format!(
-            " {} {}",
+            "{padding}{} {}",
             app.table_sort_label(),
             if app.table_sort_is_ascending() {
                 "↑"
@@ -866,7 +1064,7 @@ fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeC
     let fit_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(tc.border))
-        .title(" Fit[f] Filter[F] ")
+        .title(titles[5])
         .title_style(Style::default().fg(tc.muted));
 
     // Fit level label, then any active range filters spelled out (e.g.
@@ -876,11 +1074,20 @@ fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeC
         app.fit_filter.label(),
         Style::default().fg(fit_color),
     )];
-    for label in &range_labels {
-        fit_spans.push(Span::styled(
-            format!(" {}", label),
-            Style::default().fg(tc.warning).bold(),
-        ));
+    let range_style = Style::default().fg(tc.warning).bold();
+    let fit_width = UnicodeWidthStr::width(app.fit_filter.label())
+        + range_labels
+            .iter()
+            .map(|label| 1 + UnicodeWidthStr::width(label.as_str()))
+            .sum::<usize>();
+    if !range_labels.is_empty() && fit_width > usize::from(chunks[5].width.saturating_sub(2)) {
+        fit_spans.push(Span::styled(RANGE_ACTIVE_LABEL, range_style));
+    } else {
+        fit_spans.extend(
+            range_labels
+                .iter()
+                .map(|label| Span::styled(format!(" {label}"), range_style)),
+        );
     }
     let fit_text = Paragraph::new(Line::from(fit_spans)).block(fit_block);
     frame.render_widget(fit_text, chunks[5]);
@@ -895,7 +1102,7 @@ fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeC
     let avail_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(tc.border))
-        .title(" Avail [a] ")
+        .title(titles[6])
         .title_style(Style::default().fg(tc.muted));
 
     let avail_text = Paragraph::new(Line::from(Span::styled(
@@ -914,7 +1121,7 @@ fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeC
     let tp_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(tc.border))
-        .title(" TP [T] ")
+        .title(titles[7])
         .title_style(Style::default().fg(tc.muted));
     let tp_text =
         Paragraph::new(Line::from(Span::styled(app.tp_filter.label(), tp_style))).block(tp_block);
@@ -924,11 +1131,11 @@ fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeC
     let theme_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(tc.border))
-        .title(" Theme [t] ")
+        .title(titles[8])
         .title_style(Style::default().fg(tc.muted));
 
     let theme_text = Paragraph::new(Line::from(Span::styled(
-        format!(" {}", app.theme.label()),
+        format!("{padding}{}", app.theme.label()),
         Style::default().fg(tc.info),
     )))
     .block(theme_block);
@@ -8014,6 +8221,13 @@ mod tests {
             visible_search_query("你好世界abc", "你好世界abc".len(), 6),
             ("界abc".to_string(), 5)
         );
+        // One cell for text and one for the cursor: the final wide grapheme
+        // cannot be rendered, and the click still maps to the query's end.
+        assert_eq!(
+            visible_search_query("你好", "你好".len(), 2),
+            (String::new(), 0)
+        );
+        assert_eq!(search_cursor_at("你好", "你好".len(), 2, 0), "你好".len());
     }
 
     #[test]
