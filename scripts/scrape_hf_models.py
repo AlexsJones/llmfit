@@ -530,6 +530,13 @@ TARGET_MODELS = [
     # Ornith 1.5
     "ornith-ai/Ornith-1.5-9B",
     "ornith-ai/Ornith-1.5-35B-A3B",
+    # OpenAI Whisper (ASR is outside automatic discovery)
+    "openai/whisper-tiny",
+    "openai/whisper-tiny.en",
+    "openai/whisper-base",
+    "openai/whisper-base.en",
+    "openai/whisper-small",
+    "openai/whisper-small.en",
     # OpenBMB MiniCPM5
     "openbmb/MiniCPM5-2B",
     # Microsoft Fara 1.5 (computer-use agents)
@@ -1189,6 +1196,8 @@ def estimate_params_from_arch(config: dict | None) -> int | None:
 def infer_use_case(repo_id: str, pipeline_tag: str | None, config: dict | None) -> str:
     """Infer a brief use-case description from model metadata."""
     rid = repo_id.lower()
+    if pipeline_tag == "automatic-speech-recognition":
+        return "Audio transcription"
     if pipeline_tag == "text-to-speech":
         return "Text-to-speech"
     if "embed" in rid or "bge" in rid:
@@ -1353,6 +1362,8 @@ def infer_capabilities(repo_id: str, pipeline_tag: str | None, use_case: str) ->
 
     if pipeline_tag == "text-to-speech":
         caps.extend(["audio", "tts"])
+    elif pipeline_tag == "automatic-speech-recognition":
+        caps.append("audio")
 
     # Vision
     if (
@@ -1620,9 +1631,17 @@ def scrape_model(repo_id: str) -> dict | None:
     # Fetch full config.json for accurate context length
     full_config = fetch_config_json(repo_id)
 
+    is_whisper = repo_id.startswith("openai/whisper-")
+    if is_whisper:
+        # Keep the retained entry if the decoder limit cannot be refreshed.
+        decoder_limit = (full_config or {}).get("max_target_positions")
+        if type(decoder_limit) is not int or not 0 < decoder_limit < 2**32:
+            return None
+        pipeline_tag = "automatic-speech-recognition"
+
     # Detect quantization format from config.json
     model_format, default_quant = detect_quant_format(repo_id, full_config)
-    if pipeline_tag == "text-to-speech":
+    if pipeline_tag == "text-to-speech" or is_whisper:
         model_format, default_quant = ("safetensors", "F16")
     model_format, default_quant = published_quant(repo_id, model_format, default_quant)
     context_length = CONTEXT_LENGTH_OVERRIDES.get(
@@ -1676,6 +1695,14 @@ def scrape_model(repo_id: str) -> dict | None:
 
     if license_name:
         result["license"] = license_name
+
+    if is_whisper:
+        result["provider"] = "OpenAI"
+        result["architecture"] = "whisper"
+        result["context_length"] = decoder_limit
+        # HF tags also include "tf" (TensorFlow), not a supported language.
+        result["languages"] = infer_languages(info.get("cardData"), None)
+        result["_audio_backends"] = ["faster-whisper", "whisper.cpp", "huggingface"]
 
     # Add MoE fields if detected
     if moe_info["is_moe"]:

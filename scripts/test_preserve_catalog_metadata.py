@@ -10,6 +10,7 @@ import json
 import sys
 import urllib.error
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import scrape_hf_models as shm  # noqa: E402
@@ -1264,6 +1265,47 @@ def test_native_fp4_repos_are_labelled_not_given_llamacpp_quants():
     assert shm.detect_quant_format("openai/gpt-oss-20b", ergo) == ("gguf", "Q4_K_M")
 
 
+def test_whisper_catalog_refresh():
+    catalog = Path(__file__).resolve().parents[1] / "llmfit-core/data/hf_models.json"
+    models = {m["name"]: m for m in json.loads(catalog.read_text())}
+    for size in ("tiny", "base", "small"):
+        for suffix in ("", ".en"):
+            name = f"openai/whisper-{size}{suffix}"
+            assert name in shm.TARGET_MODELS, name
+            model = models[name]
+            if suffix:
+                assert model["languages"] == ["en"]
+            else:
+                assert {"en", "de"} <= set(model["languages"])
+            assert model["architecture"] == "whisper"
+            assert model["pipeline_tag"] == "automatic-speech-recognition"
+            assert model["quantization"] == "F16"
+            assert model["capabilities"] == ["audio"]
+            assert model["context_length"] == 448
+            assert "whisper.cpp" in model["_audio_backends"]
+
+    info = {
+        "config": {"model_type": "whisper"},
+        "pipeline_tag": "automatic-speech-recognition",
+        "safetensors": {"total": 37_760_256},
+        "tags": ["tf", "en"],
+        "cardData": {"language": ["en"]},
+    }
+    config = {"model_type": "whisper", "max_source_positions": 1500, "max_target_positions": 448}
+    with patch.object(shm, "fetch_model_info", return_value=info), \
+            patch.object(shm, "fetch_config_json", side_effect=[config, None]):
+        name = "openai/whisper-tiny.en"
+        fresh = shm.scrape_model(name)
+        assert fresh["parameters_raw"] == 37_760_256
+        assert fresh["languages"] == ["en"]
+        assert fresh["context_length"] == 448
+        assert fresh["quantization"] == "F16"
+        assert fresh["format"] == "safetensors"
+        assert fresh["capabilities"] == ["audio"]
+        assert "transcription" in fresh["use_case"].lower()
+        assert shm.scrape_model(name) is None  # Retain the previous entry.
+
+
 def test_ergo_checkpoint_metadata():
     # MXFP8 safetensors.total counts one U8 scale per 32 FP8 weights.
     mxfp8 = {
@@ -1531,6 +1573,7 @@ if __name__ == "__main__":
         test_hf_migration_timestamp_04_is_no_date,
         test_hf_migration_timestamp_05_is_no_date,
         test_native_fp4_repos_are_labelled_not_given_llamacpp_quants,
+        test_whisper_catalog_refresh,
         test_ergo_checkpoint_metadata,
         test_ergo_reupload_is_capped_at_its_base_model_count,
         test_param_estimate_reads_ergo_shared_intermediate_size,
