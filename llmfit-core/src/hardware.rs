@@ -1884,18 +1884,28 @@ impl SystemSpecs {
     /// When both discrete and integrated GPUs are detected on Windows,
     /// drop the integrated GPUs so the discrete GPU becomes primary.
     /// If only integrated GPUs are present, keep them all (iGPU-only systems).
+    ///
+    /// Hailo NPUs are exempt from that decision: their names match none of
+    /// the integrated patterns, so counting a Hailo entry as the discrete
+    /// card would drop a lone iGPU (an Intel mini PC with a Hailo-8 M.2
+    /// card) or split off a Ryzen AI MAX's unified pool. Hailo entries
+    /// stay in the list either way; only their influence on the decision
+    /// is removed (review on PR #1420).
     fn prefer_discrete_gpus(gpus: Vec<GpuInfo>) -> Vec<GpuInfo> {
-        let discrete: Vec<GpuInfo> = gpus
+        let is_hailo_npu = |g: &GpuInfo| g.backend == GpuBackend::Hailo;
+        let is_integrated_display_gpu =
+            |g: &GpuInfo| !is_hailo_npu(g) && Self::is_integrated_gpu(&g.name, g.vram_gb);
+        let has_discrete_display_gpu = gpus
             .iter()
-            .filter(|g| !Self::is_integrated_gpu(&g.name, g.vram_gb))
-            .cloned()
-            .collect();
+            .any(|g| !is_hailo_npu(g) && !Self::is_integrated_gpu(&g.name, g.vram_gb));
 
-        if discrete.is_empty() {
+        if has_discrete_display_gpu {
+            gpus.into_iter()
+                .filter(|g| !is_integrated_display_gpu(g))
+                .collect()
+        } else {
             // No discrete GPUs found; keep everything (iGPU-only system).
             gpus
-        } else {
-            discrete
         }
     }
 
@@ -2840,6 +2850,9 @@ impl SystemSpecs {
             // The legacy Hailo-8 part; the original AI HAT+ ships a
             // Hailo-8L variant of it.
             "0x2864" => "Hailo-8 AI Processor".to_string(),
+            // `PCI_DEVICE_ID_HAILO_HAILO15L` in hailort-drivers
+            // (`common/pcie_common.h`); the Hailo-15 camera-SoC family.
+            "0x43a2" => "Hailo-15L AI Processor".to_string(),
             other if !other.is_empty() => format!("Hailo AI Processor ({other})"),
             _ => "Hailo AI Processor".to_string(),
         }
@@ -5929,17 +5942,18 @@ GPU id = 1 (Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU))
 
     // ── Hailo NPU detection (issue #154) ────────────────────────────
 
-    // The fixture holds two Hailo devices (1e60:45c4, a Hailo-10H; and
-    // 1e60:43a2, an ID the name map does not know) beside a Broadcom PCIe
-    // bridge (14e4:2712). Only the Hailo-vendor entries are reported, the
-    // known ID gets its product name, and the unknown one keeps a generic
-    // name with its ID so it still reads as Hailo hardware.
+    // The fixture holds three Hailo devices (1e60:45c4, a Hailo-10H;
+    // 1e60:43a2, a Hailo-15L; and 1e60:9999, a made-up ID the name map
+    // does not know) beside a Broadcom PCIe bridge (14e4:2712). Only the
+    // Hailo-vendor entries are reported, the known IDs get their product
+    // names, and the unknown one keeps a generic name with its ID so it
+    // still reads as Hailo hardware.
     #[test]
     fn hailo_sysfs_scan_reports_only_hailo_devices() {
         let root = sysfs_fixture("hailo-pci");
         let npus = SystemSpecs::hailo_npus_from_sysfs(&root);
 
-        assert_eq!(npus.len(), 2, "the 14e4 bridge must be skipped");
+        assert_eq!(npus.len(), 3, "the 14e4 bridge must be skipped");
 
         let h10 = npus
             .iter()
@@ -5950,9 +5964,16 @@ GPU id = 1 (Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU))
         assert!(!h10.unified_memory);
         assert_eq!(h10.count, 1);
 
+        let h15 = npus
+            .iter()
+            .find(|g| g.name == "Hailo-15L AI Processor")
+            .expect("1e60:43a2 should be named after the Hailo-15L");
+        assert_eq!(h15.backend, super::GpuBackend::Hailo);
+        assert_eq!(h15.vram_gb, None, "sysfs exposes no memory size");
+
         let unknown = npus
             .iter()
-            .find(|g| g.name == "Hailo AI Processor (0x43a2)")
+            .find(|g| g.name == "Hailo AI Processor (0x9999)")
             .expect("an unmapped Hailo ID keeps a generic name with the ID");
         assert_eq!(unknown.backend, super::GpuBackend::Hailo);
         assert_eq!(unknown.vram_gb, None);
@@ -5968,18 +5989,118 @@ GPU id = 1 (Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU))
         assert!(SystemSpecs::hailo_npus_from_sysfs(&root).is_empty());
     }
 
-    // The iGPU filter in `prefer_discrete_gpus` classifies by name; an
-    // NPU-only system's accelerator must not be dropped by it (issue #638
-    // showed a generic name being misread the same way).
+    // The iGPU filter in `prefer_discrete_gpus` classifies by name, and a
+    // Hailo NPU's name matches none of the integrated patterns. The filter
+    // exempts Hailo entries by backend instead of counting them as the
+    // discrete card that drops iGPUs (review on PR #1420), so an NPU-only
+    // system keeps its accelerator while a real discrete card still
+    // triggers the filter as before.
     #[test]
-    fn hailo_name_is_not_treated_as_integrated_gpu() {
-        for name in ["Hailo-10H AI Processor", "Hailo AI Processor (0x43a2)"] {
-            assert!(
-                !SystemSpecs::is_integrated_gpu_name(name),
-                "{name} should count as discrete"
-            );
-            assert!(!SystemSpecs::is_integrated_gpu(name, None), "{name}");
-        }
+    fn hailo_entries_are_exempt_from_the_discrete_preference_decision() {
+        use super::GpuBackend;
+        let gpu = |name: &str, vram_gb: Option<f64>, backend| super::GpuInfo {
+            name: name.to_string(),
+            vram_gb,
+            backend,
+            count: 1,
+            unified_memory: false,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
+        };
+
+        // NPU-only system (issue #154): the Hailo entry survives untouched.
+        let result = SystemSpecs::prefer_discrete_gpus(vec![gpu(
+            "Hailo-10H AI Processor",
+            None,
+            GpuBackend::Hailo,
+        )]);
+        assert_eq!(result.len(), 1, "{result:?}");
+        assert_eq!(result[0].backend, GpuBackend::Hailo);
+
+        // The exemption removes only the Hailo entry's influence: a real
+        // discrete card still drops the iGPU beside it.
+        let result = SystemSpecs::prefer_discrete_gpus(vec![
+            gpu("Intel(R) UHD Graphics 770", Some(2.0), GpuBackend::Vulkan),
+            gpu("NVIDIA GeForce RTX 4090", Some(24.0), GpuBackend::Cuda),
+            gpu("Hailo-8 AI Processor", None, GpuBackend::Hailo),
+        ]);
+        assert_eq!(result.len(), 2, "{result:?}");
+        assert!(
+            result.iter().all(|g| g.name != "Intel(R) UHD Graphics 770"),
+            "the iGPU should still be dropped beside a real dGPU: {result:?}"
+        );
+    }
+
+    // An Intel mini PC with a Hailo-8 M.2 card: the NPU must not count as
+    // the discrete card that drops the iGPU, so the GPU stays first with
+    // its memory unchanged and the Hailo entry stays in the list too
+    // (review on PR #1420).
+    #[test]
+    fn test_prefer_discrete_gpus_keeps_intel_igpu_beside_hailo_npu() {
+        use super::GpuBackend;
+        let gpu = |name: &str, vram_gb: Option<f64>, backend| super::GpuInfo {
+            name: name.to_string(),
+            vram_gb,
+            backend,
+            count: 1,
+            unified_memory: false,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
+        };
+
+        let result = SystemSpecs::prefer_discrete_gpus(vec![
+            gpu("Intel(R) UHD Graphics 770", Some(2.0), GpuBackend::Vulkan),
+            gpu("Hailo-8 AI Processor", None, GpuBackend::Hailo),
+        ]);
+        assert_eq!(result.len(), 2, "{result:?}");
+        assert_eq!(result[0].name, "Intel(R) UHD Graphics 770");
+        assert_eq!(
+            result[0].vram_gb,
+            Some(2.0),
+            "the iGPU's memory must be unchanged"
+        );
+        assert_eq!(result[1].backend, GpuBackend::Hailo);
+    }
+
+    // A Ryzen AI MAX (Strix Halo) box with a Hailo M.2 card: the APU's
+    // unified-memory entry classifies as integrated, so counting the NPU
+    // as discrete would drop the whole pool and leave the machine scored
+    // on the CPU. The GPU stays first with its memory unchanged.
+    #[test]
+    fn test_prefer_discrete_gpus_keeps_ryzen_ai_max_pool_beside_hailo_npu() {
+        use super::GpuBackend;
+        let result = SystemSpecs::prefer_discrete_gpus(vec![
+            super::GpuInfo {
+                name: "AMD Ryzen AI MAX+ 395 w/ Radeon 8060S (integrated)".to_string(),
+                vram_gb: Some(96.0),
+                backend: GpuBackend::Vulkan,
+                count: 1,
+                unified_memory: true,
+                free_vram_gb: None,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: Vec::new(),
+            },
+            super::GpuInfo {
+                name: "Hailo-8 AI Processor".to_string(),
+                vram_gb: None,
+                backend: GpuBackend::Hailo,
+                count: 1,
+                unified_memory: false,
+                free_vram_gb: None,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: Vec::new(),
+            },
+        ]);
+        assert_eq!(result.len(), 2, "{result:?}");
+        assert!(result[0].unified_memory, "the APU stays first: {result:?}");
+        assert_eq!(
+            result[0].vram_gb,
+            Some(96.0),
+            "the unified pool must be unchanged"
+        );
+        assert_eq!(result[1].backend, GpuBackend::Hailo);
     }
 
     // ── parse_memory_size ────────────────────────────────────────────
