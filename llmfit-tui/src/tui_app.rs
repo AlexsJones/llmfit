@@ -10,7 +10,7 @@ use llmfit_core::providers::{
 };
 use llmfit_core::quality;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::{cmp, thread};
@@ -379,10 +379,13 @@ fn bench_target_label(target: &BenchTarget) -> String {
     }
 }
 
-/// Ollama tags have no spaces, and every other label has one before its
-/// provider.
-fn is_ollama_bench_label(label: &str) -> bool {
-    !label.contains(' ')
+/// The provider and the model id a `bench_target_label` was made from. Ollama
+/// tags have no spaces, so only the other labels end in ` (provider)`.
+fn split_bench_label(label: &str) -> (&str, &str) {
+    label
+        .strip_suffix(')')
+        .and_then(|l| l.rsplit_once(" ("))
+        .map_or(("ollama", label), |(model, provider)| (provider, model))
 }
 
 /// How many characters of a response a bench result keeps as its preview,
@@ -6648,7 +6651,7 @@ impl App {
     /// providers list what is loaded right now. An Ollama that lists nothing
     /// may just not be running.
     fn bench_is_removed(&self, name: &str) -> bool {
-        is_ollama_bench_label(name)
+        split_bench_label(name).0 == "ollama"
             && !self.bench_is_served(name)
             && self
                 .bench_targets
@@ -6656,7 +6659,8 @@ impl App {
                 .any(|t| matches!(t, BenchTarget::Ollama { .. }))
     }
 
-    /// Forget the results, responses and skip choices of removed models.
+    /// Forget the results, responses and skip choices of removed models, and
+    /// take them out of the routing.
     fn drop_removed_bench_models(&mut self) {
         let removed: HashSet<String> = self
             .bench_results
@@ -6670,6 +6674,24 @@ impl App {
         self.bench_results.retain(|r| !removed.contains(&r.model));
         self.bench_responses.retain(|m, _| !removed.contains(m));
         self.bench_skipped.retain(|m| !removed.contains(m));
+        if !removed.is_empty() {
+            self.bench_routing = quality::compute_routing(&self.bench_results);
+            self.bench_runner_ups = quality::compute_runner_ups(&self.bench_results);
+        }
+    }
+
+    /// The best model of each role by provider, as `(role, model id)`: what
+    /// the routing view prints as YAML.
+    pub(crate) fn bench_routing_by_provider(&self) -> BTreeMap<&str, Vec<(&str, &str)>> {
+        let mut providers: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+        for rec in &self.bench_routing {
+            let (provider, model) = split_bench_label(&rec.model);
+            providers
+                .entry(provider)
+                .or_default()
+                .push((&rec.role, model));
+        }
+        providers
     }
 
     /// One status row per served model, and per model that still has a
@@ -8986,6 +9008,71 @@ mod tests {
         assert_eq!(app.installed_bench_models(), vec!["qwen3 (lmstudio)"]);
         assert_eq!(app.bench_model_status.len(), 1);
         assert_eq!(app.bench_progress, "Every model has a result (I to re-run)");
+    }
+
+    #[test]
+    fn c_takes_a_removed_model_out_of_the_routing_with_nothing_left_to_run() {
+        let mut app = app_with_ollama_models(&["a", "b"]);
+        app.show_bench = true;
+        let mut best = bench_result("a");
+        best.roles[0].composite = 9.0;
+        app.bench_results = vec![best, bench_result("b")];
+        app.bench_routing = quality::compute_routing(&app.bench_results);
+        app.bench_runner_ups = quality::compute_runner_ups(&app.bench_results);
+        assert_eq!(app.bench_routing[0].model, "a");
+
+        app.start_bench_discovery(BenchAction::RunPending, || vec![ollama_target("b")]);
+        finish_bench_discovery(&mut app);
+
+        assert!(!app.bench_running);
+        assert_eq!(result_models(&app), vec!["b"]);
+        assert_eq!(app.bench_routing[0].model, "b");
+        assert!(app.bench_runner_ups.iter().all(|r| r.model != "a"));
+    }
+
+    #[test]
+    fn routing_yaml_puts_each_model_id_under_its_own_provider() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = test_app();
+        app.show_bench = true;
+        app.bench_view_mode = BenchViewMode::Routing;
+        let rec = |role: &str, model: &str| quality::RoutingRecommendation {
+            role: role.to_string(),
+            model: model.to_string(),
+            quality: 7.0,
+            speed: 50.0,
+            composite: 7.5,
+            note: None,
+        };
+        app.bench_routing = vec![
+            rec("coding", "qwen3 (lmstudio)"),
+            rec("creative", "llama3.1:8b"),
+            rec("fast", "qwen3 (lmstudio)"),
+        ];
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 50)).expect("terminal");
+        terminal
+            .draw(|frame| crate::tui_ui::draw(frame, &mut app))
+            .expect("frame");
+        let rows: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(140)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .map(|row| row.trim_matches(|c| c == '│' || c == ' ').to_string())
+            .collect();
+        let start = rows.iter().position(|r| r == "routing:").expect("yaml");
+        assert_eq!(
+            rows[start + 1..start + 6],
+            [
+                "lmstudio:",
+                "coding: qwen3",
+                "fast: qwen3",
+                "ollama:",
+                "creative: llama3.1:8b"
+            ]
+        );
     }
 
     #[test]
