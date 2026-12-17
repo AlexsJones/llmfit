@@ -7944,15 +7944,17 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                     "  routing:",
                     Style::default().fg(tc.fg),
                 )));
-                lines.push(Line::from(Span::styled(
-                    "    ollama:",
-                    Style::default().fg(tc.fg),
-                )));
-                for rec in &app.bench_routing {
+                for (provider, models) in app.bench_routing_by_provider() {
                     lines.push(Line::from(Span::styled(
-                        format!("      {}: {}", rec.role, rec.model),
+                        format!("    {provider}:"),
                         Style::default().fg(tc.fg),
                     )));
+                    for (role, model) in models {
+                        lines.push(Line::from(Span::styled(
+                            format!("      {role}: {model}"),
+                            Style::default().fg(tc.fg),
+                        )));
+                    }
                 }
             }
 
