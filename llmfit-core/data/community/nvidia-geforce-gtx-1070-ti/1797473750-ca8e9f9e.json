@@ -1,0 +1,33 @@
+{
+  "hardware": {
+    "cpu": "Intel(R) Core(TM) i7-6700K CPU @ 4.00GHz",
+    "cpuCores": 8,
+    "gpuCount": 1,
+    "hardwareName": "NVIDIA GeForce GTX 1070 Ti",
+    "hwClass": "DISCRETE_GPU",
+    "memTierGb": 8,
+    "os": "linux",
+    "ramGb": 47.01,
+    "unifiedMemory": false,
+    "vramGb": 8.0
+  },
+  "results": [
+    {
+      "avgOutputTokens": 236.33,
+      "avgTotalMs": 4318.56,
+      "avgTps": 55.46,
+      "avgTtftMs": 44.61,
+      "maxTps": 55.77,
+      "minTps": 55.3,
+      "model": "qwen3:4b",
+      "numRuns": 3,
+      "provider": "ollama"
+    }
+  ],
+  "schemaVersion": 1,
+  "submittedAtUnix": 1797473750,
+  "tool": {
+    "name": "llmfit",
+    "version": "1.1.12"
+  }
+}
