@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 // HTTP response types are defined once in bench.rs and shared here to prevent
 // the two modules from silently diverging if fields are added or changed.
-use crate::bench::{ChatCompletionResponse, OllamaGenResponse};
+use crate::bench::{BenchTarget, ChatCompletionResponse, OllamaGenResponse};
 
 // ── Types ──────────────────────────────────────────────────────────
 
@@ -340,6 +340,37 @@ fn openai_quality_response(
 }
 
 // ── Public benchmark entry points ──────────────────────────────────
+
+/// Run one prompt against a discovered target, through the API its provider
+/// serves.
+pub fn quality_generate(
+    target: &BenchTarget,
+    prompt: &str,
+    max_tokens: u32,
+    temperature: f64,
+) -> Result<InferenceResponse, String> {
+    let (base_url, model, api_key) = match target {
+        BenchTarget::Ollama { url, model } => {
+            let url = format!("{}/api/generate", url.trim_end_matches('/'));
+            return quality_ollama_generate(&url, model, prompt, max_tokens, temperature);
+        }
+        BenchTarget::VLlm { url, model }
+        | BenchTarget::Ferrum { url, model }
+        | BenchTarget::Mlx { url, model }
+        | BenchTarget::LlamaCpp { url, model } => (url, model, None),
+        BenchTarget::LmStudio { url, model } => (url, model, crate::providers::lmstudio_api_key()),
+    };
+    let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
+    quality_openai_chat(
+        &url,
+        api_key.as_deref(),
+        target.provider(),
+        model,
+        prompt,
+        max_tokens,
+        temperature,
+    )
+}
 
 /// Run quality benchmarks against an Ollama endpoint.
 ///
