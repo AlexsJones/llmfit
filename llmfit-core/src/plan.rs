@@ -2321,6 +2321,36 @@ mod tests {
         );
     }
 
+    // Unsloth's `UD-Q*` labels and ggml's ternary `TQ*_0` types are GGUF
+    // labels too, so they leave the untied input embedding on the CPU like
+    // `Q4_K_M` does. `UD-Q4_K_M` and `Q4_K_M` are both 0.58 bytes/param, so
+    // they must agree on the GPU-path VRAM.
+    #[test]
+    fn test_plan_gpu_path_treats_all_gguf_quant_labels_alike() {
+        let catalog = crate::models::ModelDatabase::embedded()
+            .get_all_models()
+            .iter()
+            .find(|m| m.name == "Qwen/Qwen3.8-27B")
+            .expect("catalog is missing Qwen/Qwen3.8-27B")
+            .clone();
+        let specs = test_specs();
+        let untied = LlmModel {
+            tie_word_embeddings: Some(false),
+            ..catalog
+        };
+        let q4 = gpu_path_memory_gb(&untied, "Q4_K_M", 20.0, &specs);
+        let ud_q4 = gpu_path_memory_gb(&untied, "UD-Q4_K_M", 20.0, &specs);
+        assert_eq!(ud_q4, q4);
+        assert!(q4 < 20.0, "the input embedding should leave VRAM: {q4}");
+        for tq in ["TQ1_0", "TQ2_0"] {
+            let gb = gpu_path_memory_gb(&untied, tq, 20.0, &specs);
+            assert!(
+                gb < 20.0,
+                "{tq} should leave the input embedding off VRAM: {gb}"
+            );
+        }
+    }
+
     #[test]
     fn test_normalize_awq_gptq_quants() {
         assert_eq!(normalize_quant("awq-4bit"), Some("AWQ-4bit".to_string()));

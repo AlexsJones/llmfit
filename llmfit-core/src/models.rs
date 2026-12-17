@@ -70,13 +70,15 @@ pub fn quant_bpp(quant: &str) -> f64 {
     }
 }
 
-/// True for GGUF-style quant labels (`Q8_0`, `Q4_K_M`, ...), as opposed to
-/// native formats (`mlx-4bit`, `AWQ-4bit`, `nvfp4`, ...). Used to catch a
-/// `best_quant` that leaked llama.cpp's naming onto a model that isn't
-/// GGUF (issue #969, problem 3).
+/// True for GGUF-style quant labels (`Q8_0`, `Q4_K_M`, `UD-Q4_K_M`, `TQ2_0`,
+/// ...), as opposed to native formats (`mlx-4bit`, `AWQ-4bit`, `nvfp4`, ...).
+/// Used to catch a `best_quant` that leaked llama.cpp's naming onto a model
+/// that isn't GGUF (issue #969, problem 3).
 pub fn is_gguf_quant_label(quant: &str) -> bool {
     let upper = quant.to_uppercase();
-    upper.starts_with('Q') && upper.chars().nth(1).is_some_and(|c| c.is_ascii_digit())
+    let base = upper.strip_prefix("UD-").unwrap_or(&upper);
+    let q_quant = base.starts_with('Q') && base.chars().nth(1).is_some_and(|c| c.is_ascii_digit());
+    q_quant || matches!(base, "TQ1_0" | "TQ2_0")
 }
 
 /// Speed multiplier for quantization (lower quant = faster inference).
@@ -3341,6 +3343,9 @@ mod tests {
     fn is_gguf_quant_label_distinguishes_gguf_from_native_formats() {
         assert!(is_gguf_quant_label("Q8_0"));
         assert!(is_gguf_quant_label("Q4_K_M"));
+        assert!(is_gguf_quant_label("UD-Q4_K_M"));
+        assert!(is_gguf_quant_label("TQ1_0"));
+        assert!(is_gguf_quant_label("TQ2_0"));
         assert!(!is_gguf_quant_label("mlx-4bit"));
         assert!(!is_gguf_quant_label("AWQ-4bit"));
         assert!(!is_gguf_quant_label("nvfp4"));
