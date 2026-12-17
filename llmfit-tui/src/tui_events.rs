@@ -1072,7 +1072,7 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
             app.toggle_bench_view();
         }
         KeyCode::Char('c') if app.show_bench => {
-            app.run_pending_bench();
+            app.refresh_and_run_pending_bench();
         }
         // Choosing what gets benched works from the results table only, the
         // view whose key bar names these keys.
@@ -1185,7 +1185,7 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
         KeyCode::Char('b') => app.open_benchmarks(),
 
         // Live inference-bench view (llmfit bench — I=open, I again=rerun)
-        KeyCode::Char('I') if app.show_bench => app.rerun_bench(),
+        KeyCode::Char('I') if app.show_bench => app.refresh_and_rerun_bench(),
         KeyCode::Char('I') => app.open_bench(),
 
         // Cluster plan view: rank a model family against the saved cluster.toml

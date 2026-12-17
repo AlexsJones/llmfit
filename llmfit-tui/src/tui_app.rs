@@ -1,3 +1,4 @@
+use llmfit_core::bench::{self, BenchTarget};
 use llmfit_core::fit::{CalcConfig, FitLevel, ModelFit, SortColumn};
 use llmfit_core::hardware::SystemSpecs;
 use llmfit_core::models::{Capability, LlmModel, ModelDatabase, UseCase, matches_provider_filter};
@@ -79,7 +80,6 @@ pub enum ProviderDetectionMsg {
         available: bool,
         binary_available: bool,
         installed: HashSet<String>,
-        installed_tags: HashSet<String>,
         installed_tag_matches: HashMap<String, HashSet<String>>,
         installed_count: usize,
         provider: OllamaProvider,
@@ -351,6 +351,36 @@ enum BenchCacheLoad {
     Partial(Vec<String>),
 }
 
+/// What the bench view does once it knows which models are served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BenchAction {
+    /// Show the cached results, or start a run when there are none.
+    Open,
+    /// Run every included model.
+    Rerun,
+    /// Run the included models without a result.
+    RunPending,
+}
+
+/// The name a model has in the bench view, its cache and the routing matrix,
+/// none of which have another field to tell providers apart. Ollama models
+/// keep their plain tag (`:latest` stripped), the form caches have always
+/// used; the others carry their provider, so the same model served by two
+/// providers makes two rows.
+fn bench_target_label(target: &BenchTarget) -> String {
+    let model = target.model();
+    match target {
+        BenchTarget::Ollama { .. } => model.strip_suffix(":latest").unwrap_or(model).to_string(),
+        _ => format!("{model} ({})", target.provider()),
+    }
+}
+
+/// Ollama tags have no spaces, and every other label has one before its
+/// provider.
+fn is_ollama_bench_label(label: &str) -> bool {
+    !label.contains(' ')
+}
+
 /// How many characters of a response a bench result keeps as its preview,
 /// the only part of it that is saved in the cache.
 pub(crate) const BENCH_PREVIEW_CHARS: usize = 150;
@@ -392,23 +422,24 @@ fn json_same_but_for_rounding(a: &serde_json::Value, b: &serde_json::Value) -> b
     }
 }
 
-/// Bench `models` one after another, reporting progress on `tx`. Every
+/// Bench `targets` one after another, reporting progress on `tx`. Every
 /// finished test is sent with its whole response.
 ///
 /// `cancel` is checked before every test. Once it is set the worker sends
 /// `BenchMsg::Stopped` and returns: the model in flight is dropped, the ones
 /// that already sent `ModelDone` are kept. `generate` runs one prompt
-/// against one model (`model, prompt, max_tokens, temperature`).
+/// against one target (`target, prompt, max_tokens, temperature`).
 fn run_bench_worker<G>(
-    models: &[String],
+    targets: &[BenchTarget],
     config: &quality::QualityConfig,
     cancel: &AtomicBool,
     tx: &mpsc::Sender<BenchMsg>,
     generate: G,
 ) where
-    G: Fn(&str, &str, u32, f64) -> Result<quality::InferenceResponse, String>,
+    G: Fn(&BenchTarget, &str, u32, f64) -> Result<quality::InferenceResponse, String>,
 {
-    for model in models {
+    for target in targets {
+        let model = bench_target_label(target);
         let _ = tx.send(BenchMsg::ModelStarted(model.clone()));
 
         let mut all_roles = Vec::new();
@@ -424,7 +455,7 @@ fn run_bench_worker<G>(
                 }
                 let max_tok = test_def.max_tokens.unwrap_or(1024);
                 let temp = test_def.temperature.unwrap_or(0.3);
-                let (result, response) = match generate(model, &test_def.prompt, max_tok, temp) {
+                let (result, response) = match generate(target, &test_def.prompt, max_tok, temp) {
                     Ok(resp) => {
                         let q = quality::evaluate_response(&resp.text, &test_def.rules);
                         let sw = test_def.speed_weight.unwrap_or(1.0);
@@ -501,8 +532,8 @@ fn run_bench_worker<G>(
             all_roles.iter().map(|r| r.composite).sum::<f64>() / all_roles.len().max(1) as f64;
 
         let _ = tx.send(BenchMsg::ModelDone(quality::ModelQualityResult {
-            model: model.clone(),
-            provider: "ollama".to_string(),
+            model,
+            provider: target.provider().to_string(),
             roles: all_roles,
             test_results: all_test_results,
             overall_quality: (overall_q * 10.0).round() / 10.0,
@@ -576,7 +607,6 @@ fn bench_offer_worker(
     share: bool,
     specs: &SystemSpecs,
 ) {
-    use llmfit_core::bench::{self, BenchTarget};
     use llmfit_core::share;
 
     let targets = bench::discover_all_targets();
@@ -1163,9 +1193,6 @@ pub struct App {
     pub ollama_available: bool,
     pub ollama_binary_available: bool,
     pub installed: llmfit_core::analysis::InstalledIndex,
-    /// Real `/api/tags` names used to run inference benchmarks. The installed
-    /// index also contains inferred names for catalog matching.
-    ollama_bench_tags: HashSet<String>,
     /// Catalog-matchable names associated with each exact `/api/tags` name.
     ollama_bench_matches_by_tag: HashMap<String, HashSet<String>>,
     ollama: OllamaProvider,
@@ -1318,7 +1345,7 @@ pub struct App {
     // Live inference-bench view (llmfit bench — distinct from community benchmarks above)
     pub show_bench: bool,
     pub bench_model_status: Vec<BenchModelStatus>,
-    /// Installed models left out of bench runs: Space in the bench view, or
+    /// Served models left out of bench runs: Space in the bench view, or
     /// `o` to keep only the ones the main list shows. Saved in the cache.
     pub bench_skipped: BTreeSet<String>,
     pub bench_results: Vec<quality::ModelQualityResult>,
@@ -1343,6 +1370,12 @@ pub struct App {
     pub bench_confirm_quit: bool,
     pub bench_tests_done: usize,
     pub bench_tests_total: usize,
+    /// Models the running providers served when the bench view last looked.
+    bench_targets: Vec<BenchTarget>,
+    /// In-flight look for those models, with what to do once they are known.
+    /// It runs on a worker thread: a provider that doesn't answer takes
+    /// seconds to time out.
+    bench_discovery_rx: Option<(BenchAction, mpsc::Receiver<Vec<BenchTarget>>)>,
     bench_rx: Option<mpsc::Receiver<BenchMsg>>,
     /// Set to stop the running bench worker after its current test.
     bench_cancel: Option<Arc<AtomicBool>>,
@@ -1500,7 +1533,6 @@ impl App {
                     available,
                     binary_available,
                     installed: snapshot.matching_names,
-                    installed_tags: snapshot.tags,
                     installed_tag_matches: snapshot.matching_names_by_tag,
                     installed_count: snapshot.count,
                     provider: ollama,
@@ -1835,7 +1867,6 @@ impl App {
             ollama_available,
             ollama_binary_available,
             installed,
-            ollama_bench_tags: HashSet::new(),
             ollama_bench_matches_by_tag: HashMap::new(),
             ollama,
             mlx_available,
@@ -1973,6 +2004,8 @@ impl App {
             bench_confirm_quit: false,
             bench_tests_done: 0,
             bench_tests_total: 0,
+            bench_targets: Vec::new(),
+            bench_discovery_rx: None,
             bench_rx: None,
             bench_cancel: None,
             bench_fetch_rx: None,
@@ -6029,7 +6062,6 @@ impl App {
         let ollama_snapshot = self.ollama.installed_snapshot();
         let ollama = ollama_snapshot.matching_names;
         let ollama_count = ollama_snapshot.count;
-        self.ollama_bench_tags = ollama_snapshot.tags;
         self.ollama_bench_matches_by_tag = ollama_snapshot.matching_names_by_tag;
         let mlx = self.mlx.installed_models();
         let (llamacpp, llamacpp_count) = self.llamacpp.installed_models_counted();
@@ -6161,7 +6193,6 @@ impl App {
                             available,
                             binary_available,
                             installed,
-                            installed_tags,
                             installed_tag_matches,
                             installed_count,
                             provider,
@@ -6170,7 +6201,6 @@ impl App {
                             self.ollama_binary_available = binary_available;
                             self.installed.ollama = installed;
                             self.installed.ollama_count = installed_count;
-                            self.ollama_bench_tags = installed_tags;
                             self.ollama_bench_matches_by_tag = installed_tag_matches;
                             self.ollama = provider;
                         }
@@ -6259,22 +6289,83 @@ impl App {
 
     // ── Live inference-bench view ─────────────────────────────────────────
 
-    /// Open the live bench view. Loads the cache if available and shows its
-    /// results; with no usable cache, starts a fresh run against the included
-    /// Ollama models.
+    /// Open the live bench view. Once the served models are known, loads the
+    /// cache if available and shows its results; with no usable cache, starts
+    /// a fresh run against the included models.
     pub fn open_bench(&mut self) {
         self.show_bench = true;
         self.live_bench_scroll = 0;
         self.bench_table_offset = 0;
         self.bench_view_mode = BenchViewMode::Results;
+        self.discover_bench_models(BenchAction::Open);
+    }
 
-        if self.bench_running {
+    /// `I` in the bench view: look again at what is served, then re-run every
+    /// included model.
+    pub fn refresh_and_rerun_bench(&mut self) {
+        self.discover_bench_models(BenchAction::Rerun);
+    }
+
+    /// `c` in the bench view: look again at what is served, then run the
+    /// included models without a result.
+    pub fn refresh_and_run_pending_bench(&mut self) {
+        self.discover_bench_models(BenchAction::RunPending);
+    }
+
+    fn discover_bench_models(&mut self, then: BenchAction) {
+        self.start_bench_discovery(then, bench::discover_all_targets);
+    }
+
+    /// Run `discover` on a worker thread; `tick_bench` picks up its answer
+    /// and does `then`. Does nothing during a run or another discovery.
+    fn start_bench_discovery<D>(&mut self, then: BenchAction, discover: D)
+    where
+        D: FnOnce() -> Vec<BenchTarget> + Send + 'static,
+    {
+        if self.bench_running || self.bench_discovering() {
             return;
         }
-        if self.ollama_available {
+        let (tx, rx) = mpsc::channel();
+        self.bench_discovery_rx = Some((then, rx));
+        self.bench_progress = "Looking for models on the running providers...".to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(discover());
+        });
+    }
+
+    /// The bench view is still finding out which models are served.
+    pub(crate) fn bench_discovering(&self) -> bool {
+        self.bench_discovery_rx.is_some()
+    }
+
+    fn tick_bench_discovery(&mut self) {
+        let Some((then, rx)) = &self.bench_discovery_rx else {
+            return;
+        };
+        let then = *then;
+        let targets = match rx.try_recv() {
+            Ok(targets) => targets,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
+        };
+        self.bench_discovery_rx = None;
+        self.bench_targets = targets;
+
+        if then == BenchAction::Open {
             let load = self.load_bench_cache();
             self.show_or_start_bench(load);
+        } else {
+            self.drop_removed_bench_models();
+            let roles_total = quality::default_quality_config().roles.len();
+            self.bench_model_status = self.bench_status_rows(roles_total);
+            if then == BenchAction::Rerun {
+                self.rerun_bench();
+            } else {
+                self.run_pending_bench();
+            }
         }
+        let last_row = self.bench_model_status.len().saturating_sub(1);
+        self.bench_selected_row = self.bench_selected_row.min(last_row);
     }
 
     /// Show the cached results, or start a full run when there are none. A
@@ -6295,10 +6386,14 @@ impl App {
         }
     }
 
-    /// Bench only the models that have no result yet (`c` in the bench
-    /// view), keeping the results already there.
-    pub fn run_pending_bench(&mut self) {
-        if self.bench_running || !self.ollama_available || self.bench_model_status.is_empty() {
+    /// Bench only the models that have no result yet, keeping the results
+    /// already there.
+    fn run_pending_bench(&mut self) {
+        if self.bench_running {
+            return;
+        }
+        if self.bench_targets.is_empty() {
+            self.bench_progress = "No running provider serves a model".to_string();
             return;
         }
         let pending = self.bench_pending_models();
@@ -6333,7 +6428,7 @@ impl App {
             .collect()
     }
 
-    /// Installed models that bench runs include (not skipped).
+    /// Served models that bench runs include (not skipped).
     pub(crate) fn bench_included_models(&self) -> Vec<String> {
         self.installed_bench_models()
             .into_iter()
@@ -6343,7 +6438,12 @@ impl App {
 
     /// ", N skipped" for the status messages, empty when nothing is skipped.
     fn bench_skipped_note(&self) -> String {
-        match self.bench_skipped.len() {
+        let served = self.installed_bench_models();
+        match served
+            .iter()
+            .filter(|m| self.bench_skipped.contains(*m))
+            .count()
+        {
             0 => String::new(),
             n => format!(", {n} skipped"),
         }
@@ -6358,16 +6458,18 @@ impl App {
         }
     }
 
-    /// Re-run every included model (`I` in the bench view). Skipped models
-    /// keep the result they have.
-    pub fn rerun_bench(&mut self) {
-        if !self.bench_running && self.ollama_available {
-            let models = self.bench_included_models();
-            if models.is_empty() {
-                self.bench_progress = "Every model is skipped (Space to include one)".to_string();
-            } else {
-                self.start_bench(models, false);
-            }
+    /// Re-run every included model. Skipped models keep the result they have.
+    fn rerun_bench(&mut self) {
+        if self.bench_running {
+            return;
+        }
+        let models = self.bench_included_models();
+        if self.bench_targets.is_empty() {
+            self.bench_progress = "No running provider serves a model".to_string();
+        } else if models.is_empty() {
+            self.bench_progress = "Every model is skipped (Space to include one)".to_string();
+        } else {
+            self.start_bench(models, false);
         }
     }
 
@@ -6393,6 +6495,10 @@ impl App {
         else {
             return false;
         };
+        if !self.bench_is_served(&name) {
+            self.bench_progress = format!("{name} is not running: runs leave it out already");
+            return false;
+        }
         let action = if self.bench_skipped.remove(&name) {
             "included"
         } else {
@@ -6402,12 +6508,12 @@ impl App {
         self.bench_progress = format!(
             "{name} {action}: {} of {} models included",
             self.bench_included_models().len(),
-            self.bench_model_status.len()
+            self.installed_bench_models().len()
         );
         true
     }
 
-    /// Installed models the main list shows when a search or a filter
+    /// Served models the main list shows when a search or a filter
     /// narrows it, matched with the installed-column heuristics; `None` when
     /// the list shows every model.
     pub(crate) fn bench_listed_models(&self) -> Option<Vec<String>> {
@@ -6421,26 +6527,25 @@ impl App {
             .filter(|fit| fit.installed)
             .map(|fit| &fit.model)
             .collect();
-        Some(
-            self.bench_model_status
-                .iter()
-                .filter(|bench_model| {
-                    self.ollama_bench_tags
-                        .iter()
-                        .filter(|tag| {
-                            let tag = tag.as_str();
-                            tag.strip_suffix(":latest").unwrap_or(tag) == bench_model.name.as_str()
-                        })
-                        .filter_map(|tag| self.ollama_bench_matches_by_tag.get(tag))
-                        .any(|matching_names| {
-                            listed
-                                .iter()
-                                .any(|model| listed_row_matches_tag(model, matching_names))
-                        })
+        let models: BTreeSet<String> = self
+            .bench_targets
+            .iter()
+            .filter(|target| {
+                // Ollama knows the size behind each tag it had at startup.
+                let matching_names = match target {
+                    BenchTarget::Ollama { model, .. } => {
+                        self.ollama_bench_matches_by_tag.get(model)
+                    }
+                    _ => None,
+                };
+                listed.iter().any(|model| match matching_names {
+                    Some(names) => listed_row_matches_tag(model, names),
+                    None => bench_target_matches(target.model(), &model.name),
                 })
-                .map(|m| m.name.clone())
-                .collect(),
-        )
+            })
+            .map(bench_target_label)
+            .collect();
+        Some(models.into_iter().collect())
     }
 
     /// A search or a filter narrows the main list. Comparing row counts would
@@ -6473,25 +6578,28 @@ impl App {
             return false;
         };
         if listed.is_empty() {
-            self.bench_progress = "The main list shows no installed Ollama model".to_string();
+            self.bench_progress =
+                "The main list shows no model a running provider serves".to_string();
             return false;
         }
-        self.bench_skipped = self
-            .bench_model_status
-            .iter()
-            .map(|m| m.name.clone())
+        let served = self.installed_bench_models();
+        let served_count = served.len();
+        self.bench_skipped = served
+            .into_iter()
             .filter(|name| !listed.contains(name))
             .collect();
         self.bench_progress = format!(
             "{} of {} models included, the ones the list shows (Space to change, c to run those without a result)",
             listed.len(),
-            self.bench_model_status.len()
+            served_count
         );
         true
     }
 
     pub fn close_bench(&mut self) {
         self.show_bench = false;
+        // Its answer must not start a run behind a closed view.
+        self.bench_discovery_rx = None;
     }
 
     /// Ask the running bench to stop after the test in flight. Models that
@@ -6503,24 +6611,61 @@ impl App {
         }
     }
 
-    /// Installed Ollama models to bench: `:latest` stripped, deduplicated,
+    /// Labels of the models the running providers serve: deduplicated,
     /// sorted.
     fn installed_bench_models(&self) -> Vec<String> {
-        let mut seen = std::collections::HashSet::new();
-        let mut models: Vec<String> = self
-            .ollama_bench_tags
-            .iter()
-            .map(|m| m.strip_suffix(":latest").unwrap_or(m).to_string())
-            .filter(|m| seen.insert(m.clone()))
-            .collect();
-        models.sort();
-        models
+        let models: BTreeSet<String> = self.bench_targets.iter().map(bench_target_label).collect();
+        models.into_iter().collect()
     }
 
-    /// One status row per installed model: those with a result are
-    /// complete, the others pending.
+    /// A running provider serves this model, so it can be benched now.
+    pub(crate) fn bench_is_served(&self, name: &str) -> bool {
+        self.bench_targets
+            .iter()
+            .any(|t| bench_target_label(t) == name)
+    }
+
+    /// The model was uninstalled, so what is saved for it goes too. Only
+    /// Ollama can tell: it lists every installed model, while the other
+    /// providers list what is loaded right now. An Ollama that lists nothing
+    /// may just not be running.
+    fn bench_is_removed(&self, name: &str) -> bool {
+        is_ollama_bench_label(name)
+            && !self.bench_is_served(name)
+            && self
+                .bench_targets
+                .iter()
+                .any(|t| matches!(t, BenchTarget::Ollama { .. }))
+    }
+
+    /// Forget the results, responses and skip choices of removed models.
+    fn drop_removed_bench_models(&mut self) {
+        let removed: HashSet<String> = self
+            .bench_results
+            .iter()
+            .map(|r| &r.model)
+            .chain(self.bench_responses.keys())
+            .chain(&self.bench_skipped)
+            .filter(|name| self.bench_is_removed(name))
+            .cloned()
+            .collect();
+        self.bench_results.retain(|r| !removed.contains(&r.model));
+        self.bench_responses.retain(|m, _| !removed.contains(m));
+        self.bench_skipped.retain(|m| !removed.contains(m));
+    }
+
+    /// One status row per served model, and per model that still has a
+    /// result from when it was served: those with a result are complete, the
+    /// others pending.
     fn bench_status_rows(&self, roles_total: usize) -> Vec<BenchModelStatus> {
-        self.installed_bench_models()
+        let mut names: BTreeSet<String> = self.installed_bench_models().into_iter().collect();
+        names.extend(
+            self.bench_results
+                .iter()
+                .map(|r| r.model.clone())
+                .filter(|name| !self.bench_is_removed(name)),
+        );
+        names
             .into_iter()
             .map(|name| {
                 let is_done = self.bench_results.iter().any(|r| r.model == name);
@@ -6549,7 +6694,7 @@ impl App {
         dirs::home_dir().map(|h| h.join(".config").join("llmfit").join("bench-cache.json"))
     }
 
-    /// The installed-models key a cache is valid for.
+    /// The served-models key a cache is valid for.
     fn bench_models_hash(&self) -> String {
         format!("{:?}", self.installed_bench_models())
     }
@@ -6593,7 +6738,7 @@ impl App {
         }
     }
 
-    /// Load cached results and report whether every installed model has one.
+    /// Load cached results and report whether every served model has one.
     fn read_bench_cache(&mut self, path: &std::path::Path) -> BenchCacheLoad {
         let Ok(data) = std::fs::read_to_string(path) else {
             return BenchCacheLoad::Unusable;
@@ -6603,7 +6748,7 @@ impl App {
         };
 
         // Results are per model, so a cache written for another set of
-        // installed models still holds for the models that are left.
+        // served models still holds for the models that are left.
         let models_changed = cache
             .get("models_hash")
             .and_then(|v| v.as_str())
@@ -6634,10 +6779,7 @@ impl App {
             .unwrap_or_default();
 
         if models_changed {
-            let installed: HashSet<String> = self.installed_bench_models().into_iter().collect();
-            self.bench_results.retain(|r| installed.contains(&r.model));
-            self.bench_responses.retain(|m, _| installed.contains(m));
-            self.bench_skipped.retain(|m| installed.contains(m));
+            self.drop_removed_bench_models();
             self.bench_routing.clear();
             self.bench_runner_ups.clear();
         }
@@ -6679,13 +6821,13 @@ impl App {
 
     /// Bench `models`. With `resume`, results already loaded from the cache
     /// are kept and only `models` (the ones without a result) are run.
-    /// Without it, every result is cleared first except those of installed
-    /// models that are skipped.
+    /// Without it, every result is cleared first except those of models the
+    /// run leaves out.
     fn start_bench(&mut self, models: Vec<String>, resume: bool) {
         self.bench_running = true;
         self.bench_confirm_quit = false;
         if !resume {
-            self.keep_only_skipped_results(&models);
+            self.keep_results_outside_run(&models);
         }
         self.bench_routing.clear();
         self.bench_runner_ups.clear();
@@ -6712,7 +6854,7 @@ impl App {
             format!(
                 "Starting benchmarks on {} of {} models...",
                 models.len(),
-                self.bench_model_status.len()
+                self.installed_bench_models().len()
             )
         };
 
@@ -6725,32 +6867,27 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         self.bench_cancel = Some(Arc::clone(&cancel));
 
-        let ollama_url = llmfit_core::providers::ollama_bench_url();
+        let targets: Vec<BenchTarget> = models
+            .iter()
+            .filter_map(|name| {
+                self.bench_targets
+                    .iter()
+                    .find(|t| bench_target_label(t) == *name)
+                    .cloned()
+            })
+            .collect();
         std::thread::spawn(move || {
-            let url = format!("{}/api/generate", ollama_url.trim_end_matches('/'));
-            run_bench_worker(
-                &models,
-                &config,
-                &cancel,
-                &tx,
-                |model, prompt, max_tok, temp| {
-                    quality::quality_ollama_generate(&url, model, prompt, max_tok, temp)
-                },
-            );
+            run_bench_worker(&targets, &config, &cancel, &tx, quality::quality_generate);
         });
     }
 
-    /// Before a full run of `models`: keep the results of installed models
-    /// that are skipped (and not in `models`), drop the rest, as a full run
-    /// did before models could be skipped.
-    fn keep_only_skipped_results(&mut self, models: &[String]) {
-        let keep: HashSet<String> = self
-            .installed_bench_models()
-            .into_iter()
-            .filter(|m| self.bench_skipped.contains(m) && !models.contains(m))
-            .collect();
-        self.bench_results.retain(|r| keep.contains(&r.model));
-        self.bench_responses.retain(|m, _| keep.contains(m));
+    /// Before a full run of `models`: keep the results of the models it
+    /// leaves out, which are skipped or not served right now, and drop the
+    /// rest.
+    fn keep_results_outside_run(&mut self, models: &[String]) {
+        self.drop_removed_bench_models();
+        self.bench_results.retain(|r| !models.contains(&r.model));
+        self.bench_responses.retain(|m, _| !models.contains(m));
     }
 
     /// Whole responses belong to the result they came with. Before `loaded`
@@ -6834,6 +6971,7 @@ impl App {
         if self.show_bench {
             self.advance_tick();
         }
+        self.tick_bench_discovery();
         if self.bench_rx.is_some() {
             while let Some(msg) = self.bench_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
                 match msg {
@@ -7669,8 +7807,6 @@ mod tests {
         app.selected_row = 0;
         if installed {
             app.installed.ollama.insert("test/llama-3.1-8b".to_string());
-            app.ollama_bench_tags
-                .insert("test/llama-3.1-8b".to_string());
         }
         app.bench_loading = true; // skip leaderboard fetch in tests
         app
@@ -8498,10 +8634,24 @@ mod tests {
         ))
     }
 
+    fn ollama_target(model: &str) -> BenchTarget {
+        BenchTarget::Ollama {
+            url: "http://localhost:11434".to_string(),
+            model: model.to_string(),
+        }
+    }
+
+    fn lmstudio_target(model: &str) -> BenchTarget {
+        BenchTarget::LmStudio {
+            url: "http://127.0.0.1:1234".to_string(),
+            model: model.to_string(),
+        }
+    }
+
     fn app_with_ollama_models(models: &[&str]) -> App {
         let mut app = test_app();
         app.installed.ollama = models.iter().map(|m| m.to_string()).collect();
-        app.ollama_bench_tags = models.iter().map(|m| m.to_string()).collect();
+        app.bench_targets = models.iter().map(|m| ollama_target(m)).collect();
         app.ollama_bench_matches_by_tag = models
             .iter()
             .map(|model| {
@@ -8516,11 +8666,9 @@ mod tests {
     #[test]
     fn inference_bench_uses_only_actual_ollama_tags() {
         let mut app = app_with_ollama_models(&["q38-iq2:latest", "q38-iq2:27b", "q38-iq2:27.3b"]);
-        app.ollama_bench_tags = HashSet::from([
-            "q38-iq2:latest".to_string(),
-            "q38-iq2".to_string(),
-            "other:3b".to_string(),
-        ]);
+        app.bench_targets = ["q38-iq2:latest", "q38-iq2", "other:3b"]
+            .map(ollama_target)
+            .to_vec();
 
         assert_eq!(app.installed_bench_models(), vec!["other:3b", "q38-iq2"]);
         let rows: Vec<String> = app
@@ -8529,6 +8677,212 @@ mod tests {
             .map(|row| row.name)
             .collect();
         assert_eq!(rows, vec!["other:3b", "q38-iq2"]);
+    }
+
+    #[test]
+    fn bench_lists_every_provider_and_keeps_equal_names_apart() {
+        let mut app = test_app();
+        app.bench_targets = vec![
+            lmstudio_target("qwen3"),
+            ollama_target("qwen3:latest"),
+            BenchTarget::VLlm {
+                url: "http://localhost:8000".to_string(),
+                model: "Qwen/Qwen3-8B".to_string(),
+            },
+        ];
+
+        assert_eq!(
+            app.installed_bench_models(),
+            vec!["Qwen/Qwen3-8B (vllm)", "qwen3", "qwen3 (lmstudio)"]
+        );
+    }
+
+    #[test]
+    fn bench_worker_runs_each_model_on_its_own_provider() {
+        let config = quality::default_quality_config();
+        let (tx, rx) = mpsc::channel();
+        let targets = [ollama_target("qwen3:latest"), lmstudio_target("qwen3")];
+        let asked = std::sync::Mutex::new(Vec::new());
+
+        run_bench_worker(
+            &targets,
+            &config,
+            &AtomicBool::new(false),
+            &tx,
+            |target, _, _, _| {
+                let mut asked = asked.lock().unwrap();
+                if asked.last() != Some(target) {
+                    asked.push(target.clone());
+                }
+                Ok(fake_response())
+            },
+        );
+
+        assert_eq!(*asked.lock().unwrap(), targets);
+        let done: Vec<(String, String)> = rx
+            .try_iter()
+            .filter_map(|m| match m {
+                BenchMsg::ModelDone(r) => Some((r.model, r.provider)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            done,
+            vec![
+                ("qwen3".to_string(), "ollama".to_string()),
+                ("qwen3 (lmstudio)".to_string(), "lmstudio".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn unloading_an_lmstudio_model_keeps_its_result_but_does_not_run_it() {
+        let path = bench_cache_test_path("lmstudio-unloaded");
+        let mut writer = test_app();
+        writer.bench_targets = vec![lmstudio_target("first")];
+        writer.bench_results = vec![bench_result("first (lmstudio)")];
+        writer.write_bench_cache(&path);
+
+        let mut reader = test_app();
+        reader.bench_targets = vec![lmstudio_target("second")];
+        let loaded = reader.read_bench_cache(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(
+            loaded,
+            BenchCacheLoad::Partial(vec!["second (lmstudio)".to_string()])
+        );
+        assert_eq!(result_models(&reader), vec!["first (lmstudio)"]);
+        assert_eq!(reader.bench_routing[0].model, "first (lmstudio)");
+        let rows: Vec<&str> = reader
+            .bench_model_status
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(rows, vec!["first (lmstudio)", "second (lmstudio)"]);
+        assert!(!reader.bench_is_served("first (lmstudio)"));
+
+        // A full run covers what is served and leaves the other result alone.
+        let included = reader.bench_included_models();
+        assert_eq!(included, vec!["second (lmstudio)"]);
+        reader.keep_results_outside_run(&included);
+        assert_eq!(result_models(&reader), vec!["first (lmstudio)"]);
+
+        // There is nothing to skip on a model no provider serves.
+        reader.bench_selected_row = 0;
+        assert!(!reader.toggle_selected_bench_skip());
+        assert!(reader.bench_skipped.is_empty());
+    }
+
+    #[test]
+    fn ollama_results_survive_while_ollama_is_not_running() {
+        let path = bench_cache_test_path("ollama-stopped");
+        let mut writer = app_with_ollama_models(&["a", "b"]);
+        writer.bench_results = vec![bench_result("a")];
+        writer.bench_skipped.insert("b".to_string());
+        writer.write_bench_cache(&path);
+
+        let mut reader = test_app();
+        reader.bench_targets = vec![lmstudio_target("c")];
+        reader.read_bench_cache(&path);
+        assert_eq!(result_models(&reader), vec!["a"]);
+
+        let mut ollama_back = app_with_ollama_models(&["a", "b"]);
+        let loaded = ollama_back.read_bench_cache(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded, BenchCacheLoad::Complete);
+        assert!(ollama_back.bench_skipped.contains("b"));
+    }
+
+    /// Tick until the discovery thread has answered.
+    fn finish_bench_discovery(app: &mut App) {
+        for _ in 0..500 {
+            app.tick_bench();
+            if !app.bench_discovering() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("bench discovery did not finish");
+    }
+
+    #[test]
+    fn bench_discovery_runs_off_the_ui_thread() {
+        let mut app = test_app();
+        app.show_bench = true;
+        app.bench_results = vec![bench_result("qwen3 (lmstudio)")];
+        let (release, wait) = mpsc::channel::<()>();
+
+        app.start_bench_discovery(BenchAction::RunPending, move || {
+            let _ = wait.recv();
+            vec![lmstudio_target("qwen3")]
+        });
+        app.tick_bench();
+        assert!(app.bench_discovering());
+        assert!(app.installed_bench_models().is_empty());
+
+        release.send(()).unwrap();
+        finish_bench_discovery(&mut app);
+        assert_eq!(app.installed_bench_models(), vec!["qwen3 (lmstudio)"]);
+        assert_eq!(app.bench_model_status.len(), 1);
+        assert_eq!(app.bench_progress, "Every model has a result (I to re-run)");
+    }
+
+    #[test]
+    fn closing_the_bench_view_drops_the_discovery_in_flight() {
+        let mut app = test_app();
+        app.show_bench = true;
+        app.start_bench_discovery(BenchAction::Rerun, || vec![lmstudio_target("qwen3")]);
+
+        app.close_bench();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        app.tick_bench();
+
+        assert!(!app.bench_discovering());
+        assert!(!app.bench_running);
+        assert!(app.bench_targets.is_empty());
+    }
+
+    #[test]
+    fn without_a_served_model_the_bench_says_so_and_names_lmstudio() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = test_app();
+        app.show_bench = true;
+        app.start_bench_discovery(BenchAction::Rerun, Vec::new);
+        finish_bench_discovery(&mut app);
+
+        assert!(!app.bench_running);
+        assert_eq!(app.bench_progress, "No running provider serves a model");
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).expect("terminal");
+        terminal
+            .draw(|frame| crate::tui_ui::draw(frame, &mut app))
+            .expect("frame");
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("load one in LM Studio"), "{screen}");
+        assert!(!screen.contains("No Ollama models found"), "{screen}");
+    }
+
+    #[test]
+    fn o_includes_a_listed_lmstudio_model() {
+        let mut app = bench_app_with_list();
+        app.bench_targets.push(lmstudio_target("llama-3.1-8b"));
+        app.bench_model_status = app.bench_status_rows(1);
+        app.search_query = "llama".to_string();
+        app.filtered_fits = vec![0];
+
+        assert_eq!(
+            app.bench_listed_models(),
+            Some(vec![
+                "llama-3.1-8b (lmstudio)".to_string(),
+                "llama3.1:8b".to_string()
+            ])
+        );
     }
 
     #[test]
@@ -8564,11 +8918,11 @@ mod tests {
         let config = quality::default_quality_config();
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-        let models = vec!["a".to_string(), "b".to_string()];
+        let models = vec![ollama_target("a"), ollama_target("b")];
         let calls_on_b = std::sync::atomic::AtomicUsize::new(0);
 
-        run_bench_worker(&models, &config, &cancel, &tx, |model, _, _, _| {
-            if model == "b" {
+        run_bench_worker(&models, &config, &cancel, &tx, |target, _, _, _| {
+            if target.model() == "b" {
                 calls_on_b.fetch_add(1, Ordering::Relaxed);
                 cancel.store(true, Ordering::Relaxed);
             }
@@ -8596,7 +8950,7 @@ mod tests {
         let config = quality::default_quality_config();
         let cancel = AtomicBool::new(false);
         let (tx, rx) = mpsc::channel();
-        let models = vec!["a".to_string(), "b".to_string()];
+        let models = vec![ollama_target("a"), ollama_target("b")];
 
         run_bench_worker(&models, &config, &cancel, &tx, |_, _, _, _| {
             Ok(fake_response())
@@ -8943,7 +9297,7 @@ mod tests {
 
         let included = app.bench_included_models();
         assert_eq!(included, vec!["a", "c"]);
-        app.keep_only_skipped_results(&included);
+        app.keep_results_outside_run(&included);
         assert_eq!(result_models(&app), vec!["b"]);
     }
 
@@ -9126,7 +9480,7 @@ mod tests {
         assert!(app.bench_skipped.is_empty());
         assert_eq!(
             app.bench_progress,
-            "The main list shows no installed Ollama model"
+            "The main list shows no model a running provider serves"
         );
     }
 
@@ -9342,12 +9696,18 @@ mod tests {
         let full = long_response();
         assert!(full.chars().count() > BENCH_PREVIEW_CHARS);
 
-        run_bench_worker(&["a".to_string()], &config, &cancel, &tx, |_, _, _, _| {
-            Ok(quality::InferenceResponse {
-                text: full.clone(),
-                ..fake_response()
-            })
-        });
+        run_bench_worker(
+            &[ollama_target("a")],
+            &config,
+            &cancel,
+            &tx,
+            |_, _, _, _| {
+                Ok(quality::InferenceResponse {
+                    text: full.clone(),
+                    ..fake_response()
+                })
+            },
+        );
 
         let msgs: Vec<BenchMsg> = rx.try_iter().collect();
         let sent: Vec<(&quality::QualityResult, &String)> = msgs
@@ -9397,9 +9757,13 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let (tx, rx) = mpsc::channel();
 
-        run_bench_worker(&["a".to_string()], &config, &cancel, &tx, |_, _, _, _| {
-            Err("boom".to_string())
-        });
+        run_bench_worker(
+            &[ollama_target("a")],
+            &config,
+            &cancel,
+            &tx,
+            |_, _, _, _| Err("boom".to_string()),
+        );
 
         let failed = rx
             .try_iter()
@@ -9548,7 +9912,7 @@ mod tests {
         }
         app.bench_skipped.insert("b".to_string());
 
-        app.keep_only_skipped_results(&["a".to_string()]);
+        app.keep_results_outside_run(&["a".to_string()]);
 
         assert_eq!(app.bench_full_response("a", 0, "answer of a"), None);
         assert_eq!(
@@ -9609,7 +9973,7 @@ mod tests {
 
         // An uninstalled model takes its responses with it.
         writer.installed.ollama = ["a".to_string()].into_iter().collect();
-        writer.ollama_bench_tags = ["a".to_string()].into_iter().collect();
+        writer.bench_targets = vec![ollama_target("a")];
         let _ = writer.read_bench_cache(&path);
         let _ = std::fs::remove_file(&path);
         assert!(!writer.bench_responses.contains_key("b"));
