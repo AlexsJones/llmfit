@@ -254,7 +254,6 @@ llmfit cluster init --kubernetes     # 或 --ray-url http://<head>:8265
 llmfit cluster plan GLM-5.3
 ```
 
-> **预览。** 集群模式为新功能；Ray 发现目前仅针对模拟的 Ray Dashboard（mock）测试过。
 
 参见[集群指南](docs/cluster.md)，了解操作步骤、副本布局以及当前的已知限制。
 
