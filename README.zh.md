@@ -23,6 +23,16 @@
 
 探索你的硬件能轻松运行哪些开源大语言模型（LLM）。`llmfit` 会检查你的 CPU、系统 RAM、GPU、显存（VRAM）以及加速器配置，推荐支持各类主流量化格式的模型。
 
+**🖧 新功能：集群模式 — 在启动之前，先规划你的 GPU 集群该跑什么。** 将 llmfit 指向 Kubernetes 集群（`llmfit cluster init --kubernetes`）、Ray Dashboard，或手写的 `cluster.toml`。它会把某个模型家族中可由 vLLM 服务的各变体与当前空闲的 GPU 做匹配排序，把单个模型铺开为多副本，或把多个不同模型打包到同一批节点上，并展示每个模型占用哪些 GPU 以及预估的并发会话数。在 TUI 中按 `K`，或运行 `llmfit cluster plan <family>`、`llmfit cluster place -w <model> -w <model>`。[阅读集群指南 →](docs/cluster.md)
+
+<p align="center">
+  <img src="assets/cluster.gif" alt="集群规划：搜索 GLM-5.3，在 8 节点 B200 资源池中对其各变体排序并铺开为多副本，再加入另外两个模型共享 GPU">
+</p>
+
+<p align="center">
+  <img src="assets/cluster-plan-several.png" alt="集群规划页面：三个模型共享一个集群，网格中每块 GPU 标注其承载的模型字母与副本编号" width="900">
+</p>
+
 **📊 新功能：基准测试与共享 — 来自你机器的真实数据，让所有人的估算更准确。** 下载模型、运行服务并在你的硬件上实测真实 tok/s — 然后直接从 TUI 将结果以 PR 形式贡献回项目。无需 `gh` CLI，也无需第三方账号。每次测试都会先保存在本地，你自己的实测数据会替换适配表中的估算值，每条合并的提交都会随下一个版本发布：相同硬件的用户无需自己运行基准测试，就能获得实测 `✓` 数据。[按步骤查看基准测试指南 →](docs/benchmarking.md)
 
 ![llmfit demo: searching for a model, simulating different hardware, and planning a deployment](assets/demo.gif)
@@ -56,7 +66,7 @@
 |  |  |
 |---|---|
 | **入门指南** | [安装](#安装) · [使用](#使用) · [工作原理](#工作原理) |
-| **功能指南** | [TUI 指南](docs/tui.md) · [基准测试分步指南](docs/benchmarking.md) · [CLI 与自动化](docs/cli.md) · [运行时提供商](docs/providers.md) · [OpenClaw 集成](docs/openclaw.md) |
+| **功能指南** | [TUI 指南](docs/tui.md) · [基准测试分步指南](docs/benchmarking.md) · [CLI 与自动化](docs/cli.md) · [集群模式](docs/cluster.md) · [运行时提供商](docs/providers.md) · [OpenClaw 集成](docs/openclaw.md) |
 | **技术参考** | [完整工作原理](docs/how-it-works.md) · [平台与 GPU 支持](docs/platform-support.md) · [JSON 输出约定](docs/json-output.md) · [自定义模型](docs/custom-models.md) · [开发指南](docs/development.md) |
 | **项目信息** | [参与贡献](#参与贡献) · [其他替代方案](#其他替代方案) · [代码签名](#代码签名) · [开源许可证](#开源许可证) |
 
@@ -240,6 +250,18 @@ llmfit serve                  # 启动 API 与 Web 用户界面
 ```
 
 完整参考：[CLI 与自动化](docs/cli.md)。
+
+### 集群模式
+
+在多台机器上启动 vLLM 之前，先确认哪些模型装得下。llmfit 会读取 Kubernetes 集群、Ray Dashboard 或手写的 `cluster.toml`，且不会启动或调度任何东西。
+
+```sh
+llmfit cluster init --kubernetes     # 或 --ray-url http://<head>:8265
+llmfit cluster plan GLM-5.3
+```
+
+
+参见[集群指南](docs/cluster.md)，了解操作步骤、副本布局以及当前的已知限制。
 
 ---
 
