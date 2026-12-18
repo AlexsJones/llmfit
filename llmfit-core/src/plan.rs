@@ -2,30 +2,10 @@ use crate::fit::{
     CalcConfig, FIT_GOOD_MAX_RATIO, FIT_PERFECT_MAX_RATIO, FitLevel, RunMode, score_fit,
 };
 use crate::hardware::{GpuBackend, SystemSpecs};
-use crate::models::{KvQuant, LlmModel, is_gguf_quant_label, quant_bpp, quant_speed_multiplier};
-
-const SUPPORTED_QUANTS: &[&str] = &[
-    "F32",
-    "F16",
-    "BF16",
-    "Q8_0",
-    "Q6_K",
-    "Q5_K_M",
-    "Q4_K_M",
-    "Q4_0",
-    "Q3_K_M",
-    "Q2_K",
-    "MXFP4",
-    "MXFP8",
-    "mlx-8bit",
-    "mlx-4bit",
-    "AWQ-4bit",
-    "AWQ-8bit",
-    "GPTQ-Int4",
-    "GPTQ-Int8",
-    "AutoRound-4bit",
-    "AutoRound-8bit",
-];
+use crate::models::{
+    KvQuant, LlmModel, canonical_quant_label, is_gguf_quant_label, quant_bpp,
+    quant_speed_multiplier,
+};
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PlanRequest {
@@ -140,47 +120,17 @@ pub struct PlanEstimate {
     pub kv_alternatives: Vec<KvQuantAlternative>,
 }
 
+/// Canonical spelling of a `--quant` label, or `None` when the estimator
+/// cannot price it.
+///
+/// Delegates to the model layer so the accepted set is exactly the set
+/// [`quant_bpp`] sizes. Any label in that set can be asked for explicitly,
+/// including the native formats a model can declare (`NVFP4`, `I2_S`, `TQ2_0`,
+/// the `UD-Q*` variants). A catalog label with no sizing arm keeps the
+/// pre-existing fallback pricing and stays rejected here - `AutoRound-2bit` and
+/// `GPTQ-Int2` are still refused rather than priced as a different quant.
 pub fn normalize_quant(quant: &str) -> Option<String> {
-    let trimmed = quant.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    if trimmed.eq_ignore_ascii_case("mlx-4bit") {
-        return Some("mlx-4bit".to_string());
-    }
-    if trimmed.eq_ignore_ascii_case("mlx-8bit") {
-        return Some("mlx-8bit".to_string());
-    }
-
-    // AWQ quantization formats
-    if trimmed.eq_ignore_ascii_case("awq-4bit") {
-        return Some("AWQ-4bit".to_string());
-    }
-    if trimmed.eq_ignore_ascii_case("awq-8bit") {
-        return Some("AWQ-8bit".to_string());
-    }
-    // GPTQ quantization formats
-    if trimmed.eq_ignore_ascii_case("gptq-int4") {
-        return Some("GPTQ-Int4".to_string());
-    }
-    if trimmed.eq_ignore_ascii_case("gptq-int8") {
-        return Some("GPTQ-Int8".to_string());
-    }
-    // AutoRound quantization formats
-    if trimmed.eq_ignore_ascii_case("autoround-4bit") {
-        return Some("AutoRound-4bit".to_string());
-    }
-    if trimmed.eq_ignore_ascii_case("autoround-8bit") {
-        return Some("AutoRound-8bit".to_string());
-    }
-
-    let upper = trimmed.to_uppercase();
-    if SUPPORTED_QUANTS.contains(&upper.as_str()) {
-        Some(upper)
-    } else {
-        None
-    }
+    canonical_quant_label(quant).map(str::to_string)
 }
 
 fn estimate_tps(
@@ -1034,19 +984,56 @@ mod tests {
 
     #[test]
     fn test_normalize_quant_all_supported() {
-        for q in SUPPORTED_QUANTS {
-            if q.starts_with("mlx-")
-                || q.starts_with("AWQ-")
-                || q.starts_with("GPTQ-")
-                || q.starts_with("AutoRound-")
-            {
-                continue; // handled by case-insensitive paths
-            }
+        // Every label the estimator can size is accepted in any ASCII case, so
+        // the flag never refuses a label another surface prints.
+        for q in crate::models::QUANT_LABELS {
             assert_eq!(
                 normalize_quant(&q.to_lowercase()),
                 Some(q.to_string()),
                 "lowercase '{}' should normalize",
                 q
+            );
+            assert_eq!(
+                normalize_quant(q),
+                Some(q.to_string()),
+                "canonical '{}' should normalize",
+                q
+            );
+        }
+    }
+
+    #[test]
+    fn test_normalize_quant_accepts_labels_plan_prints() {
+        // `plan` prices a model at its catalog quantization. Labels that only
+        // reach the catalog through non-K-quant repos used to print but be
+        // refused as `--quant` overrides. The labels themselves were sized in
+        // #1328; this follows up by letting the flag name them.
+        for label in [
+            "NVFP4",
+            "I2_S",
+            "TQ2_0",
+            "TQ1_0",
+            "UD-Q4_K_S",
+            "AutoRound-6bit",
+        ] {
+            assert_eq!(normalize_quant(label), Some(label.to_string()));
+            assert_eq!(
+                normalize_quant(&label.to_lowercase()),
+                Some(label.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn test_normalize_quant_rejects_unpriced_labels() {
+        // No `quant_bpp` arm sizes these, so accepting them would silently
+        // price the model at the 0.58 bytes/param fallback.
+        for label in ["Q4_K_S", "TQ3_0", "not-a-quant"] {
+            assert_eq!(
+                normalize_quant(label),
+                None,
+                "'{}' has no sizing arm",
+                label
             );
         }
     }
@@ -1071,6 +1058,32 @@ mod tests {
         assert_eq!(plan.quantization, "Q4_K_M");
         assert!(!plan.run_paths.is_empty());
         assert!(plan.minimum.ram_gb > 0.0);
+    }
+
+    #[test]
+    fn test_plan_accepts_the_label_its_default_path_prints() {
+        // The default path prices the model at its catalog quantization and
+        // prints that label. Asking for the printed label explicitly must
+        // select the same plan instead of failing as unsupported (NVFP4 is
+        // printed as the default but `--quant NVFP4` was refused).
+        let mut model = test_model();
+        model.quantization = "NVFP4".to_string();
+        let request = |quant: Option<&str>| PlanRequest {
+            context: 8192,
+            quant: quant.map(str::to_string),
+            target_tps: None,
+            kv_quant: None,
+        };
+
+        let default_plan =
+            estimate_model_plan(&model, &request(None), &test_specs()).expect("default plan");
+        let explicit_plan = estimate_model_plan(&model, &request(Some("NVFP4")), &test_specs())
+            .expect("explicit plan");
+
+        assert_eq!(default_plan.quantization, "NVFP4");
+        assert_eq!(explicit_plan.quantization, default_plan.quantization);
+        assert_eq!(explicit_plan.disk_size_gb, default_plan.disk_size_gb);
+        assert_eq!(explicit_plan.minimum.vram_gb, default_plan.minimum.vram_gb);
     }
 
     #[test]
@@ -2488,6 +2501,36 @@ mod tests {
             gpu_path_memory_gb(&wide, "Q5_K_M", 20.0, &specs),
             20.0 - half_weights
         );
+    }
+
+    // Unsloth's `UD-Q*` labels and ggml's ternary `TQ*_0` types are GGUF
+    // labels too, so they leave the untied input embedding on the CPU like
+    // `Q4_K_M` does. `UD-Q4_K_M` and `Q4_K_M` are both 0.58 bytes/param, so
+    // they must agree on the GPU-path VRAM.
+    #[test]
+    fn test_plan_gpu_path_treats_all_gguf_quant_labels_alike() {
+        let catalog = crate::models::ModelDatabase::embedded()
+            .get_all_models()
+            .iter()
+            .find(|m| m.name == "Qwen/Qwen3.8-27B")
+            .expect("catalog is missing Qwen/Qwen3.8-27B")
+            .clone();
+        let specs = test_specs();
+        let untied = LlmModel {
+            tie_word_embeddings: Some(false),
+            ..catalog
+        };
+        let q4 = gpu_path_memory_gb(&untied, "Q4_K_M", 20.0, &specs);
+        let ud_q4 = gpu_path_memory_gb(&untied, "UD-Q4_K_M", 20.0, &specs);
+        assert_eq!(ud_q4, q4);
+        assert!(q4 < 20.0, "the input embedding should leave VRAM: {q4}");
+        for tq in ["TQ1_0", "TQ2_0"] {
+            let gb = gpu_path_memory_gb(&untied, tq, 20.0, &specs);
+            assert!(
+                gb < 20.0,
+                "{tq} should leave the input embedding off VRAM: {gb}"
+            );
+        }
     }
 
     #[test]

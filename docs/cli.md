@@ -479,8 +479,14 @@ llmfit --json fit -n 10 --codes
 `disk_size_gb` excludes KV cache, inference buffers, and download scratch.
 MoE models include all stored experts. `fit`, `recommend`, and `info` report
 disk size at their selected `best_quant`; `plan` uses `--quant` or the model's
-catalog default. Compare the same quantization when comparing these outputs.
-The estimate uses the existing parameter-count and quantization formula, so
-actual downloaded files and auxiliary assets can differ.
+catalog default. `--quant` accepts any label the estimator has a sizing rule
+for — the K-quant ladder, the `mlx-*`, `AWQ-*`, `GPTQ-*` and `AutoRound-*`
+families, plus native formats such as `NVFP4`, `I2_S`, `TQ2_0` and the `UD-Q*`
+variants. A label without a sizing rule is rejected rather than silently priced
+as a default 4-bit; that includes the catalog labels `AutoRound-2bit` and
+`GPTQ-Int2`, which keep their existing fallback sizing in every surface.
+Compare the same quantization when comparing these outputs. The estimate uses
+the existing parameter-count and quantization formula, so actual downloaded
+files and auxiliary assets can differ.
 
 ---
