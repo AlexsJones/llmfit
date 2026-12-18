@@ -3845,7 +3845,8 @@ fn draw_download_provider_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) 
 
 /// Keys that choose what the bench runs, shown on the footer row above the
 /// key bar (free in the bench view) so that `o` and its count stay visible on
-/// an 80-column terminal. Space names what it does to the selected model, and
+/// an 80-column terminal. Space names what it does to the selected model
+/// (`x` takes its place on a model that is not running), and
 /// `o` how many models it would include (left out when it would change
 /// nothing). `None` outside the results table, during a run, or when no key
 /// applies.
@@ -3862,9 +3863,11 @@ pub(crate) fn bench_selection_keys(app: &App) -> Option<String> {
     }
     let mut keys = Vec::new();
     match app.bench_model_status.get(app.bench_selected_row) {
+        // Not served any more: a run leaves it out, and `x` drops its row.
+        Some(m) if !app.bench_is_served(&m.name) => keys.push("x:forget".to_string()),
         Some(m) if app.bench_skipped.contains(&m.name) => keys.push("Space:include".to_string()),
-        Some(m) if app.bench_is_served(&m.name) => keys.push("Space:skip".to_string()),
-        _ => {}
+        Some(_) => keys.push("Space:skip".to_string()),
+        None => {}
     }
     if app.bench_has_pending() {
         keys.push("c:run pending".to_string());
@@ -3906,7 +3909,7 @@ pub(crate) fn status_keys_and_mode(app: &App) -> (String, String) {
                         if app.bench_show_detail {
                             " j/k:scroll  Enter/q:close detail  r:routing".to_string()
                         } else {
-                            // Space, `c` and `o` are on the row above
+                            // Space, `x`, `c` and `o` are on the row above
                             // (`bench_selection_keys`).
                             " j/k:select  Enter:detail  r:routing  I:rerun  q:back".to_string()
                         }
