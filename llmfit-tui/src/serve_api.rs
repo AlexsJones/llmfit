@@ -1092,13 +1092,12 @@ async fn concurrency_estimate(
         Some(c) => vec![c],
         None => llmfit_core::concurrency::DEFAULT_CONTEXT_LADDER.to_vec(),
     };
-    let estimate = llmfit_core::concurrency::estimate_concurrency(
-        &fit.model,
-        fit.memory_available_gb,
+    let estimate = llmfit_core::concurrency::estimate_fit_concurrency(
+        &fit,
+        &specs,
         &quant,
         kv,
         &contexts,
-        fit.run_mode,
         state.context_limit,
     );
 
