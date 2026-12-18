@@ -1938,6 +1938,24 @@ fn cluster_plan_unknown_family_suggests_close_names() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn cluster_concurrency_counts_replicated_kv_heads() {
+    let (home, kubectl) = saved_b200_cluster("concurrency-tp");
+    let result = json_stdout(llmfit_with_home(&home, &kubectl).args([
+        "--json",
+        "--cluster",
+        "concurrency",
+        "Qwen/Qwen3-32B",
+        "--context",
+        "4096",
+    ]));
+    let _ = fs::remove_dir_all(&home);
+
+    // TP=64 gives each rank one of 8 KV heads: 8 copies of the 1 GiB cache.
+    assert_eq!(result["estimate"]["ladder"][0]["per_session_kv_gb"], 8.0);
+}
+
 /// `--nodes` narrows the pool but it is still the saved cluster: the JSON
 /// keeps its name and Ray port.
 #[cfg(unix)]
