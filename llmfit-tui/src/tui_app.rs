@@ -3643,7 +3643,7 @@ impl App {
         self.show_plan = false;
         self.show_downloads = false;
         self.show_benchmarks = false;
-        self.show_bench = false;
+        self.close_bench();
         self.show_cluster_plan = true;
         self.input_mode = InputMode::ClusterPlan;
         self.cluster_plan_family_active = false;
@@ -6370,13 +6370,30 @@ impl App {
             Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
         };
         self.bench_discovery_rx = None;
+        let cache = Self::bench_cache_path();
+        self.apply_bench_discovery(then, targets, cache.as_deref());
+    }
+
+    /// The served models are known: do `then` with them. `cache` is the
+    /// cache file, when there is a place for one.
+    fn apply_bench_discovery(
+        &mut self,
+        then: BenchAction,
+        targets: Vec<BenchTarget>,
+        cache: Option<&std::path::Path>,
+    ) {
         self.bench_targets = targets;
 
         if then == BenchAction::Open {
-            let load = self.load_bench_cache();
+            let load = cache.map_or(BenchCacheLoad::Unusable, |path| self.read_bench_cache(path));
             self.show_or_start_bench(load);
         } else {
-            self.drop_removed_bench_models();
+            // Nothing else saves when no run follows.
+            if self.drop_removed_bench_models()
+                && let Some(path) = cache
+            {
+                self.write_bench_cache(path);
+            }
             let roles_total = quality::default_quality_config().roles.len();
             self.bench_model_status = self.bench_status_rows(roles_total);
             if then == BenchAction::Rerun {
@@ -6660,8 +6677,8 @@ impl App {
     }
 
     /// Forget the results, responses and skip choices of removed models, and
-    /// take them out of the routing.
-    fn drop_removed_bench_models(&mut self) {
+    /// take them out of the routing; false when there was none.
+    fn drop_removed_bench_models(&mut self) -> bool {
         let removed: HashSet<String> = self
             .bench_results
             .iter()
@@ -6674,10 +6691,12 @@ impl App {
         self.bench_results.retain(|r| !removed.contains(&r.model));
         self.bench_responses.retain(|m, _| !removed.contains(m));
         self.bench_skipped.retain(|m| !removed.contains(m));
-        if !removed.is_empty() {
-            self.bench_routing = quality::compute_routing(&self.bench_results);
-            self.bench_runner_ups = quality::compute_runner_ups(&self.bench_results);
+        if removed.is_empty() {
+            return false;
         }
+        self.bench_routing = quality::compute_routing(&self.bench_results);
+        self.bench_runner_ups = quality::compute_runner_ups(&self.bench_results);
+        true
     }
 
     /// The best model of each role by provider, as `(role, model id)`: what
@@ -6768,13 +6787,6 @@ impl App {
         .is_ok()
         {
             let _ = std::fs::rename(&tmp, path);
-        }
-    }
-
-    fn load_bench_cache(&mut self) -> BenchCacheLoad {
-        match Self::bench_cache_path() {
-            Some(path) => self.read_bench_cache(&path),
-            None => BenchCacheLoad::Unusable,
         }
     }
 
@@ -9011,7 +9023,7 @@ mod tests {
     }
 
     #[test]
-    fn c_takes_a_removed_model_out_of_the_routing_with_nothing_left_to_run() {
+    fn c_forgets_a_removed_model_in_the_routing_and_the_cache_with_nothing_left_to_run() {
         let mut app = app_with_ollama_models(&["a", "b"]);
         app.show_bench = true;
         let mut best = bench_result("a");
@@ -9021,13 +9033,52 @@ mod tests {
         app.bench_runner_ups = quality::compute_runner_ups(&app.bench_results);
         assert_eq!(app.bench_routing[0].model, "a");
 
-        app.start_bench_discovery(BenchAction::RunPending, || vec![ollama_target("b")]);
-        finish_bench_discovery(&mut app);
+        let path = bench_cache_test_path("removal-found-by-c");
+        app.write_bench_cache(&path);
+
+        app.apply_bench_discovery(
+            BenchAction::RunPending,
+            vec![ollama_target("b")],
+            Some(&path),
+        );
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
 
         assert!(!app.bench_running);
         assert_eq!(result_models(&app), vec!["b"]);
         assert_eq!(app.bench_routing[0].model, "b");
         assert!(app.bench_runner_ups.iter().all(|r| r.model != "a"));
+        // The cache file forgets the model as well.
+        let saved_models = |key: &str| -> Vec<String> {
+            saved[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["model"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(saved_models("results"), vec!["b"]);
+        assert_eq!(saved_models("routing"), vec!["b"]);
+    }
+
+    #[test]
+    fn opening_the_cluster_plan_drops_the_discovery_in_flight() {
+        let mut app = test_app();
+        app.show_bench = true;
+        // Nothing would be pending, so an answer that got through would
+        // only show: this test starts no run either way.
+        app.bench_results = vec![bench_result("qwen3 (lmstudio)")];
+        app.start_bench_discovery(BenchAction::RunPending, || vec![lmstudio_target("qwen3")]);
+
+        app.open_cluster_plan();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        app.tick_bench();
+
+        assert!(!app.show_bench);
+        assert!(!app.bench_discovering());
+        assert!(app.bench_targets.is_empty());
+        assert!(app.bench_model_status.is_empty());
     }
 
     #[test]
