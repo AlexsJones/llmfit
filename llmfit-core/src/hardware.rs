@@ -123,9 +123,11 @@ pub struct SystemSpecs {
     /// unified memory reports the *total* pool.
     ///
     /// On discrete GPUs, the VRAM free right now pooled across every card
-    /// (`GpuInfo::free_vram_gb`), the counterpart of `available_ram_gb`.
-    /// `None` when any detected GPU does not report it, and after a hardware
-    /// override, since simulated hardware has nothing resident on it.
+    /// with a capacity reading (`GpuInfo::free_vram_gb`), the counterpart of
+    /// `available_ram_gb`. `None` when any such card does not report it, and
+    /// after a hardware override, since simulated hardware has nothing
+    /// resident on it. Visibility-only devices (Hailo NPUs) are pooled out,
+    /// as they are out of the capacity total.
     pub gpu_available_gb: Option<f64>,
     pub gpu_name: Option<String>,
     pub gpu_count: u32,
@@ -3342,11 +3344,22 @@ pub const NVIDIA_SMI_PCIE_QUERY: &str = "--query-gpu=index,pcie.link.gen.current
 /// pools capacity. All-or-nothing: if one card does not report a figure the
 /// sum would understate what is free, so callers get `None` and fall back to
 /// total capacity.
+///
+/// Devices with no capacity reading at all — visibility-only accelerators
+/// such as Hailo NPUs — take no part in the pool, exactly as
+/// `total_gpu_vram_gb` leaves them out of the capacity sum: a card that
+/// cannot hold a model must not discard the free-memory figure of the cards
+/// that can (review on PR #1420).
 pub(crate) fn pooled_free_vram_gb(gpus: &[GpuInfo]) -> Option<f64> {
-    if gpus.is_empty() {
+    let pooled: Vec<Option<f64>> = gpus
+        .iter()
+        .filter(|g| g.vram_gb.is_some())
+        .map(|g| g.free_vram_gb)
+        .collect();
+    if pooled.is_empty() {
         return None;
     }
-    gpus.iter().map(|g| g.free_vram_gb).sum()
+    pooled.into_iter().sum()
 }
 
 /// Format the unified-memory GPU line. When the GPU-available figure is known
@@ -4845,6 +4858,57 @@ mod tests {
         );
         assert_eq!(
             pooled_free_vram_gb(&[gpu("RX 7900 XT", Some(3.9)), gpu("Arc A770", None)]),
+            None
+        );
+    }
+
+    // Visibility-only devices (Hailo NPUs) have no capacity reading, so they
+    // take no part in the free pool, exactly as they are left out of
+    // `total_gpu_vram_gb`. A busy discrete GPU beside a Hailo card keeps its
+    // free-memory figure instead of falling back to total capacity, while a
+    // silent card that can hold a model still vetoes the pool.
+    #[test]
+    fn pooled_free_vram_ignores_visibility_only_devices() {
+        let gpu =
+            |name: &str, vram_gb: Option<f64>, backend: GpuBackend, free: Option<f64>| GpuInfo {
+                name: name.to_string(),
+                vram_gb,
+                backend,
+                count: 1,
+                unified_memory: false,
+                free_vram_gb: free,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: Vec::new(),
+            };
+
+        // A Hailo entry beside a busy discrete GPU must not discard the
+        // GPU's free reading.
+        assert_eq!(
+            pooled_free_vram_gb(&[
+                gpu("NVIDIA RTX 4090", Some(24.0), GpuBackend::Cuda, Some(3.5)),
+                gpu("Hailo-10H AI Processor", None, GpuBackend::Hailo, None),
+            ]),
+            Some(3.5)
+        );
+
+        // An all-visibility-only list reports no figure, not a claimed zero.
+        assert_eq!(
+            pooled_free_vram_gb(&[gpu("Hailo-8 AI Processor", None, GpuBackend::Hailo, None)]),
+            None
+        );
+
+        // The exemption does not weaken all-or-nothing for real cards.
+        assert_eq!(
+            pooled_free_vram_gb(&[
+                gpu("NVIDIA RTX 4090", Some(24.0), GpuBackend::Cuda, Some(3.5)),
+                gpu(
+                    "AMD Radeon RX 7900 XTX",
+                    Some(24.0),
+                    GpuBackend::Vulkan,
+                    None
+                ),
+                gpu("Hailo-8 AI Processor", None, GpuBackend::Hailo, None),
+            ]),
             None
         );
     }
