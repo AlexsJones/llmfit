@@ -1019,6 +1019,29 @@ impl ModelFit {
         let choose_quant = |pool: f64| {
             best_quant_for_runtime_budget(model, runtime, quant_budget(pool), estimation_ctx)
         };
+        // On a discrete GPU, llama.cpp keeps an untied model's input embedding
+        // in system RAM, so it does not count against VRAM. `plan` sizes its
+        // GPU path the same way.
+        let llama_cpp_gguf = uses_llama_cpp_gguf(model, runtime);
+        let llama_gpu_mem = |quant: &str, ctx: u32| {
+            let mem = model.estimate_memory_gb(quant, ctx);
+            crate::plan::gpu_path_memory_gb(model, quant, mem, system)
+        };
+        let llama_gpu_quant = |pool: f64| {
+            LlmModel::best_quant_for_budget_sized(
+                quant_budget(pool),
+                estimation_ctx,
+                quant_hierarchy_for(model, runtime),
+                llama_gpu_mem,
+            )
+        };
+        let choose_vram_quant = |pool: f64| {
+            if llama_cpp_gguf {
+                llama_gpu_quant(pool).map(|(quant, required)| (quant.to_string(), required))
+            } else {
+                choose_quant(pool)
+            }
+        };
 
         // The quant and offloaded RAM the MoE offload path settled on, if it ran.
         let mut moe_offload_choice: Option<(&str, f64)> = None;
@@ -1380,7 +1403,7 @@ impl ModelFit {
                     // Load every expert at the best quant that fits, else offload experts.
                     // Many runtimes (llama.cpp, Ollama) load ALL experts into VRAM when
                     // the quantized model file fits, avoiding DDR bandwidth bottleneck.
-                    if let Some((best_q, best_mem)) = choose_quant(system_vram) {
+                    if let Some((best_q, best_mem)) = choose_vram_quant(system_vram) {
                         notes.push("GPU: all MoE experts loaded into VRAM".to_string());
                         notes.push(format!(
                             "MoE: all {} experts in VRAM at {} ({:.1} GB)",
@@ -1402,7 +1425,7 @@ impl ModelFit {
                         moe_offload_choice = choice;
                         (mode, required, available)
                     }
-                } else if let Some((_, best_mem)) = choose_quant(system_vram) {
+                } else if let Some((_, best_mem)) = choose_vram_quant(system_vram) {
                     notes.push("GPU: model loaded into VRAM".to_string());
                     (RunMode::Gpu, best_mem, system_vram)
                 } else if let Some((_, best_mem)) = choose_quant(system.available_ram_gb) {
@@ -1494,8 +1517,13 @@ impl ModelFit {
         } else {
             let budget = quant_budget(mem_available);
             let hierarchy = quant_hierarchy_for(model, runtime);
-            model
-                .best_quant_for_budget_with(budget, estimation_ctx, hierarchy)
+            let picked = if run_mode == RunMode::Gpu && llama_cpp_gguf {
+                // Sized as the GPU path above picked it.
+                llama_gpu_quant(mem_available)
+            } else {
+                model.best_quant_for_budget_with(budget, estimation_ctx, hierarchy)
+            };
+            picked
                 .or_else(|| {
                     // Fall back to GGUF hierarchy if MLX quants don't fit
                     if runtime == InferenceRuntime::Mlx {
@@ -1650,6 +1678,9 @@ impl ModelFit {
                         .unwrap_or_else(|| model.estimate_memory_gb(&best_quant_str, 0)),
                     1.0,
                 )],
+                (None, RunMode::Gpu) if llama_cpp_gguf => {
+                    vec![(llama_gpu_mem(&best_quant_str, 0), 1.0)]
+                }
                 _ => vec![(model.estimate_memory_gb(&best_quant_str, 0), 1.0)],
             };
             stages
@@ -2035,6 +2066,13 @@ fn moe_memory_for_quant(model: &LlmModel, quant: &str) -> Option<(f64, f64)> {
     let offloaded_ram = (inactive_params * bpp) / (1024.0 * 1024.0 * 1024.0);
 
     Some((active_vram, offloaded_ram))
+}
+
+/// Whether llama.cpp sizing applies to the model's GGUF weights.
+pub(crate) fn uses_llama_cpp_gguf(model: &LlmModel, runtime: InferenceRuntime) -> bool {
+    runtime == InferenceRuntime::LlamaCpp
+        && model.format == models::ModelFormat::Gguf
+        && !model.is_prequantized()
 }
 
 /// The quantization ladder to search for a model on a runtime.
@@ -4194,12 +4232,14 @@ mod tests {
         // charged that figure whatever quant it picked: Q5_K_M on 24 GB and
         // Q6_K on 28 GB were rated at 15.6 GB, and 15.6 GB itself was 100%.
         let db = models::ModelDatabase::embedded();
-        let model = db
+        let mut model = db
             .get_all_models()
             .iter()
             .find(|m| m.name == "Qwen/Qwen3-30B-A3B")
             .expect("catalog is missing Qwen/Qwen3-30B-A3B")
             .clone();
+
+        model.tie_word_embeddings = None;
 
         for vram in [12.6, 15.6, 24.0, 28.0] {
             let fit = ModelFit::analyze(
@@ -4219,6 +4259,22 @@ mod tests {
             );
             assert_ne!(fit.fit_level, FitLevel::TooTight, "{vram} GB");
         }
+
+        // llama.cpp keeps an untied model's input embedding in system RAM, so
+        // on 26 GB every expert loads at Q6_K, sized without that table. A
+        // model whose tying is unknown stays at Q5_K_M there.
+        let untied = LlmModel {
+            tie_word_embeddings: Some(false),
+            ..model.clone()
+        };
+        let system = test_system_with_gpu(64.0, 26.0, "NVIDIA GeForce RTX 4090");
+        assert_eq!(ModelFit::analyze(&model, &system).best_quant, "Q5_K_M");
+        let fit = ModelFit::analyze(&untied, &system);
+        assert_eq!(fit.run_mode, RunMode::Gpu);
+        assert_eq!(fit.best_quant, "Q6_K");
+        let need = untied.estimate_memory_gb("Q6_K", fit.effective_context_length);
+        let gpu_need = crate::plan::gpu_path_memory_gb(&untied, "Q6_K", need, &system);
+        assert_eq!(fit.memory_required_gb, gpu_need);
 
         // Unified memory: Qwen3.5-122B-A10B (min_vram 64.1 GB) fits a 64 GB
         // pool at a lower quant instead of being Too Tight at the catalog figure.

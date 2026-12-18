@@ -307,8 +307,13 @@ fn estimate_tps_with_gpu(
 /// table never reaches VRAM (#1339). A tied model's table is also its output
 /// layer, which llama.cpp copies to the GPU, so it stays counted, as does any
 /// model whose config does not say. Unified memory is one pool, so nothing
-/// moves out of it.
-fn gpu_path_memory_gb(model: &LlmModel, quant: &str, model_mem: f64, system: &SystemSpecs) -> f64 {
+/// moves out of it. `fit` sizes its llama.cpp GPU-path quants with it too.
+pub(crate) fn gpu_path_memory_gb(
+    model: &LlmModel,
+    quant: &str,
+    model_mem: f64,
+    system: &SystemSpecs,
+) -> f64 {
     if system.unified_memory
         || !is_gguf_quant_label(quant)
         || model.tie_word_embeddings != Some(false)
@@ -2275,6 +2280,106 @@ mod tests {
             assert_eq!(gpu_path_fit(&plan), FitLevel::TooTight, "{tie:?}");
             assert_eq!(plan.current.fit_level, FitLevel::TooTight, "{tie:?}");
         }
+
+        // `fit` sizes its llama.cpp GPU path the same way, so it recommends
+        // the Q5_K_M that `plan` grades Marginal, and its usable context
+        // leaves the table out too.
+        let fit_for = |tie_word_embeddings| {
+            let model = LlmModel {
+                tie_word_embeddings,
+                ..catalog.clone()
+            };
+            let fit = crate::fit::ModelFit::analyze_with_context_limit(&model, &specs, Some(8192));
+            let gpu_gb = gpu_path_memory_gb(
+                &model,
+                &fit.best_quant,
+                model.estimate_memory_gb(&fit.best_quant, 8192),
+                &specs,
+            );
+            (fit, gpu_gb)
+        };
+        let (fit, gpu_gb) = fit_for(Some(false));
+        assert_eq!(fit.best_quant, "Q5_K_M");
+        assert_eq!(fit.run_mode, RunMode::Gpu);
+        assert_eq!(fit.fit_level, FitLevel::Marginal);
+        assert_eq!(fit.memory_required_gb, gpu_gb);
+        assert!(fit.usable_context >= 8192, "{}", fit.usable_context);
+        // `--concurrency` charges the weights the same way, so that Q5_K_M
+        // has room for 2 sessions at 8,192 tokens (0 at the full size).
+        let sessions = crate::concurrency::estimate_fit_concurrency(
+            &fit,
+            &specs,
+            &fit.best_quant,
+            KvQuant::Fp16,
+            &[8192],
+            None,
+        );
+        assert_eq!(sessions.ladder[0].max_sessions, 2, "{sessions:?}");
+        for tie in [Some(true), None] {
+            let (fit, gpu_gb) = fit_for(tie);
+            assert_eq!(fit.best_quant, "Q4_K_M", "{tie:?}");
+            assert_eq!(fit.memory_required_gb, gpu_gb, "{tie:?}");
+        }
+
+        // Only llama.cpp's GPU path leaves the table out. vLLM keeps it in
+        // VRAM, and the offload and CPU-only paths hold it in RAM, so the
+        // fit, its usable context and the session ladder all charge the full
+        // size there.
+        let mut cpu_only = specs.clone();
+        cpu_only.has_gpu = false;
+        cpu_only.gpu_vram_gb = None;
+        cpu_only.total_gpu_vram_gb = None;
+        cpu_only.gpu_count = 0;
+        cpu_only.available_ram_gb = 20.0;
+        let mut offload = specs.clone();
+        offload.gpu_vram_gb = Some(8.0);
+        offload.total_gpu_vram_gb = Some(8.0);
+        offload.available_ram_gb = 20.0;
+        let mut contexts = Vec::new();
+        for tie in [Some(false), None] {
+            let model = LlmModel {
+                tie_word_embeddings: tie,
+                ..catalog.clone()
+            };
+            let vllm = crate::fit::ModelFit::analyze_with_forced_runtime(
+                &model,
+                &specs,
+                Some(8192),
+                Some(crate::fit::InferenceRuntime::Vllm),
+            );
+            assert_eq!(vllm.run_mode, RunMode::Gpu, "{tie:?}");
+            assert_eq!(vllm.best_quant, "Q4_K_M", "{tie:?}");
+            let full_gb = model.estimate_memory_gb("Q4_K_M", 8192);
+            assert_eq!(vllm.memory_required_gb, full_gb, "{tie:?}");
+            let cpu =
+                crate::fit::ModelFit::analyze_with_context_limit(&model, &cpu_only, Some(8192));
+            assert_eq!(cpu.run_mode, RunMode::CpuOnly, "{tie:?}");
+            assert_eq!(cpu.best_quant, "Q4_K_M", "{tie:?}");
+            assert_eq!(cpu.memory_required_gb, full_gb, "{tie:?}");
+            let spill =
+                crate::fit::ModelFit::analyze_with_context_limit(&model, &offload, Some(8192));
+            assert_eq!(spill.run_mode, RunMode::CpuOffload, "{tie:?}");
+            assert_eq!(spill.best_quant, "Q4_K_M", "{tie:?}");
+            assert_eq!(spill.memory_required_gb, full_gb, "{tie:?}");
+            let weights_gb = model.estimate_memory_gb("Q4_K_M", 0);
+            for (fit, system) in [(&vllm, &specs), (&cpu, &cpu_only), (&spill, &offload)] {
+                let ladder = crate::concurrency::estimate_fit_concurrency(
+                    fit,
+                    system,
+                    &fit.best_quant,
+                    KvQuant::Fp16,
+                    &[8192],
+                    None,
+                );
+                assert_eq!(ladder.weights_resident_gb, weights_gb, "{tie:?}");
+            }
+            contexts.push([
+                vllm.usable_context,
+                cpu.usable_context,
+                spill.usable_context,
+            ]);
+        }
+        assert_eq!(contexts[0], contexts[1]);
 
         // Unified memory is one pool, and F16 is not read as a llama.cpp
         // label, so neither leaves the table out.

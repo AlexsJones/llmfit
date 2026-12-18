@@ -2261,7 +2261,7 @@ fn run_fit(
         }
         display::display_model_fits(&fits);
         if concurrency {
-            print_concurrency_section(&fits, context_limit);
+            print_concurrency_section(&fits, &specs, context_limit);
         }
     }
 }
@@ -3654,7 +3654,6 @@ fn run_concurrency(
         return run_instances(&fit, &specs, quant, kv, context, json, context_limit);
     }
     let quant = quant.unwrap_or_else(|| fit.best_quant.clone());
-    let pool = fit.memory_available_gb;
 
     // Requested contexts stay as asked; estimate_concurrency clamps each to the
     // effective ceiling (native window, and context_limit if set) while keeping
@@ -3665,13 +3664,12 @@ fn run_concurrency(
         None => llmfit_core::concurrency::DEFAULT_CONTEXT_LADDER.to_vec(),
     };
 
-    let est = llmfit_core::concurrency::estimate_concurrency(
-        &fit.model,
-        pool,
+    let est = llmfit_core::concurrency::estimate_fit_concurrency(
+        &fit,
+        &specs,
         &quant,
         kv,
         &contexts,
-        fit.run_mode,
         context_limit,
     );
 
@@ -3781,13 +3779,14 @@ fn run_instances(
         None => concurrency::instance_quants(&fit.model, fit.runtime, specs.cluster_mode),
     };
     let requested = context.unwrap_or(concurrency::DEFAULT_INSTANCES_CONTEXT);
-    let pools = concurrency::instance_pools_at(
+    let est = concurrency::estimate_fit_instances(
         &fit.model,
         specs,
-        concurrency::instances_context(&fit.model, requested, context_limit),
+        &quants,
+        kv,
+        requested,
+        context_limit,
     );
-    let est =
-        concurrency::estimate_instances(&fit.model, &pools, &quants, kv, requested, context_limit);
 
     if json {
         let payload = serde_json::json!({
@@ -3935,7 +3934,7 @@ fn run_instances(
     Ok(())
 }
 
-fn print_concurrency_section(fits: &[ModelFit], context_limit: Option<u32>) {
+fn print_concurrency_section(fits: &[ModelFit], specs: &SystemSpecs, context_limit: Option<u32>) {
     if fits.is_empty() {
         return;
     }
@@ -3950,13 +3949,12 @@ fn print_concurrency_section(fits: &[ModelFit], context_limit: Option<u32>) {
         fmt_context_short(ref_ctx)
     );
     for f in fits {
-        let est = llmfit_core::concurrency::estimate_concurrency(
-            &f.model,
-            f.memory_available_gb,
+        let est = llmfit_core::concurrency::estimate_fit_concurrency(
+            f,
+            specs,
             &f.best_quant,
             llmfit_core::models::KvQuant::Fp16,
             &[ref_ctx],
-            f.run_mode,
             None,
         );
         let slot = &est.ladder[0];

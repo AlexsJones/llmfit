@@ -1708,9 +1708,22 @@ impl LlmModel {
         ctx: u32,
         hierarchy: &[&'static str],
     ) -> Option<(&'static str, f64)> {
+        Self::best_quant_for_budget_sized(budget_gb, ctx, hierarchy, |q, ctx| {
+            self.estimate_memory_gb(q, ctx)
+        })
+    }
+
+    /// As `best_quant_for_budget_with`, with `size(quant, ctx)` giving each
+    /// candidate's memory in the pool the budget describes.
+    pub(crate) fn best_quant_for_budget_sized(
+        budget_gb: f64,
+        ctx: u32,
+        hierarchy: &[&'static str],
+        size: impl Fn(&str, u32) -> f64,
+    ) -> Option<(&'static str, f64)> {
         // Try best quality first
         for &q in hierarchy {
-            let mem = self.estimate_memory_gb(q, ctx);
+            let mem = size(q, ctx);
             if mem <= budget_gb {
                 return Some((q, mem));
             }
@@ -1719,7 +1732,7 @@ impl LlmModel {
         let half_ctx = ctx / 2;
         if half_ctx >= 1024 {
             for &q in hierarchy {
-                let mem = self.estimate_memory_gb(q, half_ctx);
+                let mem = size(q, half_ctx);
                 if mem <= budget_gb {
                     return Some((q, mem));
                 }
