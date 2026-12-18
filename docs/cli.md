@@ -37,6 +37,9 @@ llmfit recommend --json --limit 5
 # Recommendations filtered by use case
 llmfit recommend --json --use-case coding --limit 3
 
+# Rank only the models you are allowed to use
+llmfit recommend --json --models 'Qwen/Qwen3-8B,meta-llama/Llama-3.1-8B'
+
 # Force a specific runtime (bypass automatic MLX selection on Apple Silicon)
 llmfit recommend --force-runtime llamacpp
 llmfit recommend --force-runtime llamacpp --use-case coding --limit 3
