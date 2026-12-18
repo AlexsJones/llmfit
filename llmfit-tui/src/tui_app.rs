@@ -6533,6 +6533,44 @@ impl App {
         true
     }
 
+    /// `x` in the bench view: forget the selected model when no provider
+    /// serves it any more, with its result and its place in the routing.
+    pub fn forget_bench_model(&mut self) {
+        if self.forget_selected_bench_model() {
+            self.save_bench_cache();
+        }
+    }
+
+    /// Forget the selected model; false when nothing changed (no model, a
+    /// model that is served, or a run in progress).
+    fn forget_selected_bench_model(&mut self) -> bool {
+        if self.bench_running {
+            self.bench_progress = "Stop the run to forget a model".to_string();
+            return false;
+        }
+        let Some(name) = self
+            .bench_model_status
+            .get(self.bench_selected_row)
+            .map(|m| m.name.clone())
+        else {
+            return false;
+        };
+        if self.bench_is_served(&name) {
+            self.bench_progress = format!("{name} is running: x forgets a model that is not");
+            return false;
+        }
+        self.bench_results.retain(|r| r.model != name);
+        self.bench_responses.remove(&name);
+        self.bench_skipped.remove(&name);
+        self.bench_routing = quality::compute_routing(&self.bench_results);
+        self.bench_runner_ups = quality::compute_runner_ups(&self.bench_results);
+        self.bench_model_status.retain(|m| m.name != name);
+        let last_row = self.bench_model_status.len().saturating_sub(1);
+        self.bench_selected_row = self.bench_selected_row.min(last_row);
+        self.bench_progress = format!("{name} forgotten");
+        true
+    }
+
     /// Served models the main list shows when a search or a filter
     /// narrows it, matched with the installed-column heuristics; `None` when
     /// the list shows every model.
@@ -8806,6 +8844,97 @@ mod tests {
         reader.bench_selected_row = 0;
         assert!(!reader.toggle_selected_bench_skip());
         assert!(reader.bench_skipped.is_empty());
+    }
+
+    /// `first` has a result and is not served any more, `second` is served
+    /// and has none. `first` is selected.
+    fn app_with_a_model_that_is_not_running() -> App {
+        let mut app = test_app();
+        app.show_bench = true;
+        app.bench_targets = vec![lmstudio_target("second")];
+        app.bench_results = vec![bench_result("first (lmstudio)")];
+        app.bench_responses
+            .insert("first (lmstudio)".to_string(), vec!["answer".to_string()]);
+        app.bench_skipped.insert("first (lmstudio)".to_string());
+        app.bench_routing = quality::compute_routing(&app.bench_results);
+        app.bench_runner_ups = quality::compute_runner_ups(&app.bench_results);
+        app.bench_model_status = app.bench_status_rows(1);
+        app.bench_selected_row = 0;
+        app
+    }
+
+    #[test]
+    fn x_forgets_the_selected_model_that_is_not_running() {
+        let mut app = app_with_a_model_that_is_not_running();
+        assert_eq!(app.bench_routing[0].model, "first (lmstudio)");
+        let keys = crate::tui_ui::bench_selection_keys(&app).expect("selection keys");
+        assert!(keys.contains("x:forget"), "{keys}");
+        assert!(!keys.contains("Space"), "{keys}");
+
+        assert!(app.forget_selected_bench_model());
+
+        assert!(app.bench_results.is_empty());
+        assert!(app.bench_responses.is_empty());
+        assert!(app.bench_skipped.is_empty());
+        assert!(app.bench_routing.is_empty());
+        assert!(app.bench_runner_ups.is_empty());
+        let rows: Vec<&str> = app
+            .bench_model_status
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(rows, vec!["second (lmstudio)"]);
+        assert_eq!(app.bench_progress, "first (lmstudio) forgotten");
+
+        // What is selected now is served: there is nothing to forget.
+        let keys = crate::tui_ui::bench_selection_keys(&app).expect("selection keys");
+        assert!(!keys.contains("x:forget"), "{keys}");
+        assert!(!app.forget_selected_bench_model());
+        assert_eq!(app.bench_model_status.len(), 1);
+        assert_eq!(
+            app.bench_progress,
+            "second (lmstudio) is running: x forgets a model that is not"
+        );
+    }
+
+    #[test]
+    fn forgetting_the_last_row_selects_the_row_above() {
+        let mut app = test_app();
+        app.bench_targets = vec![lmstudio_target("a")];
+        app.bench_results = vec![bench_result("b (lmstudio)")];
+        app.bench_model_status = app.bench_status_rows(1);
+        app.bench_selected_row = 1;
+
+        assert!(app.forget_selected_bench_model());
+        assert_eq!(app.bench_selected_row, 0);
+    }
+
+    #[test]
+    fn a_forgotten_model_is_not_in_the_saved_cache() {
+        let path = bench_cache_test_path("forgotten");
+        let mut app = app_with_a_model_that_is_not_running();
+        app.write_bench_cache(&path);
+
+        assert!(app.forget_selected_bench_model());
+        app.write_bench_cache(&path);
+        let mut restarted = test_app();
+        restarted.bench_targets = vec![lmstudio_target("second")];
+        restarted.read_bench_cache(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert!(restarted.bench_results.is_empty());
+        assert!(restarted.bench_routing.is_empty());
+        assert_eq!(restarted.bench_model_status.len(), 1);
+    }
+
+    #[test]
+    fn nothing_is_forgotten_during_a_run() {
+        let mut app = app_with_a_model_that_is_not_running();
+        app.bench_running = true;
+
+        assert!(!app.forget_selected_bench_model());
+        assert_eq!(app.bench_results.len(), 1);
+        assert!(app.bench_progress.starts_with("Stop the run"));
     }
 
     #[test]
