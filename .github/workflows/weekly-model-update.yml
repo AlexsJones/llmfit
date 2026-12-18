@@ -78,6 +78,9 @@ jobs:
       - name: Guard architecture metadata merge
         run: python3 scripts/test_preserve_catalog_metadata.py
 
+      - name: Guard curated catalog refresh
+        run: python3 scripts/test_curated_catalog.py
+
       - name: Set up Rust
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
