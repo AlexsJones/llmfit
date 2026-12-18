@@ -1,0 +1,63 @@
+{
+  "hardware": {
+    "cpu": "Intel(R) Xeon(R) CPU E5-2660 v3 @ 2.60GHz",
+    "cpuCores": 20,
+    "gpuCount": 4,
+    "hardwareName": "NVIDIA GeForce RTX 3070 Ti",
+    "hwClass": "DISCRETE_GPU",
+    "memTierGb": 32,
+    "os": "linux",
+    "pcieLinks": [
+      {
+        "generation": 3,
+        "index": 0,
+        "max_generation": 3,
+        "max_width": 16,
+        "width": 8
+      },
+      {
+        "generation": 1,
+        "index": 1,
+        "max_generation": 3,
+        "max_width": 16,
+        "width": 1
+      },
+      {
+        "generation": 1,
+        "index": 2,
+        "max_generation": 3,
+        "max_width": 16,
+        "width": 16
+      },
+      {
+        "generation": 1,
+        "index": 3,
+        "max_generation": 2,
+        "max_width": 16,
+        "width": 1
+      }
+    ],
+    "ramGb": 235.84,
+    "unifiedMemory": false,
+    "vramGb": 32.0
+  },
+  "results": [
+    {
+      "avgOutputTokens": 154.67,
+      "avgTotalMs": 3176.75,
+      "avgTps": 191.55,
+      "avgTtftMs": 2361.46,
+      "maxTps": 192.93,
+      "minTps": 190.62,
+      "model": "llama3.2:latest",
+      "numRuns": 3,
+      "provider": "ollama"
+    }
+  ],
+  "schemaVersion": 1,
+  "submittedAtUnix": 1797463596,
+  "tool": {
+    "name": "llmfit",
+    "version": "1.1.26"
+  }
+}
