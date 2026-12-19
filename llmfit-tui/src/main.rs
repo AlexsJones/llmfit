@@ -410,13 +410,19 @@ Captures the raw output of every external tool GPU detection shells out to
 npu-smi) alongside what llmfit actually detected, so detection bugs can be
 reproduced — and turned into regression tests — from the report alone.
 
+It also shows the latest llmfit release and, when it is newer than this
+build, the upgrade command for the way llmfit was installed. llmfit never
+upgrades itself.
+
 PRECONDITIONS:
   None. Missing tools are reported as unavailable, which is itself useful.
   --profile is rejected: this report describes the machine it runs on. Use
   `llmfit hardware show <NAME>` to inspect a profile.
 
 SIDE EFFECTS:
-  None — read-only. Output contains hardware model names and driver info
+  One HTTPS request to github.com, to read the latest release tag. Skip it
+  with --no-update-check. Offline, the latest release shows as unknown.
+  Nothing is written. Output contains hardware model names and driver info
   only; no hostnames, usernames, or serial numbers.
 
 EXIT CODES:
@@ -426,7 +432,11 @@ AGENT USAGE:
   llmfit doctor > llmfit-doctor.md
 
   Output is Markdown; attach or paste it into a GitHub issue.")]
-    Doctor,
+    Doctor {
+        /// Do not ask github.com for the latest release
+        #[arg(long)]
+        no_update_check: bool,
+    },
 
     /// Generate a Kubernetes DRA ResourceClaim encoding the model's fit
     #[command(long_about = "\
@@ -1737,7 +1747,7 @@ fn is_readonly_subcommand(command: &Commands) -> bool {
     matches!(
         command,
         Commands::System
-            | Commands::Doctor
+            | Commands::Doctor { .. }
             | Commands::Hardware { .. }
             | Commands::Info { .. }
             | Commands::Diff { .. }
@@ -4934,7 +4944,7 @@ fn json_misuse(cli: &Cli) -> Option<&'static str> {
         return None;
     }
     match &cli.command {
-        Some(Commands::Doctor)
+        Some(Commands::Doctor { .. })
         | Some(Commands::Download { .. })
         | Some(Commands::HfSearch { .. })
         | Some(Commands::Run { .. })
@@ -5049,7 +5059,7 @@ fn main() {
                 }
             }
 
-            Commands::Doctor => {
+            Commands::Doctor { no_update_check } => {
                 // A diagnostic report is only useful if it describes the
                 // machine it was collected on, so a profile can't be honoured
                 // here — refuse instead of printing this host's detection under
@@ -5061,9 +5071,11 @@ fn main() {
                     );
                     std::process::exit(1);
                 }
+                let version = env!("CARGO_PKG_VERSION");
+                let release = llmfit_core::release_check::release_status(version, no_update_check);
                 print!(
                     "{}",
-                    llmfit_core::doctor::collect_diagnostics(env!("CARGO_PKG_VERSION"))
+                    llmfit_core::doctor::collect_diagnostics(version, &release)
                 );
             }
 
@@ -5944,6 +5956,30 @@ mod tests {
         let csv = Cli::try_parse_from(["llmfit", "--csv", "system"]).unwrap();
         assert!(csv_misuse(&csv).is_some());
         let json = Cli::try_parse_from(["llmfit", "--json", "doctor"]).unwrap();
+        assert!(json_misuse(&json).is_some());
+    }
+
+    /// `doctor --no-update-check` keeps the report offline (#930), and
+    /// `--json` stays refused with it.
+    #[test]
+    fn doctor_takes_no_update_check() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["llmfit", "doctor", "--no-update-check"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Doctor {
+                no_update_check: true
+            })
+        ));
+        let cli = Cli::try_parse_from(["llmfit", "doctor"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Doctor {
+                no_update_check: false
+            })
+        ));
+        let json =
+            Cli::try_parse_from(["llmfit", "--json", "doctor", "--no-update-check"]).unwrap();
         assert!(json_misuse(&json).is_some());
     }
 
