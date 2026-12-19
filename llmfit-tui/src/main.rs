@@ -3217,17 +3217,17 @@ fn run_download(
             );
             result
         } else {
-            // Nothing fits — pick smallest
-            let mut sorted = files.clone();
-            sorted.sort_by_key(|(_, s)| *s);
-            let (f, s) = sorted.first().expect("files list is not empty");
+            let Some((f, s)) = LlamaCppProvider::select_smallest_gguf(&files) else {
+                eprintln!("No GGUF model with a known size found in {}.", repo_id);
+                std::process::exit(1);
+            };
             println!(
                 "Warning: No quantization fits within {:.0} GB. Downloading smallest: {} ({:.1} GB)",
                 mem_budget,
                 f,
-                *s as f64 / 1_073_741_824.0
+                s as f64 / 1_073_741_824.0
             );
-            (f.clone(), *s)
+            (f, s)
         }
     };
 

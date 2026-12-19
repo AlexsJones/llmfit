@@ -1533,6 +1533,15 @@ impl LlamaCppProvider {
         fitting.last().map(|(f, s)| (f.clone(), *s))
     }
 
+    /// Pick the smallest model for the CLI's over-budget fallback.
+    /// As in `select_best_gguf`, size zero means unknown.
+    pub fn select_smallest_gguf(files: &[(String, u64)]) -> Option<(String, u64)> {
+        build_gguf_candidates(files)
+            .into_iter()
+            .filter(|(_, size)| *size > 0)
+            .min_by_key(|(_, size)| *size)
+    }
+
     /// Native-ternary GGUF quant tags (i2_s / TQ1_0 / TQ2_0), in bitnet.cpp
     /// preference order.
     const TERNARY_GGUF_QUANTS: [&'static str; 3] = ["i2_s", "tq1_0", "tq2_0"];
@@ -6543,6 +6552,47 @@ mod tests {
         let files = vec![("model-Q2_K.gguf".to_string(), 8_000_000_000u64)];
         let result = LlamaCppProvider::select_best_gguf(&files, 1.0);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_select_smallest_gguf_compares_total_sizes() {
+        let files = vec![
+            ("model-Q5_K_M-00001-of-00002.gguf".to_string(), 40),
+            ("model-Q5_K_M-00002-of-00002.gguf".to_string(), 2),
+            ("model-Q4_K_M.gguf".to_string(), 35),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_smallest_gguf(&files),
+            Some(files[2].clone())
+        );
+    }
+
+    #[test]
+    fn test_select_smallest_gguf_returns_first_shard_and_total() {
+        let files = vec![
+            ("model-Q8_0.gguf".to_string(), 60),
+            ("model-Q5_K_M-00002-of-00002.gguf".to_string(), 2),
+            ("model-Q5_K_M-00001-of-00002.gguf".to_string(), 40),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_smallest_gguf(&files),
+            Some((files[2].0.clone(), 42))
+        );
+    }
+
+    #[test]
+    fn test_select_smallest_gguf_skips_projectors_and_unknown_sizes() {
+        let files = vec![
+            ("mmproj-F16.gguf".to_string(), 1),
+            ("model-F16.gguf".to_string(), 0),
+            ("model-Q4_K_M.gguf".to_string(), 35),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_smallest_gguf(&files),
+            Some(files[2].clone())
+        );
+        assert!(LlamaCppProvider::select_smallest_gguf(&files[..2]).is_none());
+        assert!(LlamaCppProvider::select_smallest_gguf(&files[..1]).is_none());
     }
 
     #[test]
