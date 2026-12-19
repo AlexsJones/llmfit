@@ -425,6 +425,14 @@ pub struct StoredBenchmark {
 }
 
 impl StoredBenchmark {
+    /// Whether the run was recorded against a cluster (`llmfit --cluster
+    /// bench`) rather than on one machine.
+    pub fn is_cluster_run(&self) -> bool {
+        self.payload["hardware"]
+            .get("cluster")
+            .is_some_and(|cluster| !cluster.is_null())
+    }
+
     /// Return the PCIe evidence for a CPU and GPU match.
     pub fn match_grade(&self, specs: &SystemSpecs) -> Option<crate::benchmarks::HardwareMatch> {
         crate::benchmarks::hardware_payload_match_grade(&self.payload["hardware"], specs)
