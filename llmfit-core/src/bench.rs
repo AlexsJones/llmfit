@@ -412,6 +412,32 @@ pub enum BenchTarget {
     LmStudio { url: String, model: String },
 }
 
+impl BenchTarget {
+    /// Provider label, as stored in benchmark results.
+    pub fn provider(&self) -> &'static str {
+        match self {
+            BenchTarget::Ollama { .. } => "ollama",
+            BenchTarget::VLlm { .. } => "vllm",
+            BenchTarget::Ferrum { .. } => "ferrum",
+            BenchTarget::Mlx { .. } => "mlx",
+            BenchTarget::LlamaCpp { .. } => "llamacpp",
+            BenchTarget::LmStudio { .. } => "lmstudio",
+        }
+    }
+
+    /// Model id, as the provider reports it.
+    pub fn model(&self) -> &str {
+        match self {
+            BenchTarget::Ollama { model, .. }
+            | BenchTarget::VLlm { model, .. }
+            | BenchTarget::Ferrum { model, .. }
+            | BenchTarget::Mlx { model, .. }
+            | BenchTarget::LlamaCpp { model, .. }
+            | BenchTarget::LmStudio { model, .. } => model,
+        }
+    }
+}
+
 /// Benchmark a discovered target while preserving its provider attribution.
 pub fn benchmark_target(
     target: &BenchTarget,
@@ -1599,6 +1625,37 @@ mod tests {
         };
         let summary = BenchSummary::from_runs(&[no_duration, zero_duration, run]);
         assert_eq!(serde_json::to_value(summary).unwrap()["avg_ttft_ms"], 8.5);
+    }
+
+    #[test]
+    fn quality_generate_uses_the_api_of_the_target() {
+        let request_line = |target: &dyn Fn(String) -> BenchTarget, response| {
+            let (base, requests) = serve_recording_fixture(response);
+            let answer = crate::quality::quality_generate(&target(base), "hi", 8, 0.0)
+                .expect("synthetic response");
+            let request = requests.recv_timeout(Duration::from_secs(1)).unwrap();
+            let request = String::from_utf8(request).unwrap();
+            (request.lines().next().unwrap().to_string(), answer.text)
+        };
+
+        let (line, _) = request_line(
+            &|url| BenchTarget::LmStudio {
+                url,
+                model: "fixture".to_string(),
+            },
+            CHAT_COMPLETION_FIXTURE,
+        );
+        assert_eq!(line, "POST /v1/chat/completions HTTP/1.1");
+
+        let (line, text) = request_line(
+            &|url| BenchTarget::Ollama {
+                url,
+                model: "fixture".to_string(),
+            },
+            r#"{"response":"hello","done":true,"eval_count":1,"eval_duration":1000000}"#,
+        );
+        assert_eq!(line, "POST /api/generate HTTP/1.1");
+        assert_eq!(text, "hello");
     }
 
     #[test]
