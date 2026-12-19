@@ -116,7 +116,7 @@ Built by `system_json`. Memory figures in this object are binary GiB
 | `gpu_name` | string or null | Primary GPU name. |
 | `gpu_count` | number | GPU count. Integer. |
 | `unified_memory` | boolean | CPU and GPU share one memory pool. |
-| `backend` | string | Primary backend label. One of `CUDA`, `Metal`, `ROCm`, `Vulkan`, `SYCL`, `CPU (ARM)`, `CPU (x86)`, `NPU (Ascend)`. |
+| `backend` | string | Primary backend label. One of `CUDA`, `Metal`, `ROCm`, `Vulkan`, `SYCL`, `CPU (ARM)`, `CPU (x86)`, `NPU (Ascend)`, `NPU (Hailo)`. |
 | `gpus` | array | One object per detected GPU group. |
 
 Each `gpus[]` object:
