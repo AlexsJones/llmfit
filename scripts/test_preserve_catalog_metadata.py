@@ -648,6 +648,42 @@ def test_packed_count_is_rescued_by_the_architecture_estimate():
     ) == 26_900_000_000
 
 
+def test_bitblas_overcount_is_corrected_on_discovery_and_revalidation():
+    name = "ChenMnZ/Llama-3-8b-instruct-EfficientQAT-w2g64-BitBLAS"
+    config = {
+        "model_type": "llama", "hidden_size": 4096, "intermediate_size": 14336,
+        "num_hidden_layers": 32, "num_attention_heads": 32, "num_key_value_heads": 8,
+        "vocab_size": 128257,
+        "quantization_config": {"quant_method": "gptq", "bits": 2, "checkpoint_format": "bitblas"},
+    }
+    reported = 28_995_497_984
+    info = {"id": name, "pipeline_tag": "text-generation", "downloads": 98, "likes": 1,
+            "safetensors": {"total": reported}}
+    with patch.object(shm, "fetch_model_info", return_value=info), \
+            patch.object(shm, "fetch_config_json", return_value=config):
+        fresh = shm.scrape_model(name)
+        discovered = shm._build_discovered_model({**info, "_total_params": reported})
+
+    expected = estimate_params_from_arch(config)
+    assert 8e9 < expected < 8.1e9
+    assert fresh["parameters_raw"] == discovered["parameters_raw"] == expected
+    assert fresh["min_vram_gb"] == shm.estimate_vram(expected, "GPTQ-Int2")
+    old = {**fresh, "parameters_raw": reported}
+    assert select_retained_for_revalidation([old], set(), 1) == [name]
+    assert not revalidation_lost_parameters(old, fresh)
+    assert revalidation_priority(fresh) is None
+    assert revalidation_lost_parameters(old, {**fresh, "hidden_size": None})
+    assert revalidation_lost_parameters(old, {**fresh, "parameters_raw": 900_000_000})
+
+    # A plausible exact count wins over the estimate. A name alone proves nothing.
+    # Header: 1,744,830,464 packed bytes at 2 bits per weight, plus dense weights.
+    exact = 1_744_830_464 * 4 + 1_050_947_584
+    assert correct_packed_param_count(name, exact, config) == exact
+    unconfirmed = {**config, "quantization_config": {"quant_method": "gptq"}}
+    assert correct_packed_param_count(name, reported, unconfirmed) == reported
+    assert correct_packed_param_count("org/Model-3B-BitBLAS", reported, config) == reported
+
+
 def test_hybrid_ssm_models_are_never_sized_by_the_estimator():
     # It prices every Nemotron-H layer as a MoE transformer layer.
     assert estimate_params_from_arch(_NEMOTRON_H_30B) > 3 * 30e9
@@ -1545,6 +1581,7 @@ if __name__ == "__main__":
         test_revalidation_flags_suspect_context_but_not_a_missing_date,
         test_revalidation_selection_respects_budget_and_skips_fresh_entries,
         test_packed_count_is_rescued_by_the_architecture_estimate,
+        test_bitblas_overcount_is_corrected_on_discovery_and_revalidation,
         test_hybrid_ssm_models_are_never_sized_by_the_estimator,
         test_estimate_is_capped_by_the_size_the_name_declares,
         test_name_declared_params,

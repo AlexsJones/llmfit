@@ -1806,10 +1806,20 @@ def _is_hybrid_ssm(config: dict | None) -> bool:
     return False
 
 
+def _bitblas_overcount(repo_id: str, reported: int, replacement: int | None = None) -> bool:
+    """Flag inflated BitBLAS totals, accepting a correction only near the named size."""
+    if "bitblas" not in repo_id.split("/")[-1].lower():
+        return False
+    declared = name_declared_params(repo_id)
+    if not declared or reported <= declared * 2:
+        return False
+    return replacement is None or declared / 1.5 <= replacement <= declared * 1.5
+
+
 def correct_packed_param_count(repo_id: str, total_params: int,
                                config: dict | None, *,
                                card_data: dict | None = None) -> int:
-    """Replace an understated safetensors count with a better figure.
+    """Correct packed safetensors counts when the architecture gives a better figure.
 
     safetensors.total counts tensor elements, so int4 weights packed into
     int32 report ~1/6 of the real parameters (#1045), and some repos publish
@@ -1849,6 +1859,15 @@ def correct_packed_param_count(repo_id: str, total_params: int,
         print(f"  ⚠ {repo_id}: architecture estimate failed ({e}), "
               f"keeping the reported parameter count", file=sys.stderr)
         return total_params
+    # BitBLAS packs GPTQ weights in bytes. HF can report 29B parameters
+    # for an 8B checkpoint. Require independent agreement between the
+    # architecture and the declared size before correcting an overcount.
+    quant = (config or {}).get("quantization_config")
+    if (arch_params and isinstance(quant, dict)
+            and quant.get("quant_method") == "gptq"
+            and quant.get("checkpoint_format") == "bitblas"
+            and _bitblas_overcount(repo_id, total_params, arch_params)):
+        return arch_params
     if not arch_params or arch_params <= total_params * 2:
         return total_params
     if declared and arch_params > declared * 1.5:
@@ -1870,6 +1889,8 @@ def revalidation_priority(model: dict) -> int | None:
         model.get("format") in ("awq", "gptq", "autoround")
         or _name_says_prequantized(name)
     )
+    if model.get("format") == "gptq" and _bitblas_overcount(name, model.get("parameters_raw") or 0):
+        return 0
     if prequantized and not model.get("hidden_size"):
         return 0  # packed parameter count nothing has been able to correct
     if (model.get("context_length") or 0) > SUSPECT_CONTEXT_LENGTH:
@@ -1887,6 +1908,12 @@ def revalidation_lost_parameters(before: dict, after: dict) -> bool:
     3-bit repos: 22.3B retained, 2.9B re-fetched) than a real correction."""
     old = before.get("parameters_raw") or 0
     new = after.get("parameters_raw") or 0
+    # A corrected BitBLAS count drops sharply by design. Still reject a
+    # packed count far below the size advertised by the checkpoint.
+    if (before.get("format") == after.get("format") == "gptq"
+            and after.get("hidden_size")
+            and _bitblas_overcount(before.get("name", ""), old, new)):
+        return False
     return old > 0 and new < old / 1.5
 
 
