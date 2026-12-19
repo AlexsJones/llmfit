@@ -126,6 +126,25 @@ struct ServingPayload {
     layout_source: &'static str,
 }
 
+/// Longest `interconnect` label a submission may carry, in characters.
+/// Matches `maxLength` in `data/community/schema.json`.
+pub const MAX_INTERCONNECT_LEN: usize = 80;
+
+/// Most nodes a cluster submission may describe. Matches the `nodeCount`
+/// maximum in `data/community/schema.json` and `MAX_CLUSTER_NODES` in
+/// `scripts/validate_community_benchmarks.py`.
+pub const MAX_CLUSTER_NODES: u32 = 64;
+
+/// Most GPUs one node of a cluster submission may list. Matches the
+/// `gpusPerNode` item maximum in `data/community/schema.json` and
+/// `MAX_GPU_COUNT` in `scripts/validate_community_benchmarks.py`.
+pub const MAX_GPUS_PER_NODE: u32 = 64;
+
+/// Largest tensor- or pipeline-parallel size a submission may record: every
+/// GPU of the largest accepted cluster. Matches the `tpSize` and `ppSize`
+/// maximum in `data/community/schema.json`.
+pub const MAX_PARALLEL_SIZE: u32 = MAX_CLUSTER_NODES * MAX_GPUS_PER_NODE;
+
 /// Where a recorded layout came from. vLLM does not report its
 /// tensor-parallel or pipeline size, so llmfit cannot read it back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,7 +348,7 @@ fn build_submission(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     // Free text from a flag: the schema caps it.
-                    .map(|s| s.chars().take(80).collect()),
+                    .map(|s| s.chars().take(MAX_INTERCONNECT_LEN).collect()),
                 discovery: context.discovery.clone(),
             }),
         },
@@ -675,7 +694,10 @@ impl LocalBenchIndex {
                 continue;
             };
             for r in results {
-                let layout = crate::benchmarks::result_serving_layout(r);
+                // A layout that cannot be read is skipped, not guessed.
+                let Some(layout) = crate::benchmarks::recorded_serving_layout(r) else {
+                    continue;
+                };
                 // A cluster run that does not say how the model was laid
                 // out cannot be attributed to any plan.
                 if specs.cluster_mode && layout.is_none() {
@@ -2312,5 +2334,39 @@ mod tests {
             write_denied_error(422, &body, "datawookie"),
             "GitHub API returned 422: Validation Failed"
         );
+    }
+
+    // Ported from #1240 (Michael J. Jabbour): the limits the CLI checks
+    // against must be the ones the community schema enforces.
+    #[test]
+    fn cluster_limits_match_community_schema() {
+        let schema: Value = serde_json::from_str(include_str!("../data/community/schema.json"))
+            .expect("schema parses");
+        let cluster = &schema["properties"]["hardware"]["properties"]["cluster"]["properties"];
+        assert_eq!(
+            cluster["interconnect"]["maxLength"].as_u64(),
+            Some(MAX_INTERCONNECT_LEN as u64)
+        );
+        assert_eq!(
+            cluster["nodeCount"]["maximum"].as_u64(),
+            Some(u64::from(MAX_CLUSTER_NODES))
+        );
+        assert_eq!(
+            cluster["gpusPerNode"]["maxItems"].as_u64(),
+            Some(u64::from(MAX_CLUSTER_NODES))
+        );
+        assert_eq!(
+            cluster["gpusPerNode"]["items"]["maximum"].as_u64(),
+            Some(u64::from(MAX_GPUS_PER_NODE))
+        );
+        let serving =
+            &schema["properties"]["results"]["items"]["properties"]["serving"]["properties"];
+        for key in ["tpSize", "ppSize"] {
+            assert_eq!(
+                serving[key]["maximum"].as_u64(),
+                Some(u64::from(MAX_PARALLEL_SIZE)),
+                "{key}"
+            );
+        }
     }
 }

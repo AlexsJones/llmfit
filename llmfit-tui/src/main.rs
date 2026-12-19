@@ -4271,7 +4271,49 @@ impl ClusterBenchArgs {
     fn is_empty(&self) -> bool {
         self.layout.is_none() && self.interconnect.is_none()
     }
+
+    /// Check what the user typed, so a bad value stops the run before any
+    /// endpoint or GitHub is contacted instead of being dropped or cut short
+    /// when the result is stored.
+    fn validate(&self) -> Result<(), String> {
+        if let Some(label) = &self.interconnect {
+            let len = label.trim().chars().count();
+            if len == 0 {
+                return Err("--interconnect must not be empty".to_string());
+            }
+            if len > share::MAX_INTERCONNECT_LEN {
+                return Err(format!(
+                    "--interconnect must be at most {} characters",
+                    share::MAX_INTERCONNECT_LEN
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A declared layout places one model on `tp x pp` GPUs, so it cannot
+    /// ask for more than the cluster has. The community validator refuses
+    /// such a result; say so before benchmarking instead of after sharing.
+    fn check_against(&self, specs: &SystemSpecs) -> Result<(), String> {
+        let Some(layout) = self.layout else {
+            return Ok(());
+        };
+        let needed = u64::from(layout.tp_size) * u64::from(layout.pp_size);
+        if needed > u64::from(specs.gpu_count) {
+            return Err(format!(
+                "{} needs {needed} GPUs but the cluster has {}",
+                layout.label(),
+                specs.gpu_count
+            ));
+        }
+        Ok(())
+    }
 }
+
+/// A cluster result describes a model served across the cluster's GPUs.
+/// Ollama serves from one machine, so a run against it cannot be recorded
+/// against the cluster.
+const CLUSTER_NOT_OLLAMA: &str = "`llmfit --cluster bench` records results against the cluster, and Ollama serves from one machine. Run `llmfit bench` without --cluster on that machine instead.";
 
 /// The layout `--cluster` plans for the catalog model a provider tag names.
 /// `None` when the tag matches no catalog model or the model gets no layout.
@@ -4333,6 +4375,23 @@ fn run_bench(
         );
         std::process::exit(1);
     }
+    if let Err(e) = cluster_args.validate() {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+    // An explicit `--provider ollama` is refused here, before `--share`
+    // starts GitHub authentication; an auto-detected one after the target
+    // is resolved.
+    if overrides.use_cluster && provider.eq_ignore_ascii_case("ollama") {
+        eprintln!("Error: {CLUSTER_NOT_OLLAMA}");
+        std::process::exit(1);
+    }
+    if cluster_args.layout.is_some()
+        && let Err(e) = cluster_args.check_against(&detect_specs(overrides))
+    {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
 
     // With --share, resolve and verify GitHub credentials up front so a
     // missing or expired token surfaces before minutes of benchmarking.
@@ -4349,7 +4408,17 @@ fn run_bench(
 
     // --all mode: discover and bench every available model
     if all {
-        let targets = bench::discover_all_targets();
+        let mut targets = bench::discover_all_targets();
+        if overrides.use_cluster {
+            let found = targets.len();
+            targets.retain(|t| !matches!(t, bench::BenchTarget::Ollama { .. }));
+            let skipped = found - targets.len();
+            if skipped > 0 {
+                eprintln!(
+                    "  Skipping {skipped} Ollama model(s): Ollama serves from one machine, so its results cannot be recorded against the cluster."
+                );
+            }
+        }
         if targets.is_empty() {
             eprintln!(
                 "No providers or models found. Start Ollama, vLLM, Ferrum, LM Studio, MLX, or llama-server first."
@@ -4430,6 +4499,10 @@ fn run_bench(
         url_override,
         &format!("{} bench", provider.to_lowercase()),
     );
+    if overrides.use_cluster && matches!(target, bench::BenchTarget::Ollama { .. }) {
+        eprintln!("Error: {CLUSTER_NOT_OLLAMA}");
+        std::process::exit(1);
+    }
 
     if !json {
         println!();

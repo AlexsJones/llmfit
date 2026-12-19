@@ -708,6 +708,17 @@ pub fn result_serving_layout(result: &serde_json::Value) -> Option<ServingLayout
     })
 }
 
+/// The layout of a stored result, for matching it to a plan. The outer
+/// `None` means the result carries a `serving` object that cannot be read
+/// (a size that is zero, missing or not an integer): callers skip such a
+/// result instead of treating it as a single-machine run with no layout.
+pub fn recorded_serving_layout(result: &serde_json::Value) -> Option<Option<ServingLayout>> {
+    match result.get("serving") {
+        None | Some(serde_json::Value::Null) => Some(None),
+        Some(_) => result_serving_layout(result).map(Some),
+    }
+}
+
 /// Whether a result recorded at `recorded` describes a fit planned at
 /// `planned`. A result with no layout is a single-machine run and is not
 /// layout-bound; a cluster result applies only to the layout it ran at.
@@ -781,13 +792,17 @@ pub fn community_results_for_specs(specs: &SystemSpecs) -> Vec<CommunityResult> 
             else {
                 continue;
             };
+            // A layout that cannot be read is skipped, not guessed.
+            let Some(layout) = recorded_serving_layout(r) else {
+                continue;
+            };
             out.push(CommunityResult {
                 model: r["model"].as_str().unwrap_or("?").to_string(),
                 provider: r["provider"].as_str().unwrap_or("").to_string(),
                 avg_tps: tps,
                 ttft_ms: r["avgTtftMs"].as_f64(),
                 match_grade,
-                layout: result_serving_layout(r),
+                layout,
             });
         }
     }
@@ -1622,5 +1637,42 @@ mod tests {
         cluster.cluster_node_count = 2;
         cluster.cluster_node_gpu_counts = vec![1, 1];
         assert!(MeasuredTpsIndex::for_specs(&cluster).is_none());
+    }
+
+    // Ported from #1240 (Michael J. Jabbour).
+    #[test]
+    fn a_serving_layout_that_cannot_be_read_is_not_a_missing_one() {
+        use serde_json::json;
+        // No `serving` object: a single-machine result.
+        assert_eq!(
+            recorded_serving_layout(&json!({ "model": "a" })),
+            Some(None)
+        );
+        assert_eq!(
+            recorded_serving_layout(&json!({ "serving": null })),
+            Some(None)
+        );
+        // A readable one.
+        assert_eq!(
+            recorded_serving_layout(&json!({ "serving": { "tpSize": 4, "ppSize": 2 } })),
+            Some(Some(ServingLayout {
+                tp_size: 4,
+                pp_size: 2
+            }))
+        );
+        // Present but unreadable: skipped by the readers.
+        for serving in [
+            json!({ "tpSize": 0, "ppSize": 1 }),
+            json!({ "tpSize": 4 }),
+            json!({ "tpSize": "4", "ppSize": 1 }),
+            json!({ "tpSize": 4, "ppSize": -1 }),
+            json!("TP=4"),
+        ] {
+            assert_eq!(
+                recorded_serving_layout(&json!({ "serving": serving })),
+                None,
+                "{serving}"
+            );
+        }
     }
 }
