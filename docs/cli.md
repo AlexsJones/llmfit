@@ -134,7 +134,13 @@ llmfit bench --all --share --yes
 
 # Upload previously stored local benchmarks without benchmarking again
 llmfit bench --share
+
+# Benchmark what a cluster is serving, recording how it was laid out
+llmfit --cluster bench some-model --provider vllm --tp 16 --interconnect "400GbE RoCE"
 ```
+
+The cluster flags are described in
+[Benchmarking a cluster](cluster.md#5-benchmarking-a-cluster).
 
 **Every successful bench run is also saved locally** (under
 `~/.local/share/llmfit/benchmarks/pending/` on Linux; override the location

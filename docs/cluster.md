@@ -21,8 +21,9 @@ Check which models fit across several machines before you launch anything: a hom
 2. [A hand-written cluster.toml, without Ray](#2-a-hand-written-clustertoml-without-ray)
 3. [Kubernetes: the GPUs that are free right now](#3-kubernetes-the-gpus-that-are-free-right-now)
 4. [Switching cluster mode on and off](#4-switching-cluster-mode-on-and-off)
-5. [Reference](#reference)
-6. [Limits today](#limits-today)
+5. [Benchmarking a cluster](#5-benchmarking-a-cluster)
+6. [Reference](#reference)
+7. [Limits today](#limits-today)
 
 > **About the output below.** Every block was captured from a real `llmfit` build. Ray discovery was run against a mock Ray Dashboard that serves a `/nodes?view=summary` response in Ray's format and requires a token, so the hostnames, IPs and the `120 GB` VRAM value are example inputs, not measurements. Config paths are shortened to `~`. The tok/s lines are llmfit's own estimates, not benchmarks. Long output is trimmed where marked with `…`.
 
@@ -597,6 +598,41 @@ Cluster config removed.
 
 ---
 
+
+## 5. Benchmarking a cluster
+
+`llmfit --cluster bench` measures a model your cluster is already serving and stores the result against the saved cluster config, not against the machine you run llmfit on. llmfit does not start the model: point it at the vLLM endpoint you launched.
+
+```
+$ llmfit --cluster bench Qwen/Qwen3-32B --provider vllm --url http://10.0.0.1:8000 \
+    --tp 16 --interconnect "400GbE RoCE"
+```
+
+A tok/s figure from a pool of GPUs means little without knowing how the model was spread over it, so each cluster result records that context:
+
+| Recorded | Where it comes from |
+|---|---|
+| Node count and GPUs per node | The saved cluster config |
+| GPU model, total VRAM, GPU count | The saved cluster config |
+| `interconnect` | `--interconnect <text>`; nothing reports it, so it is free text |
+| `discovery` | `kubernetes` when the config came from `cluster init --kubernetes` / `--kubeconfig` |
+| `tpSize`, `ppSize` | `--tp` / `--pp` (`--pp` defaults to 1), or else the layout llmfit plans for the model |
+| `layoutSource` | `declared` when you passed `--tp`, `planned` when llmfit assumed its own plan |
+
+vLLM does not report its tensor-parallel or pipeline size, so llmfit cannot read the real layout back from the endpoint. Pass `--tp` (and `--pp`) whenever the endpoint was started with anything other than the layout `llmfit --cluster info <model>` shows. Without them the result is marked `planned`.
+
+**How results are used.** A cluster result replaces the estimate only for a plan on the same GPU model, the same GPUs per node and the same TP/PP layout. A result with no layout (the model is not in the catalog and no `--tp` was given) is stored but calibrates nothing. Single-machine results never apply to a cluster, and cluster results never apply to a single machine. `--tp`, `--pp` and `--interconnect` are refused without `--cluster`.
+
+**`info` shows it too.** `llmfit --cluster info <model>` now reports your own and community measured results for the planned layout, as `fit` and the TUI do.
+
+**What it refuses, before it contacts anything.** These stop the run with an error instead of storing a result the community validator would reject:
+
+- An Ollama target. Ollama serves from one machine, so its result cannot be recorded against the cluster; run `llmfit bench` without `--cluster` on that machine. With `--all`, Ollama models are skipped.
+- A declared layout that needs more GPUs than the cluster has (`--tp` × `--pp`).
+- An empty `--interconnect`, or one longer than 80 characters.
+
+Submissions accept up to 64 nodes of up to 64 GPUs each.
+
 ## Reference
 
 | Command / setting | What it does |
@@ -632,7 +668,7 @@ How llmfit sizes a cluster:
 
 - **Whole GPUs only.** Every layout is counted in whole GPUs: a TP group, a pipeline stage and a replica each take entire cards, and `cluster place` never puts two models on one GPU. A model that needs 20 GB of an 180 GB card still takes the card. Fractional GPUs (MIG slices, time-slicing or MPS replicas) are not planned, and several small models are not packed onto one GPU. On Kubernetes, a GPU with any unfinished pod requesting it counts as taken. The Cluster Plan page shows this as `gpu entire` at the end of its settings row.
 - **One pipeline shape.** Pipelines are one stage per node with an even layer split. TP groups that span nodes inside a pipeline, more stages than nodes, and uneven or memory-weighted splits (`VLLM_PP_LAYER_PARTITION`) aren't modelled; a model that would need one shows as `… needs a layout llmfit does not model`. Mixed nodes are sized by the fewest GPUs per node and the smallest card.
-- **Speed is a ceiling.** Multi-node tok/s uses a flat interconnect factor and, for pipelines, an uncalibrated per-hop placeholder (#1227). Neither has been measured. Treat it as an upper bound.
+- **Speed is a ceiling.** Multi-node tok/s uses a flat interconnect factor and, for pipelines, an uncalibrated per-hop placeholder (#1227). Neither has been measured. Treat it as an upper bound, unless a measured result for the same cluster shape and layout replaces it (see [Benchmarking a cluster](#5-benchmarking-a-cluster)).
 - **Memory is optimistic.** Per-GPU runtime overhead and per-architecture KV-cache layouts aren't counted yet. KV replication is counted for standard attention; MLA models (DeepSeek V2/V3, Kimi K2) aren't adjusted.
 - **Planned, not here yet:** measured pipeline hop costs (#1227), placing models that span nodes beside others (#1377), and an `--emit vllm` launch command.
 - **Kubernetes free capacity is a snapshot.** The free-GPU count is taken once, at `cluster init`, and goes stale as pods start and stop. It counts whole-GPU requests for `nvidia.com/gpu` and `amd.com/gpu` only: GPUs handed out through DRA claims and renamed resources (such as `nvidia.com/gpu.shared`) are not understood. RAM and CPU are node capacity, not what is free. Taints and quotas are not checked.

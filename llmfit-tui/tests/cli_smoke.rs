@@ -2254,6 +2254,113 @@ fn concurrency_instances_honors_global_context_cap() {
     assert_eq!(est["clamped"], true);
 }
 
+/// `--tp`, `--pp` and `--interconnect` describe how a cluster serves a model,
+/// so `bench` refuses them without `--cluster` instead of dropping them.
+#[test]
+fn bench_refuses_cluster_layout_flags_without_cluster() {
+    for flags in [&["--tp", "4"][..], &["--interconnect", "400GbE RoCE"][..]] {
+        let output = Command::cargo_bin("llmfit")
+            .expect("failed to locate llmfit test binary")
+            .args(["bench", "some-model"])
+            .args(flags)
+            .output()
+            .expect("failed to run llmfit");
+        assert_eq!(output.status.code(), Some(1), "{flags:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("llmfit --cluster bench"), "{stderr}");
+    }
+    // With no model the flags must not fall through to the bench TUI.
+    let output = Command::cargo_bin("llmfit")
+        .expect("failed to locate llmfit test binary")
+        .args(["bench", "--tp", "4"])
+        .output()
+        .expect("failed to run llmfit");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("llmfit --cluster bench"));
+    // --pp says nothing without --tp, a layout is per model, and neither
+    // the layout does not apply to the quality or tool-call modes.
+    for args in [
+        &["bench", "m", "--pp", "2"][..],
+        &["bench", "--all", "--tp", "4"][..],
+        &["bench", "m", "--quality", "--tp", "4"][..],
+        &["bench", "m", "--tool-calls", "--tp", "4"][..],
+    ] {
+        let output = Command::cargo_bin("llmfit")
+            .expect("failed to locate llmfit test binary")
+            .args(args)
+            .output()
+            .expect("failed to run llmfit");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+}
+
+/// Ported from #1240 (Michael J. Jabbour). Ollama serves from one machine,
+/// so `--cluster bench` refuses it, and does so before `--share` starts
+/// GitHub authentication or any endpoint is contacted.
+#[cfg(unix)]
+#[test]
+fn cluster_bench_refuses_ollama_before_share_auth() {
+    let (home, kubectl) = saved_b200_cluster("bench-ollama");
+    for extra in [&[][..], &["--share"][..]] {
+        let output = llmfit_with_home(&home, &kubectl)
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_TOKEN")
+            .args(["--cluster", "bench", "some-model", "--provider", "ollama"])
+            .args(extra)
+            .output()
+            .expect("failed to run llmfit");
+        assert_eq!(output.status.code(), Some(1), "{extra:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Ollama serves from one machine"),
+            "{extra:?}: {stderr}"
+        );
+        assert!(!stderr.contains("--share:"), "{extra:?}: {stderr}");
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// Ported from #1240 (Michael J. Jabbour). A layout or interconnect the
+/// community validator would refuse stops the run before any endpoint is
+/// contacted, instead of being cut short or rejected after sharing.
+#[cfg(unix)]
+#[test]
+fn cluster_bench_refuses_bad_layout_flags_before_it_runs() {
+    // Eight nodes of eight GPUs: 64 GPUs.
+    let (home, kubectl) = saved_b200_cluster("bench-layout-flags");
+    let overlong = "x".repeat(81);
+    for (flags, expected) in [
+        (
+            &["--interconnect", "  "][..],
+            "--interconnect must not be empty",
+        ),
+        (
+            &["--interconnect", overlong.as_str()][..],
+            "--interconnect must be at most 80 characters",
+        ),
+        (
+            &["--tp", "128"][..],
+            "needs 128 GPUs but the cluster has 64",
+        ),
+        (
+            &["--tp", "8", "--pp", "9"][..],
+            "needs 72 GPUs but the cluster has 64",
+        ),
+    ] {
+        let output = llmfit_with_home(&home, &kubectl)
+            // Nothing listens here: reaching the endpoint would fail differently.
+            .args(["--cluster", "bench", "some-model", "--provider", "vllm"])
+            .args(["--url", "http://127.0.0.1:9"])
+            .args(flags)
+            .output()
+            .expect("failed to run llmfit");
+        assert_eq!(output.status.code(), Some(1), "{flags:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{flags:?}: {stderr}");
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
 /// A fixed profile small enough that the first catalogue model is too tight
 /// for it, so the TooTight path can be asserted on any machine.
 const TIGHT_PROFILE: &str = r#"{
