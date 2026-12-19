@@ -919,6 +919,15 @@ def preserve_existing_metadata(old_model: dict, fresh_model: dict) -> list[str]:
     to count how many models needed an architecture-metadata rescue.
     """
     restored: list[str] = []
+    if fresh_model.get("pipeline_tag") == "automatic-speech-recognition":
+        # HF listings don't carry our backend support or measured audio data.
+        for key in ("_audio_backends", "_audio_rtf_cpu", "_audio_rtf_gpu", "_audio_vram_gb"):
+            if old_model.get(key) is not None:
+                fresh_model[key] = old_model[key]
+                restored.append(key)
+        if (old_model.get("use_case") or "").startswith("Audio transcription ("):
+            fresh_model["use_case"] = old_model["use_case"]
+            restored.append("use_case")
     if old_model.get("license") and not fresh_model.get("license"):
         fresh_model["license"] = old_model["license"]
         restored.append("license")
@@ -1301,6 +1310,7 @@ def extract_provider(repo_id: str) -> str:
     """Map HF org name to a friendly provider name."""
     org = repo_id.split("/")[0].lower()
     mapping = {
+        "openai": "OpenAI",
         "meta-llama": "Meta",
         "mistralai": "Mistral AI",
         "qwen": "Alibaba",
@@ -1625,11 +1635,31 @@ def scrape_model(repo_id: str) -> dict | None:
         print(f"  ⚠ No parameter count found for {repo_id}", file=sys.stderr)
         return None
 
-    config = info.get("config", {})
-    pipeline_tag = info.get("pipeline_tag")
+    return _build_model(repo_id, info, total_params)
+
+
+def _build_model(
+    repo_id: str, info: dict, total_params: int, *, discovered: bool = False
+) -> dict | None:
+    """Build the same catalog metadata for curated, discovered and retained repos."""
+    config = info.get("config") or {}
+    pipeline_tag = info.get("pipeline_tag") or info.get("_pipeline_tag")
 
     # Fetch full config.json for accurate context length
     full_config = fetch_config_json(repo_id)
+    architecture = config.get("model_type", "unknown")
+    decoder_limit = None
+    if pipeline_tag == "automatic-speech-recognition":
+        architecture = (full_config or {}).get("model_type") or architecture
+        if architecture == "whisper":
+            decoder_limit = (full_config or {}).get("max_target_positions")
+            if type(decoder_limit) is not int or not 0 < decoder_limit < 2**32:
+                reason = ("could not read config.json" if full_config is None
+                          else "missing or invalid max_target_positions")
+                if discovered:
+                    raise ValueError(reason)
+                print(f"  ⚠ {repo_id}: skipped, {reason}", file=sys.stderr)
+                return None
 
     is_whisper = repo_id.startswith("openai/whisper-")
     if is_whisper:
@@ -1649,14 +1679,25 @@ def scrape_model(repo_id: str) -> dict | None:
         infer_context_length(full_config) if full_config else infer_context_length(config),
     )
 
+    language_info = info
+    if pipeline_tag == "automatic-speech-recognition":
+        if decoder_limit is not None:
+            context_length = decoder_limit
+        if default_quant == "Q4_K_M":
+            tags = info.get("tags") or []
+            if is_prequantized_repo(repo_id, full_config) or "bitnet" in tags:
+                return None
+            model_format = "mlx" if model_format == "mlx" or "mlx" in tags else "safetensors"
+            default_quant = "F16"
+        # Repo tags can include framework names such as "tf".
+        language_info = info.get("cardData") or {}
+
     total_params = correct_packed_param_count(
         repo_id, total_params, full_config, card_data=info.get("cardData")
     )
 
     min_ram, rec_ram = estimate_ram(total_params, default_quant)
     min_vram = estimate_vram(total_params, default_quant)
-
-    architecture = config.get("model_type", "unknown")
 
     # Detect MoE architecture
     moe_info = detect_moe(repo_id, full_config, architecture, total_params)
@@ -1682,7 +1723,7 @@ def scrape_model(repo_id: str) -> dict | None:
         "context_length": context_length,
         "use_case": use_case_str,
         "capabilities": infer_capabilities(repo_id, pipeline_tag, use_case_str),
-        "languages": infer_languages(info, full_config or config),
+        "languages": infer_languages(language_info, full_config or config),
         "pipeline_tag": pipeline_tag or "unknown",
         "architecture": architecture,
         "hf_downloads": info.get("downloads", 0),
@@ -1693,6 +1734,8 @@ def scrape_model(repo_id: str) -> dict | None:
         **arch_meta,
     }
 
+    if discovered:
+        result["_discovered"] = True
     if license_name:
         result["license"] = license_name
 
@@ -2599,6 +2642,7 @@ DISCOVER_PIPELINES = [
     "image-text-to-text",
     "feature-extraction",       # Embedding models (useful for RAG sizing)
     "text-to-speech",
+    "automatic-speech-recognition",
 ]
 
 PRIMARY_DISCOVER_PIPELINE = "text-generation"
@@ -2652,6 +2696,9 @@ def _fetch_models_page(url: str) -> tuple[list[dict], str | None]:
 
 def _build_first_page_url(pipeline: str, sort: str, page_size: int) -> str:
     """Build the initial API URL for a pipeline query."""
+    extra = ""
+    if pipeline == "automatic-speech-recognition":
+        extra = "&expand[]=downloads&expand[]=likes&expand[]=tags"
     return (
         f"{HF_API}?"
         f"pipeline_tag={pipeline}&"
@@ -2662,7 +2709,7 @@ def _build_first_page_url(pipeline: str, sort: str, page_size: int) -> str:
         f"expand[]=gguf&"
         f"expand[]=config&"
         f"expand[]=cardData&"
-        f"expand[]=createdAt"
+        f"expand[]=createdAt{extra}"
     )
 
 
@@ -2742,16 +2789,29 @@ def _process_listing(
     if tags & {"adapter", "merge", "lora", "qlora"}:
         stats["skip_tags"] += 1
         return None
+    if pipeline == "automatic-speech-recognition":
+        # HF also lists standalone aligners and diarizers under ASR.
+        auxiliary = tags & {"forced-alignment", "speaker-diarization"}
+        transcribes = tags & {"transcription", "speech-to-text", "speech-recognition"}
+        if (auxiliary and not transcribes) or re.search(r"forced[-_]?aligner", repo_id, re.I):
+            stats["skip_tags"] += 1
+            return None
 
     # Try safetensors metadata first
     total_params = safetensors_param_count(m.get("safetensors"))
+
+    # Text decoder estimates don't apply to speech encoders or runtime bundles.
+    if pipeline == "automatic-speech-recognition" and not total_params:
+        stats["skip_no_params"] += 1
+        return None
 
     param_source = "safetensors"
 
     # Fallback: fetch full config.json and estimate from arch dims.
     # Cap config fetches to avoid excessive network calls during discovery.
-    config_attempts = stats["params_from_config"] + stats.get("skip_no_params", 0)
+    config_attempts = stats.get("config_attempts", 0)
     if not total_params and config_attempts < 500:
+        stats["config_attempts"] = config_attempts + 1
         full_cfg = fetch_config_json(repo_id)
         if full_cfg:
             total_params = _estimate_params_from_config(full_cfg)
@@ -2800,7 +2860,8 @@ def discover_trending_models(limit: int = 30, min_downloads: int = 10000) -> lis
     # Keep --discover-limit as the mainstream LLM discovery budget. Other
     # pipelines are additive so TTS/audio discovery does not take slots away
     # from text-generation coverage.
-    side_quota = max(1, limit // len(DISCOVER_PIPELINES))
+    # Keep each side pipeline at 20% even when adding another pipeline.
+    side_quota = max(1, limit // 5)
     pipeline_limits = {
         pipeline: limit if pipeline == PRIMARY_DISCOVER_PIPELINE else side_quota
         for pipeline in DISCOVER_PIPELINES
@@ -2924,7 +2985,7 @@ def discover_trending_models(limit: int = 30, min_downloads: int = 10000) -> lis
     print(f"    Skipped (seen/duplicate):{stats['skip_duplicate']:>6}")
     print(f"    Skipped (skip org):      {stats['skip_org']:>6}")
     print(f"    Skipped (low downloads): {stats['skip_downloads']:>6}")
-    print(f"    Skipped (adapter/merge): {stats['skip_tags']:>6}")
+    print(f"    Skipped (excluded tags): {stats['skip_tags']:>6}")
     print(f"    Skipped (no params):     {stats['skip_no_params']:>6}")
     print(f"    Params from safetensors: {stats['params_from_safetensors']:>6}")
     print(f"    Params from config est.: {stats['params_from_config']:>6}")
@@ -2961,9 +3022,6 @@ def _build_discovered_model(listing: dict) -> dict | None:
     comes from the listing data already obtained via expand fields.
     """
     repo_id = listing["id"]
-    total_params = listing["_total_params"]
-    config = listing.get("config", {})
-    pipeline_tag = listing.get("pipeline_tag") or listing.get("_pipeline_tag")
 
     # Listings from non-download sort strategies (trending, likes) omit
     # downloads/likes/tags, which would zero out popularity metadata and
@@ -2975,68 +3033,7 @@ def _build_discovered_model(listing: dict) -> dict | None:
                 if listing.get(key) is None and info.get(key) is not None:
                     listing[key] = info[key]
 
-    full_config = fetch_config_json(repo_id)
-
-    model_format, default_quant = detect_quant_format(repo_id, full_config)
-    if pipeline_tag == "text-to-speech":
-        model_format, default_quant = ("safetensors", "F16")
-    model_format, default_quant = published_quant(repo_id, model_format, default_quant)
-    context_length = CONTEXT_LENGTH_OVERRIDES.get(
-        repo_id,
-        infer_context_length(full_config) if full_config else infer_context_length(config),
-    )
-
-    total_params = correct_packed_param_count(
-        repo_id, total_params, full_config, card_data=listing.get("cardData")
-    )
-
-    min_ram, rec_ram = estimate_ram(total_params, default_quant)
-    min_vram = estimate_vram(total_params, default_quant)
-
-    architecture = config.get("model_type", "unknown")
-    moe_info = detect_moe(repo_id, full_config, architecture, total_params)
-    use_case_str = infer_use_case(repo_id, pipeline_tag, config)
-
-    # Architecture metadata for the precise KV cache formula.
-    arch_meta = extract_arch_metadata(full_config)
-
-    license_name = extract_license(listing)
-
-    model = {
-        "name": repo_id,
-        "provider": extract_provider(repo_id),
-        "parameter_count": format_param_count(total_params),
-        "parameters_raw": total_params,
-        "min_ram_gb": min_ram,
-        "recommended_ram_gb": rec_ram,
-        "min_vram_gb": min_vram,
-        "quantization": default_quant,
-        "format": model_format,
-        "context_length": context_length,
-        "use_case": use_case_str,
-        "capabilities": infer_capabilities(repo_id, pipeline_tag, use_case_str),
-        "languages": infer_languages(listing, full_config or config),
-        "pipeline_tag": pipeline_tag or "unknown",
-        "architecture": architecture,
-        "hf_downloads": listing.get("downloads", 0),
-        "hf_likes": listing.get("likes", 0),
-        "release_date": RELEASE_DATE_OVERRIDES.get(
-            repo_id, release_date_from_created_at(listing.get("createdAt"))
-        ),
-        **arch_meta,
-        "_discovered": True,
-    }
-
-    if license_name:
-        model["license"] = license_name
-
-    if moe_info["is_moe"]:
-        model["is_moe"] = True
-        model["num_experts"] = moe_info["num_experts"]
-        model["active_experts"] = moe_info["active_experts"]
-        model["active_parameters"] = moe_info["active_parameters"]
-
-    return model
+    return _build_model(repo_id, listing, listing["_total_params"], discovered=True)
 
 
 # Token formats that upstream metadata has been seen to carry (repo names,
