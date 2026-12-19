@@ -131,14 +131,11 @@ llmfit bench --all --share --yes
 # Upload previously stored local benchmarks without benchmarking again
 llmfit bench --share
 
-# Also sweep concurrent streams with long prompts (OpenAI-compatible endpoints)
-llmfit bench some-model --provider vllm --sweep
-
 # Benchmark what a cluster is serving, recording how it was laid out
 llmfit --cluster bench some-model --provider vllm --tp 16 --interconnect "400GbE RoCE"
 ```
 
-The sweep and the cluster flags are described in
+The cluster flags are described in
 [Benchmarking a cluster](cluster.md#5-benchmarking-a-cluster).
 
 **Every successful bench run is also saved locally** (under

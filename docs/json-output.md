@@ -373,28 +373,6 @@ A single target:
 { "result": {} }
 ```
 
-With `--sweep` or `--sweep-levels`, a single target also carries the
-load-sweep levels (an empty array when the sweep could not run, for example
-against Ollama's native API):
-
-```json
-{ "result": {}, "load": [] }
-```
-
-Each `load[]` entry:
-
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `concurrency` | integer | Streams started together. |
-| `prompt_tokens` | integer | Mean prompt length the endpoint reported. 0 if it reported none. |
-| `completed` | integer | Streams that returned tokens. |
-| `failed` | integer | Streams that failed or returned none. The sweep stops after a level with failures. |
-| `aggregate_tps` | number | Output tokens per second over all streams, against the level's wall time. |
-| `per_stream_tps` | number | Mean decode rate of one stream after its first token. |
-| `ttft_p50_ms`, `ttft_p95_ms` | number or null | Time to first token. `null` when no stream produced a token. |
-| `wall_ms` | number | Wall time of the level. |
-| `error` | string | Why the first failed stream failed. Absent when none did. |
-
 `--all`:
 
 ```json

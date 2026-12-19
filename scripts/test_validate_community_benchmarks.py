@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for validate_community_benchmarks.py: cluster and load-sweep fields.
+"""Tests for validate_community_benchmarks.py: cluster fields.
 
 Run with: python3 scripts/test_validate_community_benchmarks.py
 """
@@ -56,18 +56,6 @@ def cluster_payload() -> dict:
                 "avgTotalMs": 3000.0,
                 "avgOutputTokens": 270.0,
                 "serving": {"tpSize": 16, "ppSize": 1, "layoutSource": "declared"},
-                "load": [
-                    {
-                        "concurrency": 8,
-                        "promptTokens": 1031,
-                        "completed": 8,
-                        "failed": 0,
-                        "aggregateTps": 512.3,
-                        "perStreamTps": 70.0,
-                        "ttftP50Ms": 180.0,
-                        "ttftP95Ms": 420.0,
-                    }
-                ],
             }
         ],
     }
@@ -145,13 +133,6 @@ def test_serving_layout_needs_a_cluster_and_enough_gpus():
     assert_rejected(changed(too_wide), "needs more GPUs than the cluster's 16")
 
 
-def test_load_levels_must_account_for_every_stream():
-    def edit(p):
-        p["results"][0]["load"][0]["completed"] = 5
-
-    assert_rejected(changed(edit), "does not equal concurrency 8")
-
-
 def test_unknown_cluster_fields_are_schema_errors():
     def edit(p):
         p["hardware"]["cluster"]["hostnames"] = ["b200-1"]
@@ -165,7 +146,6 @@ if __name__ == "__main__":
         test_single_machine_caps_still_apply,
         test_gpus_per_node_must_add_up,
         test_serving_layout_needs_a_cluster_and_enough_gpus,
-        test_load_levels_must_account_for_every_stream,
         test_unknown_cluster_fields_are_schema_errors,
     ]
     for fn in tests:
