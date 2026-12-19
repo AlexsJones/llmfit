@@ -794,6 +794,26 @@ pub struct ModelFit {
 }
 
 impl ModelFit {
+    /// Estimate memory at the requested context and weight quant with an fp16
+    /// KV cache. For a local llama.cpp GGUF fit on the GPU path, use the
+    /// VRAM footprint. Other paths use the full model estimate.
+    pub fn estimate_memory_gb_at_context(
+        &self,
+        system: &SystemSpecs,
+        quant: &str,
+        context: u32,
+    ) -> f64 {
+        let full_gb = self.model.estimate_memory_gb(quant, context);
+        if self.run_mode == RunMode::Gpu
+            && !system.cluster_mode
+            && uses_llama_cpp_gguf(&self.model, self.runtime)
+        {
+            crate::plan::gpu_path_memory_gb(&self.model, quant, full_gb, system)
+        } else {
+            full_gb
+        }
+    }
+
     pub fn analyze(model: &LlmModel, system: &SystemSpecs) -> Self {
         Self::analyze_with_context_limit(model, system, None)
     }
