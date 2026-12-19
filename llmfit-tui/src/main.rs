@@ -218,7 +218,8 @@ struct Cli {
     #[arg(long)]
     tool_use: bool,
 
-    /// Show only uncensored models (abliterated, Heretic, "uncensored" repos)
+    /// Show only uncensored models (abliterated, Heretic, "uncensored" repos,
+    /// or tagged uncensored/abliterated on Hugging Face)
     #[arg(long)]
     uncensored: bool,
 
@@ -548,7 +549,8 @@ AGENT USAGE:
         #[arg(long)]
         tool_use: bool,
 
-        /// Show only uncensored models (abliterated, Heretic, "uncensored" repos)
+        /// Show only uncensored models (abliterated, Heretic, "uncensored" repos,
+        /// or tagged uncensored/abliterated on Hugging Face)
         #[arg(long)]
         uncensored: bool,
 

@@ -241,6 +241,11 @@ def rate_limit_summary() -> str:
     )
 
 
+# HuggingFace tags used to surface uncensored (refusal-removal) models that
+# may not rank in the top downloads. The weekly sweep fetches models carrying
+# any of these tags and flags them `uncensored: true` in the catalog.
+UNCENSORED_TAGS = ("uncensored", "abliterated", "heretic", "obliterated")
+
 # Top text-generation models to scrape (owner/repo)
 TARGET_MODELS = [
     # Meta Llama family
@@ -925,6 +930,9 @@ def preserve_existing_metadata(old_model: dict, fresh_model: dict) -> list[str]:
     if old_model.get("gguf_sources") and not fresh_model.get("gguf_sources"):
         fresh_model["gguf_sources"] = old_model["gguf_sources"]
         restored.append("gguf_sources")
+    if old_model.get("uncensored") and not fresh_model.get("uncensored"):
+        fresh_model["uncensored"] = old_model["uncensored"]
+        restored.append("uncensored")
     for key in ("hf_downloads", "hf_likes", "release_date", "languages"):
         if old_model.get(key) and not fresh_model.get(key):
             fresh_model[key] = old_model[key]
@@ -2650,9 +2658,15 @@ def _fetch_models_page(url: str) -> tuple[list[dict], str | None]:
     return models, next_url
 
 
-def _build_first_page_url(pipeline: str, sort: str, page_size: int) -> str:
-    """Build the initial API URL for a pipeline query."""
-    return (
+def _build_first_page_url(
+    pipeline: str, sort: str, page_size: int, tag: str | None = None
+) -> str:
+    """Build the initial API URL for a pipeline query.
+
+    When `tag` is given, the listing is filtered to models carrying that
+    HuggingFace tag (e.g. an uncensored/refusal-removal tag).
+    """
+    url = (
         f"{HF_API}?"
         f"pipeline_tag={pipeline}&"
         f"sort={sort}&"
@@ -2664,6 +2678,58 @@ def _build_first_page_url(pipeline: str, sort: str, page_size: int) -> str:
         f"expand[]=cardData&"
         f"expand[]=createdAt"
     )
+    if tag:
+        # The HF list API filters by tag with `filter=`; an unknown `tag=`
+        # parameter is silently ignored and returns the unfiltered listing.
+        url += f"&filter={tag}"
+    return url
+
+
+def fetch_uncensored_tagged_ids(max_pages_per_tag: int = 20) -> set[str]:
+    """Fetch repo IDs of models HuggingFace tags as uncensored/refusal-removal.
+
+    One pass per tag in [`UNCENSORED_TAGS`], across all pipelines, paginating
+    the listing API and collecting model IDs. A per-tag exception warns on
+    stderr and continues with the next tag so a single bad tag cannot wipe the
+    sweep. Returned IDs are lowercased for case-insensitive matching.
+    """
+    tagged_ids: set[str] = set()
+    for tag in UNCENSORED_TAGS:
+        url = f"{HF_API}?filter={tag}&sort=downloads&direction=-1&limit=1000"
+        pages = 0
+        try:
+            while url and pages < max_pages_per_tag:
+                pages += 1
+                models, next_url = _fetch_models_page(url)
+                for m in models:
+                    repo_id = m.get("id", "")
+                    if repo_id and "/" in repo_id:
+                        tagged_ids.add(repo_id.lower())
+                url = next_url
+        except Exception as e:  # noqa: BLE001 - one tag must not abort the sweep
+            print(
+                f"  ⚠ uncensored tag sweep ({tag}): {e}", file=sys.stderr
+            )
+            continue
+    return tagged_ids
+
+
+def mark_uncensored(models: list[dict], tagged_ids: set[str]) -> int:
+    """Flag models as uncensored when their name is in `tagged_ids`.
+
+    Sets ``model["uncensored"] = True`` for every model whose lowercased name
+    is in ``tagged_ids`` and never removes an existing flag. Returns the number
+    of models newly flagged in this call.
+    """
+    newly_flagged = 0
+    for model in models:
+        name = model.get("name", "")
+        if not name or model.get("uncensored"):
+            continue
+        if name.lower() in tagged_ids:
+            model["uncensored"] = True
+            newly_flagged += 1
+    return newly_flagged
 
 
 def _estimate_params_from_config(config: dict) -> int | None:
@@ -2779,7 +2845,9 @@ def _process_listing(
     return m
 
 
-def discover_trending_models(limit: int = 30, min_downloads: int = 10000) -> list[dict]:
+def discover_trending_models(
+    limit: int = 30, min_downloads: int = 10000, tag: str | None = None
+) -> list[dict]:
     """Discover popular models from HuggingFace using multiple sort strategies.
 
     Queries the HF API with three sort strategies (all-time downloads,
@@ -2791,7 +2859,9 @@ def discover_trending_models(limit: int = 30, min_downloads: int = 10000) -> lis
     config.json when safetensors metadata is unavailable.
 
     Returns a list of dicts with model listing data for models NOT already
-    in TARGET_MODELS.
+    in TARGET_MODELS. When `tag` is given, each page query is filtered to
+    models carrying that HuggingFace tag (an extra pass can surface uncensored
+    models that rank outside the top downloads).
     """
     curated = set(TARGET_MODELS)
     discovered = []
@@ -2841,7 +2911,7 @@ def discover_trending_models(limit: int = 30, min_downloads: int = 10000) -> lis
                 continue
 
             next_url: str | None = _build_first_page_url(
-                pipeline, sort_strategy, PAGE_SIZE
+                pipeline, sort_strategy, PAGE_SIZE, tag=tag
             )
             pipeline_accepted = 0
             hit_floor = False
@@ -3134,6 +3204,11 @@ def main():
              "entries that have none (default: 500, one HF api window, 0 "
              "disables). Results are cached in data/release_date_cache.json "
              "so a killed run resumes."
+    )
+    parser.add_argument(
+        "--no-uncensored-sweep", action="store_true", default=False,
+        help="Skip the uncensored-tag sweep that flags catalog entries "
+             "uncensored based on HuggingFace tags (default: off, sweep runs)."
     )
     args = parser.parse_args()
 
@@ -4291,6 +4366,18 @@ def main():
             limit=args.discover_limit,
             min_downloads=args.min_downloads,
         )
+        # Uncensored builds rarely reach the overall top downloads; give each
+        # uncensored tag its own small, additive discovery budget.
+        seen_trending = {l["id"] for l in trending}
+        for tag in UNCENSORED_TAGS:
+            for listing in discover_trending_models(
+                limit=max(1, args.discover_limit // 4),
+                min_downloads=args.min_downloads,
+                tag=tag,
+            ):
+                if listing["id"] not in seen_trending:
+                    seen_trending.add(listing["id"])
+                    trending.append(listing)
         already_scraped = sum(1 for l in trending if l["id"] in scraped_names)
         print(f"\n  Discovery returned {len(trending)} candidates"
               f" ({already_scraped} already scraped)\n")
@@ -4416,6 +4503,20 @@ def main():
                 pass
             break  # Only need to load from one path
 
+    # Uncensored-tag sweep: flag catalog entries whose repo carries an
+    # uncensored/refusal-removal HuggingFace tag. Skipped with
+    # --no-uncensored-sweep. Runs after the additive merge so both freshly
+    # scraped and retained entries are considered.
+    uncensored_flagged = 0
+    if not args.no_uncensored_sweep:
+        tagged_ids = fetch_uncensored_tagged_ids()
+        uncensored_flagged = mark_uncensored(results, tagged_ids)
+        if uncensored_flagged:
+            print(
+                f"\nUncensored sweep: flagged {uncensored_flagged} models "
+                f"uncensored from HuggingFace tags"
+            )
+
     if existing_count:
         print(f"\nMerged with existing database ({existing_count} models):")
         print(f"  Updated: {updated_count}, Retained historical: {retained_count}")
@@ -4490,7 +4591,7 @@ def main():
     print(f"\n✅ Wrote {len(results)} models to {', '.join(output_paths)}")
     print(f"   Curated: {len(TARGET_MODELS)}, Fallbacks: {fallback_count}, "
           f"Discovered: {discovered_count}, Retained: {retained_count}, "
-          f"GGUF-sourced: {gguf_enriched}")
+          f"GGUF-sourced: {gguf_enriched}, Uncensored-flagged: {uncensored_flagged}")
     print(f"   {rate_limit_summary()}")
 
     # Print summary table

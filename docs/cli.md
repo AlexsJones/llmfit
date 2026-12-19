@@ -15,7 +15,8 @@ llmfit --cli
 # Only perfectly fitting models, top 5
 llmfit fit --perfect -n 5
 
-# Only uncensored builds (abliterated, Heretic, "uncensored" repos), top 10.
+# Only uncensored builds, top 10: abliterated, Heretic and "uncensored" repo names,
+# plus models Hugging Face tags as uncensored or abliterated.
 # In the TUI the same filter is the "Uncensored" row of the Filter popup (F).
 llmfit fit --uncensored -n 10
 

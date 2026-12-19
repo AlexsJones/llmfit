@@ -1,5 +1,6 @@
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 /// Quantization levels ordered from best quality to most compressed.
@@ -1920,6 +1921,37 @@ struct HfModelEntry {
 const HF_MODELS_JSON: &str = include_str!("../data/hf_models.json");
 const ONNX_MODELS_JSON: &str = include_str!("../data/onnx_models.json");
 
+/// Repo IDs (lowercased) the embedded catalog marks as uncensored, built
+/// lazily once from `hf_models.json`. A model whose name is in this set is
+/// uncensored even when its repo name carries no refusal-removal marker.
+static UNCENSORED_NAMES: OnceLock<HashSet<String>> = OnceLock::new();
+
+/// Deserialize the embedded catalog and collect the lowercased names of
+/// entries whose `uncensored` flag is true.
+fn uncensored_names(json: &str) -> HashSet<String> {
+    #[derive(Deserialize)]
+    struct Entry {
+        name: String,
+        #[serde(default)]
+        uncensored: bool,
+    }
+    let entries: Vec<Entry> =
+        serde_json::from_str(json).expect("Failed to parse embedded hf_models.json");
+    entries
+        .into_iter()
+        .filter(|e| e.uncensored)
+        .map(|e| e.name.to_lowercase())
+        .collect()
+}
+
+/// True when the embedded catalog marks `name` (a full repo id, compared
+/// case-insensitively) as uncensored.
+pub(crate) fn catalog_marks_uncensored(name: &str) -> bool {
+    UNCENSORED_NAMES
+        .get_or_init(|| uncensored_names(HF_MODELS_JSON))
+        .contains(&name.to_lowercase())
+}
+
 /// Intermediate struct matching the ONNX seed catalog.
 ///
 /// The source catalog keeps ONNX-specific file sizes. This converter projects
@@ -2886,6 +2918,19 @@ fn infer_heads_from_name(name: &str, params_b: f64) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncensored_names_collects_lowercased_names_with_uncensored_flag() {
+        let json = r#"[
+            {"name": "org/Uncensored-Model", "uncensored": true},
+            {"name": "org/Plain-Model"},
+            {"name": "org/Also-Uncensored", "uncensored": true}
+        ]"#;
+        let names = uncensored_names(json);
+        assert!(names.contains("org/uncensored-model"));
+        assert!(names.contains("org/also-uncensored"));
+        assert!(!names.contains("org/plain-model"));
+    }
 
     #[test]
     fn quant_is_recognized_matches_quant_bpp_labels() {
