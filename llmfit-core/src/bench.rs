@@ -282,6 +282,8 @@ pub(crate) struct ChatCompletionResponse {
 #[allow(dead_code)]
 pub(crate) struct ChatChoice {
     #[serde(default)]
+    pub(crate) finish_reason: Option<String>,
+    #[serde(default)]
     pub(crate) message: Option<ChatMessage>,
 }
 
