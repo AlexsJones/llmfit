@@ -6968,6 +6968,7 @@ mod tests {
                 cluster_mode: false,
                 cluster_node_count: 0,
                 cluster_node_gpu_counts: Vec::new(),
+                simulated_pool_free_gb: None,
             },
             None,
             None,
@@ -6994,6 +6995,7 @@ mod tests {
             cluster_mode: false,
             cluster_node_count: 0,
             cluster_node_gpu_counts: Vec::new(),
+            simulated_pool_free_gb: None,
         }
     }
 
