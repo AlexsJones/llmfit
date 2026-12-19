@@ -1,3 +1,4 @@
+pub mod agent_workload;
 pub mod analysis;
 pub mod bench;
 pub mod benchmarks;
@@ -12,6 +13,7 @@ pub mod hardware;
 pub mod hwprofile;
 pub mod kube;
 pub mod models;
+pub mod placement;
 pub mod plan;
 pub mod providers;
 pub mod quality;

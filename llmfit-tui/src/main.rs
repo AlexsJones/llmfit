@@ -58,6 +58,16 @@ fn parse_percent(value: &str) -> Result<f64, String> {
     Ok(parsed)
 }
 
+fn parse_budget_gb(value: &str) -> Result<f64, String> {
+    let parsed = value
+        .parse::<f64>()
+        .map_err(|_| format!("invalid memory budget: {value}"))?;
+    if !(parsed.is_finite() && parsed > 0.0) {
+        return Err("memory budget must be a finite number of GB greater than 0".to_string());
+    }
+    Ok(parsed)
+}
+
 const DEFAULT_DASHBOARD_HOST: &str = "127.0.0.1";
 const DEFAULT_DASHBOARD_PORT: u16 = 8787;
 
@@ -156,8 +166,10 @@ recommend models, compare them side-by-side, plan hardware upgrades, download
 GGUF weights, and launch inference — all from a single binary.
 
 GLOBAL FLAGS:
-  --json             Output structured JSON on every subcommand (for tool/agent
-                     integration). Always exits 0 on success, 1 on error.
+  --json             Output structured JSON (for tool/agent integration).
+                     Always exits 0 on success, 1 on error. doctor, download,
+                     hf-search, run, serve and update print text only and
+                     refuse it.
   --codes            With --json on fit, recommend, info or concurrency: print
                      machine codes (good, gpu, mlx) for fit_level, run_mode,
                      runtime and capabilities. The display strings are
@@ -218,7 +230,8 @@ struct Cli {
     #[arg(long)]
     cli: bool,
 
-    /// Output results as JSON (for tool integration). On fit, recommend,
+    /// Output results as JSON (for tool integration). doctor, download,
+    /// hf-search, run, serve and update refuse it. On fit, recommend,
     /// info and concurrency, the display strings in fit_level, run_mode,
     /// runtime and capabilities are deprecated: see --codes.
     #[arg(long, global = true)]
@@ -232,7 +245,8 @@ struct Cli {
     #[arg(long, global = true)]
     codes: bool,
 
-    /// Output results as CSV (for spreadsheet / data analysis)
+    /// Output results as CSV (for spreadsheet / data analysis). Applies to
+    /// fit, recommend and cluster plan; other commands refuse it.
     #[arg(long, global = true)]
     csv: bool,
 
@@ -280,6 +294,20 @@ struct Cli {
     /// Falls back to OLLAMA_CONTEXT_LENGTH if not set.
     #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u32).range(1..), global = true)]
     max_context: Option<u32>,
+
+    /// Size memory for an agent loop: the number of tool turns the transcript
+    /// is expected to absorb. Every turn appends a call and its result, so the
+    /// KV cache grows while the weights stay put. Use with
+    /// `--agent-turn-tokens`; the context estimated is the default base plus
+    /// turns x tokens, and the assumption is printed on stderr.
+    /// Cannot be combined with `--max-context`.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..), global = true)]
+    agent_turns: Option<u32>,
+
+    /// Tokens one agent tool turn appends to the transcript (the call plus its
+    /// result). Use with `--agent-turns`.
+    #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u32).range(1..), global = true)]
+    agent_turn_tokens: Option<u32>,
 
     /// Force the interactive TUI, ignoring any subcommand or output flags.
     /// Useful in Docker where a baked-in CMD would otherwise run a subcommand:
@@ -812,6 +840,7 @@ AGENT USAGE:
   llmfit recommend --runtime mlx --capability vision
   llmfit recommend --force-runtime llamacpp  # get llama.cpp results on Apple Silicon
   llmfit recommend --license apache-2.0,mit
+  llmfit recommend --models 'Qwen/Qwen3-8B,meta-llama/Llama-3.1-8B'  # only an approved list
   llmfit recommend --output-llamacpp  # include llama.cpp commands in output
   llmfit --cluster recommend --family GLM-5.3  # best GLM-5.3 variant for the cluster
 
@@ -826,17 +855,24 @@ AGENT USAGE:
   (deprecated). Add --codes for the machine codes; the next major release
   makes them the default.")]
     Recommend {
-        /// Limit number of recommendations
-        #[arg(short = 'n', long, default_value = "5")]
-        limit: usize,
+        /// Limit number of recommendations (default 5; every listed model
+        /// when --models is given)
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
 
         /// Filter by use case: general, coding, reasoning, chat, multimodal, embedding
         #[arg(long, value_name = "CATEGORY")]
         use_case: Option<String>,
 
+        /// Restrict the ranking to a comma-separated list of model names.
+        /// Every listed model is shown unless you pass --min-fit yourself
+        #[arg(long, value_name = "MODELS", conflicts_with = "family")]
+        models: Option<String>,
+
         /// Filter by minimum fit level: perfect, good, marginal
-        #[arg(long, default_value = "marginal")]
-        min_fit: String,
+        /// (default marginal, or none with --models)
+        #[arg(long)]
+        min_fit: Option<String>,
 
         /// Filter by inference runtime: mlx, llamacpp, vllm, bitnetcpp, any
         #[arg(long, default_value = "any")]
@@ -910,7 +946,7 @@ AGENT USAGE:
         quant: Option<String>,
 
         /// Maximum memory budget in GB for quantization selection
-        #[arg(long, value_name = "GB")]
+        #[arg(long, value_name = "GB", value_parser = parse_budget_gb)]
         budget: Option<f64>,
 
         /// List available GGUF files in the repo without downloading
@@ -1603,7 +1639,22 @@ fn unresolved_cluster_vram(cfg: &ClusterConfig, overrides: &HardwareOverrides) -
     }
 }
 
-fn resolve_context_limit(max_context: Option<u32>) -> Option<u32> {
+/// The agent workload the `--agent-*` flags describe; `agent_flag_error`
+/// has already refused one without the other.
+fn agent_workload(cli: &Cli) -> Option<llmfit_core::agent_workload::AgentWorkload> {
+    Some(llmfit_core::agent_workload::AgentWorkload {
+        turns: cli.agent_turns?,
+        turn_tokens: cli.agent_turn_tokens?,
+    })
+}
+
+fn resolve_context_limit(
+    max_context: Option<u32>,
+    agent: Option<llmfit_core::agent_workload::AgentWorkload>,
+) -> Option<u32> {
+    if let Some(agent) = agent {
+        return Some(agent.context_tokens());
+    }
     if max_context.is_some() {
         return max_context;
     }
@@ -1752,13 +1803,19 @@ fn dashboard_target_from_env() -> (String, u16) {
 }
 
 fn dashboard_reachable(host: &str, port: u16) -> bool {
-    let Ok(mut addrs) = format!("{host}:{port}").to_socket_addrs() else {
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
         return false;
     };
-    let Some(addr) = addrs.next() else {
-        return false;
-    };
-    TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+    any_address_reachable(addrs)
+}
+
+/// Tries each resolved address in order, so a host such as `localhost` that
+/// resolves to both `::1` and `127.0.0.1` is reachable when only one of them
+/// is listening.
+fn any_address_reachable(addrs: impl IntoIterator<Item = std::net::SocketAddr>) -> bool {
+    addrs
+        .into_iter()
+        .any(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok())
 }
 
 fn ensure_dashboard_available(
@@ -2250,7 +2307,7 @@ fn run_fit(
         }
         display::display_model_fits(&fits);
         if concurrency {
-            print_concurrency_section(&fits, context_limit);
+            print_concurrency_section(&fits, &specs, context_limit);
         }
     }
 }
@@ -2637,10 +2694,22 @@ fn draw_boot_screen(
     Ok(())
 }
 
+/// Split a `--models a,b,c` value. Empty entries are dropped so a trailing
+/// comma or stray spaces are not an error.
+fn split_model_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn run_recommend(
-    limit: usize,
+    limit: Option<usize>,
     use_case: Option<String>,
-    min_fit: String,
+    models: Option<String>,
+    min_fit: Option<String>,
     runtime_filter: String,
     force_runtime: Option<String>,
     capability: Option<String>,
@@ -2655,6 +2724,42 @@ fn run_recommend(
 ) {
     let (specs, config) = detect_specs_and_config(overrides);
     let db = ModelDatabase::new();
+
+    // `--models` narrows the run to a caller-supplied list, so resolve the
+    // names against the catalog up front: an unknown name has to fail loudly
+    // rather than quietly rank nothing.
+    let mut listed: Vec<String> = Vec::new();
+    for name in models.as_deref().map(split_model_list).unwrap_or_default() {
+        match llmfit_core::plan::resolve_model_selector(db.get_all_models(), &name) {
+            Ok(model) => {
+                // A duplicate is not an error: rank each model once.
+                if !listed.iter().any(|seen| *seen == model.name) {
+                    listed.push(model.name.clone());
+                }
+            }
+            Err(message) => {
+                if json && !csv {
+                    display::display_json_error("unknown_model", &message);
+                } else {
+                    eprintln!("Error: {}", message);
+                }
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // An explicit `--models` that names nothing (`--models ''`, `--models ','`)
+    // is a caller mistake, not an omitted flag: treating it as "no filter"
+    // would rank the whole catalog for a caller who meant to restrict it.
+    if models.is_some() && listed.is_empty() {
+        let message = "--models needs at least one model name";
+        if json && !csv {
+            display::display_json_error("empty_model_list", message);
+        } else {
+            eprintln!("Error: {}", message);
+        }
+        std::process::exit(1);
+    }
 
     if let Some(family) = family {
         // The family ranking sizes every repo for vLLM and takes no profile
@@ -2671,8 +2776,8 @@ fn run_recommend(
         }
         run_recommend_family(
             &family,
-            limit,
-            &min_fit,
+            limit.unwrap_or(5),
+            min_fit.as_deref().unwrap_or("marginal"),
             &runtime_filter,
             capability.as_deref(),
             license.as_deref(),
@@ -2730,29 +2835,37 @@ fn run_recommend(
         ),
     };
 
-    // Filter by minimum fit level
-    let min_level = match min_fit.to_lowercase().as_str() {
-        "perfect" => llmfit_core::fit::FitLevel::Perfect,
-        "good" => llmfit_core::fit::FitLevel::Good,
-        "marginal" => llmfit_core::fit::FitLevel::Marginal,
-        other => {
-            eprintln!(
-                "Unknown --min-fit '{}'. Valid options: perfect, good, marginal",
-                other
-            );
-            std::process::exit(1);
-        }
+    // Filter by minimum fit level. `--min-fit` defaults to `marginal`, but a
+    // caller who listed models explicitly gets to see them even when they are
+    // too tight, so the default only applies without `--models`.
+    let min_level = match min_fit.as_deref().map(str::to_lowercase) {
+        None if listed.is_empty() => Some(llmfit_core::fit::FitLevel::Marginal),
+        None => None,
+        Some(value) => Some(match value.as_str() {
+            "perfect" => llmfit_core::fit::FitLevel::Perfect,
+            "good" => llmfit_core::fit::FitLevel::Good,
+            "marginal" => llmfit_core::fit::FitLevel::Marginal,
+            other => {
+                eprintln!(
+                    "Unknown --min-fit '{}'. Valid options: perfect, good, marginal",
+                    other
+                );
+                std::process::exit(1);
+            }
+        }),
     };
-    fits.retain(|f| match (min_level, f.fit_level) {
-        (llmfit_core::fit::FitLevel::Marginal, llmfit_core::fit::FitLevel::TooTight) => false,
-        (
-            llmfit_core::fit::FitLevel::Good,
-            llmfit_core::fit::FitLevel::TooTight | llmfit_core::fit::FitLevel::Marginal,
-        ) => false,
-        (llmfit_core::fit::FitLevel::Perfect, llmfit_core::fit::FitLevel::Perfect) => true,
-        (llmfit_core::fit::FitLevel::Perfect, _) => false,
-        _ => true,
-    });
+    if let Some(min_level) = min_level {
+        fits.retain(|f| match (min_level, f.fit_level) {
+            (llmfit_core::fit::FitLevel::Marginal, llmfit_core::fit::FitLevel::TooTight) => false,
+            (
+                llmfit_core::fit::FitLevel::Good,
+                llmfit_core::fit::FitLevel::TooTight | llmfit_core::fit::FitLevel::Marginal,
+            ) => false,
+            (llmfit_core::fit::FitLevel::Perfect, llmfit_core::fit::FitLevel::Perfect) => true,
+            (llmfit_core::fit::FitLevel::Perfect, _) => false,
+            _ => true,
+        });
+    }
 
     // Hide MLX-only models on non-Apple Silicon systems
     let is_apple_silicon =
@@ -2838,8 +2951,14 @@ fn run_recommend(
         fits.retain(|f| llmfit_core::models::matches_license_filter(&f.model.license, lic_str));
     }
 
+    // Rank within the listed set: every listed model survives unless `-n` or
+    // `--min-fit` asked for less.
+    if !listed.is_empty() {
+        fits.retain(|f| listed.iter().any(|name| *name == f.model.name));
+    }
+
     fits = llmfit_core::fit::rank_models_by_fit(fits);
-    fits.truncate(limit);
+    fits.truncate(limit.unwrap_or(if listed.is_empty() { 5 } else { usize::MAX }));
 
     if csv {
         display::display_csv_fits(&fits);
@@ -3643,7 +3762,6 @@ fn run_concurrency(
         return run_instances(&fit, &specs, quant, kv, context, json, context_limit);
     }
     let quant = quant.unwrap_or_else(|| fit.best_quant.clone());
-    let pool = fit.memory_available_gb;
 
     // Requested contexts stay as asked; estimate_concurrency clamps each to the
     // effective ceiling (native window, and context_limit if set) while keeping
@@ -3654,13 +3772,12 @@ fn run_concurrency(
         None => llmfit_core::concurrency::DEFAULT_CONTEXT_LADDER.to_vec(),
     };
 
-    let est = llmfit_core::concurrency::estimate_concurrency(
-        &fit.model,
-        pool,
+    let est = llmfit_core::concurrency::estimate_fit_concurrency(
+        &fit,
+        &specs,
         &quant,
         kv,
         &contexts,
-        fit.run_mode,
         context_limit,
     );
 
@@ -3770,13 +3887,14 @@ fn run_instances(
         None => concurrency::instance_quants(&fit.model, fit.runtime, specs.cluster_mode),
     };
     let requested = context.unwrap_or(concurrency::DEFAULT_INSTANCES_CONTEXT);
-    let pools = concurrency::instance_pools_at(
+    let est = concurrency::estimate_fit_instances(
         &fit.model,
         specs,
-        concurrency::instances_context(&fit.model, requested, context_limit),
+        &quants,
+        kv,
+        requested,
+        context_limit,
     );
-    let est =
-        concurrency::estimate_instances(&fit.model, &pools, &quants, kv, requested, context_limit);
 
     if json {
         let payload = serde_json::json!({
@@ -3924,7 +4042,7 @@ fn run_instances(
     Ok(())
 }
 
-fn print_concurrency_section(fits: &[ModelFit], context_limit: Option<u32>) {
+fn print_concurrency_section(fits: &[ModelFit], specs: &SystemSpecs, context_limit: Option<u32>) {
     if fits.is_empty() {
         return;
     }
@@ -3939,13 +4057,12 @@ fn print_concurrency_section(fits: &[ModelFit], context_limit: Option<u32>) {
         fmt_context_short(ref_ctx)
     );
     for f in fits {
-        let est = llmfit_core::concurrency::estimate_concurrency(
-            &f.model,
-            f.memory_available_gb,
+        let est = llmfit_core::concurrency::estimate_fit_concurrency(
+            f,
+            specs,
             &f.best_quant,
             llmfit_core::models::KvQuant::Fp16,
             &[ref_ctx],
-            f.run_mode,
             None,
         );
         let slot = &est.ladder[0];
@@ -4958,6 +5075,89 @@ fn sizing_conflict(cli: &Cli) -> Option<(&'static str, &'static str)> {
     None
 }
 
+/// Subcommands that size memory from the context limit. Any other would
+/// accept `--agent-*` and ignore it, or report a context it does not use.
+fn estimates_memory(command: Option<&Commands>) -> bool {
+    match command {
+        // Only the bare `bench` TUI reads the context limit; every other form
+        // benchmarks a running model and sizes nothing.
+        Some(Commands::Bench {
+            model,
+            all,
+            json,
+            quality,
+            routing,
+            tool_calls,
+            share,
+            ..
+        }) => bench_is_bare(
+            model.is_none(),
+            *all,
+            *json,
+            *quality,
+            *routing,
+            *tool_calls,
+            *share,
+        ),
+        command => matches!(
+            command,
+            None | Some(
+                Commands::Fit { .. }
+                    | Commands::Info { .. }
+                    | Commands::Diff { .. }
+                    | Commands::Concurrency { .. }
+                    | Commands::Storage(_)
+                    | Commands::Recommend { .. }
+                    | Commands::Serve { .. }
+            )
+        ),
+    }
+}
+
+/// `llmfit bench` with no model and no flag launches the bench TUI; any other
+/// form runs a benchmark. One definition for the dispatch and the refusal of
+/// `--agent-*`, so the two cannot drift.
+fn bench_is_bare(
+    no_model: bool,
+    all: bool,
+    json: bool,
+    quality: bool,
+    routing: bool,
+    tool_calls: bool,
+    share: bool,
+) -> bool {
+    no_model && !all && !json && !quality && !routing && !tool_calls && !share
+}
+
+/// Refusal for `--agent-*` flags, checked on the merged values: clap's own
+/// `requires` and `conflicts_with` do not see a global flag given on the other
+/// side of the subcommand.
+fn agent_flag_error(cli: &Cli) -> Option<String> {
+    match (cli.agent_turns, cli.agent_turn_tokens) {
+        (None, None) => return None,
+        (Some(_), None) => {
+            return Some("--agent-turns needs --agent-turn-tokens".to_string());
+        }
+        (None, Some(_)) => {
+            return Some("--agent-turn-tokens needs --agent-turns".to_string());
+        }
+        (Some(_), Some(_)) => {}
+    }
+    if cli.max_context.is_some() {
+        return Some(
+            "the argument '--agent-turns' cannot be used with '--max-context'".to_string(),
+        );
+    }
+    if !estimates_memory(cli.command.as_ref()) {
+        return Some(
+            "--agent-turns sizes a memory estimate, which this subcommand does not make \
+             (`plan` takes its own --context; only the bare `bench` TUI sizes memory)"
+                .to_string(),
+        );
+    }
+    None
+}
+
 /// `--codes` only changes the JSON that `fit`, `recommend`, `info` and
 /// `concurrency` print. Anywhere else it would do nothing, so it is an error
 /// there.
@@ -4986,8 +5186,65 @@ fn codes_misuse(cli: &Cli) -> Option<&'static str> {
     None
 }
 
+/// Whether the TUI owns the terminal for this invocation, so a line on stderr
+/// would draw over it.
+fn opens_tui(cli: &Cli) -> bool {
+    cli.tui
+        || matches!(cli.command, Some(Commands::Bench { .. }))
+        || (cli.command.is_none() && !(cli.cli || cli.json || cli.csv))
+}
+
+/// `--csv` prints model rows from `fit`, `recommend`, `cluster plan` and the
+/// classic table with no subcommand. `storage` refuses it with its own
+/// documented error. Every other command would print its usual text and
+/// exit 0, which a script reading CSV cannot tell apart from a result, so it
+/// is an error there. `--tui` ignores the subcommand and output flags, so it
+/// is never refused.
+fn csv_misuse(cli: &Cli) -> Option<&'static str> {
+    if !cli.csv || cli.tui {
+        return None;
+    }
+    match &cli.command {
+        None
+        | Some(Commands::Fit { .. })
+        | Some(Commands::Recommend { .. })
+        | Some(Commands::Storage(..))
+        | Some(Commands::Cluster {
+            action: cluster_cli::ClusterAction::Plan { .. },
+        }) => None,
+        Some(_) => Some("--csv applies only to fit, recommend and cluster plan"),
+    }
+}
+
+/// `doctor`, `download`, `hf-search`, `run`, `serve` and `update` only ever
+/// print text. With `--json` they would print it anyway and exit 0, which a
+/// script parsing JSON cannot tell apart from a result, so it is an error
+/// there. `--tui` ignores the subcommand and output flags, so it is never
+/// refused.
+fn json_misuse(cli: &Cli) -> Option<&'static str> {
+    if !cli.json || cli.tui {
+        return None;
+    }
+    match &cli.command {
+        Some(Commands::Doctor)
+        | Some(Commands::Download { .. })
+        | Some(Commands::HfSearch { .. })
+        | Some(Commands::Run { .. })
+        | Some(Commands::Serve { .. })
+        | Some(Commands::Update { .. }) => {
+            Some("--json is not supported by doctor, download, hf-search, run, serve or update")
+        }
+        _ => None,
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
+    if let Some(message) = agent_flag_error(&cli) {
+        <Cli as clap::CommandFactory>::command()
+            .error(clap::error::ErrorKind::ArgumentConflict, message)
+            .exit();
+    }
     if let Some((a, b)) = sizing_conflict(&cli) {
         <Cli as clap::CommandFactory>::command()
             .error(
@@ -5001,12 +5258,33 @@ fn main() {
             .error(clap::error::ErrorKind::ArgumentConflict, message)
             .exit();
     }
-    if !cli.tui && cli.command.as_ref().is_some_and(is_readonly_subcommand) {
+    if let Some(message) = csv_misuse(&cli) {
+        <Cli as clap::CommandFactory>::command()
+            .error(clap::error::ErrorKind::ArgumentConflict, message)
+            .exit();
+    }
+    if let Some(message) = json_misuse(&cli) {
+        <Cli as clap::CommandFactory>::command()
+            .error(clap::error::ErrorKind::ArgumentConflict, message)
+            .exit();
+    }
+    let prints_only = match &cli.command {
+        Some(command) => is_readonly_subcommand(command),
+        // With no subcommand, --cli, --json and --csv print the fit table.
+        None => cli.cli || cli.json || cli.csv,
+    };
+    if !cli.tui && prints_only {
         restore_default_sigpipe();
     }
     configure_llama_cpp_path(cli.llama_cpp_path.as_deref());
 
-    let context_limit = resolve_context_limit(cli.max_context);
+    let agent = agent_workload(&cli);
+    if let Some(agent) = agent
+        && !opens_tui(&cli)
+    {
+        eprintln!("{}", agent.describe());
+    }
+    let context_limit = resolve_context_limit(cli.max_context, agent);
     let overrides = HardwareOverrides {
         memory: cli.memory,
         memory_percent: cli.memory_percent,
@@ -5024,11 +5302,14 @@ fn main() {
                 Some(Commands::Recommend { json: true, .. })
             ),
     };
+    // Output that only prints must not start the dashboard: it would be
+    // killed as soon as the table is printed, and with the default SIGPIPE
+    // a closed pipe ends the process before `DashboardGuard` can clean up.
     let auto_dashboard = !cli.no_dashboard
         && (cli.tui
             || (!cli.json
                 && !matches!(cli.command.as_ref(), Some(Commands::Serve { .. }))
-                && !cli.command.as_ref().is_some_and(is_readonly_subcommand)))
+                && !prints_only))
         && !matches!(cli.command.as_ref(), Some(Commands::Cluster { .. }));
 
     let _dashboard_guard = if auto_dashboard {
@@ -5317,6 +5598,7 @@ fn main() {
             Commands::Recommend {
                 limit,
                 use_case,
+                models,
                 min_fit,
                 runtime,
                 force_runtime,
@@ -5329,6 +5611,7 @@ fn main() {
                 run_recommend(
                     limit,
                     use_case,
+                    models,
                     min_fit,
                     runtime,
                     force_runtime,
@@ -5451,16 +5734,18 @@ fn main() {
                 prompt_tokens,
             } => {
                 // No model/flags → launch bench TUI view
-                let is_bare = model.is_none()
-                    && !all
-                    && !json
-                    && !quality
-                    && !routing
-                    && !tool_calls
-                    && !share
-                    // These describe or extend a benchmark run, which the
-                    // TUI view would drop: bench the auto-detected model.
-                    && tp.is_none()
+                // The layout and sweep flags describe or extend a benchmark
+                // run, which the TUI view would drop: bench the
+                // auto-detected model instead.
+                let is_bare = bench_is_bare(
+                    model.is_none(),
+                    all,
+                    json,
+                    quality,
+                    routing,
+                    tool_calls,
+                    share,
+                ) && tp.is_none()
                     && interconnect.is_none()
                     && !sweep
                     && sweep_levels.is_empty();
@@ -6017,6 +6302,22 @@ mod tests {
         assert!(Cli::try_parse_from(["llmfit", "--profile", "x", "--no-cluster"]).is_ok());
     }
 
+    /// `--tui` opens the interactive view whatever subcommand or output flag
+    /// a baked-in Docker CMD carries, so the `--csv` and `--json` refusals
+    /// must not stop it.
+    #[test]
+    fn forced_tui_ignores_unsupported_output_flags() {
+        use clap::Parser;
+        let csv = Cli::try_parse_from(["llmfit", "--tui", "--csv", "system"]).unwrap();
+        assert_eq!(csv_misuse(&csv), None);
+        let json = Cli::try_parse_from(["llmfit", "--tui", "--json", "doctor"]).unwrap();
+        assert_eq!(json_misuse(&json), None);
+        let csv = Cli::try_parse_from(["llmfit", "--csv", "system"]).unwrap();
+        assert!(csv_misuse(&csv).is_some());
+        let json = Cli::try_parse_from(["llmfit", "--json", "doctor"]).unwrap();
+        assert!(json_misuse(&json).is_some());
+    }
+
     /// `--users` asks for sessions sharing one copy of the weights, which
     /// `--instances` does not count (issue #542).
     #[test]
@@ -6083,6 +6384,7 @@ mod tests {
                 hidden_size: None,
                 moe_intermediate_size: None,
                 vocab_size: None,
+                tie_word_embeddings: None,
                 shared_expert_intermediate_size: None,
                 architecture: None,
             },
@@ -6238,6 +6540,7 @@ mod tests {
                 hidden_size: None,
                 moe_intermediate_size: None,
                 vocab_size: None,
+                tie_word_embeddings: None,
                 shared_expert_intermediate_size: None,
                 architecture: None,
             },
@@ -6270,6 +6573,7 @@ mod tests {
                 hidden_size: None,
                 moe_intermediate_size: None,
                 vocab_size: None,
+                tie_word_embeddings: None,
                 shared_expert_intermediate_size: None,
                 architecture: None,
             },
@@ -6347,5 +6651,31 @@ mod tests {
             ngl: -1,
             ctx_size: 4096,
         }));
+    }
+
+    /// An address on 127.0.0.1 that refuses connections: bind a port, then
+    /// release it.
+    fn refused_addr() -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        addr
+    }
+
+    #[test]
+    fn any_address_reachable_tries_later_addresses() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live = listener.local_addr().unwrap();
+
+        // The first address refuses and the second accepts, so this fails
+        // if only the first resolved address is tried, whatever order the
+        // host's resolver returns.
+        assert!(any_address_reachable([refused_addr(), live]));
+    }
+
+    #[test]
+    fn any_address_reachable_is_false_when_nothing_listens() {
+        assert!(!any_address_reachable([refused_addr()]));
+        assert!(!any_address_reachable(Vec::new()));
     }
 }

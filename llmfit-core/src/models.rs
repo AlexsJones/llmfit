@@ -64,17 +64,21 @@ pub fn quant_bpp(quant: &str) -> f64 {
         "GPTQ-Int8" => 1.0,
         "AutoRound-4bit" => 0.5,
         "AutoRound-8bit" => 1.0,
+        "AutoRound-6bit" => 0.75,
+        "NVFP4" => 0.58,
         _ => 0.58,
     }
 }
 
-/// True for GGUF-style quant labels (`Q8_0`, `Q4_K_M`, ...), as opposed to
-/// native formats (`mlx-4bit`, `AWQ-4bit`, `nvfp4`, ...). Used to catch a
-/// `best_quant` that leaked llama.cpp's naming onto a model that isn't
-/// GGUF (issue #969, problem 3).
+/// True for GGUF-style quant labels (`Q8_0`, `Q4_K_M`, `UD-Q4_K_M`, `TQ2_0`,
+/// ...), as opposed to native formats (`mlx-4bit`, `AWQ-4bit`, `nvfp4`, ...).
+/// Used to catch a `best_quant` that leaked llama.cpp's naming onto a model
+/// that isn't GGUF (issue #969, problem 3).
 pub fn is_gguf_quant_label(quant: &str) -> bool {
     let upper = quant.to_uppercase();
-    upper.starts_with('Q') && upper.chars().nth(1).is_some_and(|c| c.is_ascii_digit())
+    let base = upper.strip_prefix("UD-").unwrap_or(&upper);
+    let q_quant = base.starts_with('Q') && base.chars().nth(1).is_some_and(|c| c.is_ascii_digit());
+    q_quant || matches!(base, "TQ1_0" | "TQ2_0")
 }
 
 /// Speed multiplier for quantization (lower quant = faster inference).
@@ -103,6 +107,7 @@ pub fn quant_speed_multiplier(quant: &str) -> f64 {
         "mlx-8bit" => 0.85,
         "AWQ-4bit" | "GPTQ-Int4" | "AutoRound-4bit" => 1.2,
         "AWQ-8bit" | "GPTQ-Int8" | "AutoRound-8bit" => 0.85,
+        "NVFP4" => 1.15,
         _ => 1.0,
     }
 }
@@ -135,69 +140,96 @@ pub fn quant_bytes_per_param(quant: &str) -> f64 {
         "mlx-8bit" => 1.0,
         "AWQ-4bit" | "GPTQ-Int4" | "AutoRound-4bit" => 0.5,
         "AWQ-8bit" | "GPTQ-Int8" | "AutoRound-8bit" => 1.0,
+        "AutoRound-6bit" => 0.75,
+        "NVFP4" => 0.56,
         _ => 0.5, // default to ~4-bit
     }
 }
+
+/// Every quantization label [`quant_bpp`] sizes exactly, in canonical spelling.
+///
+/// This is the single source of truth for "a label the estimator can price".
+/// [`quant_is_recognized`] (case-sensitive, for catalog values) and
+/// `canonical_quant_label` (case-insensitive, for user-supplied `--quant`)
+/// both read it, so any label in this table can be asked for by name in any
+/// case. Catalog labels that deliberately keep the fallback sizing
+/// (`AutoRound-2bit`, `GPTQ-Int2`) are not in the table and stay rejected.
+pub(crate) const QUANT_LABELS: &[&str] = &[
+    "F32",
+    "F16",
+    "BF16",
+    "Q8_0",
+    "Q6_K",
+    "Q5_K_M",
+    "Q4_K_M",
+    "Q4_0",
+    "Q3_K_M",
+    "Q2_K",
+    "I2_S",
+    "TQ2_0",
+    "TQ1_0",
+    "MXFP4",
+    "MXFP8",
+    "FP8",
+    "UD-Q2_K_XL",
+    "UD-Q2_K_L",
+    "UD-Q2_K_M",
+    "UD-Q2_K_S",
+    "UD-Q3_K_XL",
+    "UD-Q3_K_L",
+    "UD-Q3_K_M",
+    "UD-Q3_K_S",
+    "UD-Q4_K_XL",
+    "UD-Q4_K_L",
+    "UD-Q4_K_M",
+    "UD-Q4_K_S",
+    "UD-Q5_K_XL",
+    "UD-Q5_K_L",
+    "UD-Q5_K_M",
+    "UD-Q5_K_S",
+    "UD-Q6_K_XL",
+    "UD-Q6_K_L",
+    "UD-Q6_K_M",
+    "UD-Q6_K_S",
+    "UD-Q8_K_XL",
+    "UD-Q8_K_L",
+    "UD-Q8_K_M",
+    "UD-Q8_K_S",
+    "mlx-4bit",
+    "mlx-8bit",
+    "AWQ-4bit",
+    "AWQ-8bit",
+    "GPTQ-Int4",
+    "GPTQ-Int8",
+    "AutoRound-4bit",
+    "AutoRound-8bit",
+    "AutoRound-6bit",
+    "NVFP4",
+];
 
 /// True when `quant` is a quantization label the memory-sizing path recognises
 /// exactly (case-sensitive). An unrecognised label silently takes the 0.58
 /// bytes/param fallback in [`quant_bpp`], which [`LlmModel::estimate_memory_gb`]
 /// and [`LlmModel::moe_active_vram_gb_at`] use for resident weights, so a caller
 /// that accepts a user-supplied quant should reject anything this returns false
-/// for rather than mis-sizing the model. Keep in sync with the arms of
-/// [`quant_bpp`].
+/// for rather than mis-sizing the model.
 pub fn quant_is_recognized(quant: &str) -> bool {
-    matches!(
-        quant,
-        "F32"
-            | "F16"
-            | "BF16"
-            | "Q8_0"
-            | "Q6_K"
-            | "Q5_K_M"
-            | "Q4_K_M"
-            | "Q4_0"
-            | "Q3_K_M"
-            | "Q2_K"
-            | "I2_S"
-            | "TQ2_0"
-            | "TQ1_0"
-            | "MXFP4"
-            | "MXFP8"
-            | "FP8"
-            | "UD-Q2_K_XL"
-            | "UD-Q2_K_L"
-            | "UD-Q2_K_M"
-            | "UD-Q2_K_S"
-            | "UD-Q3_K_XL"
-            | "UD-Q3_K_L"
-            | "UD-Q3_K_M"
-            | "UD-Q3_K_S"
-            | "UD-Q4_K_XL"
-            | "UD-Q4_K_L"
-            | "UD-Q4_K_M"
-            | "UD-Q4_K_S"
-            | "UD-Q5_K_XL"
-            | "UD-Q5_K_L"
-            | "UD-Q5_K_M"
-            | "UD-Q5_K_S"
-            | "UD-Q6_K_XL"
-            | "UD-Q6_K_L"
-            | "UD-Q6_K_M"
-            | "UD-Q6_K_S"
-            | "UD-Q8_K_XL"
-            | "UD-Q8_K_L"
-            | "UD-Q8_K_M"
-            | "UD-Q8_K_S"
-            | "mlx-4bit"
-            | "mlx-8bit"
-            | "AWQ-4bit"
-            | "AWQ-8bit"
-            | "GPTQ-Int4"
-            | "GPTQ-Int8"
-            | "AutoRound-4bit"
-            | "AutoRound-8bit"
-    )
+    QUANT_LABELS.contains(&quant)
+}
+
+/// Canonical spelling of a user-supplied quantization label, or `None` when no
+/// [`quant_bpp`] arm sizes it (it would silently take the fallback
+/// bytes/param). Matching ignores ASCII case so `q4_k_m`, `Q4_K_M` and
+/// `MLX-8BIT` all resolve to the label the catalog and the estimator use.
+pub(crate) fn canonical_quant_label(quant: &str) -> Option<&'static str> {
+    let trimmed = quant.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    QUANT_LABELS
+        .iter()
+        .find(|label| label.eq_ignore_ascii_case(trimmed))
+        .copied()
 }
 
 /// Quality penalty for quantization (lower quant = lower quality).
@@ -231,6 +263,9 @@ pub fn quant_quality_penalty(quant: &str) -> f64 {
         "GPTQ-Int8" => 0.0,
         "AutoRound-4bit" => -3.0,
         "AutoRound-8bit" => 0.0,
+        "AutoRound-6bit" => -1.0,
+        "AutoRound-2bit" | "GPTQ-Int2" => -12.0,
+        "NVFP4" => -3.0,
         _ => -5.0,
     }
 }
@@ -765,6 +800,10 @@ pub struct LlmModel {
     /// Vocabulary size. Used for lm_head + embedding bandwidth estimation.
     #[serde(default)]
     pub vocab_size: Option<u32>,
+    /// `tie_word_embeddings` from config.json: whether the output layer reuses
+    /// the input embedding table. `None` when the config does not say.
+    #[serde(default)]
+    pub tie_word_embeddings: Option<bool>,
     /// Shared expert FFN intermediate size (0 if no shared experts).
     /// Present in Qwen1.5-MoE, DeepSeek-V2, Qwen3.5-MoE.
     #[serde(default)]
@@ -943,6 +982,9 @@ pub struct GgufSource {
     pub repo: String,
     /// Provider who published the GGUF (e.g. "unsloth", "bartowski")
     pub provider: String,
+    /// Whether this repo lists a vision projector GGUF. None if unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_mmproj: Option<bool>,
 }
 
 /// Returns whether a model's canonical provider or any GGUF publisher matches.
@@ -1691,9 +1733,22 @@ impl LlmModel {
         ctx: u32,
         hierarchy: &[&'static str],
     ) -> Option<(&'static str, f64)> {
+        Self::best_quant_for_budget_sized(budget_gb, ctx, hierarchy, |q, ctx| {
+            self.estimate_memory_gb(q, ctx)
+        })
+    }
+
+    /// As `best_quant_for_budget_with`, with `size(quant, ctx)` giving each
+    /// candidate's memory in the pool the budget describes.
+    pub(crate) fn best_quant_for_budget_sized(
+        budget_gb: f64,
+        ctx: u32,
+        hierarchy: &[&'static str],
+        size: impl Fn(&str, u32) -> f64,
+    ) -> Option<(&'static str, f64)> {
         // Try best quality first
         for &q in hierarchy {
-            let mem = self.estimate_memory_gb(q, ctx);
+            let mem = size(q, ctx);
             if mem <= budget_gb {
                 return Some((q, mem));
             }
@@ -1702,7 +1757,7 @@ impl LlmModel {
         let half_ctx = ctx / 2;
         if half_ctx >= 1024 {
             for &q in hierarchy {
-                let mem = self.estimate_memory_gb(q, half_ctx);
+                let mem = size(q, half_ctx);
                 if mem <= budget_gb {
                     return Some((q, mem));
                 }
@@ -1849,6 +1904,8 @@ struct HfModelEntry {
     #[serde(default)]
     vocab_size: Option<u32>,
     #[serde(default)]
+    tie_word_embeddings: Option<bool>,
+    #[serde(default)]
     moe_intermediate_size: Option<u32>,
     #[serde(default)]
     shared_expert_intermediate_size: Option<u32>,
@@ -1934,6 +1991,42 @@ pub(crate) fn canonical_slug(name: &str) -> String {
     slug.to_lowercase().replace(['-', '_', '.'], "")
 }
 
+/// The original metadata of the repo that supplies a duplicate group's identity.
+struct HfIdentityMetadata {
+    parameters: Option<(Option<u64>, String)>,
+    release_date: Option<String>,
+}
+
+impl HfIdentityMetadata {
+    fn from_entry(entry: &HfModelEntry) -> Self {
+        // The catalog requires positive raw counts. Older entries can supply
+        // only the formatted count, which the model can already read.
+        let has_parameters = entry
+            .parameters_raw
+            .or_else(|| parse_parameter_count_raw(&entry.parameter_count))
+            .is_some_and(|count| count > 0);
+        Self {
+            parameters: has_parameters
+                .then(|| (entry.parameters_raw, entry.parameter_count.clone())),
+            release_date: entry
+                .release_date
+                .as_ref()
+                .filter(|date| !date.trim().is_empty())
+                .cloned(),
+        }
+    }
+
+    fn apply_to(self, entry: &mut HfModelEntry) {
+        if let Some((raw, count)) = self.parameters {
+            entry.parameters_raw = raw;
+            entry.parameter_count = count;
+        }
+        if let Some(date) = self.release_date {
+            entry.release_date = Some(date);
+        }
+    }
+}
+
 /// Deduplicate a list of [`HfModelEntry`] records by canonical name slug, merging duplicates.
 ///
 /// Uses [`canonical_slug`] as the deduplication key so that entries differing
@@ -1944,15 +2037,17 @@ pub(crate) fn canonical_slug(name: &str) -> String {
 /// - Identity (`name`, `provider`, `format`, `quantization`, `architecture`,
 ///   `use_case`): taken from the most-downloaded duplicate, i.e. the upstream
 ///   repo rather than a re-upload; ties keep the first-seen record.
-/// - Numeric fields (params, RAM, context): higher wins.
+/// - Parameter count and release date: the identity record's value when known,
+///   with the highest raw parameter count or latest date as independent fallbacks.
+/// - RAM, VRAM, context: higher wins.
 /// - MoE info: if either entry is MoE the result is MoE.
-/// - `release_date`: later wins.
 /// - `capabilities`, `languages`, `gguf_sources`: union (no duplicates).
 /// - `hf_downloads`, `hf_likes`: maximum.
 /// - Architecture fields (`num_attention_heads`, etc.): the identity record's
 ///   value, falling back to the first non-`None` duplicate.
 fn dedupe_hf_entries(entries: Vec<HfModelEntry>) -> Vec<HfModelEntry> {
-    let mut map: std::collections::HashMap<String, HfModelEntry> = std::collections::HashMap::new();
+    let mut map: std::collections::HashMap<String, (HfModelEntry, Option<HfIdentityMetadata>)> =
+        std::collections::HashMap::new();
     // First-seen order of each key. HashMap iteration order is randomly
     // seeded per process, so returning `into_values()` shuffled the whole
     // database on every run, and every stable sort downstream inherited it.
@@ -1965,10 +2060,10 @@ fn dedupe_hf_entries(entries: Vec<HfModelEntry>) -> Vec<HfModelEntry> {
         }
         match map.entry(key) {
             std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(entry);
+                slot.insert((entry, None));
             }
             std::collections::hash_map::Entry::Occupied(mut slot) => {
-                let existing = slot.get_mut();
+                let (existing, identity_metadata) = slot.get_mut();
                 let mut entry = entry;
                 // The most-downloaded duplicate is the canonical upstream repo
                 // and supplies the record's identity (name, provider,
@@ -1978,7 +2073,12 @@ fn dedupe_hf_entries(entries: Vec<HfModelEntry>) -> Vec<HfModelEntry> {
                 // `Qwen/Qwen2.5-7B-Instruct` (5.7M downloads) in the catalog.
                 if entry.hf_downloads > existing.hf_downloads {
                     std::mem::swap(existing, &mut entry);
+                    *identity_metadata = None;
                 }
+
+                // Capture the winner before merging. The aggregate must keep
+                // its max/latest values in case the next identity has a gap.
+                identity_metadata.get_or_insert_with(|| HfIdentityMetadata::from_entry(existing));
                 merge_duplicate_entry(existing, entry);
             }
         }
@@ -1986,13 +2086,19 @@ fn dedupe_hf_entries(entries: Vec<HfModelEntry>) -> Vec<HfModelEntry> {
 
     order
         .into_iter()
-        .filter_map(|key| map.remove(&key))
+        .filter_map(|key| {
+            let (mut entry, identity_metadata) = map.remove(&key)?;
+            if let Some(metadata) = identity_metadata {
+                metadata.apply_to(&mut entry);
+            }
+            Some(entry)
+        })
         .collect()
 }
 
-/// Fold a duplicate catalog record into the record that keeps its identity.
+/// Fold a duplicate into the aggregate. Identity metadata is applied after the fold.
 fn merge_duplicate_entry(existing: &mut HfModelEntry, entry: HfModelEntry) {
-    // Keep the higher parameter count.
+    // Accumulate the fallback parameter pair with the higher raw count.
     if entry.parameters_raw.unwrap_or(0) > existing.parameters_raw.unwrap_or(0) {
         existing.parameter_count = entry.parameter_count.clone();
         existing.parameters_raw = entry.parameters_raw;
@@ -2018,7 +2124,7 @@ fn merge_duplicate_entry(existing: &mut HfModelEntry, entry: HfModelEntry) {
         existing.active_experts = entry.active_experts;
         existing.active_parameters = entry.active_parameters;
     }
-    // Prefer the later release date.
+    // Accumulate the latest fallback release date.
     if entry.release_date > existing.release_date {
         existing.release_date = entry.release_date.clone();
     }
@@ -2036,7 +2142,13 @@ fn merge_duplicate_entry(existing: &mut HfModelEntry, entry: HfModelEntry) {
     }
     // Merge gguf_sources (union by repo).
     for src in &entry.gguf_sources {
-        if !existing.gguf_sources.iter().any(|s| s.repo == src.repo) {
+        if let Some(known) = existing
+            .gguf_sources
+            .iter_mut()
+            .find(|s| s.repo == src.repo)
+        {
+            known.has_mmproj = known.has_mmproj.or(src.has_mmproj);
+        } else {
             existing.gguf_sources.push(src.clone());
         }
     }
@@ -2080,6 +2192,9 @@ fn merge_duplicate_entry(existing: &mut HfModelEntry, entry: HfModelEntry) {
     if existing.shared_expert_intermediate_size.is_none() {
         existing.shared_expert_intermediate_size = entry.shared_expert_intermediate_size;
     }
+    if existing.tie_word_embeddings.is_none() {
+        existing.tie_word_embeddings = entry.tie_word_embeddings;
+    }
     if existing.architecture.is_none() {
         existing.architecture = entry.architecture;
     }
@@ -2117,6 +2232,7 @@ fn catalog_model_from_entry(e: HfModelEntry) -> CatalogModel {
         hidden_size: e.hidden_size,
         moe_intermediate_size: e.moe_intermediate_size,
         vocab_size: e.vocab_size,
+        tie_word_embeddings: e.tie_word_embeddings,
         shared_expert_intermediate_size: e.shared_expert_intermediate_size,
         license: e.license,
         architecture: e.architecture,
@@ -2276,6 +2392,7 @@ impl OnnxModelEntry {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             license: self.license,
             architecture: None,
@@ -2792,6 +2909,65 @@ mod tests {
         assert!(quant_is_recognized("I2_S"));
         assert!(quant_is_recognized("TQ2_0"));
         assert!(quant_is_recognized("TQ1_0"));
+        assert!(quant_is_recognized("AutoRound-6bit"));
+        assert!(quant_is_recognized("NVFP4"));
+        assert!(!quant_is_recognized("nvfp4"));
+        assert!(!quant_is_recognized("AutoRound-3bit"));
+    }
+
+    #[test]
+    fn quant_sizes_autoround_6bit_and_nvfp4() {
+        assert_eq!(quant_bpp("AutoRound-6bit"), 0.75);
+        assert_eq!(quant_bytes_per_param("AutoRound-6bit"), 0.75);
+        assert_eq!(quant_bytes_per_param("NVFP4"), 0.56);
+        assert_eq!(quant_speed_multiplier("NVFP4"), 1.15);
+        assert_eq!(quant_bpp("NVFP4"), 0.58);
+        assert!(quant_bpp("AutoRound-4bit") < quant_bpp("AutoRound-6bit"));
+        assert!(quant_bpp("AutoRound-6bit") < quant_bpp("AutoRound-8bit"));
+        assert!(quant_bpp("AutoRound-6bit") < quant_bpp("Q6_K"));
+        assert!(quant_bytes_per_param("AutoRound-4bit") < quant_bytes_per_param("AutoRound-6bit"));
+        assert!(quant_bytes_per_param("AutoRound-6bit") < quant_bytes_per_param("AutoRound-8bit"));
+        assert!(quant_bytes_per_param("NVFP4") > quant_bytes_per_param("MXFP4"));
+        assert!(quant_bytes_per_param("NVFP4") > quant_bytes_per_param("Q4_K_M"));
+        assert!(quant_bytes_per_param("NVFP4") < quant_bytes_per_param("Q5_K_M"));
+        assert_eq!(
+            quant_speed_multiplier("NVFP4"),
+            quant_speed_multiplier("MXFP4")
+        );
+    }
+
+    #[test]
+    fn quant_quality_penalty_covers_catalog_labels() {
+        assert_eq!(quant_quality_penalty("AutoRound-6bit"), -1.0);
+        assert_eq!(
+            quant_quality_penalty("AutoRound-6bit"),
+            quant_quality_penalty("Q6_K")
+        );
+        assert!(quant_quality_penalty("AutoRound-6bit") >= quant_quality_penalty("AutoRound-4bit"));
+        assert!(quant_quality_penalty("AutoRound-6bit") <= quant_quality_penalty("AutoRound-8bit"));
+        assert_eq!(quant_quality_penalty("AutoRound-2bit"), -12.0);
+        assert_eq!(quant_quality_penalty("GPTQ-Int2"), -12.0);
+        assert_eq!(
+            quant_quality_penalty("AutoRound-2bit"),
+            quant_quality_penalty("Q2_K")
+        );
+        assert!(quant_quality_penalty("GPTQ-Int2") < quant_quality_penalty("GPTQ-Int4"));
+        assert_eq!(quant_quality_penalty("NVFP4"), -3.0);
+        assert_eq!(
+            quant_quality_penalty("NVFP4"),
+            quant_quality_penalty("AWQ-4bit")
+        );
+        assert!(quant_quality_penalty("NVFP4") < quant_quality_penalty("MXFP4"));
+    }
+
+    #[test]
+    fn two_bit_catalog_labels_keep_the_fallback_sizing() {
+        for label in ["AutoRound-2bit", "GPTQ-Int2"] {
+            assert!(!quant_is_recognized(label), "{label}");
+            assert_eq!(quant_bpp(label), 0.58, "{label}");
+            assert_eq!(quant_bytes_per_param(label), 0.5, "{label}");
+            assert_eq!(quant_speed_multiplier(label), 1.0, "{label}");
+        }
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -2872,6 +3048,17 @@ mod tests {
         assert_eq!(m.name, "acme/CustomNet-7B");
         assert_eq!(m.context_length, 32768);
         assert_eq!(m.quantization, "Q4_K_M");
+        assert_eq!(m.tie_word_embeddings, None);
+
+        // An untied flag in a custom model file reaches the model.
+        let untied = CUSTOM_ENTRY_JSON.replace(
+            r#""use_case""#,
+            r#""tie_word_embeddings": false, "use_case""#,
+        );
+        let path = write_temp_json("untied.json", &untied);
+        let models = load_custom_models_from(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(models[0].model.tie_word_embeddings, Some(false));
     }
 
     #[test]
@@ -2958,6 +3145,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3168,6 +3356,9 @@ mod tests {
     fn is_gguf_quant_label_distinguishes_gguf_from_native_formats() {
         assert!(is_gguf_quant_label("Q8_0"));
         assert!(is_gguf_quant_label("Q4_K_M"));
+        assert!(is_gguf_quant_label("UD-Q4_K_M"));
+        assert!(is_gguf_quant_label("TQ1_0"));
+        assert!(is_gguf_quant_label("TQ2_0"));
         assert!(!is_gguf_quant_label("mlx-4bit"));
         assert!(!is_gguf_quant_label("AWQ-4bit"));
         assert!(!is_gguf_quant_label("nvfp4"));
@@ -3259,6 +3450,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3343,6 +3535,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3380,6 +3573,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3417,6 +3611,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3454,6 +3649,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3499,6 +3695,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3550,6 +3747,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3585,6 +3783,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3628,6 +3827,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3663,6 +3863,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3708,6 +3909,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3745,6 +3947,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3782,6 +3985,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3879,13 +4083,23 @@ mod tests {
         detailed.vocab_size = Some(152_064);
         detailed.moe_intermediate_size = Some(18_944);
         detailed.shared_expert_intermediate_size = Some(2048);
+        detailed.tie_word_embeddings = Some(false);
         let m = &dedupe_hf_entries(vec![detailed, sparse])[0];
         assert_eq!(m.name, "Qwen/Qwen2.5-7B-Instruct");
         assert_eq!(m.hidden_size, Some(3584));
         assert_eq!(m.vocab_size, Some(152_064));
         assert_eq!(m.moe_intermediate_size, Some(18_944));
         assert_eq!(m.shared_expert_intermediate_size, Some(2048));
+        assert_eq!(m.tie_word_embeddings, Some(false));
         assert_eq!(m.architecture.as_deref(), Some("qwen2"));
+
+        // A value the kept record already has is not overwritten.
+        let mut tied = entry("Qwen/Qwen2.5-7B-Instruct", "Alibaba", 5_732_337, "qwen2");
+        tied.tie_word_embeddings = Some(true);
+        let mut untied = entry("mobilint/Qwen2.5-7B-Instruct", "mobilint", 11_993, "qwen2");
+        untied.tie_word_embeddings = Some(false);
+        let m = &dedupe_hf_entries(vec![untied, tied])[0];
+        assert_eq!(m.tie_word_embeddings, Some(true));
     }
 
     #[test]
@@ -3911,6 +4125,7 @@ mod tests {
                 gguf_sources: vec![GgufSource {
                     repo: "test/model-a-gguf".to_string(),
                     provider: "test".to_string(),
+                    has_mmproj: None,
                 }],
                 capabilities: vec![Capability::Vision],
                 languages: vec!["en".to_string()],
@@ -3924,6 +4139,7 @@ mod tests {
                 hidden_size: None,
                 vocab_size: None,
                 moe_intermediate_size: None,
+                tie_word_embeddings: None,
                 shared_expert_intermediate_size: None,
                 architecture: None,
                 license: Some("apache-2.0".to_string()),
@@ -3946,10 +4162,18 @@ mod tests {
                 active_experts: Some(8),
                 active_parameters: Some(3_000_000_000),
                 release_date: Some("2026-02-01".to_string()),
-                gguf_sources: vec![GgufSource {
-                    repo: "unsloth/model-a-gguf".to_string(),
-                    provider: "unsloth".to_string(),
-                }],
+                gguf_sources: vec![
+                    GgufSource {
+                        repo: "unsloth/model-a-gguf".to_string(),
+                        provider: "unsloth".to_string(),
+                        has_mmproj: Some(false),
+                    },
+                    GgufSource {
+                        repo: "test/model-a-gguf".to_string(),
+                        provider: "test".to_string(),
+                        has_mmproj: Some(true),
+                    },
+                ],
                 capabilities: vec![Capability::ToolUse],
                 languages: vec!["de".to_string()],
                 format: ModelFormat::Gguf,
@@ -3962,6 +4186,7 @@ mod tests {
                 hidden_size: None,
                 vocab_size: None,
                 moe_intermediate_size: None,
+                tie_word_embeddings: None,
                 shared_expert_intermediate_size: None,
                 architecture: None,
                 license: None,
@@ -3976,9 +4201,9 @@ mod tests {
         );
         let m = &deduped[0];
 
-        // Parameter count: higher wins
-        assert_eq!(m.parameter_count, "20B");
-        assert_eq!(m.parameters_raw, Some(20_000_000_000));
+        // Parameter count: use the most-downloaded record's pair.
+        assert_eq!(m.parameter_count, "18B");
+        assert_eq!(m.parameters_raw, Some(18_000_000_000));
 
         // Memory: higher wins
         assert_eq!(m.min_ram_gb, 12.0);
@@ -3994,8 +4219,8 @@ mod tests {
         assert_eq!(m.active_experts, Some(8));
         assert_eq!(m.active_parameters, Some(3_000_000_000));
 
-        // Release date: later wins
-        assert_eq!(m.release_date.as_deref(), Some("2026-02-01"));
+        // Release date: use the most-downloaded record's date.
+        assert_eq!(m.release_date.as_deref(), Some("2026-01-01"));
 
         // Capabilities: union of both entries
         assert!(m.capabilities.contains(&Capability::Vision));
@@ -4006,6 +4231,9 @@ mod tests {
 
         // GGUF sources: both repos present
         assert_eq!(m.gguf_sources.len(), 2);
+        for source in &m.gguf_sources {
+            assert_eq!(source.has_mmproj, Some(source.provider == "test"));
+        }
         assert!(m.gguf_sources.iter().any(|s| s.repo == "test/model-a-gguf"));
         assert!(
             m.gguf_sources
@@ -4123,6 +4351,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4163,6 +4392,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4202,6 +4432,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4320,6 +4551,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4345,6 +4577,10 @@ mod tests {
         assert_eq!(quant_speed_multiplier("GPTQ-Int8"), 0.85);
         assert_eq!(quant_quality_penalty("GPTQ-Int4"), -3.0);
         assert_eq!(quant_quality_penalty("GPTQ-Int8"), 0.0);
+        assert_eq!(quant_bpp("AutoRound-4bit"), 0.5);
+        assert_eq!(quant_bpp("AutoRound-8bit"), 1.0);
+        assert_eq!(quant_quality_penalty("AutoRound-4bit"), -3.0);
+        assert_eq!(quant_quality_penalty("AutoRound-8bit"), 0.0);
     }
 
     #[test]
@@ -4396,6 +4632,19 @@ mod tests {
     }
 
     #[test]
+    fn test_gguf_source_projector_round_trip() {
+        for value in [
+            serde_json::json!({"repo":"org/a", "provider":"org"}),
+            serde_json::json!({"repo":"org/b", "provider":"org", "has_mmproj":false}),
+            serde_json::json!({"repo":"org/c", "provider":"org", "has_mmproj":true}),
+        ] {
+            let source: GgufSource = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(source.has_mmproj, value["has_mmproj"].as_bool());
+            assert_eq!(serde_json::to_value(source).unwrap(), value);
+        }
+    }
+
+    #[test]
     fn test_gguf_sources_default_to_empty() {
         let json = r#"{
             "name": "test/model",
@@ -4443,6 +4692,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4561,6 +4811,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4574,6 +4825,7 @@ mod tests {
         model.gguf_sources = vec![GgufSource {
             repo: "bartowski/Test-8B-GGUF".to_string(),
             provider: "bartowski".to_string(),
+            has_mmproj: None,
         }];
 
         assert!(matches_provider_filter(&model, |name| name.eq_ignore_ascii_case("ALIBABA")));
@@ -4906,6 +5158,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -5696,6 +5949,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: Some("gpt_oss".to_string()),
         }];
@@ -5705,3 +5959,6 @@ mod tests {
         assert_eq!(models[0].active_parameters, Some(3_600_000_000));
     }
 }
+
+#[cfg(test)]
+mod catalog_metadata_tests;

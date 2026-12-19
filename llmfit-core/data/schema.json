@@ -71,6 +71,10 @@
     "ggufSource": {
       "type": "object",
       "properties": {
+        "has_mmproj": {
+          "type": "boolean",
+          "description": "Whether this repo lists a vision projector GGUF. Omitted when unknown."
+        },
         "repo": {
           "type": "string",
           "minLength": 1
@@ -217,6 +221,16 @@
         },
         "vocab_size": {
           "$ref": "#/$defs/positiveIntegerOrNull"
+        },
+        "tie_word_embeddings": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "moe_intermediate_size": {
           "oneOf": [

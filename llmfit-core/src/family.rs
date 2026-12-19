@@ -567,6 +567,20 @@ pub fn rank_family(
     context_limit: Option<u32>,
     min_fit: FitLevel,
 ) -> FamilyRanking {
+    rank_family_with(models, family, system, context_limit, min_fit, None)
+}
+
+/// [`rank_family`], sizing every variant as the pipeline layout
+/// `pipeline_pin` (TP, PP) when one is given instead of letting the fit
+/// choose a layout.
+fn rank_family_with(
+    models: &[LlmModel],
+    family: &str,
+    system: &SystemSpecs,
+    context_limit: Option<u32>,
+    min_fit: FitLevel,
+    pipeline_pin: Option<(u32, u32)>,
+) -> FamilyRanking {
     let selection = select_family_on(models, family, Some(system));
     let reference_org = selection.reference.as_deref().map(org);
     let analysed = selection.members.len();
@@ -575,12 +589,17 @@ pub fn rank_family(
         .members
         .iter()
         .map(|member| {
-            let mut fit = ModelFit::analyze_with_forced_runtime(
-                &member.model,
-                system,
-                context_limit,
-                Some(InferenceRuntime::Vllm),
-            );
+            let mut fit = match pipeline_pin {
+                Some((tp, pp)) => {
+                    ModelFit::analyze_for_pipeline(&member.model, system, context_limit, tp, pp)
+                }
+                None => ModelFit::analyze_with_forced_runtime(
+                    &member.model,
+                    system,
+                    context_limit,
+                    Some(InferenceRuntime::Vllm),
+                ),
+            };
             fit.notes.push(format!(
                 "Family {}: served at {} precision ({})",
                 family.trim(),
@@ -662,6 +681,131 @@ fn trigram_similarity(a: &str, b: &str) -> f64 {
     2.0 * shared / (ta.len() + tb.len()) as f64
 }
 
+/// `name` with only its letters and digits, lowercased, so "glm53" finds
+/// "GLM-5.3".
+fn squashed(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Where the characters of `needle`, taken in order, are all found in
+/// `haystack`: the index just past the last one. `None` when they are not
+/// all there. A smaller end means the match sits nearer the start.
+fn subsequence_end(needle: &str, haystack: &str) -> Option<usize> {
+    let mut rest = haystack.chars().enumerate();
+    let mut end = 0;
+    for c in needle.chars() {
+        end = rest.find(|(_, h)| *h == c)?.0 + 1;
+    }
+    Some(end)
+}
+
+/// The catalog's plain family names, prepared once so a picker can search
+/// them again on every key.
+#[derive(Debug, Clone, Default)]
+pub struct FamilyIndex {
+    /// Each name with its letters-and-digits form.
+    names: Vec<(String, String)>,
+    /// Every catalog repo basename, lowercased: names the list does not
+    /// offer (a repo that states its precision, say) but that can be planned
+    /// as typed.
+    repos: std::collections::HashSet<String>,
+}
+
+impl FamilyIndex {
+    /// Only formats vLLM serves are offered, so every suggestion can lead
+    /// to a plan.
+    pub fn new(models: &[LlmModel]) -> Self {
+        let servable: Vec<LlmModel> = models
+            .iter()
+            .filter(|model| !is_not_vllm_format(model))
+            .cloned()
+            .collect();
+        let mut index = Self::from_names(candidate_family_names(&servable));
+        index.repos = servable
+            .iter()
+            .map(|model| basename(&model.name).to_lowercase())
+            .collect();
+        index
+    }
+
+    /// True when `text` is itself a catalog repo's name, with or without
+    /// its organisation. Such text is planned as typed.
+    pub fn is_repo_name(&self, text: &str) -> bool {
+        self.repos.contains(&basename(text.trim()).to_lowercase())
+    }
+
+    pub fn from_names(names: Vec<String>) -> Self {
+        FamilyIndex {
+            repos: names.iter().map(|name| name.to_lowercase()).collect(),
+            names: names
+                .into_iter()
+                .map(|name| {
+                    let plain = squashed(&name);
+                    (name, plain)
+                })
+                .collect(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// The names that match what has been typed so far, best first.
+    /// Punctuation and case are ignored. An exact name comes first, then
+    /// names that start with the text, names that contain it, and names that
+    /// hold its characters in order (the earlier in the name, the better).
+    /// When those leave room, names that are merely close (a typo after the
+    /// first two characters) fill it. An empty `query` matches nothing.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<String> {
+        let typed = squashed(query);
+        if typed.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let mut scored: Vec<(u8, usize, usize, &String)> = self
+            .names
+            .iter()
+            .filter_map(|(name, plain)| {
+                let (tier, end) = if *plain == typed {
+                    (0, 0)
+                } else if plain.starts_with(&typed) {
+                    (1, 0)
+                } else if plain.contains(&typed) {
+                    (2, 0)
+                } else {
+                    (3, subsequence_end(&typed, plain)?)
+                };
+                Some((tier, end, name.len(), name))
+            })
+            .collect();
+        scored.sort();
+        let mut found: Vec<String> = scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, _, name)| name.clone())
+            .collect();
+        // Typos: compared only against names that begin the same way, so a
+        // key press never scores the whole catalog.
+        if found.len() < limit && typed.chars().count() >= 4 {
+            let head: String = typed.chars().take(2).collect();
+            let mut close: Vec<(f64, &String)> = self
+                .names
+                .iter()
+                .filter(|(name, plain)| plain.starts_with(&head) && !found.contains(name))
+                .map(|(name, _)| (trigram_similarity(name, query.trim()), name))
+                .filter(|(score, _)| *score >= 0.3)
+                .collect();
+            close.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+            let room = limit - found.len();
+            found.extend(close.into_iter().take(room).map(|(_, name)| name.clone()));
+        }
+        found
+    }
+}
+
 /// Catalog family names close to `query`, best first, for when nothing
 /// matched it at all. No new dependency: a local trigram (character 3-gram)
 /// Sørensen–Dice score, the same style of substring/term heuristic already
@@ -728,7 +872,32 @@ pub fn plan_family(
     contexts: &[u32],
     kv: crate::models::KvQuant,
 ) -> ClusterPlan {
-    let ranking = rank_family(models, family, system, context_limit, min_fit);
+    plan_family_with(
+        models,
+        family,
+        system,
+        context_limit,
+        min_fit,
+        precision_pin,
+        contexts,
+        kv,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_family_with(
+    models: &[LlmModel],
+    family: &str,
+    system: &SystemSpecs,
+    context_limit: Option<u32>,
+    min_fit: FitLevel,
+    precision_pin: Option<ServedPrecision>,
+    contexts: &[u32],
+    kv: crate::models::KvQuant,
+    pipeline_pin: Option<(u32, u32)>,
+) -> ClusterPlan {
+    let ranking = rank_family_with(models, family, system, context_limit, min_fit, pipeline_pin);
     // Suggest other names only when nothing in the catalog matched. A family
     // whose repos were all skipped (GGUF only, say) did match.
     let suggestions =
@@ -788,6 +957,398 @@ pub fn plan_family(
         suggestions,
         ambiguous: ranking.ambiguous,
     }
+}
+
+/// What `cluster plan` was asked to lay out, beyond ranking the family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayoutRequest {
+    /// GPUs in each replica's tensor-parallel group. `None` picks, for each
+    /// variant, the narrowest group that holds it on one node, which places
+    /// the most replicas.
+    pub tp: Option<u32>,
+    /// Pipeline stages per replica. Needs `tp`. `None` is one stage.
+    pub pp: Option<u32>,
+    pub replicas: crate::placement::ReplicaRequest,
+}
+
+/// One variant laid out as replicas.
+pub struct LayoutVariant {
+    /// The variant sized for one replica's GPUs, not the whole cluster.
+    pub variant: PlannedVariant,
+    /// Where its replicas go.
+    pub packing: crate::placement::Packing,
+    /// Why a narrower tensor-parallel group was not used, with the numbers.
+    pub narrower: Option<String>,
+}
+
+/// A family laid out as replicas on a cluster.
+pub struct LayoutPlan {
+    pub selection_reference: Option<String>,
+    /// Variants that fit one replica's GPUs, ranked as [`rank_family`] ranks
+    /// them on the widest single node.
+    pub variants: Vec<LayoutVariant>,
+    pub analysed: usize,
+    pub skipped: Vec<(String, SkipReason)>,
+    pub suggestions: Vec<String>,
+    pub ambiguous: Vec<String>,
+}
+
+/// Lay a family's variants out as replicas on `cluster`.
+///
+/// Each candidate layout is sized against the GPUs one replica would use
+/// ([`ClusterConfig::replica_pool`]), with the same fit the ranking uses, so
+/// a variant is offered only at a layout vLLM accepts and whose memory fits.
+/// `specs_for` turns a cluster into the specs to fit against; callers apply
+/// their hardware overrides there. Replicas are then placed by
+/// [`crate::placement::pack`].
+#[allow(clippy::too_many_arguments)]
+pub fn plan_family_layout(
+    models: &[LlmModel],
+    family: &str,
+    cluster: &crate::cluster::ClusterConfig,
+    specs_for: &dyn Fn(&crate::cluster::ClusterConfig) -> SystemSpecs,
+    context_limit: Option<u32>,
+    min_fit: FitLevel,
+    precision_pin: Option<ServedPrecision>,
+    contexts: &[u32],
+    kv: crate::models::KvQuant,
+    request: LayoutRequest,
+) -> LayoutPlan {
+    use crate::placement::{NodeGpus, ReplicaShape, pack};
+
+    let nodes: Vec<NodeGpus> = cluster
+        .nodes
+        .iter()
+        .filter(|n| n.gpu_count > 0)
+        .map(|n| NodeGpus {
+            hostname: n.hostname.clone(),
+            gpus: n.gpu_count,
+        })
+        .collect();
+    let widest = nodes.iter().map(|n| n.gpus).max().unwrap_or(0);
+    let plan_shape = |shape: ReplicaShape| {
+        cluster.replica_pool(shape.tp, shape.pp).map(|pool| {
+            plan_family_with(
+                models,
+                family,
+                &specs_for(&pool),
+                context_limit,
+                min_fit,
+                precision_pin,
+                contexts,
+                kv,
+                (shape.pp > 1).then_some((shape.tp, shape.pp)),
+            )
+        })
+    };
+    // A variant counts at a shape only when the fit settled on exactly that
+    // layout: a narrower split means the stated one is invalid for the
+    // model or does not fit.
+    let at_shape = |fit: &ModelFit, shape: ReplicaShape| {
+        fit.tp_size == Some(shape.tp) && fit.pp_size == Some(shape.pp)
+    };
+    let shapes: Vec<ReplicaShape> = match request.tp {
+        Some(tp) => vec![ReplicaShape {
+            tp,
+            pp: request.pp.unwrap_or(1),
+        }],
+        None => (1..=widest).map(|tp| ReplicaShape { tp, pp: 1 }).collect(),
+    };
+
+    let mut meta: Option<ClusterPlan> = None;
+    // Variant name -> (shape, variant), at the first (narrowest) shape that
+    // holds it. `order` is the ranking on the last shape planned, which for
+    // the automatic search is the widest node and so holds every variant
+    // that fits anywhere.
+    let mut chosen: Vec<(ReplicaShape, PlannedVariant)> = Vec::new();
+    let mut order: Vec<String> = Vec::new();
+    for &shape in &shapes {
+        let Some(mut plan) = plan_shape(shape) else {
+            continue;
+        };
+        order = plan
+            .variants
+            .iter()
+            .map(|v| v.fit.model.name.clone())
+            .collect();
+        for variant in std::mem::take(&mut plan.variants) {
+            if at_shape(&variant.fit, shape)
+                && !chosen
+                    .iter()
+                    .any(|(_, v)| v.fit.model.name == variant.fit.model.name)
+            {
+                chosen.push((shape, variant));
+            }
+        }
+        meta = Some(plan);
+    }
+    let rank = |name: &str| order.iter().position(|n| n == name).unwrap_or(usize::MAX);
+    chosen.sort_by(|a, b| {
+        rank(&a.1.fit.model.name)
+            .cmp(&rank(&b.1.fit.model.name))
+            .then_with(|| a.1.fit.model.name.cmp(&b.1.fit.model.name))
+    });
+
+    let per_gpu = specs_for(cluster).gpu_vram_gb.unwrap_or(0.0);
+    let variants = chosen
+        .into_iter()
+        .map(|(shape, variant)| {
+            // The next narrower split vLLM would accept, and what it needs.
+            let narrower = (request.tp.is_none() && shape.tp > 1)
+                .then(|| {
+                    (1..shape.tp)
+                        .rev()
+                        .find(|&tp| {
+                            crate::fit::tensor_parallel_layout(&variant.fit.model, tp)
+                                == crate::fit::TpLayout::Valid
+                        })
+                        .and_then(|tp| {
+                            let pool = cluster.replica_pool(tp, 1)?;
+                            let fit = ModelFit::analyze_with_forced_runtime(
+                                &variant.fit.model,
+                                &specs_for(&pool),
+                                context_limit,
+                                Some(InferenceRuntime::Vllm),
+                            );
+                            (fit.memory_required_gb > 0.0).then(|| {
+                                format!(
+                                    "TP={} needs {:.0} GB per GPU; each GPU has {:.0} GB",
+                                    tp,
+                                    fit.memory_required_gb / f64::from(tp),
+                                    per_gpu
+                                )
+                            })
+                        })
+                })
+                .flatten();
+            LayoutVariant {
+                packing: pack(&nodes, shape, request.replicas),
+                variant,
+                narrower,
+            }
+        })
+        .collect();
+
+    // No layout could even be sized (more stages than nodes, say). The
+    // family may still be a real one, so resolve its name against the whole
+    // cluster: "this layout does not run" is not "no such model".
+    let meta = meta.unwrap_or_else(|| {
+        let mut plan = plan_family_with(
+            models,
+            family,
+            &specs_for(cluster),
+            context_limit,
+            min_fit,
+            precision_pin,
+            contexts,
+            kv,
+            None,
+        );
+        plan.variants.clear();
+        plan
+    });
+    LayoutPlan {
+        selection_reference: meta.selection_reference,
+        variants,
+        analysed: meta.analysed,
+        skipped: meta.skipped,
+        suggestions: meta.suggestions,
+        ambiguous: meta.ambiguous,
+    }
+}
+
+/// One model to place beside others on a cluster (`cluster place`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkloadSpec {
+    pub family: String,
+    /// Keep only variants served at this precision.
+    pub precision: Option<ServedPrecision>,
+    /// GPUs per replica. `None` picks the narrowest group that holds the
+    /// chosen variant on one node.
+    pub tp: Option<u32>,
+    pub replicas: crate::placement::ReplicaRequest,
+}
+
+impl WorkloadSpec {
+    /// Parse `FAMILY[,precision=16bit|8bit|4bit][,tp=N][,replicas=N|max]`.
+    /// Replicas default to 1. `Err` says what is wrong with the text.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        use crate::placement::ReplicaRequest;
+        let mut parts = raw.split(',').map(str::trim);
+        let family = parts.next().unwrap_or_default().to_string();
+        if family.is_empty() || family.contains('=') {
+            return Err("the family name comes first".to_string());
+        }
+        let mut spec = WorkloadSpec {
+            family,
+            precision: None,
+            tp: None,
+            replicas: ReplicaRequest::Exactly(1),
+        };
+        for part in parts.filter(|p| !p.is_empty()) {
+            match part.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
+                Some(("precision", v)) => {
+                    spec.precision = Some(match v.to_lowercase().as_str() {
+                        "16bit" | "bf16" | "fp16" | "full" => ServedPrecision::Full,
+                        "8bit" | "fp8" => ServedPrecision::EightBit,
+                        "4bit" | "int4" => ServedPrecision::FourBit,
+                        _ => return Err(format!("precision '{v}' is not 16bit, 8bit or 4bit")),
+                    })
+                }
+                Some(("tp", v)) => match v.parse::<u32>() {
+                    Ok(n) if n > 0 => spec.tp = Some(n),
+                    _ => return Err("tp takes a number above 0".to_string()),
+                },
+                Some(("replicas", v)) if v.eq_ignore_ascii_case("max") => {
+                    spec.replicas = ReplicaRequest::Max
+                }
+                Some(("replicas", v)) => match v.parse::<u32>() {
+                    Ok(n) if n > 0 => spec.replicas = ReplicaRequest::Exactly(n),
+                    _ => return Err("replicas takes a number above 0 or max".to_string()),
+                },
+                _ => return Err(format!("'{part}' is not precision=, tp= or replicas=")),
+            }
+        }
+        Ok(spec)
+    }
+}
+
+impl WorkloadSpec {
+    /// The text [`WorkloadSpec::parse`] reads back to this spec. Options at
+    /// their defaults are left out.
+    pub fn to_text(&self) -> String {
+        use crate::placement::ReplicaRequest;
+        let mut text = self.family.clone();
+        if let Some(precision) = self.precision {
+            text.push_str(match precision {
+                ServedPrecision::Full => ",precision=16bit",
+                ServedPrecision::EightBit => ",precision=8bit",
+                ServedPrecision::FourBit => ",precision=4bit",
+                ServedPrecision::Unstated => "",
+            });
+        }
+        if let Some(tp) = self.tp {
+            text.push_str(&format!(",tp={tp}"));
+        }
+        match self.replicas {
+            ReplicaRequest::Max => text.push_str(",replicas=max"),
+            ReplicaRequest::Exactly(1) => {}
+            ReplicaRequest::Exactly(n) => text.push_str(&format!(",replicas={n}")),
+        }
+        text
+    }
+}
+
+/// Why a workload could not be turned into something to place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkloadError {
+    /// The name is a prefix of several different models; these are some.
+    Ambiguous(Vec<String>),
+    /// No catalog model has this name; these are close.
+    NotFound(Vec<String>),
+    /// The family matched, but no variant runs as a replica on one node
+    /// with these settings.
+    NoNodeLocalVariant,
+}
+
+/// A workload resolved to one variant and a group size.
+pub struct PlannedWorkload {
+    pub spec: WorkloadSpec,
+    /// The best-ranked variant that runs on one node, sized for one replica.
+    pub variant: PlannedVariant,
+    /// GPUs per replica.
+    pub tp: u32,
+    /// Why a narrower group was not used.
+    pub narrower: Option<String>,
+}
+
+/// Several models placed on one cluster.
+pub struct PlacePlan {
+    /// One per workload, in the order given.
+    pub workloads: Vec<PlannedWorkload>,
+    /// `packing.workloads[i]` is where `workloads[i]` went.
+    pub packing: crate::placement::MultiPacking,
+}
+
+/// Resolve each workload to its best-ranked variant that fits on one node,
+/// then place them all with [`crate::placement::pack_workloads`]. `Err`
+/// names the first workload (by index) that could not be resolved.
+///
+/// Every replica sits on a single node: a model that only fits across nodes
+/// is [`WorkloadError::NoNodeLocalVariant`] here, and `cluster plan --tp`
+/// is the tool for it.
+#[allow(clippy::too_many_arguments)]
+pub fn place_workloads(
+    models: &[LlmModel],
+    cluster: &crate::cluster::ClusterConfig,
+    specs_for: &dyn Fn(&crate::cluster::ClusterConfig) -> SystemSpecs,
+    context_limit: Option<u32>,
+    min_fit: FitLevel,
+    contexts: &[u32],
+    kv: crate::models::KvQuant,
+    specs: &[WorkloadSpec],
+) -> Result<PlacePlan, (usize, WorkloadError)> {
+    use crate::placement::{NodeGpus, ReplicaRequest, WorkloadRequest, pack_workloads};
+
+    let nodes: Vec<NodeGpus> = cluster
+        .nodes
+        .iter()
+        .filter(|n| n.gpu_count > 0)
+        .map(|n| NodeGpus {
+            hostname: n.hostname.clone(),
+            gpus: n.gpu_count,
+        })
+        .collect();
+    let widest = nodes.iter().map(|n| n.gpus).max().unwrap_or(0);
+    let mut workloads = Vec::new();
+    for (index, spec) in specs.iter().enumerate() {
+        let plan = plan_family_layout(
+            models,
+            &spec.family,
+            cluster,
+            specs_for,
+            context_limit,
+            min_fit,
+            spec.precision,
+            contexts,
+            kv,
+            LayoutRequest {
+                tp: spec.tp,
+                pp: None,
+                replicas: ReplicaRequest::Max,
+            },
+        );
+        if !plan.ambiguous.is_empty() {
+            return Err((index, WorkloadError::Ambiguous(plan.ambiguous)));
+        }
+        if plan.analysed == 0 && plan.skipped.is_empty() {
+            return Err((index, WorkloadError::NotFound(plan.suggestions)));
+        }
+        let Some(best) = plan
+            .variants
+            .into_iter()
+            .find(|v| v.packing.shape.pp == 1 && v.packing.shape.tp <= widest)
+        else {
+            return Err((index, WorkloadError::NoNodeLocalVariant));
+        };
+        workloads.push(PlannedWorkload {
+            spec: spec.clone(),
+            tp: best.packing.shape.tp,
+            variant: best.variant,
+            narrower: best.narrower,
+        });
+    }
+    let requests: Vec<WorkloadRequest> = workloads
+        .iter()
+        .map(|w| WorkloadRequest {
+            tp: w.tp,
+            replicas: w.spec.replicas,
+        })
+        .collect();
+    Ok(PlacePlan {
+        packing: pack_workloads(&nodes, &requests),
+        workloads,
+    })
 }
 
 #[cfg(test)]
@@ -858,6 +1419,382 @@ mod tests {
     }
 
     /// `nodes` × 8 B200-class GPUs.
+    /// B200 nodes with these GPU counts, as a saved cluster.
+    fn b200_config(gpus: &[u32]) -> ClusterConfig {
+        ClusterConfig::from_nodes(
+            "10.0.0.1",
+            gpus.iter()
+                .enumerate()
+                .map(|(i, &gpu_count)| ClusterNode {
+                    hostname: format!("b200-{}", i + 1),
+                    ip: format!("10.0.0.{}", i + 1),
+                    gpu_name: "NVIDIA B200".to_string(),
+                    gpu_vram_gb: 179.0,
+                    total_ram_gb: 2015.0,
+                    cpu_cores: 224,
+                    gpu_count,
+                    allocatable_gpu_count: Some(8),
+                    unified_memory: false,
+                    is_head: false,
+                    backend: Some(GpuBackend::Cuda),
+                })
+                .collect(),
+        )
+    }
+
+    fn layout(gpus: &[u32], tp: Option<u32>, pp: Option<u32>) -> LayoutPlan {
+        plan_family_layout(
+            &catalog(),
+            "GLM-5.3",
+            &b200_config(gpus),
+            &|c| c.to_system_specs(),
+            None,
+            FitLevel::Marginal,
+            None,
+            &[8192],
+            crate::models::KvQuant::Fp16,
+            LayoutRequest {
+                tp,
+                pp,
+                replicas: crate::placement::ReplicaRequest::Max,
+            },
+        )
+    }
+
+    fn names(plan: &LayoutPlan) -> Vec<&str> {
+        plan.variants
+            .iter()
+            .map(|v| v.variant.fit.model.name.as_str())
+            .collect()
+    }
+
+    /// With no layout stated, each variant gets the narrowest node-local
+    /// group that holds it: FP8 needs a whole 8-GPU node, the 4-bit repos
+    /// fit in 4 GPUs and so place more replicas (#1376).
+    #[test]
+    fn layout_picks_the_narrowest_group_that_fits_each_variant() {
+        let plan = layout(&[8, 7], None, None);
+        let fp8 = &plan.variants[0];
+        assert_eq!(fp8.variant.fit.model.name, "zai-org/GLM-5.3-FP8");
+        assert_eq!(fp8.packing.shape.label(), "TP=8");
+        assert_eq!(fp8.packing.replicas.len(), 1);
+        assert_eq!(fp8.packing.replicas[0].groups[0].hostname, "b200-1");
+        assert_eq!(fp8.packing.free[0].hostname, "b200-2");
+        assert_eq!(fp8.packing.free[0].gpus.len(), 7);
+        assert_eq!(
+            fp8.packing.shortfall.as_deref(),
+            Some(
+                "replica 2 needs 8 free GPUs on one node; the most free on any node is 7 (b200-2)"
+            )
+        );
+        assert_eq!(
+            fp8.narrower.as_deref(),
+            Some("TP=4 needs 200 GB per GPU; each GPU has 179 GB")
+        );
+        // The fit describes one replica's GPUs, not the whole cluster.
+        assert_eq!(fp8.variant.fit.memory_available_gb, 8.0 * 179.0);
+
+        let four_bit = plan
+            .variants
+            .iter()
+            .find(|v| v.variant.fit.model.name == "nvidia/GLM-5.3-NVFP4")
+            .expect("the 4-bit repo fits");
+        assert_eq!(four_bit.packing.shape.label(), "TP=4");
+        assert_eq!(four_bit.packing.replicas.len(), 3);
+        // Full precision needs more than one node, so it is not offered
+        // as a node-local replica.
+        assert!(!names(&plan).contains(&"zai-org/GLM-5.3"));
+    }
+
+    #[test]
+    fn layout_honours_a_stated_tensor_parallel_size() {
+        // TP=4 holds only the 4-bit repos.
+        let fours = layout(&[8, 7], Some(4), None);
+        assert!(!fours.variants.is_empty());
+        assert!(fours.variants.iter().all(|v| {
+            v.packing.shape.label() == "TP=4"
+                && v.variant.fit.tp_size == Some(4)
+                && v.packing.replicas.len() == 3
+                && v.narrower.is_none()
+        }));
+        assert!(!names(&fours).contains(&"zai-org/GLM-5.3-FP8"));
+        // 64 attention heads do not split 3 ways.
+        assert!(layout(&[8, 7], Some(3), None).variants.is_empty());
+        // 15 GPUs cannot supply a 16-wide group; 16 can, across both nodes.
+        assert!(layout(&[8, 7], Some(16), None).variants.is_empty());
+        let spanning = layout(&[8, 8], Some(16), None);
+        assert!(names(&spanning).contains(&"zai-org/GLM-5.3"));
+        assert!(spanning.variants.iter().all(|v| {
+            v.packing.cross_node_tp
+                && v.packing.replicas.len() == 1
+                && v.packing.replicas[0].groups.len() == 2
+                && v.packing.free.is_empty()
+        }));
+    }
+
+    #[test]
+    fn layout_sizes_a_stated_pipeline_even_when_one_stage_would_fit() {
+        // FP8 fits a single TP=8 stage, so the automatic choice never
+        // reports it as a pipeline; a stated TP=4 PP=2 still gets figures.
+        let plan = layout(&[8, 7], Some(4), Some(2));
+        let fp8 = plan
+            .variants
+            .iter()
+            .find(|v| v.variant.fit.model.name == "zai-org/GLM-5.3-FP8")
+            .expect("FP8 runs as TP=4 PP=2");
+        assert_eq!(
+            (fp8.variant.fit.tp_size, fp8.variant.fit.pp_size),
+            (Some(4), Some(2))
+        );
+        assert_eq!(fp8.packing.shape.label(), "TP=4 PP=2");
+        assert_eq!(fp8.packing.replicas.len(), 1);
+        let hosts: Vec<&str> = fp8.packing.replicas[0]
+            .groups
+            .iter()
+            .map(|g| g.hostname.as_str())
+            .collect();
+        assert_eq!(hosts, ["b200-1", "b200-2"]);
+        // Two stages of 8 on 8 + 7: sized, but nowhere to put it.
+        let wide = layout(&[8, 7], Some(8), Some(2));
+        assert!(wide.variants.iter().all(|v| v.packing.replicas.is_empty()));
+        // More stages than nodes: nothing to size, but the family is known.
+        let deep = layout(&[8, 7], Some(1), Some(1_000_000_000));
+        assert!(deep.variants.is_empty());
+        assert!(deep.analysed > 0);
+    }
+
+    #[test]
+    fn layout_is_the_same_whatever_order_the_nodes_are_saved_in() {
+        let mut reversed = b200_config(&[8, 7, 4]);
+        reversed.nodes.reverse();
+        let request = LayoutRequest {
+            tp: None,
+            pp: None,
+            replicas: crate::placement::ReplicaRequest::Max,
+        };
+        let run = |cluster: &ClusterConfig| {
+            plan_family_layout(
+                &catalog(),
+                "GLM-5.3",
+                cluster,
+                &|c| c.to_system_specs(),
+                None,
+                FitLevel::Marginal,
+                None,
+                &[8192],
+                crate::models::KvQuant::Fp16,
+                request,
+            )
+            .variants
+            .into_iter()
+            .map(|v| (v.variant.fit.model.name, v.packing, v.narrower))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(run(&b200_config(&[8, 7, 4])), run(&reversed));
+    }
+
+    #[test]
+    fn layout_reports_an_ambiguous_or_unknown_family_like_the_ranking() {
+        let run = |family: &str| {
+            plan_family_layout(
+                &catalog(),
+                family,
+                &b200_config(&[8, 7]),
+                &|c| c.to_system_specs(),
+                None,
+                FitLevel::Marginal,
+                None,
+                &[8192],
+                crate::models::KvQuant::Fp16,
+                LayoutRequest {
+                    tp: None,
+                    pp: None,
+                    replicas: crate::placement::ReplicaRequest::Max,
+                },
+            )
+        };
+        let unknown = run("No-Such-Model-9");
+        assert!(unknown.variants.is_empty());
+        assert_eq!(unknown.analysed, 0);
+    }
+
+    fn workload(family: &str, precision: Option<ServedPrecision>, replicas: u32) -> WorkloadSpec {
+        WorkloadSpec {
+            family: family.to_string(),
+            precision,
+            tp: None,
+            replicas: if replicas == 0 {
+                crate::placement::ReplicaRequest::Max
+            } else {
+                crate::placement::ReplicaRequest::Exactly(replicas)
+            },
+        }
+    }
+
+    fn place(gpus: &[u32], specs: &[WorkloadSpec]) -> Result<PlacePlan, (usize, WorkloadError)> {
+        place_workloads(
+            &catalog(),
+            &b200_config(gpus),
+            &|c| c.to_system_specs(),
+            None,
+            FitLevel::Marginal,
+            &[8192],
+            crate::models::KvQuant::Fp16,
+            specs,
+        )
+    }
+
+    /// Two models of different size on one cluster: the 8-bit 750B model
+    /// needs a whole 8-GPU node, and the smaller Flash model fills the rest.
+    #[test]
+    fn place_puts_two_different_models_on_one_cluster() {
+        let plan = place(
+            &[8, 8, 4],
+            &[
+                workload("GLM-5.3", Some(ServedPrecision::EightBit), 1),
+                workload("GLM-5.3-Flash", None, 0),
+            ],
+        )
+        .ok()
+        .expect("both resolve");
+        assert_eq!(
+            plan.workloads[0].variant.fit.model.name,
+            "zai-org/GLM-5.3-FP8"
+        );
+        assert_eq!(plan.workloads[0].tp, 8);
+        assert_eq!(
+            plan.workloads[1].variant.fit.model.name,
+            "zai-org/GLM-5.3-Flash"
+        );
+        let flash_tp = plan.workloads[1].tp;
+        assert!(flash_tp < 8, "the smaller model takes a narrower group");
+        assert_eq!(plan.packing.exact, crate::placement::ExactOutcome::Placed);
+        let big = &plan.packing.workloads[0];
+        assert_eq!(big.replicas.len(), 1);
+        assert_eq!(big.replicas[0].gpus.len(), 8);
+        // Flash takes every group left on the other 12 GPUs.
+        assert_eq!(
+            plan.packing.workloads[1].replicas.len() as u32,
+            8 / flash_tp + 4 / flash_tp
+        );
+        // No GPU is shared between the two models.
+        let mut seen = std::collections::BTreeSet::new();
+        for w in &plan.packing.workloads {
+            for r in &w.replicas {
+                for g in &r.gpus {
+                    assert!(seen.insert((r.hostname.clone(), *g)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn family_search_narrows_as_text_is_typed_and_ranks_the_closest_first() {
+        let index =
+            |names: &[&str]| FamilyIndex::from_names(names.iter().map(|n| n.to_string()).collect());
+        let names = index(&[
+            "GLM-5.3",
+            "GLM-5.3-Air",
+            "gemma-3-27b-it",
+            "Qwen3-GLM-mix",
+            "Llama-3.3-70B-Instruct",
+        ]);
+        // Nothing typed, nothing offered.
+        assert!(names.search("  ", 8).is_empty());
+        // Start-of-name before contained; shorter first.
+        assert_eq!(
+            names.search("glm", 8),
+            ["GLM-5.3", "GLM-5.3-Air", "Qwen3-GLM-mix"]
+        );
+        // Punctuation and case do not matter, and an exact name leads.
+        assert_eq!(names.search("glm53", 8)[0], "GLM-5.3");
+        assert_eq!(names.search("GLM-5.3-air", 8)[0], "GLM-5.3-Air");
+        // Characters in order ("g327" → gemma-3-27b-it).
+        assert_eq!(names.search("g327", 8), ["gemma-3-27b-it"]);
+        // Of two in-order matches, the one nearer the start of the name wins.
+        let gemmas = index(&["gemma-3-4b-it-eng-32768", "gemma-3-27b-it"]);
+        assert_eq!(gemmas.search("gem327", 8)[0], "gemma-3-27b-it");
+        // A typo still finds its neighbour.
+        assert_eq!(names.search("gemna-3-27b", 8), ["gemma-3-27b-it"]);
+        // The limit holds, and unrelated text finds nothing.
+        assert_eq!(names.search("glm", 1).len(), 1);
+        assert!(names.search("zzzz", 8).is_empty());
+    }
+
+    #[test]
+    fn workload_spec_text_round_trips_through_parse() {
+        for text in [
+            "GLM-5.3",
+            "GLM-5.3,precision=8bit",
+            "GLM-5.3,tp=4,replicas=3",
+            "gemma-3-27b-it,precision=4bit,tp=1,replicas=max",
+        ] {
+            let spec = WorkloadSpec::parse(text).expect("parses");
+            assert_eq!(spec.to_text(), text);
+            assert_eq!(WorkloadSpec::parse(&spec.to_text()).expect("parses"), spec);
+        }
+        // A default written out is dropped.
+        let spec = WorkloadSpec::parse("GLM-5.3, replicas=1").expect("parses");
+        assert_eq!(spec.to_text(), "GLM-5.3");
+    }
+
+    #[test]
+    fn workload_spec_parses_its_options_and_says_what_is_wrong() {
+        use crate::placement::ReplicaRequest;
+        let spec = WorkloadSpec::parse(" GLM-5.3 , precision=FP8, tp=4 ,replicas=max").unwrap();
+        assert_eq!(spec.family, "GLM-5.3");
+        assert_eq!(spec.precision, Some(ServedPrecision::EightBit));
+        assert_eq!(spec.tp, Some(4));
+        assert_eq!(spec.replicas, ReplicaRequest::Max);
+        assert_eq!(
+            WorkloadSpec::parse("Qwen3").unwrap().replicas,
+            ReplicaRequest::Exactly(1)
+        );
+        for bad in [
+            "",
+            "tp=4",
+            "GLM-5.3,gpus=4",
+            "GLM-5.3,tp=0",
+            "GLM-5.3,replicas=0",
+            "GLM-5.3,precision=2bit",
+        ] {
+            assert!(WorkloadSpec::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn place_names_the_workload_it_cannot_resolve() {
+        let unknown = place(
+            &[8, 8],
+            &[
+                workload("GLM-5.3-Flash", None, 1),
+                workload("No-Such-Model-9", None, 1),
+            ],
+        );
+        assert!(matches!(unknown, Err((1, WorkloadError::NotFound(_)))));
+        // Full precision GLM-5.3 does not fit one node.
+        let too_big = place(
+            &[8, 8],
+            &[workload("GLM-5.3", Some(ServedPrecision::Full), 1)],
+        );
+        assert!(matches!(
+            too_big,
+            Err((0, WorkloadError::NoNodeLocalVariant))
+        ));
+        // Two 8-bit replicas and one more do not fit 8 + 7.
+        let short = place(
+            &[8, 7],
+            &[workload("GLM-5.3", Some(ServedPrecision::EightBit), 2)],
+        )
+        .ok()
+        .expect("resolves");
+        assert_eq!(
+            short.packing.exact,
+            crate::placement::ExactOutcome::Impossible
+        );
+        assert_eq!(short.packing.workloads[0].replicas.len(), 1);
+    }
+
     fn b200_cluster(nodes: usize) -> SystemSpecs {
         ClusterConfig::from_nodes(
             "10.0.0.1",

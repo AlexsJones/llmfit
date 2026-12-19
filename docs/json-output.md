@@ -67,12 +67,21 @@ does not change the envelope.
 ```sh
 llmfit recommend --limit 5
 llmfit recommend --use-case coding --min-fit good
+llmfit recommend --models 'Qwen/Qwen3-8B,meta-llama/Llama-3.1-8B'
 llmfit recommend --output-llamacpp
 ```
 
 The array is the top `limit` models (default 5) after ranking. Default
 `--min-fit marginal` drops `Too Tight` rows, and `too_tight` is not a legal
 `--min-fit` value, so `recommend` does not return models that do not fit.
+`--models` overrides both defaults for the listed models: each name is
+resolved against the loaded catalog (including `custom_models.json`), a
+duplicate is ranked once, an unknown name is an error (exit 1, `unknown_model`),
+and a value that names no model at all (`--models ''`, `--models ','`) is an
+error too (exit 1, `empty_model_list`) rather than a run over the whole catalog.
+Every listed model is returned — even a `too_tight` one — unless `-n`,
+`--min-fit` or another filter removes it: the runtime, capability and license
+filters and the MLX-only drop on non-Apple-Silicon machines still apply.
 Backend-incompatible and sanitization-demoted catalog rows are removed before
 ranking. On machines that are not Apple Silicon unified memory, MLX-only
 models are removed. An unknown `--capability` token matches nothing and
@@ -253,9 +262,9 @@ from the `*_label` keys, or pass `--codes` now. See
 | `runtime`, `runtime_label` | `llama.cpp`, `MLX`, `vLLM`, `bitnet.cpp`, `unsupported` | `llamacpp`, `mlx`, `vllm`, `bitnetcpp`, `unsupported` |
 | `capabilities[]` | `Vision`, `Tool Use`, `Audio`, `Text-to-Speech` | `vision`, `tool_use`, `audio`, `tts` in `capability_ids` |
 
-`Too Tight` contains a space. `recommend` does not emit that row today
-because of `--min-fit`. `fit --json --show-incompatible` can emit
-`runtime: "unsupported"`.
+`Too Tight` contains a space. `recommend` only emits a `too_tight` row when
+`--models` names that model; otherwise `--min-fit` drops it. `fit --json
+--show-incompatible` can emit `runtime: "unsupported"`.
 
 Use `capability_ids` and `estimate_confidence` when you need a stable code.
 Do not switch on `fit_level` with the API's `too_tight` spelling.
@@ -301,9 +310,11 @@ cache, instead of sessions sharing one copy
 | 1 | Empty | `--profile` combined with `--force-runtime`. stderr is `Error: --profile cannot be combined with --force-runtime yet`. |
 | 1 | Empty | `--profile` does not resolve. stderr is `Error: ...`. |
 | 1 | JSON error document | `--cluster` was refused. `recommend` always prints that refusal as JSON. |
+| 1 | JSON error document | `--models` names an unknown model (`unknown_model`) or no model at all (`empty_model_list`); `--profile` combined with `--family` (`family_profile_unsupported`). |
 | 2 | Empty | clap usage error. |
 
-The JSON error document is the only structured failure `recommend` prints:
+The cluster refusal and the `--models`/`--family` refusals print this
+document; the plain-text failures above do not:
 
 ```json
 {
@@ -315,13 +326,15 @@ The JSON error document is the only structured failure `recommend` prints:
 ```
 
 `kind` is one of `cluster_no_gpus`, `cluster_mixed_backends`,
-`cluster_vram_unset`, `cluster_not_configured`, `cluster_config_invalid`.
+`cluster_vram_unset`, `cluster_not_configured`, `cluster_config_invalid`,
+`unknown_model`, `empty_model_list`, `family_profile_unsupported`.
 `message` is the problem and the hint joined into one string. `recommend`
-prints this document for a cluster refusal. It does not print the
-plain-text form.
+prints this document for a cluster refusal and for those three `--models` and
+`--family` refusals. It does not print the plain-text form for them.
 
-Other failures (bad filters, a bad profile) are not wrapped in this object.
-Check the exit code before decoding stdout.
+Other failures (a bad `--use-case`, `--min-fit`, `--runtime` or a `--profile`
+that does not resolve) are not wrapped in this object. Check the exit code
+before decoding stdout.
 
 ## `llmfit bench --json`
 
@@ -401,7 +414,7 @@ Each `load[]` entry:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `ttft_ms` | number or null | Ollama: `prompt_eval_duration` converted from nanoseconds to milliseconds. OpenAI-compatible providers (vLLM, Ferrum, MLX, llama.cpp, LM Studio): always `null`. Streaming is not used. |
+| `ttft_ms` | number or null | Legacy key for Ollama prompt eval (`prompt_eval_duration` converted from nanoseconds to milliseconds). OpenAI-compatible providers (vLLM, Ferrum, MLX, llama.cpp, LM Studio): always `null`. |
 | `tps` | number | Output tokens per second for that run. Not pre-rounded. May exceed the plausible range; see `summary`. |
 | `total_ms` | number | Ollama prefers native `total_duration`; otherwise wall time. OpenAI-compatible providers use wall time after the body is read. |
 | `prompt_tokens` | number | Prompt tokens. Integer. |
@@ -412,12 +425,14 @@ Each `load[]` entry:
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `num_runs` | number | `runs.length`. Integer. |
-| `avg_ttft_ms` | number or null | Mean of the runs that reported `ttft_ms`. `null` when none did. |
+| `avg_ttft_ms` | number or null | Legacy key for mean prompt eval across runs that reported `ttft_ms`. `null` when none did. |
 | `avg_tps` | number | Mean of runs whose `tps` is finite, `> 0`, and `<= 10000`. `0.0` when none qualify. |
 | `min_tps` | number | Minimum plausible `tps`, or `0.0`. |
 | `max_tps` | number | Maximum plausible `tps`, or `0.0`. |
 | `avg_total_ms` | number | Mean of `total_ms`, including implausible runs. |
 | `avg_output_tokens` | number | Mean of `output_tokens`. |
+
+The standard benchmark uses non-streaming requests. Its legacy timing keys remain available for compatibility, including `avgTtftMs` in saved and shared community results. Historical community values may use other measurement methods. See [Benchmarking](benchmarking.md#step-3--run-the-benchmark) for the prompt eval measurement boundary.
 
 Implausible per-run `tps` values stay in `runs`. They are left out of
 `avg_tps`, `min_tps`, and `max_tps` only.

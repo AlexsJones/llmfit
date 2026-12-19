@@ -24,6 +24,7 @@ import time
 import urllib.request
 import urllib.error
 from datetime import date, datetime, timedelta, timezone
+from typing import NamedTuple
 
 HF_API = "https://huggingface.co/api/models"
 
@@ -529,6 +530,13 @@ TARGET_MODELS = [
     # Ornith 1.5
     "ornith-ai/Ornith-1.5-9B",
     "ornith-ai/Ornith-1.5-35B-A3B",
+    # OpenAI Whisper (ASR is outside automatic discovery)
+    "openai/whisper-tiny",
+    "openai/whisper-tiny.en",
+    "openai/whisper-base",
+    "openai/whisper-base.en",
+    "openai/whisper-small",
+    "openai/whisper-small.en",
     # OpenBMB MiniCPM5
     "openbmb/MiniCPM5-2B",
     # Microsoft Fara 1.5 (computer-use agents)
@@ -892,6 +900,7 @@ ARCH_METADATA_KEYS = (
     "vocab_size",
     "moe_intermediate_size",
     "shared_expert_intermediate_size",
+    "tie_word_embeddings",
 )
 
 # A missed config.json fetch falls back to 4096. Restoring prior context is
@@ -1029,6 +1038,11 @@ def extract_arch_metadata(config: dict | None) -> dict:
     if not arch["head_dim"] and arch["num_attention_heads"] and arch["hidden_size"]:
         # A quotient below one is as unusable as the 0 it replaces.
         arch["head_dim"] = arch["hidden_size"] // arch["num_attention_heads"] or None
+    # Whether the output layer reuses the input embedding. A True at either
+    # level counts as tied, the side that keeps the table in the GPU estimate.
+    ties = [src.get("tie_word_embeddings") for src in sources]
+    ties = [t for t in ties if isinstance(t, bool)]
+    arch["tie_word_embeddings"] = (True in ties) if ties else None
     return arch
 
 
@@ -1182,6 +1196,8 @@ def estimate_params_from_arch(config: dict | None) -> int | None:
 def infer_use_case(repo_id: str, pipeline_tag: str | None, config: dict | None) -> str:
     """Infer a brief use-case description from model metadata."""
     rid = repo_id.lower()
+    if pipeline_tag == "automatic-speech-recognition":
+        return "Audio transcription"
     if pipeline_tag == "text-to-speech":
         return "Text-to-speech"
     if "embed" in rid or "bge" in rid:
@@ -1346,6 +1362,8 @@ def infer_capabilities(repo_id: str, pipeline_tag: str | None, use_case: str) ->
 
     if pipeline_tag == "text-to-speech":
         caps.extend(["audio", "tts"])
+    elif pipeline_tag == "automatic-speech-recognition":
+        caps.append("audio")
 
     # Vision
     if (
@@ -1422,6 +1440,11 @@ def infer_languages(info: dict | None, config: dict | None) -> list[str]:
             elif val is not None:
                 values.append((val, True))
     values.extend((tag, False) for tag in (info or {}).get("tags", []))
+    card = (info or {}).get("cardData")
+    if isinstance(card, dict):
+        language = card.get("language")
+        for item in language if isinstance(language, list) else [language]:
+            values.append((item, True))
 
     # Meta MMS per-language models (facebook/mms-tts-eng, facebook/mms-tts-deu,
     # ...) declare no language metadata via the API; the target language is
@@ -1608,9 +1631,17 @@ def scrape_model(repo_id: str) -> dict | None:
     # Fetch full config.json for accurate context length
     full_config = fetch_config_json(repo_id)
 
+    is_whisper = repo_id.startswith("openai/whisper-")
+    if is_whisper:
+        # Keep the retained entry if the decoder limit cannot be refreshed.
+        decoder_limit = (full_config or {}).get("max_target_positions")
+        if type(decoder_limit) is not int or not 0 < decoder_limit < 2**32:
+            return None
+        pipeline_tag = "automatic-speech-recognition"
+
     # Detect quantization format from config.json
     model_format, default_quant = detect_quant_format(repo_id, full_config)
-    if pipeline_tag == "text-to-speech":
+    if pipeline_tag == "text-to-speech" or is_whisper:
         model_format, default_quant = ("safetensors", "F16")
     model_format, default_quant = published_quant(repo_id, model_format, default_quant)
     context_length = CONTEXT_LENGTH_OVERRIDES.get(
@@ -1664,6 +1695,14 @@ def scrape_model(repo_id: str) -> dict | None:
 
     if license_name:
         result["license"] = license_name
+
+    if is_whisper:
+        result["provider"] = "OpenAI"
+        result["architecture"] = "whisper"
+        result["context_length"] = decoder_limit
+        # HF tags also include "tf" (TensorFlow), not a supported language.
+        result["languages"] = infer_languages(info.get("cardData"), None)
+        result["_audio_backends"] = ["faster-whisper", "whisper.cpp", "huggingface"]
 
     # Add MoE fields if detected
     if moe_info["is_moe"]:
@@ -2073,6 +2112,41 @@ def check_gguf_repo_exists(
     source_repo_id: str | None = None,
     source_params: int | None = None,
 ) -> bool | None:
+    return _probe_gguf_repo(repo_id, source_repo_id, source_params).accepted
+
+
+class _GgufProbe(NamedTuple):
+    accepted: bool | None
+    has_mmproj: bool | None = None
+
+
+def _classify_gguf_files(siblings) -> _GgufProbe:
+    if not isinstance(siblings, list):
+        return _GgufProbe(accepted=True)
+    weights = projector = False
+    complete = True
+    for sibling in siblings:
+        path = sibling.get("rfilename") if isinstance(sibling, dict) else None
+        if not isinstance(path, str) or not path.strip():
+            complete = False
+            continue
+        name = path.rsplit("/", 1)[-1].lower()
+        if name.endswith(".gguf"):
+            if "mmproj" in name:
+                projector = True
+            else:
+                weights = True
+    if not weights:
+        if complete:
+            return _GgufProbe(accepted=False)
+        if projector:
+            return _GgufProbe(accepted=None)
+    return _GgufProbe(accepted=True, has_mmproj=projector if complete or projector else None)
+
+
+def _probe_gguf_repo(
+    repo_id: str, source_repo_id: str | None, source_params: int | None,
+) -> _GgufProbe:
     """Check that a HuggingFace repo exists, has GGUF files, and — when the
     repo declares `base_model` tags — was actually quantized from
     `source_repo_id`.
@@ -2087,7 +2161,7 @@ def check_gguf_repo_exists(
     the canonical upstream). Repos without base_model tags are accepted as
     before (unverifiable).
 
-    Returns None when HuggingFace did not answer, for the candidate or for a
+    Acceptance is None when HuggingFace did not answer, for the candidate or for a
     base_model lookup: rate limited after the retries, a 5xx, or a transport
     failure. The answer is unknown, and enrich_gguf_sources must not cache
     it as a miss.
@@ -2098,30 +2172,34 @@ def check_gguf_repo_exists(
             info = json.loads(resp.read().decode())
             tags = info.get("tags", [])
             if "gguf" not in tags:
-                return False
+                return _GgufProbe(accepted=False)
+            probe = _classify_gguf_files(info.get("siblings"))
+            if not probe.accepted:
+                return probe
             if source_repo_id:
                 bases = _base_models_from_tags(tags)
                 if bases and source_repo_id.lower() not in bases:
                     if not source_params:
-                        return False
+                        return _GgufProbe(accepted=False)
                     base_params = next(
                         (p for p in (_repo_total_params(b) for b in bases) if p),
                         None,
                     )
                     if not base_params:
-                        return False
+                        return _GgufProbe(accepted=False)
                     ratio = base_params / source_params
-                    return abs(ratio - 1.0) <= _MIRROR_PARAMS_TOLERANCE
-            return True
+                    if abs(ratio - 1.0) > _MIRROR_PARAMS_TOLERANCE:
+                        return _GgufProbe(accepted=False)
+            return probe
     except urllib.error.HTTPError as e:
         if e.code == 429 or e.code >= 500:
-            return None
-        return False
+            return _GgufProbe(accepted=None)
+        return _GgufProbe(accepted=False)
     except (OSError, ValueError, http.client.HTTPException):
         # HF did not answer: unknown, never cached as a miss
-        return None
+        return _GgufProbe(accepted=None)
     except Exception:
-        return False
+        return _GgufProbe(accepted=False)
 
 
 def _resolve_gguf_sources(
@@ -2135,12 +2213,15 @@ def _resolve_gguf_sources(
     sources: list[dict] = []
     checks: list[tuple[str, bool | None]] = []
     for provider, candidate_repo in _model_gguf_repo_candidates(repo_id):
-        exists = check_gguf_repo_exists(
+        probe = _probe_gguf_repo(
             candidate_repo, source_repo_id=repo_id, source_params=source_params
         )
-        checks.append((candidate_repo, exists))
-        if exists:
-            sources.append({"repo": candidate_repo, "provider": provider})
+        checks.append((candidate_repo, probe.accepted))
+        if probe.accepted:
+            source = {"repo": candidate_repo, "provider": provider}
+            if probe.has_mmproj is not None:
+                source["has_mmproj"] = probe.has_mmproj
+            sources.append(source)
         time.sleep(0.15)  # Be polite to the API
     return sources, checks
 
@@ -2194,6 +2275,14 @@ def enrich_gguf_sources(models: list[dict], threads: int = 1,
 
         # Skip non-GGUF models (AWQ/GPTQ don't use GGUF sources)
         if model.get("format", "gguf") != "gguf":
+            continue
+
+        # Published checkpoints (PUBLISHED_QUANT) are the weights themselves,
+        # not GGUF masters. A GGUF repack published elsewhere (e.g.
+        # ggml-org/Ergo-GGUF) must not attach as a "source" here: that would
+        # flip the entry from a fixed MXFP4/MXFP8/BF16 checkpoint to a
+        # llama.cpp GGUF fit and break the prequantized-routing tests.
+        if repo_id in PUBLISHED_QUANT:
             continue
 
         # Check cache first
@@ -2978,6 +3067,11 @@ def drop_secret_bearing_models(models: list[dict]) -> tuple[list[dict], list[str
         else:
             kept.append(model)
     return kept, dropped
+
+
+def missing_curated_models(models: list[dict], curated_models: list[str]) -> list[str]:
+    present = {model.get("name") for model in models}
+    return [name for name in curated_models if name not in present]
 
 
 def main():
@@ -4354,6 +4448,16 @@ def main():
         model.setdefault("capabilities", [])
         if not model.get("languages"):
             model.pop("languages", None)
+
+    missing = missing_curated_models(results, TARGET_MODELS)
+    if missing:
+        print(
+            "ERROR: curated model refresh omitted "
+            f"{len(missing)} target(s): {', '.join(missing[:10])}",
+            file=sys.stderr,
+        )
+        print(f" {rate_limit_summary()}", file=sys.stderr)
+        sys.exit(1)
 
     # Sort by parameter count
     results.sort(key=lambda m: m["parameters_raw"])

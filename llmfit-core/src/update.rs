@@ -18,9 +18,11 @@ const HF_API: &str = "https://huggingface.co/api/models";
 
 /// Bump this when the `LlmModel` schema changes in a breaking way, or when
 /// cached entries must be fetched again to pick up a metadata fix (5: MoE
-/// fields for GGUF-only repos, #1325; `llmfit update` skips cached names).
+/// fields for GGUF-only repos, #1325; `llmfit update` skips cached names.
+/// 6: parameter counts rounded instead of truncated, so sizes such as
+/// "4.1B" are no longer cached as 4,099,999,999 and labelled "4B").
 /// A cache written by an older version will be discarded and re-fetched.
-const CACHE_VERSION: u32 = 5;
+const CACHE_VERSION: u32 = 6;
 
 const ACCEPTED_PIPELINES: &[&str] = &[
     "text-generation",
@@ -178,6 +180,8 @@ struct HfApiModel {
 struct HfCardData {
     #[serde(default)]
     base_model: Option<serde_json::Value>,
+    #[serde(default)]
+    language: serde_json::Value,
 }
 
 impl HfApiModel {
@@ -214,13 +218,13 @@ fn parse_param_str(s: &str) -> Option<u64> {
     if let Some(b) = s.strip_suffix('B') {
         let v: f64 = b.parse().ok()?;
         if (0.05..=2_000_000.0).contains(&v) {
-            return Some((v * 1_000_000_000.0) as u64);
+            return Some((v * 1_000_000_000.0).round() as u64);
         }
     }
     if let Some(m) = s.strip_suffix('M') {
         let v: f64 = m.parse().ok()?;
         if (1.0..=999_999.0).contains(&v) {
-            return Some((v * 1_000_000.0) as u64);
+            return Some((v * 1_000_000.0).round() as u64);
         }
     }
     None
@@ -353,7 +357,7 @@ fn infer_capabilities(pipeline_tag: Option<&str>, use_case: &str) -> Vec<Capabil
     }
 }
 
-fn normalize_language(value: &str) -> Option<String> {
+fn normalize_language(value: &str, explicit_field: bool) -> Option<String> {
     let mut lang = value.trim().to_lowercase().replace('_', "-");
     let mut prefixed = false;
     for prefix in ["language:", "languages:", "lang:"] {
@@ -371,7 +375,7 @@ fn normalize_language(value: &str) -> Option<String> {
     if !primary.chars().all(|c| c.is_ascii_alphabetic()) {
         return None;
     }
-    if primary.len() == 3 && !prefixed {
+    if primary.len() == 3 && !prefixed && !explicit_field {
         return None;
     }
     if primary.len() != 2 && primary.len() != 3 {
@@ -386,13 +390,25 @@ fn normalize_language(value: &str) -> Option<String> {
     }
 }
 
-fn infer_languages(tags: &[String]) -> Vec<String> {
+fn infer_languages(hf: &HfApiModel) -> Vec<String> {
     let mut languages = Vec::new();
-    for tag in tags {
-        if let Some(lang) = normalize_language(tag)
+    let mut add = |value: &str, explicit_field| {
+        if let Some(lang) = normalize_language(value, explicit_field)
             && !languages.contains(&lang)
         {
             languages.push(lang);
+        }
+    };
+    for tag in &hf.tags {
+        add(tag, false);
+    }
+    if let Some(card) = &hf.card_data {
+        let values = match &card.language {
+            serde_json::Value::Array(items) => items.as_slice(),
+            value => std::slice::from_ref(value),
+        };
+        for language in values.iter().filter_map(serde_json::Value::as_str) {
+            add(language, true);
         }
     }
     languages
@@ -505,6 +521,10 @@ struct HfConfig {
     max_position_embeddings: Option<u64>,
     #[serde(default)]
     rope_scaling: Option<serde_json::Value>,
+    // Untyped like `rope_scaling`: a value that is not a boolean must not
+    // fail the whole config parse.
+    #[serde(default)]
+    tie_word_embeddings: Option<serde_json::Value>,
     // Nested config (Qwen3.5 vision+text models store LLM params under text_config)
     #[serde(default)]
     text_config: Option<Box<HfConfig>>,
@@ -568,6 +588,19 @@ fn resolve_context_length(cfg: &HfConfig) -> Option<u32> {
         return Some(u32::try_from(effective).unwrap_or(u32::MAX));
     }
     None
+}
+
+/// Whether the output layer reuses the input embedding. Mirrors
+/// `extract_arch_metadata()` in `scripts/scrape_hf_models.py`: a `true` at the
+/// top level or in `text_config` counts as tied, the side that keeps the
+/// table in the GPU estimate. `None` when neither level says.
+fn resolve_tie_word_embeddings(cfg: &HfConfig) -> Option<bool> {
+    let sources = [Some(cfg), cfg.text_config.as_deref()];
+    sources
+        .into_iter()
+        .flatten()
+        .filter_map(|src| src.tie_word_embeddings.as_ref()?.as_bool())
+        .reduce(|a, b| a || b)
 }
 
 /// A positive count, or the first entry of a per-modality list of counts.
@@ -843,7 +876,7 @@ fn catalog_model_from_hf_with(
     let raw = params_raw.unwrap_or(7_000_000_000);
     let use_case = infer_use_case(&hf.id, &hf.tags);
     let capabilities = infer_capabilities(hf.pipeline_tag.as_deref(), &use_case);
-    let languages = infer_languages(&hf.tags);
+    let languages = infer_languages(&hf);
     let is_tts = capabilities.contains(&Capability::Tts);
     let (min_ram, rec_ram, min_vram) = estimate_ram(raw, is_moe, active_params);
 
@@ -972,6 +1005,7 @@ fn catalog_model_from_hf_with(
         hidden_size,
         moe_intermediate_size,
         vocab_size,
+        tie_word_embeddings: cfg.as_ref().and_then(resolve_tie_word_embeddings),
         shared_expert_intermediate_size,
         architecture,
     };
@@ -1204,6 +1238,18 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_param_str_rounds_float_products() {
+        // 4.1 * 1e9 is 4099999999.9999995 in f64; truncating loses a parameter
+        // and the dense label drops the fraction ("4B" instead of "4.1B").
+        assert_eq!(parse_param_str("4.1B"), Some(4_100_000_000));
+        assert_eq!(parse_param_str("8.2B"), Some(8_200_000_000));
+        assert_eq!(parse_param_str("2.01M"), Some(2_010_000));
+        let (s, raw, ..) = extract_model_params("org/Model-4.1B-Instruct");
+        assert_eq!(s, "4.1B");
+        assert_eq!(raw, Some(4_100_000_000));
+    }
+
+    #[test]
     fn test_parse_param_str_millions() {
         assert_eq!(parse_param_str("500M"), Some(500_000_000));
         assert_eq!(parse_param_str("135M"), Some(135_000_000));
@@ -1286,7 +1332,29 @@ mod tests {
             "tts".to_string(),
             "not-a-language".to_string(),
         ];
-        assert_eq!(infer_languages(&tags), vec!["en", "tir", "fr"]);
+        let hf: HfApiModel = serde_json::from_value(serde_json::json!({
+            "id": "test/model", "tags": tags
+        }))
+        .unwrap();
+        assert_eq!(infer_languages(&hf), vec!["en", "tir", "fr"]);
+    }
+
+    #[test]
+    fn card_languages_allow_iso3_without_trusting_generic_tags() {
+        for (language, expected) in [
+            (
+                serde_json::json!(["en", "fon", "nso", "tum", "code", null]),
+                vec!["en", "fon", "nso", "tum"],
+            ),
+            (serde_json::json!("PT_BR"), vec!["en", "pt-br"]),
+        ] {
+            let hf: HfApiModel = serde_json::from_value(serde_json::json!({
+                "id": "test/model", "tags": ["en", "fon", "tts"],
+                "cardData": {"language": language}
+            }))
+            .unwrap();
+            assert_eq!(infer_languages(&hf), expected);
+        }
     }
 
     #[test]
@@ -1603,6 +1671,31 @@ mod tests {
         assert_eq!(tc.vocab_size, Some(248320));
         assert_eq!(tc.num_hidden_layers, Some(40));
         assert_eq!(tc.num_key_value_heads, Some(2));
+    }
+
+    #[test]
+    fn test_tie_word_embeddings_reads_both_levels() {
+        // #1339: a model added by `llmfit update` needs the flag for
+        // the GPU plan to leave an untied input embedding in RAM.
+        let tie = |json: &str| {
+            resolve_tie_word_embeddings(&serde_json::from_str::<HfConfig>(json).unwrap())
+        };
+        assert_eq!(tie(r#"{"tie_word_embeddings":false}"#), Some(false));
+        assert_eq!(
+            tie(r#"{"text_config":{"tie_word_embeddings":false}}"#),
+            Some(false)
+        );
+        // A true at either level keeps the table on the GPU side of the estimate.
+        for (top, text) in [(true, false), (false, true)] {
+            let json = format!(
+                r#"{{"tie_word_embeddings":{top},"text_config":{{"tie_word_embeddings":{text}}}}}"#
+            );
+            assert_eq!(tie(&json), Some(true));
+        }
+        // A config that does not say must not read as untied, and a string
+        // is not a flag.
+        assert_eq!(tie("{}"), None);
+        assert_eq!(tie(r#"{"tie_word_embeddings":"false"}"#), None);
     }
 
     // ────────────────────────────────────────────────────────────────────
