@@ -218,6 +218,10 @@ struct Cli {
     #[arg(long)]
     tool_use: bool,
 
+    /// Show only uncensored models (abliterated, Heretic, "uncensored" repos)
+    #[arg(long)]
+    uncensored: bool,
+
     /// Limit number of results
     #[arg(short = 'n', long)]
     limit: Option<usize>,
@@ -543,6 +547,10 @@ AGENT USAGE:
         /// Show only models with tool/function-call capability
         #[arg(long)]
         tool_use: bool,
+
+        /// Show only uncensored models (abliterated, Heretic, "uncensored" repos)
+        #[arg(long)]
+        uncensored: bool,
 
         /// Filter by canonical or GGUF providers (comma-separated, case-insensitive)
         #[arg(long, value_delimiter = ',', value_name = "PROVIDER")]
@@ -2182,6 +2190,7 @@ fn run_fit(
     perfect: bool,
     show_incompatible: bool,
     tool_use: bool,
+    uncensored: bool,
     providers: &[String],
     limit: Option<usize>,
     sort: SortColumn,
@@ -2243,6 +2252,10 @@ fn run_fit(
                 .capabilities
                 .contains(&llmfit_core::models::Capability::ToolUse)
         });
+    }
+
+    if uncensored {
+        fits.retain(|f| llmfit_core::family::is_uncensored(&f.model.name));
     }
 
     if !providers.is_empty() {
@@ -5122,6 +5135,7 @@ fn main() {
                 perfect,
                 show_incompatible,
                 tool_use,
+                uncensored,
                 providers,
                 limit,
                 sort,
@@ -5131,6 +5145,7 @@ fn main() {
                     perfect,
                     show_incompatible,
                     tool_use,
+                    uncensored,
                     &providers,
                     limit,
                     sort.into(),
@@ -5486,6 +5501,7 @@ fn main() {
             cli.perfect,
             false,
             cli.tool_use,
+            cli.uncensored,
             &[],
             cli.limit,
             cli.sort.into(),
