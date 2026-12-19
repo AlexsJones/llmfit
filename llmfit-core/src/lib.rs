@@ -17,6 +17,7 @@ pub mod placement;
 pub mod plan;
 pub mod providers;
 pub mod quality;
+pub mod release_check;
 pub mod share;
 pub mod storage;
 pub mod task_bench;

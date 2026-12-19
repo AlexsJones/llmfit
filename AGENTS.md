@@ -75,6 +75,8 @@ Source modules in `llmfit-core/src/`:
   LM Studio, vLLM, and RamaLama.
 - `quality.rs`: Runs response quality tests. It scores roles, builds routing
   recommendations, and compares results with baselines.
+- `release_check.rs`: Reads the latest release tag for `llmfit doctor` and maps
+  the path of the running binary to the upgrade command for its install method.
 - `share.rs`: Stores local benchmark results. It handles GitHub authentication
   and submits community benchmark data.
 - `task_bench.rs`: Provides task benchmark scores for model and task pairs.
