@@ -3724,7 +3724,8 @@ fn draw_download_provider_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) 
 
 /// Keys that choose what the bench runs, shown on the footer row above the
 /// key bar (free in the bench view) so that `o` and its count stay visible on
-/// an 80-column terminal. Space names what it does to the selected model, and
+/// an 80-column terminal. Space names what it does to the selected model
+/// (`x` takes its place on a model that is not running), and
 /// `o` how many models it would include (left out when it would change
 /// nothing). `None` outside the results table, during a run, or when no key
 /// applies.
@@ -3735,11 +3736,14 @@ pub(crate) fn bench_selection_keys(app: &App) -> Option<String> {
         || app.bench_view_mode != BenchViewMode::Results
         || app.bench_show_detail
         || app.bench_running
+        || app.bench_discovering()
     {
         return None;
     }
     let mut keys = Vec::new();
     match app.bench_model_status.get(app.bench_selected_row) {
+        // Not served any more: a run leaves it out, and `x` drops its row.
+        Some(m) if !app.bench_is_served(&m.name) => keys.push("x:forget".to_string()),
         Some(m) if app.bench_skipped.contains(&m.name) => keys.push("Space:include".to_string()),
         Some(_) => keys.push("Space:skip".to_string()),
         None => {}
@@ -3784,7 +3788,7 @@ pub(crate) fn status_keys_and_mode(app: &App) -> (String, String) {
                         if app.bench_show_detail {
                             " j/k:scroll  Enter/q:close detail  r:routing".to_string()
                         } else {
-                            // Space, `c` and `o` are on the row above
+                            // Space, `x`, `c` and `o` are on the row above
                             // (`bench_selection_keys`).
                             " j/k:select  Enter:detail  r:routing  I:rerun  q:back".to_string()
                         }
@@ -7389,7 +7393,7 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                 height: progress_height.min(inner.height),
             };
             // ── Progress line ──
-            let spinner_display = if app.bench_running {
+            let spinner_display = if app.bench_running || app.bench_discovering() {
                 format!("{} ", spinner_char)
             } else {
                 "✓ ".to_string()
@@ -7423,10 +7427,15 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
 
             // ── Build Table widget ──
             if app.bench_model_status.is_empty() && !app.bench_running {
-                let empty_msg = Paragraph::new(Span::styled(
-                    "  No Ollama models found. Install models first: ollama pull <model>",
-                    Style::default().fg(tc.muted),
-                ));
+                // While discovery runs, the progress line says so.
+                let text = if app.bench_discovering() {
+                    ""
+                } else {
+                    "  Start a provider and press I: ollama pull <model>, load one in LM Studio, \
+                     or serve one with vLLM, MLX or llama-server"
+                };
+                let empty_msg = Paragraph::new(Span::styled(text, Style::default().fg(tc.muted)))
+                    .wrap(Wrap { trim: false });
                 frame.render_widget(empty_msg, table_area);
             } else {
                 let header_style = Style::default().fg(tc.fg).add_modifier(Modifier::BOLD);
@@ -7532,6 +7541,8 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                         let skipped = app.bench_skipped.contains(&ms.name);
                         let current = if ms.state == crate::tui_app::BenchModelState::Running {
                             ms.current_role.clone()
+                        } else if !app.bench_is_served(&ms.name) {
+                            "not running".into()
                         } else if skipped {
                             "skipped".into()
                         } else if ms.state == crate::tui_app::BenchModelState::Complete {
@@ -7824,7 +7835,7 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
             let mut lines: Vec<Line> = Vec::new();
 
             // Progress line at top
-            let spinner_display = if app.bench_running {
+            let spinner_display = if app.bench_running || app.bench_discovering() {
                 format!("{} ", spinner_char)
             } else {
                 "✓ ".to_string()
@@ -7936,15 +7947,17 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                     "  routing:",
                     Style::default().fg(tc.fg),
                 )));
-                lines.push(Line::from(Span::styled(
-                    "    ollama:",
-                    Style::default().fg(tc.fg),
-                )));
-                for rec in &app.bench_routing {
+                for (provider, models) in app.bench_routing_by_provider() {
                     lines.push(Line::from(Span::styled(
-                        format!("      {}: {}", rec.role, rec.model),
+                        format!("    {provider}:"),
                         Style::default().fg(tc.fg),
                     )));
+                    for (role, model) in models {
+                        lines.push(Line::from(Span::styled(
+                            format!("      {role}: {model}"),
+                            Style::default().fg(tc.fg),
+                        )));
+                    }
                 }
             }
 

@@ -483,7 +483,7 @@ fn wheel_key(kind: MouseEventKind) -> Option<KeyEvent> {
     Some(KeyEvent::new(code, KeyModifiers::NONE))
 }
 
-/// The bench selection key (Space, `c` or `o`) drawn at `position` on the
+/// The bench selection key (Space, `x`, `c` or `o`) drawn at `position` on the
 /// footer row above the key bar, if any.
 pub(crate) fn selection_hint_at(app: &App, footer: Rect, position: Position) -> Option<KeyEvent> {
     let area = crate::tui_ui::status_selection_area(app, footer)?;
@@ -1072,7 +1072,7 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
             app.toggle_bench_view();
         }
         KeyCode::Char('c') if app.show_bench => {
-            app.run_pending_bench();
+            app.refresh_and_run_pending_bench();
         }
         // Choosing what gets benched works from the results table only, the
         // view whose key bar names these keys.
@@ -1089,6 +1089,13 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
                 && app.bench_view_mode == crate::tui_app::BenchViewMode::Results =>
         {
             app.bench_only_listed_models();
+        }
+        KeyCode::Char('x')
+            if app.show_bench
+                && !app.bench_show_detail
+                && app.bench_view_mode == crate::tui_app::BenchViewMode::Results =>
+        {
+            app.forget_bench_model();
         }
         KeyCode::Enter if app.show_bench => {
             if app.bench_show_detail {
@@ -1185,7 +1192,7 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
         KeyCode::Char('b') => app.open_benchmarks(),
 
         // Live inference-bench view (llmfit bench — I=open, I again=rerun)
-        KeyCode::Char('I') if app.show_bench => app.rerun_bench(),
+        KeyCode::Char('I') if app.show_bench => app.refresh_and_rerun_bench(),
         KeyCode::Char('I') => app.open_bench(),
 
         // Cluster plan view: rank a model family against the saved cluster.toml
@@ -1873,6 +1880,43 @@ mod tests {
         app.bench_view_mode = crate::tui_app::BenchViewMode::Results;
         handle_key(&mut app, plain('o'));
         assert!(app.bench_progress.contains("o needs a search or a filter"));
+    }
+
+    #[test]
+    fn x_only_acts_on_the_bench_results_table() {
+        let mut app = plan_mode_app();
+        app.input_mode = InputMode::Normal;
+        app.show_plan = false;
+        app.show_bench = true;
+        // A row with no provider serving it: what `x` forgets. During a run
+        // it only answers, and nothing is saved.
+        app.bench_running = true;
+        app.bench_model_status = vec![crate::tui_app::BenchModelStatus {
+            name: "a (lmstudio)".to_string(),
+            state: crate::tui_app::BenchModelState::Complete,
+            roles_done: 1,
+            roles_total: 1,
+            current_role: "done".to_string(),
+            last_quality: 0.0,
+            last_speed: 0.0,
+        }];
+
+        app.bench_show_detail = true;
+        handle_key(&mut app, plain('x'));
+        app.bench_show_detail = false;
+        app.bench_view_mode = crate::tui_app::BenchViewMode::Routing;
+        handle_key(&mut app, plain('x'));
+        assert_eq!(app.bench_model_status.len(), 1);
+        assert!(app.bench_progress.is_empty());
+
+        app.bench_view_mode = crate::tui_app::BenchViewMode::Results;
+        handle_key(&mut app, plain('x'));
+        assert!(app.bench_progress.starts_with("Stop the run"));
+        assert_eq!(app.bench_model_status.len(), 1);
+        assert_eq!(
+            key_hint_at(" x:forget  c:run pending", 3).map(|key| key.code),
+            Some(KeyCode::Char('x'))
+        );
     }
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
