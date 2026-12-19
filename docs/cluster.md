@@ -625,6 +625,14 @@ vLLM does not report its tensor-parallel or pipeline size, so llmfit cannot read
 
 **`info` shows it too.** `llmfit --cluster info <model>` now reports your own and community measured results for the planned layout, as `fit` and the TUI do.
 
+**What it refuses, before it contacts anything.** These stop the run with an error instead of storing a result the community validator would reject:
+
+- An Ollama target. Ollama serves from one machine, so its result cannot be recorded against the cluster; run `llmfit bench` without `--cluster` on that machine. With `--all`, Ollama models are skipped.
+- A declared layout that needs more GPUs than the cluster has (`--tp` × `--pp`).
+- An empty `--interconnect`, or one longer than 80 characters.
+
+Submissions accept up to 64 nodes of up to 64 GPUs each.
+
 ### Load sweep: concurrent streams and long prompts
 
 `--sweep` adds a second phase after the standard runs: for each level it starts that many streams together, each with its own long prompt, and reports the throughput of the whole endpoint and of one stream, and the time to first token.
