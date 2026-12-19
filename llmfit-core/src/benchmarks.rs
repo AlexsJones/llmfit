@@ -473,7 +473,14 @@ impl MeasuredTpsIndex {
     /// detected GPU. Only rows comparable to `estimated_tps` are indexed:
     /// single-request generation (batch <= 1), no speculative decoding /
     /// MTP. Returns None when the GPU has no preset or no rows qualify.
+    ///
+    /// The presets are single-machine measurements, so a cluster never gets
+    /// one. Without this, a cluster's GPU label such as `RTX 4090 (×2)`
+    /// would match the single-GPU preset by substring.
     pub fn for_specs(specs: &SystemSpecs) -> Option<Self> {
+        if specs.cluster_mode {
+            return None;
+        }
         let preset = cached_preset_for_specs(specs)?;
         let resp = cached_leaderboard_for_preset(preset.label)?;
         Self::from_rows(&resp.rows, preset.label)
@@ -1600,5 +1607,20 @@ mod tests {
             preset_label("NVIDIA GeForce RTX 3090"),
             Some("RTX 3090 (24 GB)")
         );
+    }
+
+    // Ported from #1240 (Michael J. Jabbour).
+    #[test]
+    fn measured_preset_index_never_serves_a_cluster() {
+        // The single-GPU preset matches by substring, so a cluster's
+        // `RTX 4090 (×2)` label would hit it without the cluster guard.
+        let single = specs("Test CPU", Some("NVIDIA GeForce RTX 4090"));
+        assert!(MeasuredTpsIndex::for_specs(&single).is_some());
+        let mut cluster = specs("Cluster (×2)", Some("NVIDIA GeForce RTX 4090 (×2)"));
+        assert!(cached_preset_for_specs(&cluster).is_some());
+        cluster.cluster_mode = true;
+        cluster.cluster_node_count = 2;
+        cluster.cluster_node_gpu_counts = vec![1, 1];
+        assert!(MeasuredTpsIndex::for_specs(&cluster).is_none());
     }
 }
