@@ -148,6 +148,7 @@ pub enum FilterPopupField {
     SortDirection,
     FitFilter,
     Availability,
+    Uncensored,
 }
 
 impl FilterPopupField {
@@ -159,19 +160,21 @@ impl FilterPopupField {
             Self::MemPctMax => Self::SortDirection,
             Self::SortDirection => Self::FitFilter,
             Self::FitFilter => Self::Availability,
-            Self::Availability => Self::ParamsMin,
+            Self::Availability => Self::Uncensored,
+            Self::Uncensored => Self::ParamsMin,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::ParamsMin => Self::Availability,
+            Self::ParamsMin => Self::Uncensored,
             Self::ParamsMax => Self::ParamsMin,
             Self::MemPctMin => Self::ParamsMax,
             Self::MemPctMax => Self::MemPctMin,
             Self::SortDirection => Self::MemPctMax,
             Self::FitFilter => Self::SortDirection,
             Self::Availability => Self::FitFilter,
+            Self::Uncensored => Self::Availability,
         }
     }
 }
@@ -186,6 +189,7 @@ struct FilterSnapshot {
     sort_ascending: bool,
     fit_filter: FitFilter,
     availability_filter: AvailabilityFilter,
+    uncensored_filter: UncensoredFilter,
 }
 
 /// Fields in the Advanced Configuration modal.
@@ -900,6 +904,49 @@ impl AvailabilityFilter {
     }
 }
 
+/// Filter by whether a model's refusals were removed (abliterated, Heretic,
+/// "uncensored" builds), as its repo name declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UncensoredFilter {
+    All,
+    Only,
+    Hide,
+}
+
+impl UncensoredFilter {
+    pub fn label(&self) -> &str {
+        match self {
+            UncensoredFilter::All => "All",
+            UncensoredFilter::Only => "Only",
+            UncensoredFilter::Hide => "Hide",
+        }
+    }
+
+    pub fn from_label(s: &str) -> Self {
+        match s {
+            "Only" => UncensoredFilter::Only,
+            "Hide" => UncensoredFilter::Hide,
+            _ => UncensoredFilter::All,
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        match self {
+            UncensoredFilter::All => UncensoredFilter::Only,
+            UncensoredFilter::Only => UncensoredFilter::Hide,
+            UncensoredFilter::Hide => UncensoredFilter::All,
+        }
+    }
+
+    pub fn matches(&self, model_name: &str) -> bool {
+        match self {
+            UncensoredFilter::All => true,
+            UncensoredFilter::Only => llmfit_core::family::is_uncensored(model_name),
+            UncensoredFilter::Hide => !llmfit_core::family::is_uncensored(model_name),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TpFilter {
     All,
@@ -1115,6 +1162,7 @@ pub struct App {
     // Filters
     pub fit_filter: FitFilter,
     pub availability_filter: AvailabilityFilter,
+    pub uncensored_filter: UncensoredFilter,
     pub tp_filter: TpFilter,
     pub installed_first: bool,
     pub sort_column: SortColumn,
@@ -1727,6 +1775,11 @@ impl App {
             .as_deref()
             .map(AvailabilityFilter::from_label)
             .unwrap_or(AvailabilityFilter::All);
+        let uncensored_filter = saved
+            .uncensored_filter
+            .as_deref()
+            .map(UncensoredFilter::from_label)
+            .unwrap_or(UncensoredFilter::All);
         let tp_filter = saved
             .tp_filter
             .as_deref()
@@ -1795,6 +1848,7 @@ impl App {
             selected_capabilities,
             fit_filter,
             availability_filter,
+            uncensored_filter,
             tp_filter,
             installed_first,
             sort_column,
@@ -2088,6 +2142,7 @@ impl App {
         let config = FilterConfig {
             fit_filter: Some(self.fit_filter.label().to_string()),
             availability_filter: Some(self.availability_filter.label().to_string()),
+            uncensored_filter: Some(self.uncensored_filter.label().to_string()),
             tp_filter: Some(self.tp_filter.label().to_string()),
             sort_column: Some(self.table_sort_label().to_string()),
             sort_ascending: Some(self.sort_ascending),
@@ -2239,6 +2294,8 @@ impl App {
                     AvailabilityFilter::Installed => fit.installed,
                 };
 
+                let matches_uncensored = self.uncensored_filter.matches(&fit.model.name);
+
                 // Capability filter
                 let matches_capability = {
                     let all_selected = self.selected_capabilities.iter().all(|&s| s);
@@ -2388,6 +2445,7 @@ impl App {
                     && matches_use_case
                     && matches_fit
                     && matches_availability
+                    && matches_uncensored
                     && matches_capability
                     && matches_quant
                     && matches_run_mode
@@ -2507,6 +2565,7 @@ impl App {
         let has_params_bucket_filter = !self.selected_params_buckets.iter().all(|&s| s);
         let has_license_filter = !self.selected_licenses.iter().all(|&s| s);
         let has_runtime_filter = !self.selected_runtimes.iter().all(|&s| s);
+        let has_uncensored_filter = self.uncensored_filter != UncensoredFilter::All;
         has_range
             || has_search
             || has_provider_filter
@@ -2517,10 +2576,11 @@ impl App {
             || has_params_bucket_filter
             || has_license_filter
             || has_runtime_filter
+            || has_uncensored_filter
     }
 
-    /// Human-readable labels for the active advanced range filters from the
-    /// `F` popup, e.g. `["≤2B", "mem≥50%"]`. Empty when no range is set.
+    /// Human-readable labels for the active advanced filters from the `F`
+    /// popup, e.g. `["≤2B", "mem≥50%", "uncens"]`. Empty when none is set.
     /// These constrain every fit category, so the UI shows them explicitly
     /// rather than as a cryptic marker.
     pub fn advanced_range_labels(&self) -> Vec<String> {
@@ -2545,6 +2605,11 @@ impl App {
                 "mem",
                 "%",
             ),
+            match self.uncensored_filter {
+                UncensoredFilter::All => None,
+                UncensoredFilter::Only => Some("uncens".to_string()),
+                UncensoredFilter::Hide => Some("−uncens".to_string()),
+            },
         ]
         .into_iter()
         .flatten()
@@ -5191,6 +5256,7 @@ impl App {
             sort_ascending: self.sort_ascending,
             fit_filter: self.fit_filter,
             availability_filter: self.availability_filter,
+            uncensored_filter: self.uncensored_filter,
         });
         self.filter_field = FilterPopupField::ParamsMin;
         self.filter_cursor_position = self.filter_params_min_input.len();
@@ -5207,6 +5273,7 @@ impl App {
             self.sort_ascending = snap.sort_ascending;
             self.fit_filter = snap.fit_filter;
             self.availability_filter = snap.availability_filter;
+            self.uncensored_filter = snap.uncensored_filter;
         }
         self.input_mode = InputMode::Normal;
     }
@@ -5276,7 +5343,8 @@ impl App {
             FilterPopupField::MemPctMax => self.filter_mem_pct_max_input.len(),
             FilterPopupField::SortDirection
             | FilterPopupField::FitFilter
-            | FilterPopupField::Availability => 0,
+            | FilterPopupField::Availability
+            | FilterPopupField::Uncensored => 0,
         }
     }
 
@@ -5288,7 +5356,8 @@ impl App {
             FilterPopupField::MemPctMax => &mut self.filter_mem_pct_max_input,
             FilterPopupField::SortDirection
             | FilterPopupField::FitFilter
-            | FilterPopupField::Availability => {
+            | FilterPopupField::Availability
+            | FilterPopupField::Uncensored => {
                 unreachable!("no text input for toggle fields")
             }
         }
@@ -5322,6 +5391,10 @@ impl App {
 
     pub fn cycle_filter_availability(&mut self) {
         self.availability_filter = self.availability_filter.next();
+    }
+
+    pub fn cycle_filter_uncensored(&mut self) {
+        self.uncensored_filter = self.uncensored_filter.next();
     }
 
     pub fn apply_filter_popup(&mut self) {
@@ -7228,6 +7301,71 @@ mod tests {
         assert_eq!(names, vec!["a-installed", "b-remote"]);
     }
 
+    #[test]
+    fn uncensored_filter_shows_only_or_hides_uncensored_models() {
+        let mut app = test_app();
+        clear_persisted_filters(&mut app);
+        app.all_fits = vec![
+            test_fit("org/Model-abliterated", FitLevel::Good, 80.0),
+            test_fit("org/Model", FitLevel::Good, 70.0),
+        ];
+        app.providers = vec!["Test".to_string()];
+        app.selected_providers = vec![true];
+        let names = |app: &App| -> Vec<String> {
+            app.filtered_fits
+                .iter()
+                .map(|&i| app.all_fits[i].model.name.clone())
+                .collect()
+        };
+
+        app.apply_filters();
+        assert_eq!(names(&app).len(), 2);
+
+        app.cycle_filter_uncensored();
+        assert_eq!(app.uncensored_filter, UncensoredFilter::Only);
+        app.apply_filters();
+        assert_eq!(names(&app), vec!["org/Model-abliterated"]);
+
+        app.cycle_filter_uncensored();
+        assert_eq!(app.uncensored_filter, UncensoredFilter::Hide);
+        app.apply_filters();
+        assert_eq!(names(&app), vec!["org/Model"]);
+
+        app.cycle_filter_uncensored();
+        assert_eq!(app.uncensored_filter, UncensoredFilter::All);
+    }
+
+    #[test]
+    fn uncensored_filter_counts_as_active_and_is_spelled_out() {
+        let mut app = test_app();
+        clear_persisted_filters(&mut app);
+        assert!(!app.has_advanced_filters_active());
+        assert!(!app.main_list_is_narrowed());
+        app.uncensored_filter = UncensoredFilter::Only;
+        assert!(app.has_advanced_filters_active());
+        assert!(app.main_list_is_narrowed());
+        assert_eq!(app.advanced_range_labels(), vec!["uncens"]);
+        app.uncensored_filter = UncensoredFilter::Hide;
+        assert_eq!(app.advanced_range_labels(), vec!["−uncens"]);
+    }
+
+    #[test]
+    fn uncensored_filter_label_round_trips_and_esc_restores_it() {
+        for f in [
+            UncensoredFilter::All,
+            UncensoredFilter::Only,
+            UncensoredFilter::Hide,
+        ] {
+            assert_eq!(UncensoredFilter::from_label(f.label()), f);
+        }
+        let mut app = test_app();
+        clear_persisted_filters(&mut app);
+        app.open_filter_popup();
+        app.cycle_filter_uncensored();
+        app.close_filter_popup();
+        assert_eq!(app.uncensored_filter, UncensoredFilter::All);
+    }
+
     // ── matched GGUF source attribution (issue #569) ─────────────────
 
     /// `Qwen/Qwen3-4B`-shaped entry: base model from one provider, GGUF quants
@@ -7544,6 +7682,7 @@ mod tests {
         app.cursor_position = 0;
         app.fit_filter = FitFilter::All;
         app.availability_filter = AvailabilityFilter::All;
+        app.uncensored_filter = UncensoredFilter::All;
         app.tp_filter = TpFilter::All;
         app.filter_params_min_input.clear();
         app.filter_params_max_input.clear();

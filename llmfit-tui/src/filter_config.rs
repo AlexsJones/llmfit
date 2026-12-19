@@ -13,6 +13,7 @@ use std::path::PathBuf;
 pub struct FilterConfig {
     pub fit_filter: Option<String>,
     pub availability_filter: Option<String>,
+    pub uncensored_filter: Option<String>,
     pub tp_filter: Option<String>,
     pub sort_column: Option<String>,
     pub sort_ascending: Option<bool>,

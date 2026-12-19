@@ -1631,7 +1631,7 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
         let ranges = app.advanced_range_labels();
         let hint = if !ranges.is_empty() {
             format!(
-                "No models match current filters — active range filter: {}. Press F to adjust, / to check search.",
+                "No models match current filters — active filter: {}. Press F to adjust, / to check search.",
                 ranges.join(", ")
             )
         } else if app.has_advanced_filters_active() {
@@ -6881,7 +6881,7 @@ fn draw_cluster_placement_grid(
 }
 
 fn draw_filter_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
-    use crate::tui_app::{AvailabilityFilter, FilterPopupField, FitFilter};
+    use crate::tui_app::{AvailabilityFilter, FilterPopupField, FitFilter, UncensoredFilter};
 
     let area = frame.area();
     let popup_width = 56u16.min(area.width.saturating_sub(4));
@@ -7063,8 +7063,28 @@ fn draw_filter_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         ),
     ]));
 
+    // Uncensored Filter (abliterated / Heretic / "uncensored" repos). It shares
+    // the Availability section so the popup still fits an 80x24 terminal.
+    let is_unc = app.filter_field == FilterPopupField::Uncensored;
+    let unc_color = match app.uncensored_filter {
+        UncensoredFilter::All => tc.fg,
+        UncensoredFilter::Only => tc.info,
+        UncensoredFilter::Hide => tc.warning,
+    };
+    let unc_val_style = if is_unc {
+        Style::default().fg(unc_color).bg(tc.highlight_bg)
+    } else {
+        Style::default().fg(unc_color)
+    };
+    lines.push(Line::from(vec![
+        Span::styled("    Uncensored:", label_style(is_unc)),
+        Span::styled(
+            format!(" {:>6}", app.uncensored_filter.label()),
+            unc_val_style,
+        ),
+    ]));
+
     // Footer
-    lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         "  Space:toggle  Ctrl-U:clear  Esc:cancel",
         Style::default().fg(tc.muted),
@@ -7079,7 +7099,8 @@ fn draw_filter_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
     //  4: "Memory Usage (%):"  5: Min  6: Max  7: (blank)
     //  8: "Sort:"              9: Direction     10: (blank)
     // 11: "Fit Filter:"       12: Fit           13: (blank)
-    // 14: "Availability:"     15: Show
+    // 14: "Availability:"     15: Show          16: Uncensored
+    // 17: footer
     let field_row: u16 = match app.filter_field {
         FilterPopupField::ParamsMin => 1,
         FilterPopupField::ParamsMax => 2,
@@ -7088,6 +7109,7 @@ fn draw_filter_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         FilterPopupField::SortDirection => 9,
         FilterPopupField::FitFilter => 12,
         FilterPopupField::Availability => 15,
+        FilterPopupField::Uncensored => 16,
     };
 
     // "    Min: " / "    Max: " = 9 chars label
