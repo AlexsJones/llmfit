@@ -368,13 +368,16 @@ enum BenchAction {
 
 /// The name a model has in the bench view, its cache and the routing matrix,
 /// none of which have another field to tell providers apart. Ollama models
-/// keep their plain tag (`:latest` stripped), the form caches have always
-/// used; the others carry their provider, so the same model served by two
-/// providers makes two rows.
+/// keep their plain tag (lowercased, `:latest` stripped), the form caches
+/// have always used; the others carry their provider, so the same model
+/// served by two providers makes two rows.
 fn bench_target_label(target: &BenchTarget) -> String {
     let model = target.model();
     match target {
-        BenchTarget::Ollama { .. } => model.strip_suffix(":latest").unwrap_or(model).to_string(),
+        BenchTarget::Ollama { .. } => {
+            let tag = model.to_lowercase();
+            tag.strip_suffix(":latest").unwrap_or(&tag).to_string()
+        }
         _ => format!("{model} ({})", target.provider()),
     }
 }
@@ -6573,7 +6576,7 @@ impl App {
                 // Ollama knows the size behind each tag it had at startup.
                 let matching_names = match target {
                     BenchTarget::Ollama { model, .. } => {
-                        self.ollama_bench_matches_by_tag.get(model)
+                        self.ollama_bench_matches_by_tag.get(&model.to_lowercase())
                     }
                     _ => None,
                 };
@@ -8890,6 +8893,59 @@ mod tests {
             app.installed_bench_models(),
             vec!["Qwen/Qwen3-8B (vllm)", "qwen3", "qwen3 (lmstudio)"]
         );
+    }
+
+    #[test]
+    fn an_ollama_tag_with_capitals_keeps_the_result_cached_under_its_lowercase_name() {
+        // Before other providers were listed, the bench took its Ollama tags
+        // lowercased, and wrote its cache with them.
+        let path = bench_cache_test_path("mixed-case-tag");
+        let old_name = "hf.co/org/model-gguf:q4_k_m";
+        let cache = serde_json::json!({
+            "models_hash": format!("{:?}", vec![old_name]),
+            "results": [bench_result(old_name)],
+            "routing": quality::compute_routing(&[bench_result(old_name)]),
+            "runner_ups": [],
+            "skipped": [],
+        });
+        std::fs::write(&path, serde_json::to_string(&cache).unwrap()).unwrap();
+
+        let mut app = test_app();
+        let target = ollama_target("hf.co/Org/Model-GGUF:Q4_K_M");
+        app.bench_targets = vec![target.clone(), ollama_target("other:3b")];
+        let loaded = app.read_bench_cache(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(
+            loaded,
+            BenchCacheLoad::Partial(vec!["other:3b".to_string()])
+        );
+        assert_eq!(result_models(&app), vec![old_name]);
+        assert!(app.bench_is_served(old_name));
+        // Ollama is still asked for the tag as it lists it.
+        assert_eq!(target.model(), "hf.co/Org/Model-GGUF:Q4_K_M");
+        assert_eq!(bench_target_label(&target), old_name);
+    }
+
+    #[test]
+    fn o_finds_the_sizes_of_an_ollama_tag_with_capitals() {
+        // The 14B distill is told from the 671B model by the names inferred
+        // from its tag, which are kept under the lowercased tag.
+        let mut app = test_app();
+        clear_persisted_filters(&mut app);
+        app.bench_targets = vec![ollama_target("DeepSeek-R1:14b")];
+        app.ollama_bench_matches_by_tag.insert(
+            "deepseek-r1:14b".to_string(),
+            HashSet::from(["deepseek-r1:14b".to_string()]),
+        );
+        let mut r1 = test_fit("deepseek-ai/DeepSeek-R1", FitLevel::Good, 90.0);
+        r1.model.parameters_raw = Some(684_500_000_000);
+        r1.installed = true;
+        app.all_fits = vec![r1];
+        app.filtered_fits = vec![0];
+        app.search_query = "deepseek".to_string();
+
+        assert_eq!(app.bench_listed_models(), Some(Vec::new()));
     }
 
     #[test]
