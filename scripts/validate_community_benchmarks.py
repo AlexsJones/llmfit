@@ -146,6 +146,12 @@ def check_file(path: Path, validator: jsonschema.Draft7Validator) -> list[str]:
                     f"results[{i}] ({r['model']}): layout TP={serving['tpSize']} x PP={serving['ppSize']} "
                     f"needs more GPUs than the cluster's {hw['gpuCount']}"
                 )
+        for j, level in enumerate(r.get("load", [])):
+            if level["completed"] + level["failed"] != level["concurrency"]:
+                bad(
+                    f"results[{i}] ({r['model']}): load[{j}] completed {level['completed']} + "
+                    f"failed {level['failed']} does not equal concurrency {level['concurrency']}"
+                )
 
     return problems
 

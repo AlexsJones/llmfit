@@ -2278,11 +2278,11 @@ fn bench_refuses_cluster_layout_flags_without_cluster() {
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("llmfit --cluster bench"));
     // --pp says nothing without --tp, a layout is per model, and neither
-    // the layout does not apply to the quality or tool-call modes.
+    // the layout nor the sweep applies to the quality or tool-call modes.
     for args in [
         &["bench", "m", "--pp", "2"][..],
         &["bench", "--all", "--tp", "4"][..],
-        &["bench", "m", "--quality", "--tp", "4"][..],
+        &["bench", "m", "--quality", "--sweep"][..],
         &["bench", "m", "--tool-calls", "--tp", "4"][..],
     ] {
         let output = Command::cargo_bin("llmfit")
