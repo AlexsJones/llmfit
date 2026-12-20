@@ -1065,23 +1065,39 @@ pub fn display_model_plan(plan: &PlanEstimate) {
     }
 }
 
-pub fn display_json_plan(plan: &PlanEstimate) {
-    println!(
-        "{}",
+pub fn display_json_plan(plan: &PlanEstimate, codes: bool) {
+    let output = if codes {
+        let value = crate::serve_shared::plan_to_json(plan).expect("JSON serialization failed");
+        serde_json::to_string_pretty(&value).expect("JSON serialization failed")
+    } else {
         serde_json::to_string_pretty(plan).expect("JSON serialization failed")
-    );
+    };
+    println!("{output}");
 }
 
-pub fn display_json_storage(specs: &SystemSpecs, storage: &StorageEstimate) -> Result<(), String> {
+pub fn display_json_storage(
+    specs: &SystemSpecs,
+    storage: &StorageEstimate,
+    codes: bool,
+) -> Result<(), String> {
     #[derive(serde::Serialize)]
-    struct Output<'a> {
+    struct Output<T: serde::Serialize> {
         system: serde_json::Value,
-        storage: &'a StorageEstimate,
+        storage: T,
     }
-    let output = serde_json::to_string_pretty(&Output {
-        system: system_json(specs),
-        storage,
-    })
+    let output = if codes {
+        let storage_value = crate::serve_shared::storage_to_json(storage)
+            .map_err(|err| format!("Could not serialize storage estimate: {err}"))?;
+        serde_json::to_string_pretty(&Output {
+            system: system_json(specs),
+            storage: storage_value,
+        })
+    } else {
+        serde_json::to_string_pretty(&Output {
+            system: system_json(specs),
+            storage,
+        })
+    }
     .map_err(|err| format!("Could not serialize storage estimate: {err}"))?;
     println!("{output}");
     Ok(())
