@@ -1610,7 +1610,23 @@ fn storage_json_codes_flag_recodes_models_with_labels() {
     let display = run_json_command(&base);
     let codes = run_json_command(&[&base[..], &["--codes"]].concat());
 
-    assert_eq!(codes["system"], display["system"]);
+    // `--profile nvidia-rtx-4090` is non-unified and leaves detected per-GPU
+    // `free_vram_gb` intact, so exclude that live reading when comparing two
+    // separate runs.
+    let without_live_vram = |mut system: Value| -> Value {
+        if let Some(gpus) = system.get_mut("gpus").and_then(Value::as_array_mut) {
+            for gpu in gpus {
+                if let Some(slot) = gpu.get_mut("free_vram_gb") {
+                    *slot = Value::Null;
+                }
+            }
+        }
+        system
+    };
+    assert_eq!(
+        without_live_vram(codes["system"].clone()),
+        without_live_vram(display["system"].clone())
+    );
     let d_models = display["storage"]["models"]
         .as_array()
         .expect("display storage.models");
