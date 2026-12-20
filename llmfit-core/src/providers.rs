@@ -337,12 +337,17 @@ pub struct OllamaInstalledSnapshot {
 
 impl OllamaModel {
     /// Whether this entry is a cloud-hosted model rather than a local install.
-    /// Ollama surfaces cloud models with a `-cloud` tag suffix (e.g.
-    /// `qwen3-coder:480b-cloud`) and a zero on-disk size.
     fn is_cloud(&self) -> bool {
-        let tag = self.name.rsplit(':').next().unwrap_or("");
-        tag.ends_with("-cloud") || self.size == 0
+        is_ollama_cloud_model(&self.name, self.size)
     }
+}
+
+/// Whether an `/api/tags` entry is a cloud-hosted model. Ollama surfaces
+/// cloud models with a `-cloud` tag suffix (e.g. `qwen3-coder:480b-cloud`)
+/// and a zero on-disk size.
+pub(crate) fn is_ollama_cloud_model(name: &str, size: u64) -> bool {
+    let tag = name.rsplit(':').next().unwrap_or("");
+    tag.ends_with("-cloud") || size == 0
 }
 
 /// The tag Ollama resolves when a model is pulled without one.

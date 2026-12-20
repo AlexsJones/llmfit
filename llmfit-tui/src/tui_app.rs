@@ -6334,7 +6334,8 @@ impl App {
     }
 
     fn discover_bench_models(&mut self, then: BenchAction) {
-        self.start_bench_discovery(then, bench::discover_all_targets);
+        // Not Ollama's cloud models: the view measures this machine.
+        self.start_bench_discovery(then, bench::discover_local_targets);
     }
 
     /// Run `discover` on a worker thread; `tick_bench` picks up its answer
