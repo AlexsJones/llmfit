@@ -51,6 +51,8 @@ pub struct PlanHardwareParams {
     pub quant: Option<String>,
     /// Target tokens per second
     pub target_tps: Option<f64>,
+    /// KV cache quantization: fp16, fp8, q8_0, q4_0, tq (default: fp16)
+    pub kv_quant: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -268,11 +270,21 @@ impl LlmfitMcpServer {
             .to_string());
         };
 
+        let kv_quant = match params.kv_quant.as_deref() {
+            Some(s) => Some(KvQuant::parse(s).ok_or_else(|| {
+                serde_json::json!({
+                    "error": format!("Unsupported kv_quant '{s}'. Valid: fp16, fp8, q8_0, q4_0, tq")
+                })
+                .to_string()
+            })?),
+            None => None,
+        };
+
         let request = PlanRequest {
             context: params.context.unwrap_or(8192),
             quant: params.quant,
             target_tps: params.target_tps,
-            kv_quant: None,
+            kv_quant,
         };
 
         let config = self.calc_config.clone().unwrap_or_default();
@@ -689,6 +701,7 @@ mod tests {
             context: Some(8192),
             quant: Some("q8_0".to_string()),
             target_tps: None,
+            kv_quant: None,
         })));
         let json: Value = serde_json::from_str(&output.expect("plan")).expect("plan JSON");
         assert_eq!(json["quantization"], "Q8_0");
@@ -716,6 +729,7 @@ mod tests {
                 context,
                 quant: quant.map(str::to_string),
                 target_tps: None,
+                kv_quant: None,
             })))
         };
         for result in [
@@ -729,6 +743,50 @@ mod tests {
             let call = result.into_call_tool_result().expect("tool result");
             assert!(matches!(call, CallToolResponse::Complete(r) if r.is_error == Some(true)));
         }
+    }
+
+    #[test]
+    fn plan_hardware_accepts_kv_quant_and_reports_tool_errors() {
+        let server = server_with(unified_specs(), None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let plan = |kv_quant: Option<&str>| {
+            runtime.block_on(server.plan_hardware(Parameters(PlanHardwareParams {
+                model: "openai/gpt-oss-120b".to_string(),
+                context: Some(8192),
+                quant: Some("q8_0".to_string()),
+                target_tps: None,
+                kv_quant: kv_quant.map(str::to_string),
+            })))
+        };
+
+        let default_json: Value =
+            serde_json::from_str(&plan(None).expect("default plan")).expect("plan JSON");
+        let q8_json: Value =
+            serde_json::from_str(&plan(Some("q8_0")).expect("q8_0 plan")).expect("plan JSON");
+        assert_eq!(q8_json["kv_quant"], "q8_0");
+        let default_ram = default_json["minimum"]["ram_gb"]
+            .as_f64()
+            .expect("numeric default ram");
+        let q8_ram = q8_json["minimum"]["ram_gb"]
+            .as_f64()
+            .expect("numeric q8_0 ram");
+        assert!(
+            q8_ram < default_ram,
+            "q8_0 ram {q8_ram} should be smaller than fp16 ram {default_ram}"
+        );
+
+        let result = plan(Some("bogus"));
+        let err = result.clone().expect_err("bogus kv_quant should fail");
+        let json: Value = serde_json::from_str(&err).expect("error JSON");
+        assert!(
+            json["error"].as_str().is_some_and(|e| e.contains("bogus")),
+            "{json}"
+        );
+        let call = result.into_call_tool_result().expect("tool result");
+        assert!(matches!(call, CallToolResponse::Complete(r) if r.is_error == Some(true)));
     }
 
     #[test]

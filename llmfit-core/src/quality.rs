@@ -248,21 +248,37 @@ pub fn quality_ollama_generate(
     })
 }
 
-fn quality_openai_chat(
-    url: &str,
-    api_key: Option<&str>,
+fn openai_request_body(
+    provider: &str,
     model: &str,
     prompt: &str,
     max_tokens: u32,
     temperature: f64,
-) -> Result<InferenceResponse, String> {
-    let body = serde_json::json!({
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": temperature,
         "stream": false,
     });
+    // Ask llama.cpp to reserve the token budget for the answer, like Ollama.
+    if matches!(provider, "llama.cpp" | "llamacpp" | "llama-server") {
+        body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
+    }
+    body
+}
+
+fn quality_openai_chat(
+    url: &str,
+    api_key: Option<&str>,
+    provider: &str,
+    model: &str,
+    prompt: &str,
+    max_tokens: u32,
+    temperature: f64,
+) -> Result<InferenceResponse, String> {
+    let body = openai_request_body(provider, model, prompt, max_tokens, temperature);
 
     let start = Instant::now();
     let mut req = ureq::post(url)
@@ -337,7 +353,8 @@ pub fn bench_quality_ollama(
     )
 }
 
-/// Run quality benchmarks against an OpenAI-compatible endpoint (vLLM, MLX).
+/// Run quality benchmarks against an OpenAI-compatible endpoint.
+/// For `llama.cpp`, ask templates that support `enable_thinking` to disable it.
 pub fn bench_quality_openai_compat(
     base_url: &str,
     api_key: Option<&str>,
@@ -348,16 +365,21 @@ pub fn bench_quality_openai_compat(
 ) -> Result<ModelQualityResult, String> {
     let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
 
-    // Warmup
-    let _ = quality_openai_chat(&url, api_key, model, "Say hello.", 64, 0.3);
+    let chat = |prompt: &str, max_tokens, temperature| {
+        quality_openai_chat(
+            &url,
+            api_key,
+            provider,
+            model,
+            prompt,
+            max_tokens,
+            temperature,
+        )
+    };
 
-    run_all_tests(
-        model,
-        provider,
-        config,
-        role_filter,
-        |prompt, max_tok, temp| quality_openai_chat(&url, api_key, model, prompt, max_tok, temp),
-    )
+    // Warmup
+    let _ = chat("Say hello.", 64, 0.3);
+    run_all_tests(model, provider, config, role_filter, chat)
 }
 
 /// Shared test runner used by both Ollama and OpenAI-compat paths.
@@ -808,6 +830,19 @@ mod tests {
 
         assert_eq!(body["think"], false);
         assert_eq!(body["options"]["num_predict"], 128);
+    }
+
+    #[test]
+    fn only_llama_cpp_quality_requests_disable_template_thinking() {
+        let request = |provider| openai_request_body(provider, "demo", "Return JSON", 128, 0.3);
+        for provider in ["llama.cpp", "llamacpp", "llama-server"] {
+            let body = request(provider);
+            assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        }
+
+        for provider in ["vLLM", "MLX", "Ferrum", "LM Studio"] {
+            assert!(request(provider).get("chat_template_kwargs").is_none());
+        }
     }
 
     #[test]
