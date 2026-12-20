@@ -31,17 +31,6 @@
       "model": "google/gemma-4-e4b",
       "numRuns": 3,
       "provider": "lmstudio"
-    },
-    {
-      "avgOutputTokens": 300.0,
-      "avgTotalMs": 57448.92,
-      "avgTps": 5.22,
-      "avgTtftMs": null,
-      "maxTps": 5.27,
-      "minTps": 5.19,
-      "model": "google/gemma-4-e4b:2",
-      "numRuns": 3,
-      "provider": "lmstudio"
     }
   ],
   "schemaVersion": 1,
