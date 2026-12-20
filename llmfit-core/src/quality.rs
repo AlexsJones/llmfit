@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 // HTTP response types are defined once in bench.rs and shared here to prevent
 // the two modules from silently diverging if fields are added or changed.
-use crate::bench::{ChatCompletionResponse, ChatUsage, OllamaGenResponse};
+use crate::bench::{ChatCompletionResponse, OllamaGenResponse};
 
 // ── Types ──────────────────────────────────────────────────────────
 
@@ -299,19 +299,31 @@ fn quality_openai_chat(
         .read_json()
         .map_err(|e| format!("JSON parse error: {}", e))?;
 
-    let usage = completion.usage.unwrap_or(ChatUsage {
-        prompt_tokens: 0,
-        completion_tokens: 0,
-    });
+    openai_quality_response(completion, wall_time, max_tokens)
+}
 
-    let text = completion
-        .choices
-        .first()
+fn openai_quality_response(
+    completion: ChatCompletionResponse,
+    wall_time: Duration,
+    max_tokens: u32,
+) -> Result<InferenceResponse, String> {
+    let tokens = completion.usage.map(|usage| usage.completion_tokens);
+    let choice = completion.choices.first();
+    let text = choice
         .and_then(|c| c.message.as_ref())
         .and_then(|m| m.content.clone())
         .unwrap_or_default();
 
-    let eval_count = usage.completion_tokens as u64;
+    let finish_reason = choice.and_then(|c| c.finish_reason.as_deref());
+    if text.trim().is_empty()
+        && (finish_reason == Some("length") || tokens.is_some_and(|n| n >= max_tokens && n > 0))
+    {
+        return Err(format!(
+            "Empty response at token limit (max_tokens={max_tokens})"
+        ));
+    }
+
+    let eval_count = u64::from(tokens.unwrap_or_default());
     let tok_per_sec = if eval_count > 0 && wall_time.as_secs_f64() > 0.0 {
         eval_count as f64 / wall_time.as_secs_f64()
     } else {
@@ -757,6 +769,58 @@ pub fn compare_to_baselines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_chat_at_token_limit_is_a_failed_quality_test() {
+        let config = load_quality_config(
+            r#"
+roles:
+  general:
+    description: Arithmetic
+    tests:
+      - {name: empty, prompt: "1+1", max_tokens: 256}
+      - name: wrong
+        prompt: "2+2"
+        max_tokens: 256
+        rules: [{pattern: "4", weight: 10}]
+"#,
+        )
+        .expect("quality config");
+        let result = run_all_tests("model", "llama.cpp", &config, None, |prompt, limit, _| {
+            let content = if prompt == "1+1" { "" } else { "5" };
+            let completion = serde_json::from_value(serde_json::json!({
+                "choices": [{"message": {"content": content}, "finish_reason": "length"}],
+                "usage": {"completion_tokens": 256}
+            }))
+            .expect("chat completion");
+            openai_quality_response(completion, Duration::from_secs(8), limit)
+        })
+        .expect("benchmark results");
+
+        let tests = serde_json::to_value(&result.test_results).expect("JSON test results");
+        assert_eq!(
+            tests[0]["error"],
+            "Empty response at token limit (max_tokens=256)"
+        );
+        assert_eq!(tests[0]["composite"], 0.0);
+        assert!(tests[1]["error"].is_null());
+        assert_eq!(tests[1]["quality"], 0.0);
+        assert_eq!(tests[1]["response_preview"], "5");
+        assert_eq!(result.roles[0].test_count, 2);
+        assert_eq!(result.overall_speed, 16.0);
+        assert_eq!(result.overall_composite, 1.7);
+    }
+
+    #[test]
+    fn empty_chat_can_signal_the_limit_by_usage_or_finish_reason() {
+        for response in [
+            serde_json::json!({"choices": [{"message": {"content": " "}}], "usage": {"completion_tokens": 256}}),
+            serde_json::json!({"choices": [{"message": {"content": null}, "finish_reason": "length"}]}),
+        ] {
+            let completion = serde_json::from_value(response).expect("chat completion");
+            assert!(openai_quality_response(completion, Duration::ZERO, 256).is_err());
+        }
+    }
 
     #[test]
     fn test_evaluate_response_basic_match() {
