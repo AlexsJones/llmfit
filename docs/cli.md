@@ -23,8 +23,12 @@ llmfit fit --uncensored -n 10
 llmfit system
 
 # Hardware diagnostic report for bug reports (raw nvidia-smi/rocm-smi/sysfs
-# output + what llmfit detected) — paste into a GitHub issue
+# output + what llmfit detected) — paste into a GitHub issue. It also shows
+# the latest release, and how to upgrade when it is newer than this build.
 llmfit doctor
+
+# The same report without the request to github.com for the latest release
+llmfit doctor --no-update-check
 
 # List all models in the database
 llmfit list
