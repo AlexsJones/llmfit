@@ -420,14 +420,14 @@ pub(crate) fn pipeline_busiest_stage(
     const STAGE_OVERHEAD_GB: f64 = 0.5;
     let pp = pp.max(1);
     let bpp = models::quant_bpp(quant);
-    let weights = model.params_b() * bpp;
+    let weights = models::weights_gib(model.params_b(), bpp);
     // One vocab x hidden table on each edge stage: the embedding on the
     // first, the LM head on the last. The parameter count is taken to
     // include one such table, so a tied model is sized with the extra copy
     // the last stage needs, and an untied one slightly over.
     let edge_gb = match (model.vocab_size, model.hidden_size) {
         (Some(v), Some(h)) if v > 0 && h > 0 => {
-            (f64::from(v) * f64::from(h) / 1e9 * bpp).min(weights / 2.0)
+            models::weights_gib(f64::from(v) * f64::from(h) / 1e9, bpp).min(weights / 2.0)
         }
         _ => 0.0,
     };
@@ -3966,7 +3966,7 @@ mod tests {
 
     #[test]
     fn pipeline_usable_context_fits_every_stage() {
-        // Greptile on #1241: on 3 x 9.6 GB, Qwen3-32B-AWQ runs at TP=1, PP=3
+        // Greptile on #1241: on 3 x 9 GB, Qwen3-32B-AWQ runs at TP=1, PP=3
         // and an edge stage is busiest at the estimation context, but the
         // middle stage has more layers, so its KV grows faster and it runs
         // out of room first. Usable context must fit every stage.
@@ -3977,7 +3977,7 @@ mod tests {
             .find(|m| m.name == "Qwen/Qwen3-32B-AWQ")
             .expect("catalog model")
             .clone();
-        let fit = ModelFit::analyze(&model, &cluster_system(3, 3, 9.6));
+        let fit = ModelFit::analyze(&model, &cluster_system(3, 3, 9.0));
         assert_eq!(
             (fit.tp_size, fit.pp_size),
             (Some(1), Some(3)),
@@ -4167,8 +4167,8 @@ mod tests {
 
     #[test]
     fn best_quant_is_one_the_verdict_accepts() {
-        // With the original 32.7B input, Q3_K_M needs 23.7 GB (98.7%) on a
-        // 24 GB card, above the Marginal ceiling. Both cards must pick Q2_K.
+        // With the original 32.7B input, Q3_K_M needs 22.61 GiB (98.3%) on a
+        // 23 GB card, above the Marginal ceiling. Both cards must pick Q2_K.
         let db = models::ModelDatabase::embedded();
         let mut model = db
             .get_all_models()
@@ -4180,20 +4180,20 @@ mod tests {
         model.parameters_raw = Some(32_682_372_656);
         model.parameter_count = "32.7B".into();
 
-        let fit_24 = ModelFit::analyze(
-            &model,
-            &test_system_with_gpu(64.0, 24.0, "NVIDIA GeForce RTX 4090"),
-        );
-        assert_eq!(fit_24.run_mode, RunMode::Gpu);
-        assert_eq!(fit_24.best_quant, "Q2_K");
-        assert_eq!(fit_24.fit_level, FitLevel::Good);
-
         let fit_23 = ModelFit::analyze(
             &model,
             &test_system_with_gpu(64.0, 23.0, "NVIDIA GeForce RTX 4090"),
         );
+        assert_eq!(fit_23.run_mode, RunMode::Gpu);
         assert_eq!(fit_23.best_quant, "Q2_K");
-        assert_eq!(fit_23.fit_level, FitLevel::Marginal);
+        assert_eq!(fit_23.fit_level, FitLevel::Good);
+
+        let fit_22 = ModelFit::analyze(
+            &model,
+            &test_system_with_gpu(64.0, 22.0, "NVIDIA GeForce RTX 4090"),
+        );
+        assert_eq!(fit_22.best_quant, "Q2_K");
+        assert_eq!(fit_22.fit_level, FitLevel::Marginal);
     }
 
     #[test]
@@ -4290,13 +4290,13 @@ mod tests {
         }
 
         // llama.cpp keeps an untied model's input embedding in system RAM, so
-        // on 26 GB every expert loads at Q6_K, sized without that table. A
+        // on 24.35 GB every expert loads at Q6_K, sized without that table. A
         // model whose tying is unknown stays at Q5_K_M there.
         let untied = LlmModel {
             tie_word_embeddings: Some(false),
             ..model.clone()
         };
-        let system = test_system_with_gpu(64.0, 26.0, "NVIDIA GeForce RTX 4090");
+        let system = test_system_with_gpu(64.0, 24.35, "NVIDIA GeForce RTX 4090");
         assert_eq!(ModelFit::analyze(&model, &system).best_quant, "Q5_K_M");
         let fit = ModelFit::analyze(&untied, &system);
         assert_eq!(fit.run_mode, RunMode::Gpu);
@@ -4388,14 +4388,14 @@ mod tests {
     #[test]
     fn test_model_fit_gpu_path() {
         let model = test_model("7B", 4.0, Some(4.0));
-        let system = test_system(16.0, true, Some(8.0));
+        let system = test_system(16.0, true, Some(10.0));
 
         let fit = ModelFit::analyze(&model, &system);
 
         // Should use GPU path
         assert_eq!(fit.run_mode, RunMode::Gpu);
         assert!(matches!(fit.fit_level, FitLevel::Good | FitLevel::Perfect));
-        assert_eq!(fit.memory_available_gb, 8.0);
+        assert_eq!(fit.memory_available_gb, 10.0);
     }
 
     #[test]
@@ -4559,7 +4559,7 @@ mod tests {
         for backend in [GpuBackend::Metal, GpuBackend::Vulkan] {
             let mut system = unified_system_with_pool(32.0, 32.0);
             system.backend = backend;
-            for params in ["50B", "70B", "85B", "120B"] {
+            for params in ["50B", "70B", "90B", "120B"] {
                 let model = test_model(params, 30.0, Some(30.0));
 
                 let fit = ModelFit::analyze(&model, &system);
@@ -4652,9 +4652,10 @@ mod tests {
     fn test_autoround_fixed_quant_respects_memory_budget() {
         let mut model = test_model("8B", 4.5, Some(4.5));
         model.format = models::ModelFormat::Autoround;
-        for (quant, required_gb) in [("AutoRound-4bit", 4.5), ("AutoRound-8bit", 8.5)] {
+        for (quant, weights_gb) in [("AutoRound-4bit", 4.0), ("AutoRound-8bit", 8.0)] {
             model.quantization = quant.to_string();
-            // Full weights plus 0.5 GB overhead, without context-scaled KV cache.
+            // Full weights in GiB plus 0.5 overhead, without context-scaled KV cache.
+            let required_gb = weights_gb * 1e9 / 1_073_741_824.0 + 0.5;
             let fitting =
                 best_quant_for_runtime_budget(&model, InferenceRuntime::Vllm, required_gb, 0)
                     .expect("fixed quant fits at its required capacity");
@@ -5626,13 +5627,13 @@ mod tests {
         assert_eq!(fit.usable_context, 50_385);
 
         // The same model in a pool that holds every weight keeps charging the
-        // whole model: Q5_K_M is 30 * 0.68 = 20.4 GB of weights + 0.5 of
-        // overhead, so (23.52 - 20.9) / 9.1553e-5 = 28,617.
+        // whole model: Q5_K_M is 30 * 0.68 = 20.4 GB of weights, 19.00 GiB,
+        // + 0.5 of overhead, so (23.52 - 19.4990) / 9.1553e-5 = 43,920.
         let system = test_system_with_gpu(64.0, 24.0, "NVIDIA GeForce RTX 4090");
         let fit = ModelFit::analyze(&model, &system);
         assert_eq!(fit.run_mode, RunMode::Gpu);
         assert_eq!(fit.best_quant, "Q5_K_M");
-        assert_eq!(fit.usable_context, 28_617);
+        assert_eq!(fit.usable_context, 43_920);
     }
 
     #[test]
@@ -5648,7 +5649,8 @@ mod tests {
             full: 10,
             linear: 30,
         });
-        let system = test_system(32.0, true, Some(8.0));
+        // Both pick Q6_K here, so the difference is the attention fraction alone.
+        let system = test_system(32.0, true, Some(7.5));
 
         let dense_fit = ModelFit::analyze(&dense, &system);
         let hybrid_fit = ModelFit::analyze(&hybrid, &system);
@@ -8407,7 +8409,7 @@ mod tests {
                 fit.best_quant,
                 fit.memory_required_gb
             );
-            assert_eq!(fit.fit_level, FitLevel::Marginal, "{ram} GB");
+            assert_eq!(fit.fit_level, FitLevel::Good, "{ram} GB");
         }
     }
 }
