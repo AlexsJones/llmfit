@@ -526,7 +526,8 @@ struct OpenAiModel {
     /// Model id, e.g. "meta-llama/Llama-3.1-8B-Instruct".
     id: String,
     /// OpenAI-compatible providers may include an owner string. oMLX uses
-    /// `owned_by: "omlx"`, which lets us disambiguate it from vLLM.
+    /// `owned_by: "omlx"` and Rapid-MLX uses `owned_by: "rapid-mlx"`, which
+    /// lets us disambiguate them from vLLM.
     owned_by: Option<String>,
 }
 
@@ -616,13 +617,24 @@ pub(crate) fn fetch_openai_model_list(
     Some((list, identity))
 }
 
-fn openai_model_list_is_omlx(list: &OpenAiModelList) -> bool {
+fn openai_model_list_owned_by(list: &OpenAiModelList, owner_name: &str) -> bool {
     list.data.iter().any(|model| {
         model
             .owned_by
             .as_deref()
-            .is_some_and(|owner| owner.eq_ignore_ascii_case("omlx"))
+            .is_some_and(|owner| owner.eq_ignore_ascii_case(owner_name))
     })
+}
+
+fn openai_model_list_is_omlx(list: &OpenAiModelList) -> bool {
+    openai_model_list_owned_by(list, "omlx")
+}
+
+/// Rapid-MLX (`rapid-mlx serve <model> --port 8000`) lists every model with
+/// `owned_by: "rapid-mlx"`: the `mlx-community/*` repo id plus any short alias
+/// it was served under. Measured 2026-12-17.
+fn openai_model_list_is_rapid_mlx(list: &OpenAiModelList) -> bool {
+    openai_model_list_owned_by(list, "rapid-mlx")
 }
 
 pub(crate) fn openai_model_ids(list: &OpenAiModelList) -> impl Iterator<Item = &str> {
@@ -823,7 +835,12 @@ impl MlxProvider {
         if identity != OpenAiEndpointIdentity::Unrecognized {
             return None;
         }
-        if candidate.require_omlx_identity && !has_omlx_status && !openai_model_list_is_omlx(&list)
+        // The port-8000 candidate is shared with vLLM and other servers, so
+        // only a known MLX server (oMLX or Rapid-MLX) is accepted there.
+        if candidate.require_omlx_identity
+            && !has_omlx_status
+            && !openai_model_list_is_omlx(&list)
+            && !openai_model_list_is_rapid_mlx(&list)
         {
             return None;
         }
@@ -1514,6 +1531,15 @@ impl LlamaCppProvider {
             .collect();
         fitting.sort_by_key(|(_, s)| *s);
         fitting.last().map(|(f, s)| (f.clone(), *s))
+    }
+
+    /// Pick the smallest model for the CLI's over-budget fallback.
+    /// As in `select_best_gguf`, size zero means unknown.
+    pub fn select_smallest_gguf(files: &[(String, u64)]) -> Option<(String, u64)> {
+        build_gguf_candidates(files)
+            .into_iter()
+            .filter(|(_, size)| *size > 0)
+            .min_by_key(|(_, size)| *size)
     }
 
     /// Native-ternary GGUF quant tags (i2_s / TQ1_0 / TQ2_0), in bitnet.cpp
@@ -6529,6 +6555,47 @@ mod tests {
     }
 
     #[test]
+    fn test_select_smallest_gguf_compares_total_sizes() {
+        let files = vec![
+            ("model-Q5_K_M-00001-of-00002.gguf".to_string(), 40),
+            ("model-Q5_K_M-00002-of-00002.gguf".to_string(), 2),
+            ("model-Q4_K_M.gguf".to_string(), 35),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_smallest_gguf(&files),
+            Some(files[2].clone())
+        );
+    }
+
+    #[test]
+    fn test_select_smallest_gguf_returns_first_shard_and_total() {
+        let files = vec![
+            ("model-Q8_0.gguf".to_string(), 60),
+            ("model-Q5_K_M-00002-of-00002.gguf".to_string(), 2),
+            ("model-Q5_K_M-00001-of-00002.gguf".to_string(), 40),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_smallest_gguf(&files),
+            Some((files[2].0.clone(), 42))
+        );
+    }
+
+    #[test]
+    fn test_select_smallest_gguf_skips_projectors_and_unknown_sizes() {
+        let files = vec![
+            ("mmproj-F16.gguf".to_string(), 1),
+            ("model-F16.gguf".to_string(), 0),
+            ("model-Q4_K_M.gguf".to_string(), 35),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_smallest_gguf(&files),
+            Some(files[2].clone())
+        );
+        assert!(LlamaCppProvider::select_smallest_gguf(&files[..2]).is_none());
+        assert!(LlamaCppProvider::select_smallest_gguf(&files[..1]).is_none());
+    }
+
+    #[test]
     fn test_select_best_gguf_prefers_shard_group_over_lower_quant() {
         // A complete Q4_K_M shard set should beat a non-shard Q2_K when both
         // fit in the budget (Q4 > Q2 in the preference order).
@@ -8683,6 +8750,49 @@ mod tests {
         let (available, _installed, count) = provider.detect_with_desktop_check(|| true);
         assert!(!available);
         assert_eq!(count, 0);
+    }
+
+    /// `/v1/models` body shape served by Rapid-MLX, captured 2026-12-17.
+    const RAPID_MLX_MODELS_FIXTURE: &str = r#"{"object":"list","data":[{"id":"mlx-community/Qwen3.5-4B-MLX-4bit","object":"model","created":1797495847,"owned_by":"rapid-mlx"}]}"#;
+
+    #[test]
+    fn test_openai_model_list_detects_rapid_mlx_owner() {
+        let list: OpenAiModelList =
+            serde_json::from_str(RAPID_MLX_MODELS_FIXTURE).expect("test payload should parse");
+        assert!(openai_model_list_is_rapid_mlx(&list));
+        assert!(!openai_model_list_is_omlx(&list));
+    }
+
+    // The port-8000 MLX candidate imports a Rapid-MLX server's models but
+    // still rejects an unmarked OpenAI-compatible server on the same port.
+    #[test]
+    fn test_mlx_identity_candidate_accepts_rapid_mlx() {
+        let base = serve_routes(&[("/v1/models", "application/json", RAPID_MLX_MODELS_FIXTURE)]);
+        let candidate = MlxServerCandidate {
+            base_url: &base,
+            require_omlx_identity: true,
+        };
+        let list =
+            MlxProvider::fetch_candidate_models(&candidate, std::time::Duration::from_secs(2))
+                .expect("Rapid-MLX endpoint should be accepted");
+        assert_eq!(
+            openai_model_ids(&list).collect::<Vec<_>>(),
+            vec!["mlx-community/Qwen3.5-4B-MLX-4bit"]
+        );
+
+        let unmarked = serve_routes(&[(
+            "/",
+            "application/json",
+            r#"{"object":"list","data":[{"id":"some-model","object":"model"}]}"#,
+        )]);
+        let candidate = MlxServerCandidate {
+            base_url: &unmarked,
+            require_omlx_identity: true,
+        };
+        assert!(
+            MlxProvider::fetch_candidate_models(&candidate, std::time::Duration::from_secs(2))
+                .is_none()
+        );
     }
 
     #[test]

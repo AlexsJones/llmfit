@@ -1092,13 +1092,12 @@ async fn concurrency_estimate(
         Some(c) => vec![c],
         None => llmfit_core::concurrency::DEFAULT_CONTEXT_LADDER.to_vec(),
     };
-    let estimate = llmfit_core::concurrency::estimate_concurrency(
-        &fit.model,
-        fit.memory_available_gb,
+    let estimate = llmfit_core::concurrency::estimate_fit_concurrency(
+        &fit,
+        &specs,
         &quant,
         kv,
         &contexts,
-        fit.run_mode,
         state.context_limit,
     );
 
@@ -1820,6 +1819,32 @@ mod tests {
                 llmfit_core::concurrency::DEFAULT_CONTEXT_LADDER.len()
             );
             assert!(value["run_mode"].is_string());
+        });
+    }
+
+    #[test]
+    fn cluster_concurrency_sizes_pipeline_stages_separately() {
+        run_async(async {
+            // The model spans three stages. Its weights cannot fit on one card.
+            let specs = SystemSpecs {
+                cluster_mode: true,
+                cluster_node_count: 3,
+                cluster_node_gpu_counts: vec![1; 3],
+                gpu_count: 3,
+                gpu_vram_gb: Some(16.0),
+                total_gpu_vram_gb: Some(48.0),
+                unified_memory: false,
+                ..unified_specs()
+            };
+            let (status, value) = get_json(
+                build_router(state_with(specs, None)),
+                "/api/v1/concurrency?model=Qwen/Qwen2.5-72B-Instruct-AWQ&context=4096&users=1",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{value}");
+            assert_eq!(value["estimate"]["pool_gb"], 48.0);
+            assert_eq!(value["estimate"]["ladder"][0]["max_sessions"], 6);
+            assert_eq!(value["max_context_for_target"], 4096);
         });
     }
 

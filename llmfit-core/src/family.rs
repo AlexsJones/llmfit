@@ -271,19 +271,29 @@ fn is_modified_in_family(name: &str, family_lower: &str) -> bool {
     has_modification_marker(&repo.replacen(family_lower, " ", 1))
 }
 
-fn has_modification_marker(repo: &str) -> bool {
+/// True when a repo name says its refusal behaviour was removed: abliterated,
+/// Heretic, derestricted or otherwise "uncensored" builds.
+pub fn is_uncensored(name: &str) -> bool {
+    has_uncensored_marker(&basename(name).to_lowercase())
+}
+
+fn has_uncensored_marker(repo: &str) -> bool {
     [
         "abliterat",
         "uncensored",
         "derestricted",
         "derisked",
         "heretic",
-        "pruned",
-        "reap",
-        "distill",
     ]
     .iter()
     .any(|marker| repo.contains(marker))
+}
+
+fn has_modification_marker(repo: &str) -> bool {
+    has_uncensored_marker(repo)
+        || ["pruned", "reap", "distill"]
+            .iter()
+            .any(|marker| repo.contains(marker))
 }
 
 /// The token that follows the family name in a repo name: `flash` for
@@ -912,35 +922,14 @@ fn plan_family_with(
         .zip(ranking.precisions)
         .filter(|(_, precision)| precision_pin.is_none_or(|pin| pin == *precision))
         .map(|(fit, precision)| {
-            // A pipeline-parallel fit reports one stage's pool, which holds
-            // only that stage's share of the weights. Charging the whole
-            // model against it would leave no KV budget, so size each stage.
-            let concurrency = match (fit.tp_size, fit.pp_size) {
-                (Some(tp), Some(pp)) if pp > 1 => {
-                    crate::concurrency::estimate_pipeline_concurrency(
-                        &fit.model,
-                        fit.memory_available_gb,
-                        &fit.best_quant,
-                        kv,
-                        contexts,
-                        context_limit,
-                        tp,
-                        pp,
-                    )
-                }
-                // One stage. A TP group wider than the model's KV heads
-                // keeps several copies of each session's KV cache.
-                _ => crate::concurrency::estimate_tensor_parallel_concurrency(
-                    &fit.model,
-                    fit.memory_available_gb,
-                    &fit.best_quant,
-                    kv,
-                    contexts,
-                    fit.run_mode,
-                    context_limit,
-                    fit.tp_size.unwrap_or(1),
-                ),
-            };
+            let concurrency = crate::concurrency::estimate_fit_concurrency(
+                &fit,
+                system,
+                &fit.best_quant,
+                kv,
+                contexts,
+                context_limit,
+            );
             PlannedVariant {
                 precision,
                 fit,
@@ -1356,6 +1345,28 @@ mod tests {
     use super::*;
     use crate::cluster::{ClusterConfig, ClusterNode};
     use crate::hardware::GpuBackend;
+
+    #[test]
+    fn is_uncensored_reads_refusal_removal_markers_from_repo_name() {
+        for name in [
+            "huihui-ai/Huihui-Qwen3.5-9B-abliterated",
+            "HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive",
+            "heretic-org/Qwen3-4B-Instruct-2507-heretic",
+            "lab/GLM-5.3-ABLITERATED-FP8",
+            "lab/Model-Derestricted",
+        ] {
+            assert!(is_uncensored(name), "{name} should be uncensored");
+        }
+        for name in [
+            "Qwen/Qwen3.5-9B",
+            "lab/Model-REAP-pruned",
+            "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+            // The org name alone does not mark the weights.
+            "abliterated-org/Plain-Model",
+        ] {
+            assert!(!is_uncensored(name), "{name} should not be uncensored");
+        }
+    }
 
     fn model(name: &str, params_b: f64, quant: &str, layers: u32, released: &str) -> LlmModel {
         serde_json::from_value(serde_json::json!({

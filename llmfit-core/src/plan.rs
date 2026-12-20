@@ -2,30 +2,10 @@ use crate::fit::{
     CalcConfig, FIT_GOOD_MAX_RATIO, FIT_PERFECT_MAX_RATIO, FitLevel, RunMode, score_fit,
 };
 use crate::hardware::{GpuBackend, SystemSpecs};
-use crate::models::{KvQuant, LlmModel, is_gguf_quant_label, quant_bpp, quant_speed_multiplier};
-
-const SUPPORTED_QUANTS: &[&str] = &[
-    "F32",
-    "F16",
-    "BF16",
-    "Q8_0",
-    "Q6_K",
-    "Q5_K_M",
-    "Q4_K_M",
-    "Q4_0",
-    "Q3_K_M",
-    "Q2_K",
-    "MXFP4",
-    "MXFP8",
-    "mlx-8bit",
-    "mlx-4bit",
-    "AWQ-4bit",
-    "AWQ-8bit",
-    "GPTQ-Int4",
-    "GPTQ-Int8",
-    "AutoRound-4bit",
-    "AutoRound-8bit",
-];
+use crate::models::{
+    KvQuant, LlmModel, canonical_quant_label, is_gguf_quant_label, quant_bpp,
+    quant_speed_multiplier,
+};
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PlanRequest {
@@ -140,47 +120,17 @@ pub struct PlanEstimate {
     pub kv_alternatives: Vec<KvQuantAlternative>,
 }
 
+/// Canonical spelling of a `--quant` label, or `None` when the estimator
+/// cannot price it.
+///
+/// Delegates to the model layer so the accepted set is exactly the set
+/// [`quant_bpp`] sizes. Any label in that set can be asked for explicitly,
+/// including the native formats a model can declare (`NVFP4`, `I2_S`, `TQ2_0`,
+/// the `UD-Q*` variants). A catalog label with no sizing arm keeps the
+/// pre-existing fallback pricing and stays rejected here - `AutoRound-2bit` and
+/// `GPTQ-Int2` are still refused rather than priced as a different quant.
 pub fn normalize_quant(quant: &str) -> Option<String> {
-    let trimmed = quant.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    if trimmed.eq_ignore_ascii_case("mlx-4bit") {
-        return Some("mlx-4bit".to_string());
-    }
-    if trimmed.eq_ignore_ascii_case("mlx-8bit") {
-        return Some("mlx-8bit".to_string());
-    }
-
-    // AWQ quantization formats
-    if trimmed.eq_ignore_ascii_case("awq-4bit") {
-        return Some("AWQ-4bit".to_string());
-    }
-    if trimmed.eq_ignore_ascii_case("awq-8bit") {
-        return Some("AWQ-8bit".to_string());
-    }
-    // GPTQ quantization formats
-    if trimmed.eq_ignore_ascii_case("gptq-int4") {
-        return Some("GPTQ-Int4".to_string());
-    }
-    if trimmed.eq_ignore_ascii_case("gptq-int8") {
-        return Some("GPTQ-Int8".to_string());
-    }
-    // AutoRound quantization formats
-    if trimmed.eq_ignore_ascii_case("autoround-4bit") {
-        return Some("AutoRound-4bit".to_string());
-    }
-    if trimmed.eq_ignore_ascii_case("autoround-8bit") {
-        return Some("AutoRound-8bit".to_string());
-    }
-
-    let upper = trimmed.to_uppercase();
-    if SUPPORTED_QUANTS.contains(&upper.as_str()) {
-        Some(upper)
-    } else {
-        None
-    }
+    canonical_quant_label(quant).map(str::to_string)
 }
 
 fn estimate_tps(
@@ -307,8 +257,13 @@ fn estimate_tps_with_gpu(
 /// table never reaches VRAM (#1339). A tied model's table is also its output
 /// layer, which llama.cpp copies to the GPU, so it stays counted, as does any
 /// model whose config does not say. Unified memory is one pool, so nothing
-/// moves out of it.
-fn gpu_path_memory_gb(model: &LlmModel, quant: &str, model_mem: f64, system: &SystemSpecs) -> f64 {
+/// moves out of it. `fit` sizes its llama.cpp GPU-path quants with it too.
+pub(crate) fn gpu_path_memory_gb(
+    model: &LlmModel,
+    quant: &str,
+    model_mem: f64,
+    system: &SystemSpecs,
+) -> f64 {
     if system.unified_memory
         || !is_gguf_quant_label(quant)
         || model.tie_word_embeddings != Some(false)
@@ -340,12 +295,20 @@ fn fit_level_for(path: PlanRunPath, required_gb: f64, available_gb: f64) -> FitL
     }
 }
 
+/// Smallest core count at which `path` reaches `target_tps`, or `None` when the
+/// target is out of reach.
+///
+/// `system` must be the same value the caller reports `estimated_tps` from.
+/// Without it the GPU and CPU-offload paths are checked against the fixed
+/// per-backend constants while the reported speed uses the GPU's bandwidth, so
+/// a path could be rejected for a target its own reported speed exceeds.
 fn minimum_cores_for_target(
     model: &LlmModel,
     quant: &str,
     backend: GpuBackend,
     path: PlanRunPath,
     target_tps: Option<f64>,
+    system: Option<&SystemSpecs>,
     config: &CalcConfig,
 ) -> Option<usize> {
     let Some(target) = target_tps else {
@@ -353,7 +316,7 @@ fn minimum_cores_for_target(
     };
 
     for cores in 1..=64 {
-        let tps = estimate_tps(model, quant, backend, path, cores, config);
+        let tps = estimate_tps_with_gpu(model, quant, backend, path, cores, system, config);
         if tps >= target {
             return Some(cores);
         }
@@ -482,8 +445,15 @@ fn build_path_estimate(
     let backend = default_gpu_backend(system);
     let mut notes = vec![];
 
-    let min_cores = match minimum_cores_for_target(model, quant, backend, path, target_tps, config)
-    {
+    let min_cores = match minimum_cores_for_target(
+        model,
+        quant,
+        backend,
+        path,
+        target_tps,
+        Some(system),
+        config,
+    ) {
         Some(c) => c,
         None => {
             return PathEstimate {
@@ -643,10 +613,13 @@ pub fn estimate_model_plan_with_config(
     if request.context == 0 {
         return Err("--context must be greater than 0".to_string());
     }
-    if let Some(target) = request.target_tps
-        && target <= 0.0
-    {
-        return Err("--target-tps must be greater than 0".to_string());
+    if let Some(target) = request.target_tps {
+        if !target.is_finite() {
+            return Err("--target-tps must be finite".to_string());
+        }
+        if target <= 0.0 {
+            return Err("--target-tps must be greater than 0".to_string());
+        }
     }
 
     let quant = if let Some(ref q) = request.quant {
@@ -1014,19 +987,56 @@ mod tests {
 
     #[test]
     fn test_normalize_quant_all_supported() {
-        for q in SUPPORTED_QUANTS {
-            if q.starts_with("mlx-")
-                || q.starts_with("AWQ-")
-                || q.starts_with("GPTQ-")
-                || q.starts_with("AutoRound-")
-            {
-                continue; // handled by case-insensitive paths
-            }
+        // Every label the estimator can size is accepted in any ASCII case, so
+        // the flag never refuses a label another surface prints.
+        for q in crate::models::QUANT_LABELS {
             assert_eq!(
                 normalize_quant(&q.to_lowercase()),
                 Some(q.to_string()),
                 "lowercase '{}' should normalize",
                 q
+            );
+            assert_eq!(
+                normalize_quant(q),
+                Some(q.to_string()),
+                "canonical '{}' should normalize",
+                q
+            );
+        }
+    }
+
+    #[test]
+    fn test_normalize_quant_accepts_labels_plan_prints() {
+        // `plan` prices a model at its catalog quantization. Labels that only
+        // reach the catalog through non-K-quant repos used to print but be
+        // refused as `--quant` overrides. The labels themselves were sized in
+        // #1328; this follows up by letting the flag name them.
+        for label in [
+            "NVFP4",
+            "I2_S",
+            "TQ2_0",
+            "TQ1_0",
+            "UD-Q4_K_S",
+            "AutoRound-6bit",
+        ] {
+            assert_eq!(normalize_quant(label), Some(label.to_string()));
+            assert_eq!(
+                normalize_quant(&label.to_lowercase()),
+                Some(label.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn test_normalize_quant_rejects_unpriced_labels() {
+        // No `quant_bpp` arm sizes these, so accepting them would silently
+        // price the model at the 0.58 bytes/param fallback.
+        for label in ["Q4_K_S", "TQ3_0", "not-a-quant"] {
+            assert_eq!(
+                normalize_quant(label),
+                None,
+                "'{}' has no sizing arm",
+                label
             );
         }
     }
@@ -1051,6 +1061,32 @@ mod tests {
         assert_eq!(plan.quantization, "Q4_K_M");
         assert!(!plan.run_paths.is_empty());
         assert!(plan.minimum.ram_gb > 0.0);
+    }
+
+    #[test]
+    fn test_plan_accepts_the_label_its_default_path_prints() {
+        // The default path prices the model at its catalog quantization and
+        // prints that label. Asking for the printed label explicitly must
+        // select the same plan instead of failing as unsupported (NVFP4 is
+        // printed as the default but `--quant NVFP4` was refused).
+        let mut model = test_model();
+        model.quantization = "NVFP4".to_string();
+        let request = |quant: Option<&str>| PlanRequest {
+            context: 8192,
+            quant: quant.map(str::to_string),
+            target_tps: None,
+            kv_quant: None,
+        };
+
+        let default_plan =
+            estimate_model_plan(&model, &request(None), &test_specs()).expect("default plan");
+        let explicit_plan = estimate_model_plan(&model, &request(Some("NVFP4")), &test_specs())
+            .expect("explicit plan");
+
+        assert_eq!(default_plan.quantization, "NVFP4");
+        assert_eq!(explicit_plan.quantization, default_plan.quantization);
+        assert_eq!(explicit_plan.disk_size_gb, default_plan.disk_size_gb);
+        assert_eq!(explicit_plan.minimum.vram_gb, default_plan.minimum.vram_gb);
     }
 
     #[test]
@@ -1138,6 +1174,20 @@ mod tests {
                 .unwrap_err()
                 .contains("--target-tps must be greater than 0")
         );
+    }
+
+    #[test]
+    fn test_estimate_model_plan_non_finite_tps_errors() {
+        for target in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let req = PlanRequest {
+                context: 4096,
+                quant: None,
+                target_tps: Some(target),
+                kv_quant: None,
+            };
+            let err = estimate_model_plan(&test_model(), &req, &test_specs()).unwrap_err();
+            assert_eq!(err, "--target-tps must be finite", "target: {target}");
+        }
     }
 
     #[test]
@@ -1674,6 +1724,7 @@ mod tests {
             GpuBackend::Cuda,
             PlanRunPath::Gpu,
             None,
+            None,
             &cfg(),
         );
         assert_eq!(cores, Some(4));
@@ -1688,10 +1739,70 @@ mod tests {
             GpuBackend::Cuda,
             PlanRunPath::Gpu,
             Some(5.0),
+            None,
             &cfg(),
         );
         assert!(cores.is_some());
         assert!(cores.unwrap() >= 1);
+    }
+
+    /// Issue #1253: the target check must use the same estimate the path
+    /// reports. With a known GPU the reported speed comes from its bandwidth;
+    /// checking the target against the fixed constants rejected a path whose
+    /// own `estimated_tps` was above the target.
+    #[test]
+    fn test_target_tps_feasibility_matches_reported_speed() {
+        let model = test_model();
+        let specs = test_specs_known_gpu();
+        for path in [PlanRunPath::Gpu, PlanRunPath::CpuOffload] {
+            let reported = estimate_tps_with_gpu(
+                &model,
+                "Q8_0",
+                GpuBackend::Cuda,
+                path,
+                8,
+                Some(&specs),
+                &cfg(),
+            );
+            let fallback = estimate_tps(&model, "Q8_0", GpuBackend::Cuda, path, 64, &cfg());
+            assert!(
+                reported > fallback,
+                "fixture must report a bandwidth speed above the constants: reported={reported} fallback={fallback}"
+            );
+
+            // A target between the two: out of reach for the constants,
+            // reached by the speed the path reports.
+            let target = (reported + fallback) / 2.0;
+            let estimate = build_path_estimate(
+                &model,
+                "Q8_0",
+                8192,
+                KvQuant::default(),
+                Some(target),
+                path,
+                &specs,
+                &cfg(),
+            );
+            assert!(estimate.feasible, "notes: {:?}", estimate.notes);
+            let tps = estimate
+                .estimated_tps
+                .expect("feasible path reports a speed");
+            assert!(tps >= target, "tps={tps} target={target}");
+
+            // A target above the reported speed is still refused.
+            let too_fast = build_path_estimate(
+                &model,
+                "Q8_0",
+                8192,
+                KvQuant::default(),
+                Some(reported * 2.0),
+                path,
+                &specs,
+                &cfg(),
+            );
+            assert!(!too_fast.feasible);
+            assert_eq!(too_fast.estimated_tps, None);
+        }
     }
 
     #[test]
@@ -1703,6 +1814,7 @@ mod tests {
             GpuBackend::CpuX86,
             PlanRunPath::CpuOnly,
             Some(999999.0),
+            None,
             &cfg(),
         );
         assert!(cores.is_none());
@@ -2276,6 +2388,106 @@ mod tests {
             assert_eq!(plan.current.fit_level, FitLevel::TooTight, "{tie:?}");
         }
 
+        // `fit` sizes its llama.cpp GPU path the same way, so it recommends
+        // the Q5_K_M that `plan` grades Marginal, and its usable context
+        // leaves the table out too.
+        let fit_for = |tie_word_embeddings| {
+            let model = LlmModel {
+                tie_word_embeddings,
+                ..catalog.clone()
+            };
+            let fit = crate::fit::ModelFit::analyze_with_context_limit(&model, &specs, Some(8192));
+            let gpu_gb = gpu_path_memory_gb(
+                &model,
+                &fit.best_quant,
+                model.estimate_memory_gb(&fit.best_quant, 8192),
+                &specs,
+            );
+            (fit, gpu_gb)
+        };
+        let (fit, gpu_gb) = fit_for(Some(false));
+        assert_eq!(fit.best_quant, "Q5_K_M");
+        assert_eq!(fit.run_mode, RunMode::Gpu);
+        assert_eq!(fit.fit_level, FitLevel::Marginal);
+        assert_eq!(fit.memory_required_gb, gpu_gb);
+        assert!(fit.usable_context >= 8192, "{}", fit.usable_context);
+        // `--concurrency` charges the weights the same way, so that Q5_K_M
+        // has room for 2 sessions at 8,192 tokens (0 at the full size).
+        let sessions = crate::concurrency::estimate_fit_concurrency(
+            &fit,
+            &specs,
+            &fit.best_quant,
+            KvQuant::Fp16,
+            &[8192],
+            None,
+        );
+        assert_eq!(sessions.ladder[0].max_sessions, 2, "{sessions:?}");
+        for tie in [Some(true), None] {
+            let (fit, gpu_gb) = fit_for(tie);
+            assert_eq!(fit.best_quant, "Q4_K_M", "{tie:?}");
+            assert_eq!(fit.memory_required_gb, gpu_gb, "{tie:?}");
+        }
+
+        // Only llama.cpp's GPU path leaves the table out. vLLM keeps it in
+        // VRAM, and the offload and CPU-only paths hold it in RAM, so the
+        // fit, its usable context and the session ladder all charge the full
+        // size there.
+        let mut cpu_only = specs.clone();
+        cpu_only.has_gpu = false;
+        cpu_only.gpu_vram_gb = None;
+        cpu_only.total_gpu_vram_gb = None;
+        cpu_only.gpu_count = 0;
+        cpu_only.available_ram_gb = 20.0;
+        let mut offload = specs.clone();
+        offload.gpu_vram_gb = Some(8.0);
+        offload.total_gpu_vram_gb = Some(8.0);
+        offload.available_ram_gb = 20.0;
+        let mut contexts = Vec::new();
+        for tie in [Some(false), None] {
+            let model = LlmModel {
+                tie_word_embeddings: tie,
+                ..catalog.clone()
+            };
+            let vllm = crate::fit::ModelFit::analyze_with_forced_runtime(
+                &model,
+                &specs,
+                Some(8192),
+                Some(crate::fit::InferenceRuntime::Vllm),
+            );
+            assert_eq!(vllm.run_mode, RunMode::Gpu, "{tie:?}");
+            assert_eq!(vllm.best_quant, "Q4_K_M", "{tie:?}");
+            let full_gb = model.estimate_memory_gb("Q4_K_M", 8192);
+            assert_eq!(vllm.memory_required_gb, full_gb, "{tie:?}");
+            let cpu =
+                crate::fit::ModelFit::analyze_with_context_limit(&model, &cpu_only, Some(8192));
+            assert_eq!(cpu.run_mode, RunMode::CpuOnly, "{tie:?}");
+            assert_eq!(cpu.best_quant, "Q4_K_M", "{tie:?}");
+            assert_eq!(cpu.memory_required_gb, full_gb, "{tie:?}");
+            let spill =
+                crate::fit::ModelFit::analyze_with_context_limit(&model, &offload, Some(8192));
+            assert_eq!(spill.run_mode, RunMode::CpuOffload, "{tie:?}");
+            assert_eq!(spill.best_quant, "Q4_K_M", "{tie:?}");
+            assert_eq!(spill.memory_required_gb, full_gb, "{tie:?}");
+            let weights_gb = model.estimate_memory_gb("Q4_K_M", 0);
+            for (fit, system) in [(&vllm, &specs), (&cpu, &cpu_only), (&spill, &offload)] {
+                let ladder = crate::concurrency::estimate_fit_concurrency(
+                    fit,
+                    system,
+                    &fit.best_quant,
+                    KvQuant::Fp16,
+                    &[8192],
+                    None,
+                );
+                assert_eq!(ladder.weights_resident_gb, weights_gb, "{tie:?}");
+            }
+            contexts.push([
+                vllm.usable_context,
+                cpu.usable_context,
+                spill.usable_context,
+            ]);
+        }
+        assert_eq!(contexts[0], contexts[1]);
+
         // Unified memory is one pool, and F16 is not read as a llama.cpp
         // label, so neither leaves the table out.
         let untied = LlmModel {
@@ -2306,6 +2518,36 @@ mod tests {
             gpu_path_memory_gb(&wide, "Q5_K_M", 20.0, &specs),
             20.0 - half_weights
         );
+    }
+
+    // Unsloth's `UD-Q*` labels and ggml's ternary `TQ*_0` types are GGUF
+    // labels too, so they leave the untied input embedding on the CPU like
+    // `Q4_K_M` does. `UD-Q4_K_M` and `Q4_K_M` are both 0.58 bytes/param, so
+    // they must agree on the GPU-path VRAM.
+    #[test]
+    fn test_plan_gpu_path_treats_all_gguf_quant_labels_alike() {
+        let catalog = crate::models::ModelDatabase::embedded()
+            .get_all_models()
+            .iter()
+            .find(|m| m.name == "Qwen/Qwen3.8-27B")
+            .expect("catalog is missing Qwen/Qwen3.8-27B")
+            .clone();
+        let specs = test_specs();
+        let untied = LlmModel {
+            tie_word_embeddings: Some(false),
+            ..catalog
+        };
+        let q4 = gpu_path_memory_gb(&untied, "Q4_K_M", 20.0, &specs);
+        let ud_q4 = gpu_path_memory_gb(&untied, "UD-Q4_K_M", 20.0, &specs);
+        assert_eq!(ud_q4, q4);
+        assert!(q4 < 20.0, "the input embedding should leave VRAM: {q4}");
+        for tq in ["TQ1_0", "TQ2_0"] {
+            let gb = gpu_path_memory_gb(&untied, tq, 20.0, &specs);
+            assert!(
+                gb < 20.0,
+                "{tq} should leave the input embedding off VRAM: {gb}"
+            );
+        }
     }
 
     #[test]

@@ -38,5 +38,8 @@ jobs:
 
       # Validates the whole directory, not just changed files: repo-wide
       # integrity is the invariant, and the directory stays small.
+      - name: Test the validator
+        run: python3 scripts/test_validate_community_benchmarks.py
+
       - name: Validate community submissions
         run: python3 scripts/validate_community_benchmarks.py

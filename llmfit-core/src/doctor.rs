@@ -7,6 +7,7 @@
 //! be dropped straight into `hardware.rs` tests).
 
 use crate::hardware::{NVIDIA_SMI_PCIE_QUERY, SystemSpecs};
+use crate::release_check::ReleaseStatus;
 use std::fmt::Write as _;
 
 /// Cap each captured section so a pathological tool can't flood the report.
@@ -206,8 +207,9 @@ fn sysfs_drm_summary() -> String {
 /// Build the full diagnostic report as Markdown.
 ///
 /// `version` is the binary version string (core doesn't know the crate
-/// version of the caller).
-pub fn collect_diagnostics(version: &str) -> String {
+/// version of the caller). `release` is the latest release check, done by
+/// the caller so the report itself makes no request.
+pub fn collect_diagnostics(version: &str, release: &ReleaseStatus) -> String {
     let mut report = String::new();
     let _ = writeln!(report, "# llmfit doctor report\n");
     let _ = writeln!(
@@ -219,7 +221,8 @@ pub fn collect_diagnostics(version: &str) -> String {
     );
     let _ = writeln!(
         report,
-        "- llmfit version: {version}\n- OS: {} ({})\n",
+        "- llmfit version: {version}\n- Latest release: {}\n- OS: {} ({})\n",
+        release.report_line(),
         std::env::consts::OS,
         std::env::consts::ARCH
     );
@@ -396,9 +399,10 @@ mod tests {
 
     #[test]
     fn test_report_contains_key_sections() {
-        let report = collect_diagnostics("0.0.0-test");
+        let report = collect_diagnostics("0.0.0-test", &ReleaseStatus::NotChecked);
         assert!(report.contains("# llmfit doctor report"));
         assert!(report.contains("llmfit version: 0.0.0-test"));
+        assert!(report.contains("- Latest release: not checked (--no-update-check)\n"));
         assert!(report.contains("## Detected by llmfit"));
         assert!(report.contains("## rocm-smi --showmeminfo vram"));
         assert!(report.contains("## nvidia-smi (extended query)"));
@@ -413,7 +417,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "windows")]
     fn windows_report_shows_the_commit_limit_line() {
-        let report = collect_diagnostics("0.0.0-test");
+        let report = collect_diagnostics("0.0.0-test", &ReleaseStatus::NotChecked);
         assert!(
             report
                 .lines()

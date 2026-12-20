@@ -122,3 +122,14 @@ fn an_explicit_default_provider_still_refuses_agent_sizing_flags() {
         "{stderr}"
     );
 }
+
+#[test]
+fn cluster_layout_flags_reach_cli_validation_instead_of_starting_the_tui() {
+    for args in [["--tp", "2"], ["--interconnect", "400GbE"]] {
+        let stderr = bench_fails(&args);
+        assert!(
+            stderr.contains("llmfit --cluster bench"),
+            "{args:?}: {stderr}"
+        );
+    }
+}

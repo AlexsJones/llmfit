@@ -18,7 +18,7 @@ use crate::tui_app::{
     provider_selected,
 };
 use llmfit_core::fit::{FitLevel, ModelFit};
-use llmfit_core::hardware::is_running_in_wsl;
+use llmfit_core::hardware::{SystemSpecs, is_running_in_wsl};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -1631,7 +1631,7 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
         let ranges = app.advanced_range_labels();
         let hint = if !ranges.is_empty() {
             format!(
-                "No models match current filters — active range filter: {}. Press F to adjust, / to check search.",
+                "No models match current filters — active filter: {}. Press F to adjust, / to check search.",
                 ranges.join(", ")
             )
         } else if app.has_advanced_filters_active() {
@@ -2575,6 +2575,39 @@ fn detail_layout(fit: &ModelFit, area: Rect) -> [Rect; 2] {
     }
 }
 
+fn detail_context_row(
+    fit: &ModelFit,
+    specs: &SystemSpecs,
+    ctx: u32,
+    tc: &ThemeColors,
+) -> Line<'static> {
+    let display_quant = fit.best_quant.as_str();
+    let quant = display_quant
+        .split_whitespace()
+        .next()
+        .unwrap_or(display_quant);
+    let mem_gb = fit.estimate_memory_gb_at_context(specs, quant, ctx);
+    let mem_color = if specs.gpu_vram_gb.is_some_and(|vram| mem_gb <= vram) {
+        tc.good
+    } else if fit.model.estimate_memory_gb(quant, ctx) <= specs.available_ram_gb {
+        tc.warning
+    } else {
+        tc.error
+    };
+
+    let ctx_label = format!("{}K", ctx / 1024);
+    Line::from(vec![
+        Span::styled(
+            format!("  {:>4} ctx:   ", ctx_label),
+            Style::default().fg(tc.muted),
+        ),
+        Span::styled(
+            format!("{:>6.1} GB", mem_gb),
+            Style::default().fg(mem_color),
+        ),
+    ])
+}
+
 fn draw_detail(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
     let fit = match app.selected_fit() {
         Some(f) => f,
@@ -2874,39 +2907,10 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
             Style::default().fg(tc.accent),
         )));
 
-        let display_quant = fit.best_quant.as_str();
-        let quant = display_quant
-            .split_whitespace()
-            .next()
-            .unwrap_or(display_quant);
-        let available_gpu_vram = app.specs.gpu_vram_gb;
-        let available_ram = app.specs.available_ram_gb;
-
-        for &ctx in &[4096_u32, 8192, 16384, 32768, 65536, 131072] {
-            if ctx > fit.model.context_length {
-                continue;
+        for ctx in [4096, 8192, 16384, 32768, 65536, 131072] {
+            if ctx <= fit.model.context_length {
+                lines.push(detail_context_row(fit, &app.specs, ctx, tc));
             }
-
-            let mem_gb = fit.model.estimate_memory_gb(quant, ctx);
-            let mem_color = if available_gpu_vram.is_some_and(|vram| mem_gb <= vram) {
-                tc.good
-            } else if mem_gb <= available_ram {
-                tc.warning
-            } else {
-                tc.error
-            };
-
-            let ctx_label = format!("{}K", ctx / 1024);
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("  {:>4} ctx:   ", ctx_label),
-                    Style::default().fg(tc.muted),
-                ),
-                Span::styled(
-                    format!("{:>6.1} GB", mem_gb),
-                    Style::default().fg(mem_color),
-                ),
-            ]));
         }
     }
 
@@ -6877,7 +6881,7 @@ fn draw_cluster_placement_grid(
 }
 
 fn draw_filter_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
-    use crate::tui_app::{AvailabilityFilter, FilterPopupField, FitFilter};
+    use crate::tui_app::{AvailabilityFilter, FilterPopupField, FitFilter, UncensoredFilter};
 
     let area = frame.area();
     let popup_width = 56u16.min(area.width.saturating_sub(4));
@@ -7059,8 +7063,28 @@ fn draw_filter_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         ),
     ]));
 
+    // Uncensored Filter (abliterated / Heretic / "uncensored" repos). It shares
+    // the Availability section so the popup still fits an 80x24 terminal.
+    let is_unc = app.filter_field == FilterPopupField::Uncensored;
+    let unc_color = match app.uncensored_filter {
+        UncensoredFilter::All => tc.fg,
+        UncensoredFilter::Only => tc.info,
+        UncensoredFilter::Hide => tc.warning,
+    };
+    let unc_val_style = if is_unc {
+        Style::default().fg(unc_color).bg(tc.highlight_bg)
+    } else {
+        Style::default().fg(unc_color)
+    };
+    lines.push(Line::from(vec![
+        Span::styled("    Uncensored:", label_style(is_unc)),
+        Span::styled(
+            format!(" {:>6}", app.uncensored_filter.label()),
+            unc_val_style,
+        ),
+    ]));
+
     // Footer
-    lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         "  Space:toggle  Ctrl-U:clear  Esc:cancel",
         Style::default().fg(tc.muted),
@@ -7075,7 +7099,8 @@ fn draw_filter_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
     //  4: "Memory Usage (%):"  5: Min  6: Max  7: (blank)
     //  8: "Sort:"              9: Direction     10: (blank)
     // 11: "Fit Filter:"       12: Fit           13: (blank)
-    // 14: "Availability:"     15: Show
+    // 14: "Availability:"     15: Show          16: Uncensored
+    // 17: footer
     let field_row: u16 = match app.filter_field {
         FilterPopupField::ParamsMin => 1,
         FilterPopupField::ParamsMax => 2,
@@ -7084,6 +7109,7 @@ fn draw_filter_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         FilterPopupField::SortDirection => 9,
         FilterPopupField::FitFilter => 12,
         FilterPopupField::Availability => 15,
+        FilterPopupField::Uncensored => 16,
     };
 
     // "    Min: " / "    Max: " = 9 chars label
@@ -7960,6 +7986,62 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detail_vram_by_context_matches_untied_gguf_gpu_fit() {
+        use llmfit_core::fit::RunMode;
+        use llmfit_core::hardware::GpuBackend;
+        use llmfit_core::models::ModelDatabase;
+
+        let mut model = ModelDatabase::embedded()
+            .get_all_models()
+            .iter()
+            .find(|model| model.name == "Qwen/Qwen3.8-27B")
+            .expect("catalog model")
+            .clone();
+        model.tie_word_embeddings = Some(false);
+        // At 16K the GPU footprint is just over 19.5 GB. Only the
+        // discounted estimate fits in 20 GB of RAM. The full model does not.
+        let specs = SystemSpecs {
+            total_ram_gb: 20.0,
+            available_ram_gb: 20.0,
+            total_cpu_cores: 8,
+            cpu_name: "Test CPU".into(),
+            has_gpu: true,
+            gpu_vram_gb: Some(19.5),
+            total_gpu_vram_gb: Some(19.5),
+            gpu_available_gb: None,
+            gpu_name: Some("Test GPU".into()),
+            gpu_count: 1,
+            unified_memory: false,
+            backend: GpuBackend::Vulkan,
+            gpus: Vec::new(),
+            cluster_mode: false,
+            cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
+        };
+        let fit = ModelFit::analyze_with_context_limit(&model, &specs, Some(8192));
+        assert_eq!(fit.run_mode, RunMode::Gpu);
+        assert_eq!(fit.best_quant, "Q5_K_M");
+        let full_8k = model.estimate_memory_gb(&fit.best_quant, 8192);
+        let full_16k = model.estimate_memory_gb(&fit.best_quant, 16384);
+        let expected_8k = fit.memory_required_gb;
+        let expected_16k = expected_8k + (full_16k - full_8k);
+
+        let tc = crate::theme::Theme::Default.colors();
+        for (ctx, expected, color) in [
+            (8192, expected_8k, tc.good),
+            (16384, expected_16k, tc.error),
+        ] {
+            let row = detail_context_row(&fit, &specs, ctx, &tc);
+            assert_eq!(
+                row.spans[1].content.trim(),
+                format!("{expected:.1} GB"),
+                "context {ctx}"
+            );
+            assert_eq!(row.spans[1].style.fg, Some(color), "context {ctx}");
+        }
+    }
 
     #[test]
     fn model_viewport_matches_full_table_navigation_and_resize() {
