@@ -922,35 +922,14 @@ fn plan_family_with(
         .zip(ranking.precisions)
         .filter(|(_, precision)| precision_pin.is_none_or(|pin| pin == *precision))
         .map(|(fit, precision)| {
-            // A pipeline-parallel fit reports one stage's pool, which holds
-            // only that stage's share of the weights. Charging the whole
-            // model against it would leave no KV budget, so size each stage.
-            let concurrency = match (fit.tp_size, fit.pp_size) {
-                (Some(tp), Some(pp)) if pp > 1 => {
-                    crate::concurrency::estimate_pipeline_concurrency(
-                        &fit.model,
-                        fit.memory_available_gb,
-                        &fit.best_quant,
-                        kv,
-                        contexts,
-                        context_limit,
-                        tp,
-                        pp,
-                    )
-                }
-                // One stage. A TP group wider than the model's KV heads
-                // keeps several copies of each session's KV cache.
-                _ => crate::concurrency::estimate_tensor_parallel_concurrency(
-                    &fit.model,
-                    fit.memory_available_gb,
-                    &fit.best_quant,
-                    kv,
-                    contexts,
-                    fit.run_mode,
-                    context_limit,
-                    fit.tp_size.unwrap_or(1),
-                ),
-            };
+            let concurrency = crate::concurrency::estimate_fit_concurrency(
+                &fit,
+                system,
+                &fit.best_quant,
+                kv,
+                contexts,
+                context_limit,
+            );
             PlannedVariant {
                 precision,
                 fit,

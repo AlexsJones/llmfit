@@ -1022,6 +1022,39 @@ mod tests {
         assert_eq!(models[0].name, "model-x");
     }
 
+    #[tokio::test]
+    async fn cluster_concurrency_includes_kv_copies_in_the_user_limit() {
+        let specs = SystemSpecs {
+            cluster_mode: true,
+            cluster_node_count: 1,
+            cluster_node_gpu_counts: vec![4],
+            gpu_count: 4,
+            gpu_vram_gb: Some(24.0),
+            total_gpu_vram_gb: Some(96.0),
+            unified_memory: false,
+            ..unified_specs()
+        };
+        let output = server_with(specs, None)
+            .estimate_concurrency(Parameters(EstimateConcurrencyParams {
+                model: "Qwen/Qwen3.5-35B-A3B-GPTQ-Int4".to_string(),
+                quant: None,
+                kv_quant: None,
+                context: None,
+                users: Some(40),
+            }))
+            .await
+            .expect("estimate");
+        let json: Value = serde_json::from_str(&output).unwrap();
+        // Two KV heads on four ranks cost 2.5 GiB per session, not 1.25.
+        let ladder = json["estimate"]["ladder"].as_array().unwrap();
+        let slot = ladder
+            .iter()
+            .find(|s| s["requested_context"] == 65536)
+            .unwrap();
+        assert_eq!(slot["per_session_kv_gb"], 2.5);
+        assert_eq!(json["max_context_for_target"], 32768);
+    }
+
     #[test]
     fn estimate_concurrency_reports_the_ladder_and_tool_errors() {
         let server = server_with(unified_specs(), None);

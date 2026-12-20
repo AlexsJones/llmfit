@@ -206,7 +206,21 @@ pub fn estimate_fit_concurrency(
             1.0,
         );
     }
-    estimate_concurrency(
+    let tp = fit.tp_size.unwrap_or(1);
+    // A pipeline fit reports the memory pool of one stage.
+    if let Some(pp) = fit.pp_size.filter(|&pp| pp > 1) {
+        return estimate_pipeline_concurrency(
+            model,
+            pool_gb,
+            quant,
+            kv,
+            contexts,
+            context_cap,
+            tp,
+            pp,
+        );
+    }
+    estimate_tensor_parallel_concurrency(
         model,
         pool_gb,
         quant,
@@ -214,6 +228,7 @@ pub fn estimate_fit_concurrency(
         contexts,
         fit.run_mode,
         context_cap,
+        tp,
     )
 }
 
