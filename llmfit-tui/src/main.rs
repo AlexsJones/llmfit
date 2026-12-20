@@ -1198,6 +1198,22 @@ AGENT USAGE:
         /// With --share, skip the confirmation prompt
         #[arg(long)]
         yes: bool,
+
+        /// With --cluster: the tensor-parallel size the endpoint was
+        /// started with. vLLM does not report it, so without this the
+        /// result records the layout llmfit plans for the model.
+        #[arg(long, value_name = "N", conflicts_with_all = ["all", "quality", "routing", "tool_calls"], value_parser = clap::value_parser!(u32).range(1..))]
+        tp: Option<u32>,
+
+        /// With --cluster: the pipeline-parallel size the endpoint was
+        /// started with (default 1 when --tp is given)
+        #[arg(long, value_name = "N", requires = "tp", value_parser = clap::value_parser!(u32).range(1..))]
+        pp: Option<u32>,
+
+        /// With --cluster: what links the nodes, recorded with the result
+        /// (e.g. "400GbE RoCE")
+        #[arg(long, value_name = "TEXT", conflicts_with_all = ["quality", "routing", "tool_calls"])]
+        interconnect: Option<String>,
     },
 
     /// Manage remote GPU cluster configuration
@@ -4093,6 +4109,100 @@ fn truncate_str(s: &str, max: usize) -> String {
     }
 }
 
+/// What `llmfit --cluster bench` was told about how the endpoint is served.
+#[derive(Debug, Clone, Default)]
+struct ClusterBenchArgs {
+    /// `--tp` and `--pp` (1 when only `--tp` was given).
+    layout: Option<llmfit_core::benchmarks::ServingLayout>,
+    interconnect: Option<String>,
+}
+
+impl ClusterBenchArgs {
+    fn is_empty(&self) -> bool {
+        self.layout.is_none() && self.interconnect.is_none()
+    }
+
+    /// Check what the user typed, so a bad value stops the run before any
+    /// endpoint or GitHub is contacted instead of being dropped or cut short
+    /// when the result is stored.
+    fn validate(&self) -> Result<(), String> {
+        if let Some(label) = &self.interconnect {
+            let len = label.trim().chars().count();
+            if len == 0 {
+                return Err("--interconnect must not be empty".to_string());
+            }
+            if len > share::MAX_INTERCONNECT_LEN {
+                return Err(format!(
+                    "--interconnect must be at most {} characters",
+                    share::MAX_INTERCONNECT_LEN
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A declared layout places one model on `tp x pp` GPUs, so it cannot
+    /// ask for more than the cluster has. The community validator refuses
+    /// such a result; say so before benchmarking instead of after sharing.
+    fn check_against(&self, specs: &SystemSpecs) -> Result<(), String> {
+        let Some(layout) = self.layout else {
+            return Ok(());
+        };
+        let needed = u64::from(layout.tp_size) * u64::from(layout.pp_size);
+        if needed > u64::from(specs.gpu_count) {
+            return Err(format!(
+                "{} needs {needed} GPUs but the cluster has {}",
+                layout.label(),
+                specs.gpu_count
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A cluster result describes a model served across the cluster's GPUs.
+/// Ollama serves from one machine, so a run against it cannot be recorded
+/// against the cluster.
+const CLUSTER_NOT_OLLAMA: &str = "`llmfit --cluster bench` records results against the cluster, and Ollama serves from one machine. Run `llmfit bench` without --cluster on that machine instead.";
+
+/// The layout `--cluster` plans for the catalog model a provider tag names.
+/// `None` when the tag matches no catalog model or the model gets no layout.
+fn planned_layout(
+    model_tag: &str,
+    models: &[llmfit_core::models::LlmModel],
+    specs: &SystemSpecs,
+) -> Option<llmfit_core::benchmarks::ServingLayout> {
+    models
+        .iter()
+        .find(|m| llmfit_core::providers::tag_matches_model(model_tag, &m.name))
+        .and_then(|m| ModelFit::analyze(m, specs).serving_layout())
+}
+
+/// The context stored with results benchmarked against a cluster: the layout
+/// the user declared, or else the one llmfit plans for each model.
+fn cluster_bench_context(
+    results: &[bench::BenchResult],
+    specs: &SystemSpecs,
+    args: &ClusterBenchArgs,
+    from_kubernetes: bool,
+) -> share::BenchContext {
+    let db = (args.layout.is_none()).then(ModelDatabase::new);
+    share::BenchContext {
+        interconnect: args.interconnect.clone(),
+        discovery: from_kubernetes.then(|| "kubernetes".to_string()),
+        layouts: results
+            .iter()
+            .map(|r| match args.layout {
+                Some(layout) => Some((layout, share::LayoutSource::Declared)),
+                None => db
+                    .as_ref()
+                    .and_then(|db| planned_layout(&r.model, db.get_all_models(), specs))
+                    .map(|layout| (layout, share::LayoutSource::Planned)),
+            })
+            .collect(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_bench(
     model: Option<String>,
@@ -4103,8 +4213,33 @@ fn run_bench(
     json: bool,
     share_opts: Option<share::ShareOptions>,
     overrides: &HardwareOverrides,
+    cluster_args: &ClusterBenchArgs,
 ) {
     let runs = runs as usize;
+
+    if !cluster_args.is_empty() && !overrides.use_cluster {
+        eprintln!(
+            "Error: --tp, --pp and --interconnect describe a cluster; run `llmfit --cluster bench ...` to record results against the saved cluster config."
+        );
+        std::process::exit(1);
+    }
+    if let Err(e) = cluster_args.validate() {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+    // An explicit `--provider ollama` is refused here, before `--share`
+    // starts GitHub authentication; an auto-detected one after the target
+    // is resolved.
+    if overrides.use_cluster && provider.eq_ignore_ascii_case("ollama") {
+        eprintln!("Error: {CLUSTER_NOT_OLLAMA}");
+        std::process::exit(1);
+    }
+    if cluster_args.layout.is_some()
+        && let Err(e) = cluster_args.check_against(&detect_specs(overrides))
+    {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
 
     // With --share, resolve and verify GitHub credentials up front so a
     // missing or expired token surfaces before minutes of benchmarking.
@@ -4121,7 +4256,17 @@ fn run_bench(
 
     // --all mode: discover and bench every available model
     if all {
-        let targets = bench::discover_all_targets();
+        let mut targets = bench::discover_all_targets();
+        if overrides.use_cluster {
+            let found = targets.len();
+            targets.retain(|t| !matches!(t, bench::BenchTarget::Ollama { .. }));
+            let skipped = found - targets.len();
+            if skipped > 0 {
+                eprintln!(
+                    "  Skipping {skipped} Ollama model(s): Ollama serves from one machine, so its results cannot be recorded against the cluster."
+                );
+            }
+        }
         if targets.is_empty() {
             eprintln!(
                 "No providers or models found. Start Ollama, vLLM, Ferrum, LM Studio, MLX, or llama-server first."
@@ -4182,7 +4327,12 @@ fn run_bench(
             });
             println!("{}", serde_json::to_string_pretty(&json_out).unwrap());
         }
-        store_bench_results(&results, overrides, share_opts.is_none());
+        store_bench_results(
+            &results,
+            &detect_specs(overrides),
+            share_opts.is_none(),
+            cluster_args,
+        );
         if let Some(opts) = share_opts {
             share_pending_cli(&opts, share_token);
         }
@@ -4196,6 +4346,10 @@ fn run_bench(
         url_override,
         &format!("{} bench", provider.to_lowercase()),
     );
+    if overrides.use_cluster && matches!(target, bench::BenchTarget::Ollama { .. }) {
+        eprintln!("Error: {CLUSTER_NOT_OLLAMA}");
+        std::process::exit(1);
+    }
 
     if !json {
         println!();
@@ -4219,13 +4373,20 @@ fn run_bench(
 
     match result {
         Ok(r) => {
+            if !json {
+                r.display();
+            }
+            let specs = detect_specs(overrides);
             if json {
                 let json_out = serde_json::json!({ "result": r });
                 println!("{}", serde_json::to_string_pretty(&json_out).unwrap());
-            } else {
-                r.display();
             }
-            store_bench_results(std::slice::from_ref(&r), overrides, share_opts.is_none());
+            store_bench_results(
+                std::slice::from_ref(&r),
+                &specs,
+                share_opts.is_none(),
+                cluster_args,
+            );
             if let Some(opts) = share_opts {
                 share_pending_cli(&opts, share_token);
             }
@@ -4239,12 +4400,44 @@ fn run_bench(
 
 /// Record successful benchmark results in the local store. With `hint`, tells
 /// the user where they went and how to contribute them later.
-fn store_bench_results(results: &[bench::BenchResult], overrides: &HardwareOverrides, hint: bool) {
+fn store_bench_results(
+    results: &[bench::BenchResult],
+    specs: &SystemSpecs,
+    hint: bool,
+    cluster_args: &ClusterBenchArgs,
+) {
     if results.is_empty() {
         return;
     }
-    let specs = detect_specs(overrides);
-    match share::store_local(results, &specs) {
+    let context = if specs.cluster_mode {
+        let from_kubernetes = ClusterConfig::load()
+            .ok()
+            .flatten()
+            .is_some_and(|cfg| cfg.is_from_kubernetes());
+        let context = cluster_bench_context(results, specs, cluster_args, from_kubernetes);
+        if hint {
+            for (r, layout) in results.iter().zip(&context.layouts) {
+                match layout {
+                    Some((layout, share::LayoutSource::Declared)) => {
+                        eprintln!("  {}: recorded at {}.", r.model, layout.label())
+                    }
+                    Some((layout, share::LayoutSource::Planned)) => eprintln!(
+                        "  {}: recorded at {}, the layout llmfit plans for it. vLLM does not report its layout; pass --tp/--pp if the endpoint was started differently.",
+                        r.model,
+                        layout.label()
+                    ),
+                    None => eprintln!(
+                        "  {}: no layout recorded (not a catalog model llmfit can plan), so this result will not calibrate cluster estimates. Pass --tp/--pp to record one.",
+                        r.model
+                    ),
+                }
+            }
+        }
+        context
+    } else {
+        share::BenchContext::default()
+    };
+    match share::store_local_with_context(results, specs, &context) {
         Ok(_) => {
             if hint {
                 let pending = share::pending_benchmarks().len();
@@ -5227,12 +5420,11 @@ fn main() {
                     context_limit,
                     config.as_ref(),
                 );
-                let measured = llmfit_core::benchmarks::measured_tps_for(
-                    &specs,
-                    &fit.model.name,
-                    &fit.best_quant,
-                );
+                // Your own runs, then community runs, then presets, as the
+                // fit table reports them.
+                let measured = llmfit_core::analysis::measured_for_fit(&fit, &specs);
                 fit.set_measured_tps(measured);
+                fit.refresh_estimate_confidence();
                 if cli.json {
                     display::display_json_fits(&specs, &[fit], cli.codes);
                 } else {
@@ -5449,8 +5641,13 @@ fn main() {
                 share,
                 dry_run,
                 yes,
+                tp,
+                pp,
+                interconnect,
             } => {
                 // No model/flags → launch bench TUI view
+                // The layout flags describe a benchmark run, which the TUI
+                // view would drop: bench the auto-detected model instead.
                 let is_bare = bench_is_bare(
                     model.is_none(),
                     all,
@@ -5459,7 +5656,8 @@ fn main() {
                     routing,
                     tool_calls,
                     share,
-                );
+                ) && tp.is_none()
+                    && interconnect.is_none();
                 if is_bare {
                     if let Err(e) = run_tui_bench(&overrides, context_limit, cli.api_key) {
                         eprintln!("Error running bench TUI: {}", e);
@@ -5495,7 +5693,21 @@ fn main() {
                         assume_yes: yes,
                     });
                     run_bench(
-                        model, &provider, url, runs, all, json, share_opts, &overrides,
+                        model,
+                        &provider,
+                        url,
+                        runs,
+                        all,
+                        json,
+                        share_opts,
+                        &overrides,
+                        &ClusterBenchArgs {
+                            layout: tp.map(|tp_size| llmfit_core::benchmarks::ServingLayout {
+                                tp_size,
+                                pp_size: pp.unwrap_or(1),
+                            }),
+                            interconnect,
+                        },
                     );
                 }
             }
@@ -5548,6 +5760,51 @@ mod tests {
     }
 
     use super::*;
+
+    /// A declared layout is recorded for the result as given; nothing is
+    /// planned and the catalog is not consulted.
+    #[test]
+    fn cluster_bench_context_records_a_declared_layout() {
+        let layout = llmfit_core::benchmarks::ServingLayout {
+            tp_size: 8,
+            pp_size: 2,
+        };
+        let result = bench::BenchResult {
+            model: "not-in-any-catalog".to_string(),
+            provider: "vllm".to_string(),
+            runs: vec![],
+            summary: bench::BenchSummary {
+                num_runs: 1,
+                avg_ttft_ms: None,
+                avg_tps: 10.0,
+                min_tps: 10.0,
+                max_tps: 10.0,
+                avg_total_ms: 1.0,
+                avg_output_tokens: 1.0,
+            },
+        };
+        let specs = ClusterConfig::from_nodes("10.0.0.1", Vec::new()).to_system_specs();
+        let declared = cluster_bench_context(
+            std::slice::from_ref(&result),
+            &specs,
+            &ClusterBenchArgs {
+                layout: Some(layout),
+                interconnect: Some("400GbE".to_string()),
+            },
+            true,
+        );
+        assert_eq!(
+            declared.layouts,
+            vec![Some((layout, share::LayoutSource::Declared))]
+        );
+        assert_eq!(declared.discovery.as_deref(), Some("kubernetes"));
+        assert_eq!(declared.interconnect.as_deref(), Some("400GbE"));
+
+        // With no declared layout, a model llmfit cannot plan records none.
+        let planned = cluster_bench_context(&[result], &specs, &ClusterBenchArgs::default(), false);
+        assert_eq!(planned.layouts, vec![None]);
+        assert_eq!(planned.discovery, None);
+    }
     use llmfit_core::fit::{FitLevel, InferenceRuntime, RunMode, ScoreComponents};
     use llmfit_core::models::LlmModel;
     use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};

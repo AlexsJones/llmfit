@@ -1645,10 +1645,15 @@ impl App {
                         Some(&calc_config),
                     );
                     fit.installed = installed.is_installed(m);
+                    let layout = fit.serving_layout();
                     let measured = local_index
                         .as_ref()
-                        .and_then(|idx| idx.lookup(&m.name))
-                        .or_else(|| community_index.as_ref().and_then(|idx| idx.lookup(&m.name)))
+                        .and_then(|idx| idx.lookup(&m.name, layout))
+                        .or_else(|| {
+                            community_index
+                                .as_ref()
+                                .and_then(|idx| idx.lookup(&m.name, layout))
+                        })
                         .or_else(|| {
                             measured_index
                                 .as_ref()
@@ -3109,7 +3114,7 @@ impl App {
         // stored runs won't match, so simulated estimates stay untouched.
         if let Some(idx) = llmfit_core::share::LocalBenchIndex::load(&self.specs) {
             for fit in &mut self.all_fits {
-                if let Some(m) = idx.lookup(&fit.model.name) {
+                if let Some(m) = idx.lookup(&fit.model.name, fit.serving_layout()) {
                     fit.set_measured_tps(Some(m));
                 }
             }
@@ -3123,9 +3128,7 @@ impl App {
     /// "llmfit community"). Skipped while browsing a hardware preset other
     /// than this machine.
     pub fn merge_local_bench_rows(&mut self) {
-        use llmfit_core::benchmarks::{
-            LeaderboardEngine, LeaderboardEntry, LeaderboardModel, LeaderboardUser,
-        };
+        use llmfit_core::benchmarks::LeaderboardEntry;
 
         self.bench_entries
             .retain(|e| !e.id.starts_with("local:") && !e.id.starts_with("community:"));
@@ -3133,69 +3136,11 @@ impl App {
             return;
         }
 
-        fn pinned_row(
-            id: String,
-            who: &str,
-            model: &str,
-            provider: &str,
-            tps: Option<f64>,
-            ttft: Option<f64>,
-        ) -> LeaderboardEntry {
-            LeaderboardEntry {
-                id,
-                tok_s_out: tps,
-                tok_s_total: None,
-                ttft_ms: ttft,
-                context_length: None,
-                batch_size: None,
-                peak_vram_gb: None,
-                notes: None,
-                model: Some(LeaderboardModel {
-                    hf_id: model.to_string(),
-                    display_name: None,
-                    family: None,
-                    params: None,
-                    is_mo_e: None,
-                }),
-                hardware: None,
-                engine: Some(LeaderboardEngine {
-                    engine_name: provider.to_string(),
-                    engine_version: None,
-                    quantization: String::new(),
-                    backend: None,
-                }),
-                engine_flags: None,
-                user: Some(LeaderboardUser {
-                    username: Some(who.to_string()),
-                    verified: None,
-                }),
-            }
-        }
-
-        let mut local: Vec<LeaderboardEntry> = Vec::new();
         let stores = [
             ("you (local)", llmfit_core::share::pending_benchmarks()),
             ("you (shared)", llmfit_core::share::shared_benchmarks()),
         ];
-        for (who, stored) in &stores {
-            for s in stored {
-                let Some(results) = s.payload["results"].as_array() else {
-                    continue;
-                };
-                for (i, r) in results.iter().enumerate() {
-                    local.push(pinned_row(
-                        format!("local:{}:{i}", s.path.display()),
-                        who,
-                        r["model"].as_str().unwrap_or("?"),
-                        r["provider"].as_str().unwrap_or(""),
-                        r["avgTps"].as_f64(),
-                        r["avgTtftMs"].as_f64(),
-                    ));
-                }
-            }
-        }
-        // Newest first, pinned above the fetched leaderboard.
-        local.reverse();
+        let mut local = local_pinned_rows(&stores, self.specs.cluster_mode);
 
         // Embedded community submissions with matching CPU and GPU. Place them below your
         // own rows. Your shared runs also live in the embedded data, so skip
@@ -7015,6 +6960,82 @@ impl App {
     }
 }
 
+/// One row pinned above the fetched leaderboard.
+fn pinned_row(
+    id: String,
+    who: &str,
+    model: &str,
+    provider: &str,
+    tps: Option<f64>,
+    ttft: Option<f64>,
+) -> llmfit_core::benchmarks::LeaderboardEntry {
+    use llmfit_core::benchmarks::{
+        LeaderboardEngine, LeaderboardEntry, LeaderboardModel, LeaderboardUser,
+    };
+    LeaderboardEntry {
+        id,
+        tok_s_out: tps,
+        tok_s_total: None,
+        ttft_ms: ttft,
+        context_length: None,
+        batch_size: None,
+        peak_vram_gb: None,
+        notes: None,
+        model: Some(LeaderboardModel {
+            hf_id: model.to_string(),
+            display_name: None,
+            family: None,
+            params: None,
+            is_mo_e: None,
+        }),
+        hardware: None,
+        engine: Some(LeaderboardEngine {
+            engine_name: provider.to_string(),
+            engine_version: None,
+            quantization: String::new(),
+            backend: None,
+        }),
+        engine_flags: None,
+        user: Some(LeaderboardUser {
+            username: Some(who.to_string()),
+            verified: None,
+        }),
+    }
+}
+
+/// The user's stored runs as pinned leaderboard rows, newest first. A run
+/// recorded against a cluster is pinned only in cluster mode, and a
+/// single-machine run only outside it, so the two never share a leaderboard.
+fn local_pinned_rows(
+    stores: &[(&str, Vec<llmfit_core::share::StoredBenchmark>)],
+    cluster_mode: bool,
+) -> Vec<llmfit_core::benchmarks::LeaderboardEntry> {
+    let mut local = Vec::new();
+    for (who, stored) in stores {
+        for s in stored {
+            if s.is_cluster_run() != cluster_mode {
+                continue;
+            }
+            let Some(results) = s.payload["results"].as_array() else {
+                continue;
+            };
+            for (i, r) in results.iter().enumerate() {
+                local.push(pinned_row(
+                    format!("local:{}:{i}", s.path.display()),
+                    who,
+                    r["model"].as_str().unwrap_or("?"),
+                    r["provider"].as_str().unwrap_or(""),
+                    r["avgTps"].as_f64(),
+                    r["avgTtftMs"].as_f64(),
+                ));
+            }
+        }
+    }
+    // Newest first, pinned above the fetched leaderboard.
+    local.reverse();
+    local
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10512,5 +10533,35 @@ mod tests {
         assert!(app.cluster_plan_variants().is_empty());
         let error = app.cluster_plan_error.clone().unwrap_or_default();
         assert!(error.contains("names several different models"), "{error}");
+    }
+
+    // Ported from #1240 (Michael J. Jabbour).
+    #[test]
+    fn local_pinned_rows_keep_cluster_and_single_machine_runs_apart() {
+        let stored = |name: &str, cluster: bool| {
+            let mut hardware = serde_json::json!({ "cpu": "Test CPU", "gpuCount": 2 });
+            if cluster {
+                hardware["cluster"] = serde_json::json!({ "nodeCount": 2, "gpusPerNode": [1, 1] });
+            }
+            llmfit_core::share::StoredBenchmark {
+                path: std::path::PathBuf::from(format!("{name}.json")),
+                payload: serde_json::json!({
+                    "hardware": hardware,
+                    "results": [{ "model": name, "provider": "vllm", "avgTps": 10.0 }]
+                }),
+            }
+        };
+        let stores = [(
+            "you (local)",
+            vec![stored("single", false), stored("cluster", true)],
+        )];
+        let models = |cluster_mode: bool| -> Vec<String> {
+            local_pinned_rows(&stores, cluster_mode)
+                .iter()
+                .map(|row| row.hf_id().to_string())
+                .collect()
+        };
+        assert_eq!(models(false), vec!["single"]);
+        assert_eq!(models(true), vec!["cluster"]);
     }
 }
