@@ -1591,6 +1591,16 @@ impl App {
         )
     }
 
+    /// The model catalog. Custom models and the `llmfit update` cache are
+    /// user state, so without it only the embedded catalog is loaded.
+    fn model_database(persist_user_state: bool) -> ModelDatabase {
+        if persist_user_state {
+            ModelDatabase::new()
+        } else {
+            ModelDatabase::embedded()
+        }
+    }
+
     fn build_with_persisted(
         specs: SystemSpecs,
         context_limit: Option<u32>,
@@ -1601,12 +1611,7 @@ impl App {
         persist_user_state: bool,
     ) -> Self {
         let real_specs = specs.clone();
-        // Custom models and the `llmfit update` cache are user state too.
-        let db = if persist_user_state {
-            ModelDatabase::new()
-        } else {
-            ModelDatabase::embedded()
-        };
+        let db = Self::model_database(persist_user_state);
 
         // Detect llama.cpp synchronously (local filesystem check, fast)
         let mut llamacpp = LlamaCppProvider::new();
@@ -3596,7 +3601,10 @@ impl App {
             Some(c) => vec![c],
             None => llmfit_core::concurrency::DEFAULT_CONTEXT_LADDER.to_vec(),
         };
-        let db = self.cluster_plan_db.get_or_insert_with(ModelDatabase::new);
+        let persist_user_state = self.persist_user_state;
+        let db = self
+            .cluster_plan_db
+            .get_or_insert_with(|| Self::model_database(persist_user_state));
         // The page's context setting, capped by the launch `--max-context`
         // as `cluster plan` caps `--context`.
         let fit_context = match (self.cluster_plan_context, self.context_limit) {
@@ -3830,7 +3838,10 @@ impl App {
         self.cluster_plan_family_active = true;
         self.cluster_plan_focus = ClusterPlanField::Models;
         if self.cluster_plan_names.is_empty() {
-            let db = self.cluster_plan_db.get_or_insert_with(ModelDatabase::new);
+            let persist_user_state = self.persist_user_state;
+            let db = self
+                .cluster_plan_db
+                .get_or_insert_with(|| Self::model_database(persist_user_state));
             self.cluster_plan_names = llmfit_core::family::FamilyIndex::new(db.get_all_models());
         }
         self.cluster_plan_refresh_suggestions();
@@ -5307,7 +5318,7 @@ impl App {
     /// simulation can't quietly drop the `--profile` or advanced-config
     /// parameters the visible numbers were built from (issue #969).
     fn rebuild_fits(&mut self) {
-        let db = ModelDatabase::new();
+        let db = Self::model_database(self.persist_user_state);
 
         self.backend_hidden_count =
             llmfit_core::analysis::backend_hidden_count(db.get_all_models(), &self.specs);
@@ -7515,7 +7526,7 @@ mod tests {
     /// too rather than only in the CLI's `build_fits` (issue #969, problem 3).
     #[test]
     fn tui_sweep_excludes_sanitization_demoted_entries() {
-        let db = ModelDatabase::new();
+        let db = ModelDatabase::embedded();
         let demoted: std::collections::HashSet<&str> = db
             .get_all_models()
             .iter()

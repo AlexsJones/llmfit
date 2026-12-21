@@ -8246,7 +8246,7 @@ mod tests {
         };
         let specs = llmfit_core::cluster::ClusterConfig::from_nodes("10.0.0.1", vec![node])
             .to_system_specs();
-        let db = llmfit_core::models::ModelDatabase::new();
+        let db = llmfit_core::models::ModelDatabase::embedded();
         let base = ModelFit::analyze(&db.get_all_models()[0], &specs);
         let mut refused = base.clone();
         refused.fit_level = FitLevel::TooTight;
