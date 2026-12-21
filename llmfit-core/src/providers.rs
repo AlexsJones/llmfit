@@ -86,22 +86,36 @@ fn ollama_url_from(raw: Option<&str>) -> String {
     explicit_ollama_host(raw).unwrap_or_else(|| "http://localhost:11434".to_string())
 }
 
+static OLLAMA_HOST_WARNING: std::sync::Once = std::sync::Once::new();
+static LMSTUDIO_HOST_WARNING: std::sync::Once = std::sync::Once::new();
+
+/// Print a configuration warning the first time only. The TUI resolves these
+/// URLs again each time its bench view looks for models, and a line on stderr
+/// then lands on top of the screen.
+fn warn_once(once: &std::sync::Once, message: &str) {
+    once.call_once(|| eprintln!("{message}"));
+}
+
 /// `OLLAMA_HOST` as a client base URL: the scheme added when missing. `None`
 /// (with a warning) when it cannot be used: an unsupported scheme, or a
 /// wildcard bind address such as `0.0.0.0`.
 fn explicit_ollama_host(raw: Option<&str>) -> Option<String> {
     let raw = raw?;
     let Some(normalized) = normalize_ollama_host(raw) else {
-        eprintln!(
-            "Warning: could not parse OLLAMA_HOST='{}'. Expected host:port or http(s)://host:port",
-            raw
+        warn_once(
+            &OLLAMA_HOST_WARNING,
+            &format!(
+                "Warning: could not parse OLLAMA_HOST='{raw}'. Expected host:port or http(s)://host:port"
+            ),
         );
         return None;
     };
     if is_wildcard_bind_address(&normalized) {
-        eprintln!(
-            "Warning: OLLAMA_HOST='{}' is a wildcard bind address; falling back to localhost.",
-            raw
+        warn_once(
+            &OLLAMA_HOST_WARNING,
+            &format!(
+                "Warning: OLLAMA_HOST='{raw}' is a wildcard bind address; falling back to localhost."
+            ),
         );
         return None;
     }
@@ -323,12 +337,17 @@ pub struct OllamaInstalledSnapshot {
 
 impl OllamaModel {
     /// Whether this entry is a cloud-hosted model rather than a local install.
-    /// Ollama surfaces cloud models with a `-cloud` tag suffix (e.g.
-    /// `qwen3-coder:480b-cloud`) and a zero on-disk size.
     fn is_cloud(&self) -> bool {
-        let tag = self.name.rsplit(':').next().unwrap_or("");
-        tag.ends_with("-cloud") || self.size == 0
+        is_ollama_cloud_model(&self.name, self.size)
     }
+}
+
+/// Whether an `/api/tags` entry is a cloud-hosted model. Ollama surfaces
+/// cloud models with a `-cloud` tag suffix (e.g. `qwen3-coder:480b-cloud`)
+/// and a zero on-disk size.
+pub(crate) fn is_ollama_cloud_model(name: &str, size: u64) -> bool {
+    let tag = name.rsplit(':').next().unwrap_or("");
+    tag.ends_with("-cloud") || size == 0
 }
 
 /// The tag Ollama resolves when a model is pulled without one.
@@ -2816,10 +2835,12 @@ pub fn lmstudio_url() -> String {
         .and_then(|raw| {
             let normalized = normalize_lmstudio_host(&raw);
             if normalized.is_none() {
-                eprintln!(
-                    "Warning: could not parse LMSTUDIO_HOST='{}'. \
-                     Expected host:port or http(s)://host:port",
-                    raw
+                warn_once(
+                    &LMSTUDIO_HOST_WARNING,
+                    &format!(
+                        "Warning: could not parse LMSTUDIO_HOST='{raw}'. \
+                         Expected host:port or http(s)://host:port"
+                    ),
                 );
             }
             normalized

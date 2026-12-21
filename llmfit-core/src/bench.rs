@@ -414,6 +414,32 @@ pub enum BenchTarget {
     LmStudio { url: String, model: String },
 }
 
+impl BenchTarget {
+    /// Provider label, as stored in benchmark results.
+    pub fn provider(&self) -> &'static str {
+        match self {
+            BenchTarget::Ollama { .. } => "ollama",
+            BenchTarget::VLlm { .. } => "vllm",
+            BenchTarget::Ferrum { .. } => "ferrum",
+            BenchTarget::Mlx { .. } => "mlx",
+            BenchTarget::LlamaCpp { .. } => "llamacpp",
+            BenchTarget::LmStudio { .. } => "lmstudio",
+        }
+    }
+
+    /// Model id, as the provider reports it.
+    pub fn model(&self) -> &str {
+        match self {
+            BenchTarget::Ollama { model, .. }
+            | BenchTarget::VLlm { model, .. }
+            | BenchTarget::Ferrum { model, .. }
+            | BenchTarget::Mlx { model, .. }
+            | BenchTarget::LlamaCpp { model, .. }
+            | BenchTarget::LmStudio { model, .. } => model,
+        }
+    }
+}
+
 /// Benchmark a discovered target while preserving its provider attribution.
 pub fn benchmark_target(
     target: &BenchTarget,
@@ -731,16 +757,28 @@ pub fn auto_detect_target(model_hint: Option<&str>) -> Result<BenchTarget, Strin
 
 /// Discover all available models across all providers.
 pub fn discover_all_targets() -> Vec<BenchTarget> {
+    discover_targets(true)
+}
+
+/// Discover the models that run on this machine: `discover_all_targets`
+/// without Ollama's cloud-hosted models, which say nothing about the local
+/// hardware.
+pub fn discover_local_targets() -> Vec<BenchTarget> {
+    discover_targets(false)
+}
+
+fn discover_targets(ollama_cloud: bool) -> Vec<BenchTarget> {
     let ollama_url = crate::providers::ollama_bench_url();
     let llama_url = llamacpp_url();
     let mlx_url =
         std::env::var("MLX_LM_HOST").unwrap_or_else(|_| "http://localhost:8080".to_string());
-    discover_all_targets_at(
+    discover_targets_at(
         &openai_bench_urls(),
         &ollama_url,
         &lmstudio_url(),
         &llama_url,
         &mlx_url,
+        ollama_cloud,
     )
 }
 
@@ -753,17 +791,18 @@ fn identified_openai_claims_url(targets: &[BenchTarget], candidate_url: &str) ->
     })
 }
 
-fn discover_all_targets_at(
+fn discover_targets_at(
     openai_urls: &[String],
     ollama_url: &str,
     lmstudio_url: &str,
     llama_url: &str,
     mlx_url: &str,
+    ollama_cloud: bool,
 ) -> Vec<BenchTarget> {
     let mut targets = discover_openai_targets(openai_urls);
 
     // Check Ollama
-    if let Ok(models) = list_ollama_models(ollama_url) {
+    if let Ok(models) = list_ollama_models(ollama_url, ollama_cloud) {
         for model in models {
             targets.push(BenchTarget::Ollama {
                 url: ollama_url.to_string(),
@@ -858,7 +897,8 @@ fn list_lmstudio_models(base_url: &str) -> Option<Vec<String>> {
     .map(lmstudio_loaded_models)
 }
 
-fn list_ollama_models(base_url: &str) -> Result<Vec<String>, String> {
+/// Tags Ollama lists; `include_cloud` keeps its cloud-hosted models.
+fn list_ollama_models(base_url: &str, include_cloud: bool) -> Result<Vec<String>, String> {
     let url = format!("{}/api/tags", base_url);
     let resp = ureq::get(&url)
         .config()
@@ -874,10 +914,17 @@ fn list_ollama_models(base_url: &str) -> Result<Vec<String>, String> {
     #[derive(serde::Deserialize)]
     struct M {
         name: String,
+        #[serde(default)]
+        size: u64,
     }
 
     let tags: Tags = resp.into_body().read_json().map_err(|e| format!("{}", e))?;
-    Ok(tags.models.into_iter().map(|m| m.name).collect())
+    Ok(tags
+        .models
+        .into_iter()
+        .filter(|m| include_cloud || !crate::providers::is_ollama_cloud_model(&m.name, m.size))
+        .map(|m| m.name)
+        .collect())
 }
 
 /// Detect model from a given base URL (OpenAI-compatible /v1/models).
@@ -1407,24 +1454,57 @@ mod tests {
         }];
 
         assert_eq!(
-            discover_all_targets_at(
+            discover_targets_at(
                 &openai_urls,
                 &ferrum_url,
                 &ferrum_url,
                 &localhost_url,
-                &ipv6_url
+                &ipv6_url,
+                true
             ),
             expected
         );
         assert_eq!(
-            discover_all_targets_at(
+            discover_targets_at(
                 &openai_urls,
                 &ferrum_url,
                 &ferrum_url,
                 &ipv6_url,
-                &localhost_url
+                &localhost_url,
+                true
             ),
             expected
+        );
+    }
+
+    #[test]
+    fn local_discovery_leaves_out_ollama_cloud_models() {
+        // A cloud model has a `-cloud` tag or no size on disk.
+        let url = serve_fixture(
+            r#"{"models":[
+                {"name":"llama3.1:8b","size":4700000000},
+                {"name":"qwen3-coder:480b-cloud","size":0},
+                {"name":"mystery:latest","size":0}
+            ]}"#,
+        );
+        let none = "http://127.0.0.1:1";
+        let ollama = |model: &str| BenchTarget::Ollama {
+            url: url.clone(),
+            model: model.to_string(),
+        };
+
+        assert_eq!(
+            discover_targets_at(&[], &url, none, none, none, false),
+            vec![ollama("llama3.1:8b")]
+        );
+        // `llmfit bench --all` still lists them.
+        assert_eq!(
+            discover_targets_at(&[], &url, none, none, none, true),
+            vec![
+                ollama("llama3.1:8b"),
+                ollama("qwen3-coder:480b-cloud"),
+                ollama("mystery:latest")
+            ]
         );
     }
 
@@ -1433,7 +1513,7 @@ mod tests {
         let url = serve_fixture(LM_STUDIO_MODELS_FIXTURE);
 
         assert_eq!(
-            discover_all_targets_at(&[], &url, &url, &url, &url),
+            discover_targets_at(&[], &url, &url, &url, &url, true),
             vec![BenchTarget::LmStudio {
                 url: url.clone(),
                 model: "qwen3-1.7b-mlx".to_string(),
@@ -1601,6 +1681,62 @@ mod tests {
         };
         let summary = BenchSummary::from_runs(&[no_duration, zero_duration, run]);
         assert_eq!(serde_json::to_value(summary).unwrap()["avg_ttft_ms"], 8.5);
+    }
+
+    #[test]
+    fn quality_generate_uses_the_api_of_the_target() {
+        let request_line = |target: &dyn Fn(String) -> BenchTarget, response| {
+            let (base, requests) = serve_recording_fixture(response);
+            let answer = crate::quality::quality_generate(&target(base), "hi", 8, 0.0)
+                .expect("synthetic response");
+            let request = requests.recv_timeout(Duration::from_secs(1)).unwrap();
+            let request = String::from_utf8(request).unwrap();
+            (request.lines().next().unwrap().to_string(), answer.text)
+        };
+
+        let (line, _) = request_line(
+            &|url| BenchTarget::LmStudio {
+                url,
+                model: "fixture".to_string(),
+            },
+            CHAT_COMPLETION_FIXTURE,
+        );
+        assert_eq!(line, "POST /v1/chat/completions HTTP/1.1");
+
+        let (line, text) = request_line(
+            &|url| BenchTarget::Ollama {
+                url,
+                model: "fixture".to_string(),
+            },
+            r#"{"response":"hello","done":true,"eval_count":1,"eval_duration":1000000}"#,
+        );
+        assert_eq!(line, "POST /api/generate HTTP/1.1");
+        assert_eq!(text, "hello");
+    }
+
+    #[test]
+    fn quality_generate_asks_only_llamacpp_for_non_thinking_answers() {
+        let request_body = |target: &dyn Fn(String) -> BenchTarget| {
+            let (base, requests) = serve_recording_fixture(CHAT_COMPLETION_FIXTURE);
+            crate::quality::quality_generate(&target(base), "hi", 8, 0.0)
+                .expect("synthetic response");
+            let request = requests.recv_timeout(Duration::from_secs(1)).unwrap();
+            let request = String::from_utf8(request).unwrap();
+            let (_, body) = request.split_once("\r\n\r\n").unwrap();
+            serde_json::from_str::<serde_json::Value>(body).unwrap()
+        };
+
+        let body = request_body(&|url| BenchTarget::LlamaCpp {
+            url,
+            model: "fixture".to_string(),
+        });
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+
+        let body = request_body(&|url| BenchTarget::LmStudio {
+            url,
+            model: "fixture".to_string(),
+        });
+        assert!(body.get("chat_template_kwargs").is_none());
     }
 
     #[test]
