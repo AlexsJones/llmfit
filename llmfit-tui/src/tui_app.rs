@@ -1,4 +1,4 @@
-use llmfit_core::fit::{CalcConfig, FitLevel, ModelFit, SortColumn};
+use llmfit_core::fit::{CalcConfig, FitLevel, ModelFit, SortColumn, Tradeoff, tradeoff_front};
 use llmfit_core::hardware::SystemSpecs;
 use llmfit_core::models::{Capability, LlmModel, ModelDatabase, UseCase, matches_provider_filter};
 use llmfit_core::plan::{PlanEstimate, PlanRequest, estimate_model_plan_with_config};
@@ -830,6 +830,7 @@ pub enum FitFilter {
     TooTight,
     TurboQuantFit, // TooTight at fp16 but fits with TurboQuant KV compression
     Runnable,      // Perfect + Good + Marginal (excludes TooTight)
+    Tradeoffs,     // Runnable models on the quality/speed/memory Pareto front
 }
 
 impl FitFilter {
@@ -842,6 +843,7 @@ impl FitFilter {
             FitFilter::TooTight => "Too Tight",
             FitFilter::TurboQuantFit => "TQ+ Fit",
             FitFilter::Runnable => "Runnable",
+            FitFilter::Tradeoffs => "Trade-off",
         }
     }
 
@@ -853,6 +855,7 @@ impl FitFilter {
             "Too Tight" => FitFilter::TooTight,
             "TQ+ Fit" => FitFilter::TurboQuantFit,
             "Runnable" => FitFilter::Runnable,
+            "Trade-off" => FitFilter::Tradeoffs,
             _ => FitFilter::All,
         }
     }
@@ -860,7 +863,8 @@ impl FitFilter {
     pub fn next(&self) -> Self {
         match self {
             FitFilter::All => FitFilter::Runnable,
-            FitFilter::Runnable => FitFilter::Perfect,
+            FitFilter::Runnable => FitFilter::Tradeoffs,
+            FitFilter::Tradeoffs => FitFilter::Perfect,
             FitFilter::Perfect => FitFilter::Good,
             FitFilter::Good => FitFilter::Marginal,
             FitFilter::Marginal => FitFilter::TooTight,
@@ -1161,6 +1165,8 @@ pub struct App {
 
     // Filters
     pub fit_filter: FitFilter,
+    /// Trade-off standing per `all_fits` index, rebuilt by `apply_filters`.
+    pub tradeoffs: Vec<Tradeoff>,
     pub availability_filter: AvailabilityFilter,
     pub uncensored_filter: UncensoredFilter,
     pub tp_filter: TpFilter,
@@ -1847,6 +1853,7 @@ impl App {
             capabilities: model_capabilities,
             selected_capabilities,
             fit_filter,
+            tradeoffs: Vec::new(),
             availability_filter,
             uncensored_filter,
             tp_filter,
@@ -2247,18 +2254,14 @@ impl App {
             })
         };
 
-        self.filtered_fits = self
+        // Pass 1: every filter except search and the fit filter. This is the
+        // pool the trade-off front is computed over, so "best trade-offs among
+        // coding models" works, and typing a search does not move the front.
+        let pool: Vec<usize> = self
             .all_fits
             .iter()
             .enumerate()
             .filter(|(_, fit)| {
-                // Search filter: all terms must match (fuzzy/AND logic)
-                let matches_search = if terms.is_empty() {
-                    true
-                } else {
-                    terms.iter().all(|term| term_matches_model(term, fit))
-                };
-
                 // Provider filter (check primary provider and GGUF source providers)
                 let matches_provider = matches_provider_filter(&fit.model, |provider| {
                     provider_selected(provider, &self.providers, &self.selected_providers)
@@ -2275,17 +2278,6 @@ impl App {
                 if fit.model.is_mlx_only() && !is_apple_silicon {
                     return false;
                 }
-
-                // Fit filter
-                let matches_fit = match self.fit_filter {
-                    FitFilter::All => true,
-                    FitFilter::Perfect => fit.fit_level == FitLevel::Perfect,
-                    FitFilter::Good => fit.fit_level == FitLevel::Good,
-                    FitFilter::Marginal => fit.fit_level == FitLevel::Marginal,
-                    FitFilter::TooTight => fit.fit_level == FitLevel::TooTight,
-                    FitFilter::TurboQuantFit => fit.fits_with_turboquant,
-                    FitFilter::Runnable => fit.fit_level != FitLevel::TooTight,
-                };
 
                 // Availability filter
                 let matches_availability = match self.availability_filter {
@@ -2440,10 +2432,8 @@ impl App {
                     min_ok && max_ok
                 };
 
-                matches_search
-                    && matches_provider
+                matches_provider
                     && matches_use_case
-                    && matches_fit
                     && matches_availability
                     && matches_uncensored
                     && matches_capability
@@ -2457,6 +2447,39 @@ impl App {
                     && matches_mem_range
             })
             .map(|(i, _)| i)
+            .collect();
+
+        // Pass 2: the trade-off front over the pool, indexed by all_fits.
+        let pool_fits: Vec<&ModelFit> = pool.iter().map(|&i| &self.all_fits[i]).collect();
+        let mut tradeoffs = vec![Tradeoff::NotRunnable; self.all_fits.len()];
+        for (k, t) in tradeoff_front(&pool_fits).into_iter().enumerate() {
+            tradeoffs[pool[k]] = match t {
+                Tradeoff::BeatenBy(j) => Tradeoff::BeatenBy(pool[j]),
+                other => other,
+            };
+        }
+        self.tradeoffs = tradeoffs;
+
+        // Pass 3: search and fit filter.
+        self.filtered_fits = pool
+            .into_iter()
+            .filter(|&i| {
+                let fit = &self.all_fits[i];
+                // Search filter: all terms must match (fuzzy/AND logic)
+                let matches_search =
+                    terms.is_empty() || terms.iter().all(|term| term_matches_model(term, fit));
+                let matches_fit = match self.fit_filter {
+                    FitFilter::All => true,
+                    FitFilter::Perfect => fit.fit_level == FitLevel::Perfect,
+                    FitFilter::Good => fit.fit_level == FitLevel::Good,
+                    FitFilter::Marginal => fit.fit_level == FitLevel::Marginal,
+                    FitFilter::TooTight => fit.fit_level == FitLevel::TooTight,
+                    FitFilter::TurboQuantFit => fit.fits_with_turboquant,
+                    FitFilter::Runnable => fit.fit_level != FitLevel::TooTight,
+                    FitFilter::Tradeoffs => self.tradeoffs[i] == Tradeoff::Front,
+                };
+                matches_search && matches_fit
+            })
             .collect();
 
         self.table_follow_selection = true;
@@ -4778,7 +4801,10 @@ impl App {
         self.header_sort_column.unwrap_or(match self.sort_column {
             SortColumn::Provider => 3,
             SortColumn::Params => 4,
-            SortColumn::Score => 5,
+            SortColumn::Score
+            | SortColumn::QualityFirst
+            | SortColumn::SpeedFirst
+            | SortColumn::Headroom => 5,
             SortColumn::Tps => 6,
             SortColumn::MemPct => 10,
             SortColumn::Ctx => 11,

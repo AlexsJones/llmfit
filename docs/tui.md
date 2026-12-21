@@ -20,9 +20,9 @@ The search and filter bar uses compact labels in narrow terminals. When only sea
 | `/`                        | Enter search mode (partial match on name, provider, params, use case) |
 | `Esc` or `Enter`           | Exit search mode                                                      |
 | `Ctrl-U`                   | Clear search                                                          |
-| `f`                        | Cycle fit filter: All, Runnable, Perfect, Good, Marginal              |
+| `f`                        | Cycle fit filter: All, Runnable, Trade-off, Perfect, Good, Marginal   |
 | `a`                        | Cycle availability filter: All, GGUF Avail, Installed                 |
-| `s`                        | Cycle sort column: Score, Params, Mem%, Ctx, Date, Use Case           |
+| `s`                        | Cycle sort: Score, Qual+, Speed+, Room+, tok/s, Mem%, Ctx, Date, …    |
 | `v`                        | Enter Visual mode (select multiple models)                            |
 | `V`                        | Enter Select mode (column-based filtering)                            |
 | `t`                        | Cycle color theme (saved automatically)                               |
@@ -111,6 +111,31 @@ Plan mode shows estimates for:
 - minimum and recommended VRAM/RAM/CPU cores
 - feasible run paths (GPU, CPU offload, CPU-only)
 - upgrade deltas to reach better fit targets
+
+### Best trade-offs (`◆`)
+
+A model marked `◆` in the Score column is a best trade-off: no other model in the list has higher or equal quality, higher or equal speed and lower or equal memory, while beating it on at least one of the three. Every other runnable model is beaten on all three by at least one `◆` model.
+
+- Press `f` until the fit filter reads **Trade-off** to list only these models. On a typical machine this leaves a few dozen out of thousands.
+- The front is computed over the models your other filters leave (provider, use case, capability, runtime and so on), so "best trade-offs among coding models" works. Search does not change it, and it is recalculated when you simulate other hardware with `S`.
+- Models that do not run on this hardware are left out.
+- The detail view (`Enter`) shows a **Trade-off** line: either that the model is a best trade-off, or which model beats it and by how much, for example `beaten by Qwen3-8B: quality +4, 2.1× faster, 1.4 GB less memory`.
+
+The three axes are the quality score component (shown in the detail view's Score Breakdown), the estimated tok/s, and the memory the model needs. Context length is not one of them.
+
+### Ranking presets (`s`)
+
+Besides the columns, the `s` cycle includes three ranking presets for choosing among models that already fit:
+
+| Preset   | Leans on                                   | Weights (quality : speed : headroom) |
+|----------|--------------------------------------------|--------------------------------------|
+| `Qual+`  | The smartest model that still runs well    | 3 : 1 : 0.5                          |
+| `Speed+` | The fastest model that is still good       | 1 : 3 : 0.5                          |
+| `Room+`  | Leaving memory free for other models/apps  | 1 : 1 : 3                            |
+
+While a preset is active, the Score column is renamed **Mix** and shows the preset's score (0-100), and the detail view adds a **Mix** line.
+
+A preset combines its factors as a weighted geometric mean rather than the weighted sum behind the default Score, so a model has to be decent on every factor: an excellent model at 1 tok/s cannot win on quality alone. Speed is log-scaled, so going from 2 to 20 tok/s counts as much as 20 to 200. Headroom is the share of the memory pool the model leaves free. The default Score and its per-use-case weights (tunable in Advanced Configuration, `A`) are unchanged.
 
 ### Hardware Simulation (`S`)
 

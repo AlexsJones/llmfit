@@ -17,7 +17,7 @@ use crate::tui_app::{
     DownloadProvider, FitFilter, InputMode, PlanField, SimulationField, matched_gguf_provider,
     provider_selected,
 };
-use llmfit_core::fit::{FitLevel, ModelFit};
+use llmfit_core::fit::{FitLevel, ModelFit, Tradeoff, rank_preset_score};
 use llmfit_core::hardware::{SystemSpecs, is_running_in_wsl};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -1056,6 +1056,7 @@ fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeC
             FitFilter::Good => tc.warning,
             FitFilter::Marginal => tc.fit_marginal,
             FitFilter::TooTight => tc.error,
+            FitFilter::Tradeoffs => tc.accent,
         }
     } else {
         tc.fg
@@ -1238,6 +1239,9 @@ const GGUF_MARKER: char = '*';
 
 /// Bottom title of the model table while a marked row is on screen: the list
 /// view gives no other hint of what the marker means.
+/// Marks a model no other visible model beats on quality, speed and memory.
+const TRADEOFF_MARKER: &str = "\u{25c6}";
+
 fn gguf_marker_legend() -> String {
     format!(" {GGUF_MARKER} in list via a GGUF publisher \u{b7} Enter: details ")
 }
@@ -1362,10 +1366,15 @@ pub(crate) fn model_table_viewport(
 }
 
 fn draw_table(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
-    let header_names = [
+    let rank_preset = app.sort_column.rank_preset();
+    let mut header_names = [
         "", "Inst", "Model", "Provider", "Params", "Score", "tok/s*", "Quant", "Disk", "Mode",
         "Mem %", "Ctx", "Date", "Fit", "Use Case",
     ];
+    // Under a ranking preset the Score column shows the preset's mix.
+    if rank_preset.is_some() {
+        header_names[5] = "Mix";
+    }
     let sort_col_idx = app.sorted_table_column();
     let in_select_mode = app.input_mode == InputMode::Select;
     let header_cells = header_names.iter().enumerate().map(|(i, h)| {
@@ -1422,6 +1431,7 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
         app.table_follow_selection,
     );
     let mut gguf_marked_on_screen = false;
+    let mut tradeoff_on_screen = false;
     let rows: Vec<Row> = app.filtered_fits[viewport.clone()]
         .iter()
         .enumerate()
@@ -1438,13 +1448,29 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                 llmfit_core::fit::RunMode::CpuOnly => tc.mode_cpu,
             };
 
-            let score_color = if fit.score >= 70.0 {
+            let shown_score = match rank_preset {
+                Some(p) => rank_preset_score(fit, p),
+                None => fit.score,
+            };
+            let on_front = app.tradeoffs.get(idx) == Some(&Tradeoff::Front);
+            tradeoff_on_screen |= on_front;
+            let score_color = if shown_score >= 70.0 {
                 tc.score_high
-            } else if fit.score >= 50.0 {
+            } else if shown_score >= 50.0 {
                 tc.score_mid
             } else {
                 tc.score_low
             };
+            let score_cell = Line::from(vec![
+                Span::styled(
+                    if on_front { TRADEOFF_MARKER } else { " " },
+                    Style::default().fg(tc.accent),
+                ),
+                Span::styled(
+                    format!("{:>3.0}", shown_score),
+                    Style::default().fg(score_color),
+                ),
+            ]);
 
             // Community-measured tok/s (marked ✓) takes priority over the
             // formula estimate when matching hardware data exists.
@@ -1553,7 +1579,7 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                 ))
                 .style(Style::default().fg(tc.muted)),
                 Cell::from(fit.model.parameter_count.clone()).style(Style::default().fg(tc.fg)),
-                Cell::from(format!("{:.0}", fit.score)).style(Style::default().fg(score_color)),
+                Cell::from(score_cell),
                 Cell::from(tps_text).style(Style::default().fg(tc.fg)),
                 Cell::from(fit.best_quant.clone()).style(Style::default().fg(tc.muted)),
                 Cell::from(format!(
@@ -1603,6 +1629,21 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
             gguf_marker_legend(),
             Style::default().fg(tc.muted),
         ));
+    }
+    if tradeoff_on_screen {
+        table_block = table_block.title_bottom(
+            Line::styled(
+                if app.fit_filter == FitFilter::Tradeoffs {
+                    format!(
+                        " {TRADEOFF_MARKER} best trade-off: unbeaten on quality, speed and memory "
+                    )
+                } else {
+                    format!(" {TRADEOFF_MARKER} best trade-off \u{b7} f: show only these ")
+                },
+                Style::default().fg(tc.muted),
+            )
+            .right_aligned(),
+        );
     }
 
     let table = Table::new(rows, MODEL_TABLE_WIDTHS)
@@ -2608,6 +2649,63 @@ fn detail_context_row(
     ])
 }
 
+/// The trade-off line in the detail view: on the front, or which model beats
+/// this one and by how much on each of quality, speed and memory.
+fn tradeoff_detail_line<'a>(app: &App, fit: &ModelFit, tc: &ThemeColors) -> Option<Line<'a>> {
+    let idx = *app.filtered_fits.get(app.selected_row)?;
+    let label = Span::styled("  Trade-off:   ", Style::default().fg(tc.muted));
+    match app.tradeoffs.get(idx)? {
+        Tradeoff::NotRunnable => None,
+        Tradeoff::Front => Some(Line::from(vec![
+            label,
+            Span::styled(
+                format!("{TRADEOFF_MARKER} best trade-off"),
+                Style::default().fg(tc.accent).bold(),
+            ),
+            Span::styled(
+                ": nothing in this list beats it on quality, speed and memory at once",
+                Style::default().fg(tc.muted),
+            ),
+        ])),
+        Tradeoff::BeatenBy(j) => {
+            let other = app.all_fits.get(*j)?;
+            Some(Line::from(vec![
+                label,
+                Span::styled("beaten by ", Style::default().fg(tc.muted)),
+                Span::styled(other.model.name.clone(), Style::default().fg(tc.fg).bold()),
+                Span::styled(
+                    format!(": {}", tradeoff_gains(other, fit).join(", ")),
+                    Style::default().fg(tc.muted),
+                ),
+            ]))
+        }
+    }
+}
+
+/// How `better` improves on `worse`, naming only the axes that differ.
+fn tradeoff_gains(better: &ModelFit, worse: &ModelFit) -> Vec<String> {
+    let mut gains = Vec::new();
+    let dq = better.score_components.quality - worse.score_components.quality;
+    if dq >= 0.5 {
+        gains.push(format!("quality +{dq:.0}"));
+    } else {
+        gains.push("same quality".to_string());
+    }
+    if worse.estimated_tps > 0.0 && better.estimated_tps > worse.estimated_tps * 1.05 {
+        gains.push(format!(
+            "{:.1}\u{d7} faster",
+            better.estimated_tps / worse.estimated_tps
+        ));
+    } else if better.estimated_tps > worse.estimated_tps {
+        gains.push("a little faster".to_string());
+    }
+    let dm = worse.memory_required_gb - better.memory_required_gb;
+    if dm >= 0.05 {
+        gains.push(format!("{dm:.1} GB less memory"));
+    }
+    gains
+}
+
 fn draw_detail(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
     let fit = match app.selected_fit() {
         Some(f) => f,
@@ -2690,6 +2788,25 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
             ),
         ]),
     ]);
+
+    // Ranking preset and trade-off standing sit right under the score, since
+    // both answer "why is this row where it is".
+    if let Some(preset) = app.sort_column.rank_preset() {
+        lines.push(Line::from(vec![
+            Span::styled("  Mix:         ", Style::default().fg(tc.muted)),
+            Span::styled(
+                format!(
+                    "{:.0} / 100 ({})",
+                    rank_preset_score(fit, preset),
+                    preset.name()
+                ),
+                Style::default().fg(tc.fg),
+            ),
+        ]));
+    }
+    if let Some(line) = tradeoff_detail_line(app, fit, tc) {
+        lines.push(line);
+    }
 
     if let Some(grade) = fit.measured_tps.as_ref().and_then(|m| m.match_grade) {
         lines.push(Line::from(vec![
@@ -4527,7 +4644,7 @@ fn draw_help_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         ("  Ctrl-U", "Clear search"),
         ("", ""),
         ("Filters", ""),
-        ("  f", "Cycle fit filter"),
+        ("  f", "Cycle fit filter (◆ Trade-off)"),
         ("  F", "Filter popup (range, sort dir)"),
         ("  a", "Cycle availability filter"),
         ("  T", "Cycle tensor-parallel filter"),
@@ -4539,7 +4656,7 @@ fn draw_help_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         ("  R", "Runtime/backend filter"),
         ("", ""),
         ("Sorting & Display", ""),
-        ("  s", "Cycle sort column"),
+        ("  s", "Cycle sort (+ presets)"),
         ("  i", "Toggle installed-first sort"),
         ("  t", "Cycle theme"),
         ("", ""),
@@ -7025,6 +7142,7 @@ fn draw_filter_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         FitFilter::Good => tc.warning,
         FitFilter::Marginal => tc.fit_marginal,
         FitFilter::TooTight => tc.error,
+        FitFilter::Tradeoffs => tc.accent,
     };
     let fit_val_style = if is_fit {
         Style::default().fg(fit_color).bg(tc.highlight_bg)
