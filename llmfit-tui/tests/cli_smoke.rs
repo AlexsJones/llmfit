@@ -1022,12 +1022,64 @@ fn concurrency_honors_global_context_cap() {
 #[cfg(unix)]
 #[test]
 fn list_into_a_closed_pipe_exits_without_a_panic() {
+    assert_quiet_on_closed_pipe(&["list"], &[]);
+}
+
+/// With no subcommand, `--cli`, `--json` and `--csv` print the fit table
+/// instead of opening the TUI, so they must end quietly on a closed pipe too.
+#[cfg(unix)]
+#[test]
+fn classic_table_into_a_closed_pipe_exits_without_a_panic() {
+    for flag in ["--cli", "--json", "--csv"] {
+        assert_quiet_on_closed_pipe(&["--no-dashboard", flag], &[]);
+    }
+}
+
+/// The classic table only prints, so it must not start the dashboard: a
+/// closed pipe ends the process before the dashboard could be stopped,
+/// leaving `serve` running and `dashboard.pid` behind.
+/// Linux-only: the data directory is redirected with XDG_DATA_HOME.
+#[cfg(target_os = "linux")]
+#[test]
+fn classic_table_does_not_start_the_dashboard() {
+    let data = std::env::temp_dir().join(format!("llmfit-no-dashboard-{}", std::process::id()));
+    std::fs::create_dir_all(&data).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let pid_file = data.join("llmfit").join("dashboard.pid");
+    for flag in ["--cli", "--csv"] {
+        assert_quiet_on_closed_pipe(
+            &[flag],
+            &[
+                ("XDG_DATA_HOME", data.to_str().unwrap()),
+                ("LLMFIT_DASHBOARD_HOST", "127.0.0.1"),
+                ("LLMFIT_DASHBOARD_PORT", &port),
+            ],
+        );
+        let started = std::fs::read_to_string(&pid_file).ok();
+        if let Some(pid) = &started {
+            // Stop the orphaned server before failing.
+            let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+            let _ = std::fs::remove_file(&pid_file);
+        }
+        assert_eq!(started, None, "{flag} started the dashboard");
+    }
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[cfg(unix)]
+fn assert_quiet_on_closed_pipe(args: &[&str], envs: &[(&str, &str)]) {
     use std::io::{BufRead, BufReader};
     use std::os::unix::process::ExitStatusExt;
     use std::process::Stdio;
 
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_llmfit"))
-        .arg("list")
+        .args(args)
+        .envs(envs.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1040,8 +1092,11 @@ fn list_into_a_closed_pipe_exits_without_a_panic() {
     let output = child.wait_with_output().expect("failed to wait for llmfit");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!stderr.contains("panicked"), "llmfit panicked: {stderr}");
-    assert_eq!(output.status.signal(), Some(libc::SIGPIPE));
+    assert!(
+        !stderr.contains("panicked"),
+        "{args:?}: llmfit panicked: {stderr}"
+    );
+    assert_eq!(output.status.signal(), Some(libc::SIGPIPE), "{args:?}");
 }
 
 /// `--cluster` with `--json` (or under `recommend`, which prints JSON by
@@ -1379,6 +1434,82 @@ fn codes_flag_is_refused_where_it_would_do_nothing() {
             .output()
             .expect("run llmfit");
         assert_eq!(out.status.code(), Some(2), "{args:?} must be refused");
+    }
+}
+
+#[test]
+fn csv_flag_is_refused_where_it_would_print_text() {
+    for args in [
+        vec!["--no-dashboard", "--csv", "system"],
+        vec!["--no-dashboard", "--csv", "list"],
+        vec!["--no-dashboard", "--csv", "search", "qwen"],
+        vec!["--no-dashboard", "--csv", "info", "some-model"],
+        vec!["--no-dashboard", "--csv", "diff"],
+        vec![
+            "--no-dashboard",
+            "plan",
+            "some-model",
+            "--context",
+            "4096",
+            "--csv",
+        ],
+        vec!["--no-dashboard", "concurrency", "some-model", "--csv"],
+        vec!["--no-dashboard", "--csv", "cluster", "status"],
+    ] {
+        let out = Command::cargo_bin("llmfit")
+            .expect("llmfit binary")
+            .args(&args)
+            .output()
+            .expect("run llmfit");
+        assert_eq!(out.status.code(), Some(2), "{args:?} must be refused");
+        assert!(
+            out.stdout.is_empty(),
+            "{args:?} printed to stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--csv applies only to fit, recommend and cluster plan"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn json_flag_is_refused_where_it_would_print_text() {
+    for args in [
+        vec!["--no-dashboard", "--json", "doctor"],
+        vec!["--no-dashboard", "update", "--status", "--json"],
+        vec!["--no-dashboard", "--json", "update", "--clear"],
+        vec!["--no-dashboard", "hf-search", "qwen", "--json"],
+        vec![
+            "--no-dashboard",
+            "--json",
+            "download",
+            "some-model",
+            "--list",
+        ],
+        vec!["--no-dashboard", "--json", "run", "some-model"],
+        vec!["--no-dashboard", "serve", "--json"],
+    ] {
+        let out = Command::cargo_bin("llmfit")
+            .expect("llmfit binary")
+            .args(&args)
+            .output()
+            .expect("run llmfit");
+        assert_eq!(out.status.code(), Some(2), "{args:?} must be refused");
+        assert!(
+            out.stdout.is_empty(),
+            "{args:?} printed to stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(
+                "--json is not supported by doctor, download, hf-search, run, serve or update"
+            ),
+            "{args:?}: {stderr}"
+        );
     }
 }
 
@@ -1807,6 +1938,24 @@ fn cluster_plan_unknown_family_suggests_close_names() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn cluster_concurrency_counts_replicated_kv_heads() {
+    let (home, kubectl) = saved_b200_cluster("concurrency-tp");
+    let result = json_stdout(llmfit_with_home(&home, &kubectl).args([
+        "--json",
+        "--cluster",
+        "concurrency",
+        "Qwen/Qwen3-32B",
+        "--context",
+        "4096",
+    ]));
+    let _ = fs::remove_dir_all(&home);
+
+    // TP=64 gives each rank one of 8 KV heads: 8 copies of the 1 GiB cache.
+    assert_eq!(result["estimate"]["ladder"][0]["per_session_kv_gb"], 8.0);
+}
+
 /// `--nodes` narrows the pool but it is still the saved cluster: the JSON
 /// keeps its name and Ray port.
 #[cfg(unix)]
@@ -2121,4 +2270,312 @@ fn concurrency_instances_honors_global_context_cap() {
     assert_eq!(est["requested_context"], 32768);
     assert_eq!(est["effective_context"], 8192);
     assert_eq!(est["clamped"], true);
+}
+
+/// `--tp`, `--pp` and `--interconnect` describe how a cluster serves a model,
+/// so `bench` refuses them without `--cluster` instead of dropping them.
+#[test]
+fn bench_refuses_cluster_layout_flags_without_cluster() {
+    for flags in [&["--tp", "4"][..], &["--interconnect", "400GbE RoCE"][..]] {
+        let output = Command::cargo_bin("llmfit")
+            .expect("failed to locate llmfit test binary")
+            .args(["bench", "some-model"])
+            .args(flags)
+            .output()
+            .expect("failed to run llmfit");
+        assert_eq!(output.status.code(), Some(1), "{flags:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("llmfit --cluster bench"), "{stderr}");
+    }
+    // With no model the flags must not fall through to the bench TUI.
+    let output = Command::cargo_bin("llmfit")
+        .expect("failed to locate llmfit test binary")
+        .args(["bench", "--tp", "4"])
+        .output()
+        .expect("failed to run llmfit");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("llmfit --cluster bench"));
+    // --pp says nothing without --tp, a layout is per model, and neither
+    // the layout does not apply to the quality or tool-call modes.
+    for args in [
+        &["bench", "m", "--pp", "2"][..],
+        &["bench", "--all", "--tp", "4"][..],
+        &["bench", "m", "--quality", "--tp", "4"][..],
+        &["bench", "m", "--tool-calls", "--tp", "4"][..],
+    ] {
+        let output = Command::cargo_bin("llmfit")
+            .expect("failed to locate llmfit test binary")
+            .args(args)
+            .output()
+            .expect("failed to run llmfit");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+}
+
+/// Ported from #1240 (Michael J. Jabbour). Ollama serves from one machine,
+/// so `--cluster bench` refuses it, and does so before `--share` starts
+/// GitHub authentication or any endpoint is contacted.
+#[cfg(unix)]
+#[test]
+fn cluster_bench_refuses_ollama_before_share_auth() {
+    let (home, kubectl) = saved_b200_cluster("bench-ollama");
+    for extra in [&[][..], &["--share"][..]] {
+        let output = llmfit_with_home(&home, &kubectl)
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_TOKEN")
+            .args(["--cluster", "bench", "some-model", "--provider", "ollama"])
+            .args(extra)
+            .output()
+            .expect("failed to run llmfit");
+        assert_eq!(output.status.code(), Some(1), "{extra:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Ollama serves from one machine"),
+            "{extra:?}: {stderr}"
+        );
+        assert!(!stderr.contains("--share:"), "{extra:?}: {stderr}");
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// Ported from #1240 (Michael J. Jabbour). A layout or interconnect the
+/// community validator would refuse stops the run before any endpoint is
+/// contacted, instead of being cut short or rejected after sharing.
+#[cfg(unix)]
+#[test]
+fn cluster_bench_refuses_bad_layout_flags_before_it_runs() {
+    // Eight nodes of eight GPUs: 64 GPUs.
+    let (home, kubectl) = saved_b200_cluster("bench-layout-flags");
+    let overlong = "x".repeat(81);
+    for (flags, expected) in [
+        (
+            &["--interconnect", "  "][..],
+            "--interconnect must not be empty",
+        ),
+        (
+            &["--interconnect", overlong.as_str()][..],
+            "--interconnect must be at most 80 characters",
+        ),
+        (
+            &["--tp", "128"][..],
+            "needs 128 GPUs but the cluster has 64",
+        ),
+        (
+            &["--tp", "8", "--pp", "9"][..],
+            "needs 72 GPUs but the cluster has 64",
+        ),
+    ] {
+        let output = llmfit_with_home(&home, &kubectl)
+            // Nothing listens here: reaching the endpoint would fail differently.
+            .args(["--cluster", "bench", "some-model", "--provider", "vllm"])
+            .args(["--url", "http://127.0.0.1:9"])
+            .args(flags)
+            .output()
+            .expect("failed to run llmfit");
+        assert_eq!(output.status.code(), Some(1), "{flags:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{flags:?}: {stderr}");
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// A fixed profile small enough that the first catalogue model is too tight
+/// for it, so the TooTight path can be asserted on any machine.
+const TIGHT_PROFILE: &str = r#"{
+  "schema_version": 1,
+  "name": "test-tight",
+  "hardware": {
+    "total_ram_gb": 4.0,
+    "unified_memory": true,
+    "gpu_memory_bandwidth_gbps": 100.0,
+    "gpu_compute_tflops_fp16": 10.0
+  },
+  "estimation": { "efficiency": 0.5 }
+}"#;
+
+/// Run `recommend` against a fixed bundled profile, so the ranking does not
+/// depend on the machine running the tests.
+fn recommend_on_rtx_4090(extra: &[&str]) -> Vec<u8> {
+    Command::cargo_bin("llmfit")
+        .expect("failed to locate llmfit test binary")
+        .env_remove("LLAMA_CPP_PATH")
+        .args(["--no-dashboard", "--json", "--profile", "nvidia-rtx-4090"])
+        .args(extra)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone()
+}
+
+#[test]
+fn recommend_models_ranks_only_the_listed_models() {
+    // Take the top names from an unfiltered run so the test survives catalogue
+    // updates, then ask for more of them than the default `-n 5`.
+    let baseline = run_json_command(&[
+        "--no-dashboard",
+        "--json",
+        "--profile",
+        "nvidia-rtx-4090",
+        "recommend",
+        "-n",
+        "8",
+    ]);
+    let listed: Vec<String> = models_array(&baseline)
+        .iter()
+        .filter_map(|model| model.get("name").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
+    assert!(
+        listed.len() > 5,
+        "expected more than the default page of models, got {listed:?}"
+    );
+
+    let json = recommend_on_rtx_4090(&["recommend", "--models", &listed.join(",")]);
+    let json: Value = serde_json::from_slice(&json).expect("recommend --models did not emit JSON");
+    let mut returned: Vec<String> = models_array(&json)
+        .iter()
+        .filter_map(|model| model.get("name").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
+    returned.sort();
+    let mut expected = listed.clone();
+    expected.sort();
+    assert_eq!(
+        returned, expected,
+        "every listed model should come back and nothing else"
+    );
+}
+
+#[test]
+fn recommend_models_rejects_an_unknown_name_and_ignores_duplicates() {
+    let baseline = recommend_on_rtx_4090(&["recommend", "-n", "1"]);
+    let baseline: Value = serde_json::from_slice(&baseline).expect("recommend did not emit JSON");
+    let known = models_array(&baseline)[0]["name"]
+        .as_str()
+        .expect("recommend output missing a model name")
+        .to_string();
+
+    let output = Command::cargo_bin("llmfit")
+        .expect("failed to locate llmfit test binary")
+        .args([
+            "--no-dashboard",
+            "--json",
+            "--profile",
+            "nvidia-rtx-4090",
+            "recommend",
+            "--models",
+        ])
+        .arg(format!("{known},definitely-not-a-model-xyz"))
+        .output()
+        .expect("failed to run llmfit");
+    assert_eq!(output.status.code(), Some(1), "an unknown name must fail");
+    let error: Value =
+        serde_json::from_slice(&output.stdout).expect("error path did not emit JSON");
+    assert_eq!(error["error"]["kind"], "unknown_model");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("definitely-not-a-model-xyz")),
+        "the error should name the model it could not resolve: {error}"
+    );
+
+    let duplicated = recommend_on_rtx_4090(&["recommend", "--models", &format!("{known},{known}")]);
+    let duplicated: Value =
+        serde_json::from_slice(&duplicated).expect("recommend --models did not emit JSON");
+    assert_eq!(
+        models_array(&duplicated).len(),
+        1,
+        "a duplicate is not an error and must not be ranked twice"
+    );
+}
+
+#[test]
+fn recommend_models_rejects_a_list_with_no_names() {
+    for empty in ["", ",", " , "] {
+        let output = Command::cargo_bin("llmfit")
+            .expect("failed to locate llmfit test binary")
+            .args([
+                "--no-dashboard",
+                "--json",
+                "--profile",
+                "nvidia-rtx-4090",
+                "recommend",
+                "--models",
+            ])
+            .arg(empty)
+            .output()
+            .expect("failed to run llmfit");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "--models {empty:?} must fail instead of ranking the whole catalog"
+        );
+        let error: Value =
+            serde_json::from_slice(&output.stdout).expect("error path did not emit JSON");
+        assert_eq!(error["error"]["kind"], "empty_model_list");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("--models")),
+            "the error should name the flag it rejected: {error}"
+        );
+    }
+}
+
+#[test]
+fn recommend_models_shows_a_too_tight_model_unless_min_fit_is_given() {
+    let baseline = recommend_on_rtx_4090(&["recommend", "-n", "1"]);
+    let baseline: Value = serde_json::from_slice(&baseline).expect("recommend did not emit JSON");
+    let known = models_array(&baseline)[0]["name"]
+        .as_str()
+        .expect("recommend output missing a model name")
+        .to_string();
+
+    let profiles = unique_temp_dir("tight-profile");
+    fs::create_dir_all(&profiles).expect("create profile scratch dir");
+    let profile_path = profiles.join("test-tight.json");
+    fs::write(&profile_path, TIGHT_PROFILE).expect("write tight profile");
+
+    let run = |extra: &[&str]| -> Value {
+        let output = Command::cargo_bin("llmfit")
+            .expect("failed to locate llmfit test binary")
+            .env("LLMFIT_HARDWARE_PROFILES", &profiles)
+            .args([
+                "--no-dashboard",
+                "--json",
+                "--codes",
+                "--profile",
+                "test-tight",
+                "recommend",
+                "--models",
+            ])
+            .arg(known.clone())
+            .args(extra)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&output).expect("recommend did not emit JSON")
+    };
+
+    let defaulted = run(&[]);
+    let models = models_array(&defaulted);
+    assert_eq!(
+        models.len(),
+        1,
+        "a listed model is shown even when it is too tight: {defaulted}"
+    );
+    assert_eq!(models[0]["name"], known.as_str());
+    assert_eq!(
+        models[0]["fit_level"], "too_tight",
+        "the profile should make this model too tight: {defaulted}"
+    );
+
+    let filtered = run(&["--min-fit", "marginal"]);
+    assert!(
+        models_array(&filtered).is_empty(),
+        "an explicit --min-fit still drops the too-tight model: {filtered}"
+    );
 }

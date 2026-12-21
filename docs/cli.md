@@ -15,12 +15,20 @@ llmfit --cli
 # Only perfectly fitting models, top 5
 llmfit fit --perfect -n 5
 
+# Only uncensored builds (abliterated, Heretic, "uncensored" repos), top 10.
+# In the TUI the same filter is the "Uncensored" row of the Filter popup (F).
+llmfit fit --uncensored -n 10
+
 # Show detected system specs
 llmfit system
 
 # Hardware diagnostic report for bug reports (raw nvidia-smi/rocm-smi/sysfs
-# output + what llmfit detected) — paste into a GitHub issue
+# output + what llmfit detected) — paste into a GitHub issue. It also shows
+# the latest release, and how to upgrade when it is newer than this build.
 llmfit doctor
+
+# The same report without the request to github.com for the latest release
+llmfit doctor --no-update-check
 
 # List all models in the database
 llmfit list
@@ -36,6 +44,9 @@ llmfit recommend --json --limit 5
 
 # Recommendations filtered by use case
 llmfit recommend --json --use-case coding --limit 3
+
+# Rank only the models you are allowed to use
+llmfit recommend --json --models 'Qwen/Qwen3-8B,meta-llama/Llama-3.1-8B'
 
 # Force a specific runtime (bypass automatic MLX selection on Apple Silicon)
 llmfit recommend --force-runtime llamacpp
@@ -127,7 +138,13 @@ llmfit bench --all --share --yes
 
 # Upload previously stored local benchmarks without benchmarking again
 llmfit bench --share
+
+# Benchmark what a cluster is serving, recording how it was laid out
+llmfit --cluster bench some-model --provider vllm --tp 16 --interconnect "400GbE RoCE"
 ```
+
+The cluster flags are described in
+[Benchmarking a cluster](cluster.md#5-benchmarking-a-cluster).
 
 **Every successful bench run is also saved locally** (under
 `~/.local/share/llmfit/benchmarks/pending/` on Linux; override the location
@@ -334,6 +351,20 @@ llmfit --max-context 16384 recommend --json --limit 5
 
 If `--max-context` is not set, llmfit will use `OLLAMA_CONTEXT_LENGTH` when available.
 
+### Agent workload
+
+A chat fit assumes the context you declare is roughly the context you use. A coding agent does not: every tool call appends the call and its result to the transcript, so the KV cache keeps growing while the weights stay put. A model that fits at the first prompt can run out of memory a few tool turns later.
+
+Use `--agent-turns` and `--agent-turn-tokens` to size memory for the context the loop ends with. Both are required together and neither has a default, because they depend on the agent and the task:
+
+```sh
+# 10 tool turns, each adding about 2048 tokens (call plus result)
+llmfit --agent-turns 10 --agent-turn-tokens 2048 fit --perfect -n 5
+llmfit --agent-turns 10 --agent-turn-tokens 2048 recommend --json --limit 5
+```
+
+The context estimated is the default base (8192 tokens) plus `turns x tokens`, here 28672, and llmfit prints that assumption on stderr. It is a sizing assumption, not a measurement: `llmfit bench <model> --tool-calls` checks that a served model returns tool calls at all. The flags cannot be combined with `--max-context`, and they replace `OLLAMA_CONTEXT_LENGTH`. Either flag may sit before or after the subcommand. Subcommands that make no memory estimate (`plan`, `system`, ...) refuse them; `plan` takes its own `--context`. A model whose own window is shorter than the sized context gets a note saying so.
+
 ### Model library storage
 
 Use `storage` to estimate SSD capacity for models you keep on disk and switch
@@ -462,8 +493,14 @@ llmfit --json fit -n 10 --codes
 `disk_size_gb` excludes KV cache, inference buffers, and download scratch.
 MoE models include all stored experts. `fit`, `recommend`, and `info` report
 disk size at their selected `best_quant`; `plan` uses `--quant` or the model's
-catalog default. Compare the same quantization when comparing these outputs.
-The estimate uses the existing parameter-count and quantization formula, so
-actual downloaded files and auxiliary assets can differ.
+catalog default. `--quant` accepts any label the estimator has a sizing rule
+for — the K-quant ladder, the `mlx-*`, `AWQ-*`, `GPTQ-*` and `AutoRound-*`
+families, plus native formats such as `NVFP4`, `I2_S`, `TQ2_0` and the `UD-Q*`
+variants. A label without a sizing rule is rejected rather than silently priced
+as a default 4-bit; that includes the catalog labels `AutoRound-2bit` and
+`GPTQ-Int2`, which keep their existing fallback sizing in every surface.
+Compare the same quantization when comparing these outputs. The estimate uses
+the existing parameter-count and quantization formula, so actual downloaded
+files and auxiliary assets can differ.
 
 ---

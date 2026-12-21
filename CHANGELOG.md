@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.26](https://github.com/AlexsJones/llmfit/compare/v1.1.25...v1.1.26) (2026-12-14)
+
+
+### Features
+
+* **cluster:** place several different models on one cluster ([#1380](https://github.com/AlexsJones/llmfit/issues/1380)) ([0f89d40](https://github.com/AlexsJones/llmfit/commit/0f89d40c83fe91223753b9d3e34841de4b829fe3))
+* **tui:** Cluster Plan model picker, Tab focus and add/remove models ([#1383](https://github.com/AlexsJones/llmfit/issues/1383)) ([c9e5e0a](https://github.com/AlexsJones/llmfit/commit/c9e5e0a30913916bd3539c1f7cf15173a57c22b6))
+
 ## [1.1.25](https://github.com/AlexsJones/llmfit/compare/v1.1.24...v1.1.25) (2026-12-14)
 
 

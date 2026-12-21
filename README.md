@@ -23,14 +23,14 @@
 
 Find out which open-source Large Language Models (LLMs) your hardware can comfortably run. `llmfit` inspects your CPU, system RAM, GPU(s), VRAM, and accelerator configuration to recommend models across popular quantizations.
 
-**🖧 New: cluster mode — the biggest model your GPU cluster can serve.** Point llmfit at a Kubernetes cluster (`llmfit cluster init --kubernetes`), a Ray dashboard, or a hand-written `cluster.toml`. It ranks a model family's vLLM-servable variants against the GPUs that are free right now, shows which GPUs a tensor/pipeline-parallel layout would occupy, and estimates concurrent sessions. Press `K` in the TUI, or run `llmfit cluster plan <family>`. [Read the cluster guide →](docs/cluster.md)
+**🖧 New: cluster mode — plan what your GPU cluster serves, before you launch it.** Point llmfit at a Kubernetes cluster (`llmfit cluster init --kubernetes`), a Ray dashboard, or a hand-written `cluster.toml`. It ranks a model family's vLLM-servable variants against the GPUs that are free right now, lays one model out as replicas, or packs several different models onto the same nodes, and shows which GPUs each one takes with an estimate of concurrent sessions. Press `K` in the TUI, or run `llmfit cluster plan <family>` or `llmfit cluster place -w <model> -w <model>`. [Read the cluster guide →](docs/cluster.md)
 
 <p align="center">
-  <img src="assets/cluster.gif" alt="Cluster Plan: ranking GLM-5.3 variants across an 8-node B200 pool, then laying them out as replicas on the GPU grid">
+  <img src="assets/cluster.gif" alt="Cluster Plan: searching for GLM-5.3, ranking its variants across an 8-node B200 pool, laying them out as replicas, then adding two more models to share the GPUs">
 </p>
 
 <p align="center">
-  <img src="assets/cluster-replicas.png" alt="Cluster Plan page: ranked variants beside a per-node GPU grid, with each replica numbered on the GPUs it takes" width="900">
+  <img src="assets/cluster-plan-several.png" alt="Cluster Plan page: three models sharing one cluster, each GPU in the grid carrying its model letter and replica number" width="900">
 </p>
 
 **📊 New: benchmark & share — real numbers from your machine, better estimates for everyone.** Download a model, serve it, and measure real tok/s on your hardware — then contribute the results back to the project as a PR, straight from the TUI. No `gh` CLI, no third-party account. Every run is saved locally first, your own measurements replace estimates in the fit table, and each merged submission ships in the next release: anyone on identical hardware gets measured `✓` numbers before they ever run a benchmark. [Follow the step-by-step benchmarking guide →](docs/benchmarking.md)
@@ -54,13 +54,10 @@ Ships with an interactive TUI (default) and a classic CLI mode. Supports multi-G
 
 ## Sister projects
 
+- [narsil](https://github.com/AlexsJones/narsil) — an agent session engine that keeps your agents working through crashes, reboots and closed terminals, on any model.
 - [sympozium](https://github.com/sympozium-ai/sympozium/) — managing agents in Kubernetes.
 - [llmserve](https://github.com/AlexsJones/llmserve) — a simple TUI for serving local LLM models. Pick a model, pick a backend, serve it.
 - [llama-panel](https://github.com/AlexsJones/llama-panel) — a native macOS app for managing local llama-server instances.
-
-## Community
-
-- [llmfit-gui](https://github.com/raiyyan729-cloud/llmfit-gui) — a community-maintained Windows beta (PowerShell + WinForms). The llmfit project does not maintain it. It browses recommendations, downloads models into LM Studio or Ollama, and runs benchmarks from a desktop window.
 
 ---
 
@@ -262,7 +259,7 @@ Full reference: [CLI & automation](docs/cli.md).
 
 ### Cluster mode
 
-Check what fits across several machines before you start vLLM on them. llmfit reads a Kubernetes cluster, a Ray dashboard or a hand-written `cluster.toml`, and never launches or schedules anything.
+Check what fits across several machines before you start vLLM on them. llmfit reads a Kubernetes cluster, a Ray dashboard or a hand-written `cluster.toml`, and never launches or schedules anything. For now it plans in whole GPUs: no fractional GPUs (MIG, time-slicing, MPS), and no two models on one GPU.
 
 ```sh
 llmfit cluster init --kubernetes     # or --ray-url http://<head>:8265

@@ -12,7 +12,7 @@ mod tui_app;
 mod tui_events;
 mod tui_ui;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::process::Stdio;
@@ -166,8 +166,10 @@ recommend models, compare them side-by-side, plan hardware upgrades, download
 GGUF weights, and launch inference — all from a single binary.
 
 GLOBAL FLAGS:
-  --json             Output structured JSON on every subcommand (for tool/agent
-                     integration). Always exits 0 on success, 1 on error.
+  --json             Output structured JSON (for tool/agent integration).
+                     Always exits 0 on success, 1 on error. doctor, download,
+                     hf-search, run, serve and update print text only and
+                     refuse it.
   --codes            With --json on fit, recommend, info or concurrency: print
                      machine codes (good, gpu, mlx) for fit_level, run_mode,
                      runtime and capabilities. The display strings are
@@ -216,6 +218,10 @@ struct Cli {
     #[arg(long)]
     tool_use: bool,
 
+    /// Show only uncensored models (abliterated, Heretic, "uncensored" repos)
+    #[arg(long)]
+    uncensored: bool,
+
     /// Limit number of results
     #[arg(short = 'n', long)]
     limit: Option<usize>,
@@ -228,7 +234,8 @@ struct Cli {
     #[arg(long)]
     cli: bool,
 
-    /// Output results as JSON (for tool integration). On fit, recommend,
+    /// Output results as JSON (for tool integration). doctor, download,
+    /// hf-search, run, serve and update refuse it. On fit, recommend,
     /// info and concurrency, the display strings in fit_level, run_mode,
     /// runtime and capabilities are deprecated: see --codes.
     #[arg(long, global = true)]
@@ -242,7 +249,8 @@ struct Cli {
     #[arg(long, global = true)]
     codes: bool,
 
-    /// Output results as CSV (for spreadsheet / data analysis)
+    /// Output results as CSV (for spreadsheet / data analysis). Applies to
+    /// fit, recommend and cluster plan; other commands refuse it.
     #[arg(long, global = true)]
     csv: bool,
 
@@ -290,6 +298,20 @@ struct Cli {
     /// Falls back to OLLAMA_CONTEXT_LENGTH if not set.
     #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u32).range(1..), global = true)]
     max_context: Option<u32>,
+
+    /// Size memory for an agent loop: the number of tool turns the transcript
+    /// is expected to absorb. Every turn appends a call and its result, so the
+    /// KV cache grows while the weights stay put. Use with
+    /// `--agent-turn-tokens`; the context estimated is the default base plus
+    /// turns x tokens, and the assumption is printed on stderr.
+    /// Cannot be combined with `--max-context`.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..), global = true)]
+    agent_turns: Option<u32>,
+
+    /// Tokens one agent tool turn appends to the transcript (the call plus its
+    /// result). Use with `--agent-turns`.
+    #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u32).range(1..), global = true)]
+    agent_turn_tokens: Option<u32>,
 
     /// Force the interactive TUI, ignoring any subcommand or output flags.
     /// Useful in Docker where a baked-in CMD would otherwise run a subcommand:
@@ -388,13 +410,19 @@ Captures the raw output of every external tool GPU detection shells out to
 npu-smi) alongside what llmfit actually detected, so detection bugs can be
 reproduced — and turned into regression tests — from the report alone.
 
+It also shows the latest llmfit release and, when it is newer than this
+build, the upgrade command for the way llmfit was installed. llmfit never
+upgrades itself.
+
 PRECONDITIONS:
   None. Missing tools are reported as unavailable, which is itself useful.
   --profile is rejected: this report describes the machine it runs on. Use
   `llmfit hardware show <NAME>` to inspect a profile.
 
 SIDE EFFECTS:
-  None — read-only. Output contains hardware model names and driver info
+  One HTTPS request to github.com, to read the latest release tag. Skip it
+  with --no-update-check. Offline, the latest release shows as unknown.
+  Nothing is written. Output contains hardware model names and driver info
   only; no hostnames, usernames, or serial numbers.
 
 EXIT CODES:
@@ -404,7 +432,11 @@ AGENT USAGE:
   llmfit doctor > llmfit-doctor.md
 
   Output is Markdown; attach or paste it into a GitHub issue.")]
-    Doctor,
+    Doctor {
+        /// Do not ask github.com for the latest release
+        #[arg(long)]
+        no_update_check: bool,
+    },
 
     /// Generate a Kubernetes DRA ResourceClaim encoding the model's fit
     #[command(long_about = "\
@@ -525,6 +557,10 @@ AGENT USAGE:
         /// Show only models with tool/function-call capability
         #[arg(long)]
         tool_use: bool,
+
+        /// Show only uncensored models (abliterated, Heretic, "uncensored" repos)
+        #[arg(long)]
+        uncensored: bool,
 
         /// Filter by canonical or GGUF providers (comma-separated, case-insensitive)
         #[arg(long, value_delimiter = ',', value_name = "PROVIDER")]
@@ -822,6 +858,7 @@ AGENT USAGE:
   llmfit recommend --runtime mlx --capability vision
   llmfit recommend --force-runtime llamacpp  # get llama.cpp results on Apple Silicon
   llmfit recommend --license apache-2.0,mit
+  llmfit recommend --models 'Qwen/Qwen3-8B,meta-llama/Llama-3.1-8B'  # only an approved list
   llmfit recommend --output-llamacpp  # include llama.cpp commands in output
   llmfit --cluster recommend --family GLM-5.3  # best GLM-5.3 variant for the cluster
 
@@ -836,17 +873,24 @@ AGENT USAGE:
   (deprecated). Add --codes for the machine codes; the next major release
   makes them the default.")]
     Recommend {
-        /// Limit number of recommendations
-        #[arg(short = 'n', long, default_value = "5")]
-        limit: usize,
+        /// Limit number of recommendations (default 5; every listed model
+        /// when --models is given)
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
 
         /// Filter by use case: general, coding, reasoning, chat, multimodal, embedding
         #[arg(long, value_name = "CATEGORY")]
         use_case: Option<String>,
 
+        /// Restrict the ranking to a comma-separated list of model names.
+        /// Every listed model is shown unless you pass --min-fit yourself
+        #[arg(long, value_name = "MODELS", conflicts_with = "family")]
+        models: Option<String>,
+
         /// Filter by minimum fit level: perfect, good, marginal
-        #[arg(long, default_value = "marginal")]
-        min_fit: String,
+        /// (default marginal, or none with --models)
+        #[arg(long)]
+        min_fit: Option<String>,
 
         /// Filter by inference runtime: mlx, llamacpp, vllm, bitnetcpp, any
         #[arg(long, default_value = "any")]
@@ -1154,6 +1198,22 @@ AGENT USAGE:
         /// With --share, skip the confirmation prompt
         #[arg(long)]
         yes: bool,
+
+        /// With --cluster: the tensor-parallel size the endpoint was
+        /// started with. vLLM does not report it, so without this the
+        /// result records the layout llmfit plans for the model.
+        #[arg(long, value_name = "N", conflicts_with_all = ["all", "quality", "routing", "tool_calls"], value_parser = clap::value_parser!(u32).range(1..))]
+        tp: Option<u32>,
+
+        /// With --cluster: the pipeline-parallel size the endpoint was
+        /// started with (default 1 when --tp is given)
+        #[arg(long, value_name = "N", requires = "tp", value_parser = clap::value_parser!(u32).range(1..))]
+        pp: Option<u32>,
+
+        /// With --cluster: what links the nodes, recorded with the result
+        /// (e.g. "400GbE RoCE")
+        #[arg(long, value_name = "TEXT", conflicts_with_all = ["quality", "routing", "tool_calls"])]
+        interconnect: Option<String>,
     },
 
     /// Manage remote GPU cluster configuration
@@ -1581,7 +1641,22 @@ fn unresolved_cluster_vram(cfg: &ClusterConfig, overrides: &HardwareOverrides) -
     }
 }
 
-fn resolve_context_limit(max_context: Option<u32>) -> Option<u32> {
+/// The agent workload the `--agent-*` flags describe; `agent_flag_error`
+/// has already refused one without the other.
+fn agent_workload(cli: &Cli) -> Option<llmfit_core::agent_workload::AgentWorkload> {
+    Some(llmfit_core::agent_workload::AgentWorkload {
+        turns: cli.agent_turns?,
+        turn_tokens: cli.agent_turn_tokens?,
+    })
+}
+
+fn resolve_context_limit(
+    max_context: Option<u32>,
+    agent: Option<llmfit_core::agent_workload::AgentWorkload>,
+) -> Option<u32> {
+    if let Some(agent) = agent {
+        return Some(agent.context_tokens());
+    }
     if max_context.is_some() {
         return max_context;
     }
@@ -1688,7 +1763,7 @@ fn is_readonly_subcommand(command: &Commands) -> bool {
     matches!(
         command,
         Commands::System
-            | Commands::Doctor
+            | Commands::Doctor { .. }
             | Commands::Hardware { .. }
             | Commands::Info { .. }
             | Commands::Diff { .. }
@@ -1730,13 +1805,19 @@ fn dashboard_target_from_env() -> (String, u16) {
 }
 
 fn dashboard_reachable(host: &str, port: u16) -> bool {
-    let Ok(mut addrs) = format!("{host}:{port}").to_socket_addrs() else {
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
         return false;
     };
-    let Some(addr) = addrs.next() else {
-        return false;
-    };
-    TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+    any_address_reachable(addrs)
+}
+
+/// Tries each resolved address in order, so a host such as `localhost` that
+/// resolves to both `::1` and `127.0.0.1` is reachable when only one of them
+/// is listening.
+fn any_address_reachable(addrs: impl IntoIterator<Item = std::net::SocketAddr>) -> bool {
+    addrs
+        .into_iter()
+        .any(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok())
 }
 
 fn ensure_dashboard_available(
@@ -2135,6 +2216,7 @@ fn run_fit(
     perfect: bool,
     show_incompatible: bool,
     tool_use: bool,
+    uncensored: bool,
     providers: &[String],
     limit: Option<usize>,
     sort: SortColumn,
@@ -2198,6 +2280,10 @@ fn run_fit(
         });
     }
 
+    if uncensored {
+        fits.retain(|f| llmfit_core::family::is_uncensored(&f.model.name));
+    }
+
     if !providers.is_empty() {
         fits.retain(|fit| {
             matches_provider_filter(&fit.model, |candidate| {
@@ -2228,7 +2314,7 @@ fn run_fit(
         }
         display::display_model_fits(&fits);
         if concurrency {
-            print_concurrency_section(&fits, context_limit);
+            print_concurrency_section(&fits, &specs, context_limit);
         }
     }
 }
@@ -2615,10 +2701,22 @@ fn draw_boot_screen(
     Ok(())
 }
 
+/// Split a `--models a,b,c` value. Empty entries are dropped so a trailing
+/// comma or stray spaces are not an error.
+fn split_model_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn run_recommend(
-    limit: usize,
+    limit: Option<usize>,
     use_case: Option<String>,
-    min_fit: String,
+    models: Option<String>,
+    min_fit: Option<String>,
     runtime_filter: String,
     force_runtime: Option<String>,
     capability: Option<String>,
@@ -2633,6 +2731,42 @@ fn run_recommend(
 ) {
     let (specs, config) = detect_specs_and_config(overrides);
     let db = ModelDatabase::new();
+
+    // `--models` narrows the run to a caller-supplied list, so resolve the
+    // names against the catalog up front: an unknown name has to fail loudly
+    // rather than quietly rank nothing.
+    let mut listed: Vec<String> = Vec::new();
+    for name in models.as_deref().map(split_model_list).unwrap_or_default() {
+        match llmfit_core::plan::resolve_model_selector(db.get_all_models(), &name) {
+            Ok(model) => {
+                // A duplicate is not an error: rank each model once.
+                if !listed.iter().any(|seen| *seen == model.name) {
+                    listed.push(model.name.clone());
+                }
+            }
+            Err(message) => {
+                if json && !csv {
+                    display::display_json_error("unknown_model", &message);
+                } else {
+                    eprintln!("Error: {}", message);
+                }
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // An explicit `--models` that names nothing (`--models ''`, `--models ','`)
+    // is a caller mistake, not an omitted flag: treating it as "no filter"
+    // would rank the whole catalog for a caller who meant to restrict it.
+    if models.is_some() && listed.is_empty() {
+        let message = "--models needs at least one model name";
+        if json && !csv {
+            display::display_json_error("empty_model_list", message);
+        } else {
+            eprintln!("Error: {}", message);
+        }
+        std::process::exit(1);
+    }
 
     if let Some(family) = family {
         // The family ranking sizes every repo for vLLM and takes no profile
@@ -2649,8 +2783,8 @@ fn run_recommend(
         }
         run_recommend_family(
             &family,
-            limit,
-            &min_fit,
+            limit.unwrap_or(5),
+            min_fit.as_deref().unwrap_or("marginal"),
             &runtime_filter,
             capability.as_deref(),
             license.as_deref(),
@@ -2708,29 +2842,37 @@ fn run_recommend(
         ),
     };
 
-    // Filter by minimum fit level
-    let min_level = match min_fit.to_lowercase().as_str() {
-        "perfect" => llmfit_core::fit::FitLevel::Perfect,
-        "good" => llmfit_core::fit::FitLevel::Good,
-        "marginal" => llmfit_core::fit::FitLevel::Marginal,
-        other => {
-            eprintln!(
-                "Unknown --min-fit '{}'. Valid options: perfect, good, marginal",
-                other
-            );
-            std::process::exit(1);
-        }
+    // Filter by minimum fit level. `--min-fit` defaults to `marginal`, but a
+    // caller who listed models explicitly gets to see them even when they are
+    // too tight, so the default only applies without `--models`.
+    let min_level = match min_fit.as_deref().map(str::to_lowercase) {
+        None if listed.is_empty() => Some(llmfit_core::fit::FitLevel::Marginal),
+        None => None,
+        Some(value) => Some(match value.as_str() {
+            "perfect" => llmfit_core::fit::FitLevel::Perfect,
+            "good" => llmfit_core::fit::FitLevel::Good,
+            "marginal" => llmfit_core::fit::FitLevel::Marginal,
+            other => {
+                eprintln!(
+                    "Unknown --min-fit '{}'. Valid options: perfect, good, marginal",
+                    other
+                );
+                std::process::exit(1);
+            }
+        }),
     };
-    fits.retain(|f| match (min_level, f.fit_level) {
-        (llmfit_core::fit::FitLevel::Marginal, llmfit_core::fit::FitLevel::TooTight) => false,
-        (
-            llmfit_core::fit::FitLevel::Good,
-            llmfit_core::fit::FitLevel::TooTight | llmfit_core::fit::FitLevel::Marginal,
-        ) => false,
-        (llmfit_core::fit::FitLevel::Perfect, llmfit_core::fit::FitLevel::Perfect) => true,
-        (llmfit_core::fit::FitLevel::Perfect, _) => false,
-        _ => true,
-    });
+    if let Some(min_level) = min_level {
+        fits.retain(|f| match (min_level, f.fit_level) {
+            (llmfit_core::fit::FitLevel::Marginal, llmfit_core::fit::FitLevel::TooTight) => false,
+            (
+                llmfit_core::fit::FitLevel::Good,
+                llmfit_core::fit::FitLevel::TooTight | llmfit_core::fit::FitLevel::Marginal,
+            ) => false,
+            (llmfit_core::fit::FitLevel::Perfect, llmfit_core::fit::FitLevel::Perfect) => true,
+            (llmfit_core::fit::FitLevel::Perfect, _) => false,
+            _ => true,
+        });
+    }
 
     // Hide MLX-only models on non-Apple Silicon systems
     let is_apple_silicon =
@@ -2816,8 +2958,14 @@ fn run_recommend(
         fits.retain(|f| llmfit_core::models::matches_license_filter(&f.model.license, lic_str));
     }
 
+    // Rank within the listed set: every listed model survives unless `-n` or
+    // `--min-fit` asked for less.
+    if !listed.is_empty() {
+        fits.retain(|f| listed.iter().any(|name| *name == f.model.name));
+    }
+
     fits = llmfit_core::fit::rank_models_by_fit(fits);
-    fits.truncate(limit);
+    fits.truncate(limit.unwrap_or(if listed.is_empty() { 5 } else { usize::MAX }));
 
     if csv {
         display::display_csv_fits(&fits);
@@ -3095,17 +3243,17 @@ fn run_download(
             );
             result
         } else {
-            // Nothing fits — pick smallest
-            let mut sorted = files.clone();
-            sorted.sort_by_key(|(_, s)| *s);
-            let (f, s) = sorted.first().expect("files list is not empty");
+            let Some((f, s)) = LlamaCppProvider::select_smallest_gguf(&files) else {
+                eprintln!("No GGUF model with a known size found in {}.", repo_id);
+                std::process::exit(1);
+            };
             println!(
                 "Warning: No quantization fits within {:.0} GB. Downloading smallest: {} ({:.1} GB)",
                 mem_budget,
                 f,
-                *s as f64 / 1_073_741_824.0
+                s as f64 / 1_073_741_824.0
             );
-            (f.clone(), *s)
+            (f, s)
         }
     };
 
@@ -3621,7 +3769,6 @@ fn run_concurrency(
         return run_instances(&fit, &specs, quant, kv, context, json, context_limit);
     }
     let quant = quant.unwrap_or_else(|| fit.best_quant.clone());
-    let pool = fit.memory_available_gb;
 
     // Requested contexts stay as asked; estimate_concurrency clamps each to the
     // effective ceiling (native window, and context_limit if set) while keeping
@@ -3632,13 +3779,12 @@ fn run_concurrency(
         None => llmfit_core::concurrency::DEFAULT_CONTEXT_LADDER.to_vec(),
     };
 
-    let est = llmfit_core::concurrency::estimate_concurrency(
-        &fit.model,
-        pool,
+    let est = llmfit_core::concurrency::estimate_fit_concurrency(
+        &fit,
+        &specs,
         &quant,
         kv,
         &contexts,
-        fit.run_mode,
         context_limit,
     );
 
@@ -3748,13 +3894,14 @@ fn run_instances(
         None => concurrency::instance_quants(&fit.model, fit.runtime, specs.cluster_mode),
     };
     let requested = context.unwrap_or(concurrency::DEFAULT_INSTANCES_CONTEXT);
-    let pools = concurrency::instance_pools_at(
+    let est = concurrency::estimate_fit_instances(
         &fit.model,
         specs,
-        concurrency::instances_context(&fit.model, requested, context_limit),
+        &quants,
+        kv,
+        requested,
+        context_limit,
     );
-    let est =
-        concurrency::estimate_instances(&fit.model, &pools, &quants, kv, requested, context_limit);
 
     if json {
         let payload = serde_json::json!({
@@ -3902,7 +4049,7 @@ fn run_instances(
     Ok(())
 }
 
-fn print_concurrency_section(fits: &[ModelFit], context_limit: Option<u32>) {
+fn print_concurrency_section(fits: &[ModelFit], specs: &SystemSpecs, context_limit: Option<u32>) {
     if fits.is_empty() {
         return;
     }
@@ -3917,13 +4064,12 @@ fn print_concurrency_section(fits: &[ModelFit], context_limit: Option<u32>) {
         fmt_context_short(ref_ctx)
     );
     for f in fits {
-        let est = llmfit_core::concurrency::estimate_concurrency(
-            &f.model,
-            f.memory_available_gb,
+        let est = llmfit_core::concurrency::estimate_fit_concurrency(
+            f,
+            specs,
             &f.best_quant,
             llmfit_core::models::KvQuant::Fp16,
             &[ref_ctx],
-            f.run_mode,
             None,
         );
         let slot = &est.ladder[0];
@@ -3963,6 +4109,100 @@ fn truncate_str(s: &str, max: usize) -> String {
     }
 }
 
+/// What `llmfit --cluster bench` was told about how the endpoint is served.
+#[derive(Debug, Clone, Default)]
+struct ClusterBenchArgs {
+    /// `--tp` and `--pp` (1 when only `--tp` was given).
+    layout: Option<llmfit_core::benchmarks::ServingLayout>,
+    interconnect: Option<String>,
+}
+
+impl ClusterBenchArgs {
+    fn is_empty(&self) -> bool {
+        self.layout.is_none() && self.interconnect.is_none()
+    }
+
+    /// Check what the user typed, so a bad value stops the run before any
+    /// endpoint or GitHub is contacted instead of being dropped or cut short
+    /// when the result is stored.
+    fn validate(&self) -> Result<(), String> {
+        if let Some(label) = &self.interconnect {
+            let len = label.trim().chars().count();
+            if len == 0 {
+                return Err("--interconnect must not be empty".to_string());
+            }
+            if len > share::MAX_INTERCONNECT_LEN {
+                return Err(format!(
+                    "--interconnect must be at most {} characters",
+                    share::MAX_INTERCONNECT_LEN
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A declared layout places one model on `tp x pp` GPUs, so it cannot
+    /// ask for more than the cluster has. The community validator refuses
+    /// such a result; say so before benchmarking instead of after sharing.
+    fn check_against(&self, specs: &SystemSpecs) -> Result<(), String> {
+        let Some(layout) = self.layout else {
+            return Ok(());
+        };
+        let needed = u64::from(layout.tp_size) * u64::from(layout.pp_size);
+        if needed > u64::from(specs.gpu_count) {
+            return Err(format!(
+                "{} needs {needed} GPUs but the cluster has {}",
+                layout.label(),
+                specs.gpu_count
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A cluster result describes a model served across the cluster's GPUs.
+/// Ollama serves from one machine, so a run against it cannot be recorded
+/// against the cluster.
+const CLUSTER_NOT_OLLAMA: &str = "`llmfit --cluster bench` records results against the cluster, and Ollama serves from one machine. Run `llmfit bench` without --cluster on that machine instead.";
+
+/// The layout `--cluster` plans for the catalog model a provider tag names.
+/// `None` when the tag matches no catalog model or the model gets no layout.
+fn planned_layout(
+    model_tag: &str,
+    models: &[llmfit_core::models::LlmModel],
+    specs: &SystemSpecs,
+) -> Option<llmfit_core::benchmarks::ServingLayout> {
+    models
+        .iter()
+        .find(|m| llmfit_core::providers::tag_matches_model(model_tag, &m.name))
+        .and_then(|m| ModelFit::analyze(m, specs).serving_layout())
+}
+
+/// The context stored with results benchmarked against a cluster: the layout
+/// the user declared, or else the one llmfit plans for each model.
+fn cluster_bench_context(
+    results: &[bench::BenchResult],
+    specs: &SystemSpecs,
+    args: &ClusterBenchArgs,
+    from_kubernetes: bool,
+) -> share::BenchContext {
+    let db = (args.layout.is_none()).then(ModelDatabase::new);
+    share::BenchContext {
+        interconnect: args.interconnect.clone(),
+        discovery: from_kubernetes.then(|| "kubernetes".to_string()),
+        layouts: results
+            .iter()
+            .map(|r| match args.layout {
+                Some(layout) => Some((layout, share::LayoutSource::Declared)),
+                None => db
+                    .as_ref()
+                    .and_then(|db| planned_layout(&r.model, db.get_all_models(), specs))
+                    .map(|layout| (layout, share::LayoutSource::Planned)),
+            })
+            .collect(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_bench(
     model: Option<String>,
@@ -3973,8 +4213,33 @@ fn run_bench(
     json: bool,
     share_opts: Option<share::ShareOptions>,
     overrides: &HardwareOverrides,
+    cluster_args: &ClusterBenchArgs,
 ) {
     let runs = runs as usize;
+
+    if !cluster_args.is_empty() && !overrides.use_cluster {
+        eprintln!(
+            "Error: --tp, --pp and --interconnect describe a cluster; run `llmfit --cluster bench ...` to record results against the saved cluster config."
+        );
+        std::process::exit(1);
+    }
+    if let Err(e) = cluster_args.validate() {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+    // An explicit `--provider ollama` is refused here, before `--share`
+    // starts GitHub authentication; an auto-detected one after the target
+    // is resolved.
+    if overrides.use_cluster && provider.eq_ignore_ascii_case("ollama") {
+        eprintln!("Error: {CLUSTER_NOT_OLLAMA}");
+        std::process::exit(1);
+    }
+    if cluster_args.layout.is_some()
+        && let Err(e) = cluster_args.check_against(&detect_specs(overrides))
+    {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
 
     // With --share, resolve and verify GitHub credentials up front so a
     // missing or expired token surfaces before minutes of benchmarking.
@@ -3991,7 +4256,17 @@ fn run_bench(
 
     // --all mode: discover and bench every available model
     if all {
-        let targets = bench::discover_all_targets();
+        let mut targets = bench::discover_all_targets();
+        if overrides.use_cluster {
+            let found = targets.len();
+            targets.retain(|t| !matches!(t, bench::BenchTarget::Ollama { .. }));
+            let skipped = found - targets.len();
+            if skipped > 0 {
+                eprintln!(
+                    "  Skipping {skipped} Ollama model(s): Ollama serves from one machine, so its results cannot be recorded against the cluster."
+                );
+            }
+        }
         if targets.is_empty() {
             eprintln!(
                 "No providers or models found. Start Ollama, vLLM, Ferrum, LM Studio, MLX, or llama-server first."
@@ -4052,7 +4327,12 @@ fn run_bench(
             });
             println!("{}", serde_json::to_string_pretty(&json_out).unwrap());
         }
-        store_bench_results(&results, overrides, share_opts.is_none());
+        store_bench_results(
+            &results,
+            &detect_specs(overrides),
+            share_opts.is_none(),
+            cluster_args,
+        );
         if let Some(opts) = share_opts {
             share_pending_cli(&opts, share_token);
         }
@@ -4066,6 +4346,10 @@ fn run_bench(
         url_override,
         &format!("{} bench", provider.to_lowercase()),
     );
+    if overrides.use_cluster && matches!(target, bench::BenchTarget::Ollama { .. }) {
+        eprintln!("Error: {CLUSTER_NOT_OLLAMA}");
+        std::process::exit(1);
+    }
 
     if !json {
         println!();
@@ -4089,13 +4373,20 @@ fn run_bench(
 
     match result {
         Ok(r) => {
+            if !json {
+                r.display();
+            }
+            let specs = detect_specs(overrides);
             if json {
                 let json_out = serde_json::json!({ "result": r });
                 println!("{}", serde_json::to_string_pretty(&json_out).unwrap());
-            } else {
-                r.display();
             }
-            store_bench_results(std::slice::from_ref(&r), overrides, share_opts.is_none());
+            store_bench_results(
+                std::slice::from_ref(&r),
+                &specs,
+                share_opts.is_none(),
+                cluster_args,
+            );
             if let Some(opts) = share_opts {
                 share_pending_cli(&opts, share_token);
             }
@@ -4109,12 +4400,44 @@ fn run_bench(
 
 /// Record successful benchmark results in the local store. With `hint`, tells
 /// the user where they went and how to contribute them later.
-fn store_bench_results(results: &[bench::BenchResult], overrides: &HardwareOverrides, hint: bool) {
+fn store_bench_results(
+    results: &[bench::BenchResult],
+    specs: &SystemSpecs,
+    hint: bool,
+    cluster_args: &ClusterBenchArgs,
+) {
     if results.is_empty() {
         return;
     }
-    let specs = detect_specs(overrides);
-    match share::store_local(results, &specs) {
+    let context = if specs.cluster_mode {
+        let from_kubernetes = ClusterConfig::load()
+            .ok()
+            .flatten()
+            .is_some_and(|cfg| cfg.is_from_kubernetes());
+        let context = cluster_bench_context(results, specs, cluster_args, from_kubernetes);
+        if hint {
+            for (r, layout) in results.iter().zip(&context.layouts) {
+                match layout {
+                    Some((layout, share::LayoutSource::Declared)) => {
+                        eprintln!("  {}: recorded at {}.", r.model, layout.label())
+                    }
+                    Some((layout, share::LayoutSource::Planned)) => eprintln!(
+                        "  {}: recorded at {}, the layout llmfit plans for it. vLLM does not report its layout; pass --tp/--pp if the endpoint was started differently.",
+                        r.model,
+                        layout.label()
+                    ),
+                    None => eprintln!(
+                        "  {}: no layout recorded (not a catalog model llmfit can plan), so this result will not calibrate cluster estimates. Pass --tp/--pp to record one.",
+                        r.model
+                    ),
+                }
+            }
+        }
+        context
+    } else {
+        share::BenchContext::default()
+    };
+    match share::store_local_with_context(results, specs, &context) {
         Ok(_) => {
             if hint {
                 let pending = share::pending_benchmarks().len();
@@ -4663,6 +4986,80 @@ fn sizing_conflict(cli: &Cli) -> Option<(&'static str, &'static str)> {
     None
 }
 
+/// Subcommands that size memory from the context limit. Any other would
+/// accept `--agent-*` and ignore it, or report a context it does not use.
+fn estimates_memory(command: Option<&Commands>, bare_bench: bool) -> bool {
+    match command {
+        // Only the bare `bench` TUI reads the context limit; every other form
+        // benchmarks a running model and sizes nothing.
+        Some(Commands::Bench { .. }) => bare_bench,
+        command => matches!(
+            command,
+            None | Some(
+                Commands::Fit { .. }
+                    | Commands::Info { .. }
+                    | Commands::Diff { .. }
+                    | Commands::Concurrency { .. }
+                    | Commands::Storage(_)
+                    | Commands::Recommend { .. }
+                    | Commands::Serve { .. }
+            )
+        ),
+    }
+}
+
+/// The bench TUI must not swallow explicit target or run flags, even if their
+/// values match the CLI defaults. Use one decision for dispatch and context sizing.
+fn bench_is_bare(matches: &clap::ArgMatches) -> bool {
+    matches.subcommand_matches("bench").is_some_and(|bench| {
+        ![
+            "model",
+            "provider",
+            "url",
+            "runs",
+            "all",
+            "json",
+            "quality",
+            "routing",
+            "tool_calls",
+            "share",
+            "tp",
+            "interconnect",
+        ]
+        .iter()
+        .any(|id| bench.value_source(id) == Some(clap::parser::ValueSource::CommandLine))
+    })
+}
+
+/// Refusal for `--agent-*` flags, checked on the merged values: clap's own
+/// `requires` and `conflicts_with` do not see a global flag given on the other
+/// side of the subcommand.
+fn agent_flag_error(cli: &Cli, bare_bench: bool) -> Option<String> {
+    match (cli.agent_turns, cli.agent_turn_tokens) {
+        (None, None) => return None,
+        (Some(_), None) => {
+            return Some("--agent-turns needs --agent-turn-tokens".to_string());
+        }
+        (None, Some(_)) => {
+            return Some("--agent-turn-tokens needs --agent-turns".to_string());
+        }
+        (Some(_), Some(_)) => {}
+    }
+    if cli.max_context.is_some() {
+        return Some(
+            "the argument '--agent-turns' cannot be used with '--max-context'".to_string(),
+        );
+    }
+    if !estimates_memory(cli.command.as_ref(), bare_bench) {
+        return Some(
+            "--agent-turns sizes a memory estimate, which this subcommand does not make \
+             (`plan` takes its own --context; only the bare `bench` TUI sizes memory)"
+                .to_string(),
+        );
+    }
+    None
+}
+
 /// `--codes` only changes the JSON that `fit`, `recommend`, `info` and
 /// `concurrency` print. Anywhere else it would do nothing, so it is an error
 /// there.
@@ -4691,8 +5088,67 @@ fn codes_misuse(cli: &Cli) -> Option<&'static str> {
     None
 }
 
+/// Whether the TUI owns the terminal for this invocation, so a line on stderr
+/// would draw over it.
+fn opens_tui(cli: &Cli) -> bool {
+    cli.tui
+        || matches!(cli.command, Some(Commands::Bench { .. }))
+        || (cli.command.is_none() && !(cli.cli || cli.json || cli.csv))
+}
+
+/// `--csv` prints model rows from `fit`, `recommend`, `cluster plan` and the
+/// classic table with no subcommand. `storage` refuses it with its own
+/// documented error. Every other command would print its usual text and
+/// exit 0, which a script reading CSV cannot tell apart from a result, so it
+/// is an error there. `--tui` ignores the subcommand and output flags, so it
+/// is never refused.
+fn csv_misuse(cli: &Cli) -> Option<&'static str> {
+    if !cli.csv || cli.tui {
+        return None;
+    }
+    match &cli.command {
+        None
+        | Some(Commands::Fit { .. })
+        | Some(Commands::Recommend { .. })
+        | Some(Commands::Storage(..))
+        | Some(Commands::Cluster {
+            action: cluster_cli::ClusterAction::Plan { .. },
+        }) => None,
+        Some(_) => Some("--csv applies only to fit, recommend and cluster plan"),
+    }
+}
+
+/// `doctor`, `download`, `hf-search`, `run`, `serve` and `update` only ever
+/// print text. With `--json` they would print it anyway and exit 0, which a
+/// script parsing JSON cannot tell apart from a result, so it is an error
+/// there. `--tui` ignores the subcommand and output flags, so it is never
+/// refused.
+fn json_misuse(cli: &Cli) -> Option<&'static str> {
+    if !cli.json || cli.tui {
+        return None;
+    }
+    match &cli.command {
+        Some(Commands::Doctor { .. })
+        | Some(Commands::Download { .. })
+        | Some(Commands::HfSearch { .. })
+        | Some(Commands::Run { .. })
+        | Some(Commands::Serve { .. })
+        | Some(Commands::Update { .. }) => {
+            Some("--json is not supported by doctor, download, hf-search, run, serve or update")
+        }
+        _ => None,
+    }
+}
+
 fn main() {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let bare_bench = bench_is_bare(&matches);
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    if let Some(message) = agent_flag_error(&cli, bare_bench) {
+        <Cli as clap::CommandFactory>::command()
+            .error(clap::error::ErrorKind::ArgumentConflict, message)
+            .exit();
+    }
     if let Some((a, b)) = sizing_conflict(&cli) {
         <Cli as clap::CommandFactory>::command()
             .error(
@@ -4706,12 +5162,33 @@ fn main() {
             .error(clap::error::ErrorKind::ArgumentConflict, message)
             .exit();
     }
-    if !cli.tui && cli.command.as_ref().is_some_and(is_readonly_subcommand) {
+    if let Some(message) = csv_misuse(&cli) {
+        <Cli as clap::CommandFactory>::command()
+            .error(clap::error::ErrorKind::ArgumentConflict, message)
+            .exit();
+    }
+    if let Some(message) = json_misuse(&cli) {
+        <Cli as clap::CommandFactory>::command()
+            .error(clap::error::ErrorKind::ArgumentConflict, message)
+            .exit();
+    }
+    let prints_only = match &cli.command {
+        Some(command) => is_readonly_subcommand(command),
+        // With no subcommand, --cli, --json and --csv print the fit table.
+        None => cli.cli || cli.json || cli.csv,
+    };
+    if !cli.tui && prints_only {
         restore_default_sigpipe();
     }
     configure_llama_cpp_path(cli.llama_cpp_path.as_deref());
 
-    let context_limit = resolve_context_limit(cli.max_context);
+    let agent = agent_workload(&cli);
+    if let Some(agent) = agent
+        && !opens_tui(&cli)
+    {
+        eprintln!("{}", agent.describe());
+    }
+    let context_limit = resolve_context_limit(cli.max_context, agent);
     let overrides = HardwareOverrides {
         memory: cli.memory,
         memory_percent: cli.memory_percent,
@@ -4729,11 +5206,14 @@ fn main() {
                 Some(Commands::Recommend { json: true, .. })
             ),
     };
+    // Output that only prints must not start the dashboard: it would be
+    // killed as soon as the table is printed, and with the default SIGPIPE
+    // a closed pipe ends the process before `DashboardGuard` can clean up.
     let auto_dashboard = !cli.no_dashboard
         && (cli.tui
             || (!cli.json
                 && !matches!(cli.command.as_ref(), Some(Commands::Serve { .. }))
-                && !cli.command.as_ref().is_some_and(is_readonly_subcommand)))
+                && !prints_only))
         && !matches!(cli.command.as_ref(), Some(Commands::Cluster { .. }));
 
     let _dashboard_guard = if auto_dashboard {
@@ -4765,7 +5245,7 @@ fn main() {
                 }
             }
 
-            Commands::Doctor => {
+            Commands::Doctor { no_update_check } => {
                 // A diagnostic report is only useful if it describes the
                 // machine it was collected on, so a profile can't be honoured
                 // here — refuse instead of printing this host's detection under
@@ -4777,9 +5257,11 @@ fn main() {
                     );
                     std::process::exit(1);
                 }
+                let version = env!("CARGO_PKG_VERSION");
+                let release = llmfit_core::release_check::release_status(version, no_update_check);
                 print!(
                     "{}",
-                    llmfit_core::doctor::collect_diagnostics(env!("CARGO_PKG_VERSION"))
+                    llmfit_core::doctor::collect_diagnostics(version, &release)
                 );
             }
 
@@ -4851,6 +5333,7 @@ fn main() {
                 perfect,
                 show_incompatible,
                 tool_use,
+                uncensored,
                 providers,
                 limit,
                 sort,
@@ -4860,6 +5343,7 @@ fn main() {
                     perfect,
                     show_incompatible,
                     tool_use,
+                    uncensored,
                     &providers,
                     limit,
                     sort.into(),
@@ -4929,12 +5413,11 @@ fn main() {
                     context_limit,
                     config.as_ref(),
                 );
-                let measured = llmfit_core::benchmarks::measured_tps_for(
-                    &specs,
-                    &fit.model.name,
-                    &fit.best_quant,
-                );
+                // Your own runs, then community runs, then presets, as the
+                // fit table reports them.
+                let measured = llmfit_core::analysis::measured_for_fit(&fit, &specs);
                 fit.set_measured_tps(measured);
+                fit.refresh_estimate_confidence();
                 if cli.json {
                     display::display_json_fits(&specs, &[fit], cli.codes);
                 } else {
@@ -5023,6 +5506,7 @@ fn main() {
             Commands::Recommend {
                 limit,
                 use_case,
+                models,
                 min_fit,
                 runtime,
                 force_runtime,
@@ -5035,6 +5519,7 @@ fn main() {
                 run_recommend(
                     limit,
                     use_case,
+                    models,
                     min_fit,
                     runtime,
                     force_runtime,
@@ -5149,16 +5634,11 @@ fn main() {
                 share,
                 dry_run,
                 yes,
+                tp,
+                pp,
+                interconnect,
             } => {
-                // No model/flags → launch bench TUI view
-                let is_bare = model.is_none()
-                    && !all
-                    && !json
-                    && !quality
-                    && !routing
-                    && !tool_calls
-                    && !share;
-                if is_bare {
+                if bare_bench {
                     if let Err(e) = run_tui_bench(&overrides, context_limit, cli.api_key) {
                         eprintln!("Error running bench TUI: {}", e);
                         std::process::exit(1);
@@ -5193,7 +5673,21 @@ fn main() {
                         assume_yes: yes,
                     });
                     run_bench(
-                        model, &provider, url, runs, all, json, share_opts, &overrides,
+                        model,
+                        &provider,
+                        url,
+                        runs,
+                        all,
+                        json,
+                        share_opts,
+                        &overrides,
+                        &ClusterBenchArgs {
+                            layout: tp.map(|tp_size| llmfit_core::benchmarks::ServingLayout {
+                                tp_size,
+                                pp_size: pp.unwrap_or(1),
+                            }),
+                            interconnect,
+                        },
                     );
                 }
             }
@@ -5211,6 +5705,7 @@ fn main() {
             cli.perfect,
             false,
             cli.tool_use,
+            cli.uncensored,
             &[],
             cli.limit,
             cli.sort.into(),
@@ -5233,6 +5728,29 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explicit_bench_targets_and_runs_are_not_bare() {
+        let classify = |args: &[&str]| {
+            let matches = Cli::command()
+                .try_get_matches_from(args)
+                .expect("parse bench");
+            bench_is_bare(&matches)
+        };
+        assert!(classify(&["llmfit", "bench"]));
+        assert!(!classify(&["llmfit", "bench", "--provider", "ollama"]));
+        assert!(!classify(&["llmfit", "bench", "--provider", "auto"]));
+        assert!(!classify(&["llmfit", "bench", "--runs", "3"]));
+        assert!(!classify(&[
+            "llmfit",
+            "bench",
+            "--url",
+            "http://127.0.0.1:9"
+        ]));
+        assert!(!classify(&["llmfit", "bench", "model"]));
+        assert!(!classify(&["llmfit", "bench", "--json"]));
+        assert!(!classify(&["llmfit", "system"]));
+    }
+
     /// A Kubernetes-discovered config is not told that Ray reported no
     /// VRAM (#1365).
     #[test]
@@ -5245,6 +5763,51 @@ mod tests {
     }
 
     use super::*;
+
+    /// A declared layout is recorded for the result as given; nothing is
+    /// planned and the catalog is not consulted.
+    #[test]
+    fn cluster_bench_context_records_a_declared_layout() {
+        let layout = llmfit_core::benchmarks::ServingLayout {
+            tp_size: 8,
+            pp_size: 2,
+        };
+        let result = bench::BenchResult {
+            model: "not-in-any-catalog".to_string(),
+            provider: "vllm".to_string(),
+            runs: vec![],
+            summary: bench::BenchSummary {
+                num_runs: 1,
+                avg_ttft_ms: None,
+                avg_tps: 10.0,
+                min_tps: 10.0,
+                max_tps: 10.0,
+                avg_total_ms: 1.0,
+                avg_output_tokens: 1.0,
+            },
+        };
+        let specs = ClusterConfig::from_nodes("10.0.0.1", Vec::new()).to_system_specs();
+        let declared = cluster_bench_context(
+            std::slice::from_ref(&result),
+            &specs,
+            &ClusterBenchArgs {
+                layout: Some(layout),
+                interconnect: Some("400GbE".to_string()),
+            },
+            true,
+        );
+        assert_eq!(
+            declared.layouts,
+            vec![Some((layout, share::LayoutSource::Declared))]
+        );
+        assert_eq!(declared.discovery.as_deref(), Some("kubernetes"));
+        assert_eq!(declared.interconnect.as_deref(), Some("400GbE"));
+
+        // With no declared layout, a model llmfit cannot plan records none.
+        let planned = cluster_bench_context(&[result], &specs, &ClusterBenchArgs::default(), false);
+        assert_eq!(planned.layouts, vec![None]);
+        assert_eq!(planned.discovery, None);
+    }
     use llmfit_core::fit::{FitLevel, InferenceRuntime, RunMode, ScoreComponents};
     use llmfit_core::models::LlmModel;
     use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
@@ -5640,6 +6203,46 @@ mod tests {
         assert!(Cli::try_parse_from(["llmfit", "--profile", "x", "--no-cluster"]).is_ok());
     }
 
+    /// `--tui` opens the interactive view whatever subcommand or output flag
+    /// a baked-in Docker CMD carries, so the `--csv` and `--json` refusals
+    /// must not stop it.
+    #[test]
+    fn forced_tui_ignores_unsupported_output_flags() {
+        use clap::Parser;
+        let csv = Cli::try_parse_from(["llmfit", "--tui", "--csv", "system"]).unwrap();
+        assert_eq!(csv_misuse(&csv), None);
+        let json = Cli::try_parse_from(["llmfit", "--tui", "--json", "doctor"]).unwrap();
+        assert_eq!(json_misuse(&json), None);
+        let csv = Cli::try_parse_from(["llmfit", "--csv", "system"]).unwrap();
+        assert!(csv_misuse(&csv).is_some());
+        let json = Cli::try_parse_from(["llmfit", "--json", "doctor"]).unwrap();
+        assert!(json_misuse(&json).is_some());
+    }
+
+    /// `doctor --no-update-check` keeps the report offline (#930), and
+    /// `--json` stays refused with it.
+    #[test]
+    fn doctor_takes_no_update_check() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["llmfit", "doctor", "--no-update-check"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Doctor {
+                no_update_check: true
+            })
+        ));
+        let cli = Cli::try_parse_from(["llmfit", "doctor"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Doctor {
+                no_update_check: false
+            })
+        ));
+        let json =
+            Cli::try_parse_from(["llmfit", "--json", "doctor", "--no-update-check"]).unwrap();
+        assert!(json_misuse(&json).is_some());
+    }
+
     /// `--users` asks for sessions sharing one copy of the weights, which
     /// `--instances` does not count (issue #542).
     #[test]
@@ -5706,6 +6309,7 @@ mod tests {
                 hidden_size: None,
                 moe_intermediate_size: None,
                 vocab_size: None,
+                tie_word_embeddings: None,
                 shared_expert_intermediate_size: None,
                 architecture: None,
             },
@@ -5861,6 +6465,7 @@ mod tests {
                 hidden_size: None,
                 moe_intermediate_size: None,
                 vocab_size: None,
+                tie_word_embeddings: None,
                 shared_expert_intermediate_size: None,
                 architecture: None,
             },
@@ -5893,6 +6498,7 @@ mod tests {
                 hidden_size: None,
                 moe_intermediate_size: None,
                 vocab_size: None,
+                tie_word_embeddings: None,
                 shared_expert_intermediate_size: None,
                 architecture: None,
             },
@@ -5970,5 +6576,31 @@ mod tests {
             ngl: -1,
             ctx_size: 4096,
         }));
+    }
+
+    /// An address on 127.0.0.1 that refuses connections: bind a port, then
+    /// release it.
+    fn refused_addr() -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        addr
+    }
+
+    #[test]
+    fn any_address_reachable_tries_later_addresses() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live = listener.local_addr().unwrap();
+
+        // The first address refuses and the second accepts, so this fails
+        // if only the first resolved address is tried, whatever order the
+        // host's resolver returns.
+        assert!(any_address_reachable([refused_addr(), live]));
+    }
+
+    #[test]
+    fn any_address_reachable_is_false_when_nothing_listens() {
+        assert!(!any_address_reachable([refused_addr()]));
+        assert!(!any_address_reachable(Vec::new()));
     }
 }

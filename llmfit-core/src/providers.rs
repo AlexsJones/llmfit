@@ -218,33 +218,37 @@ impl OllamaProvider {
         }
     }
 
-    /// Probe each `/api/tags` endpoint once during startup.
-    /// Returns `(available, installed_models, count)`.
-    /// Try the fallback when the primary endpoint has no valid model list.
-    /// Save the fallback URL only after it returns a valid model list.
-    pub fn detect_with_installed(&mut self) -> (bool, HashSet<String>, usize) {
+    /// Probe each `/api/tags` endpoint at most once during startup. Adopt the
+    /// fallback only if it returns a valid list, then build both the runnable
+    /// tags and the catalog-matching names from the same response.
+    pub fn detect_with_installed_snapshot(&mut self) -> (bool, OllamaInstalledSnapshot) {
         let timeout = std::time::Duration::from_millis(800);
         let tags = if let Some(tags) = Self::fetch_tags(&self.base_url, timeout) {
             tags
         } else {
             let Some(fallback) = self.fallback_url.as_deref() else {
-                return (false, HashSet::new(), 0);
+                return (false, OllamaInstalledSnapshot::default());
             };
             let Some(tags) = Self::fetch_tags(fallback, timeout) else {
-                return (false, HashSet::new(), 0);
+                return (false, OllamaInstalledSnapshot::default());
             };
             self.base_url = fallback.to_string();
             self.fallback_url = None;
             tags
         };
-        let (set, count) = build_installed_set(tags.models);
-        (true, set, count)
+        (true, build_installed_snapshot(tags.models))
     }
 
-    /// Like `installed_models`, but also returns the true model count.
-    /// The HashSet may have fewer entries than 2*count due to family-name deduplication,
-    /// so `len() / 2` is unreliable for counting models.
-    pub fn installed_models_counted(&self) -> (HashSet<String>, usize) {
+    /// Compatibility helper for callers that use installed names only for
+    /// catalog matching. Inferred size aliases remain available here.
+    pub fn detect_with_installed(&mut self) -> (bool, HashSet<String>, usize) {
+        let (available, snapshot) = self.detect_with_installed_snapshot();
+        (available, snapshot.matching_names, snapshot.count)
+    }
+
+    /// Read actual Ollama tags and their catalog-matching names from the
+    /// first endpoint that returns a valid model list.
+    pub fn installed_snapshot(&self) -> OllamaInstalledSnapshot {
         let timeout = std::time::Duration::from_secs(5);
         let tags = Self::fetch_tags(&self.base_url, timeout).or_else(|| {
             self.fallback_url
@@ -252,9 +256,15 @@ impl OllamaProvider {
                 .and_then(|url| Self::fetch_tags(url, timeout))
         });
         let Some(tags) = tags else {
-            return (HashSet::new(), 0);
+            return OllamaInstalledSnapshot::default();
         };
-        build_installed_set(tags.models)
+        build_installed_snapshot(tags.models)
+    }
+
+    /// Return only real locally installed Ollama tags and their count.
+    pub fn installed_models_counted(&self) -> (HashSet<String>, usize) {
+        let snapshot = self.installed_snapshot();
+        (snapshot.tags, snapshot.count)
     }
 
     /// Best-effort check that a tag exists in Ollama's remote registry.
@@ -295,6 +305,20 @@ struct OllamaModelDetails {
     /// "8.2B" for `qwen3:latest`. Empty when the daemon omits it.
     #[serde(default)]
     parameter_size: String,
+}
+
+/// Actual Ollama tags plus the broader names used to match catalog entries.
+/// `tags` is safe to send back to Ollama; `matching_names` also contains
+/// inferred aliases and must not be treated as runnable tags.
+#[derive(Debug, Default)]
+pub struct OllamaInstalledSnapshot {
+    pub tags: HashSet<String>,
+    pub matching_names: HashSet<String>,
+    /// Names inferred from each actual tag, keyed by the exact `/api/tags`
+    /// name. This lets callers match a runnable tag to catalog entries without
+    /// mixing aliases from unrelated installed models.
+    pub matching_names_by_tag: HashMap<String, HashSet<String>>,
+    pub count: usize,
 }
 
 impl OllamaModel {
@@ -348,8 +372,10 @@ fn size_tokens_from_parameter_size(parameter_size: &str) -> Vec<String> {
 /// Only an untagged / `:latest` install, where the size genuinely is unknown,
 /// contributes a family stem — plus the sized alias its parameter count implies,
 /// so `qwen3:latest` still matches `Qwen/Qwen3-8B` specifically.
-fn build_installed_set(models: Vec<OllamaModel>) -> (HashSet<String>, usize) {
-    let mut set = HashSet::new();
+fn build_installed_snapshot(models: Vec<OllamaModel>) -> OllamaInstalledSnapshot {
+    let mut tags = HashSet::new();
+    let mut matching_names = HashSet::new();
+    let mut matching_names_by_tag = HashMap::new();
     let mut count = 0;
     for m in models {
         if m.is_cloud() {
@@ -357,20 +383,33 @@ fn build_installed_set(models: Vec<OllamaModel>) -> (HashSet<String>, usize) {
         }
         count += 1;
         let lower = m.name.to_lowercase();
-        set.insert(lower.clone());
+        tags.insert(lower.clone());
+        let mut tag_matching_names = HashSet::from([lower.clone()]);
 
         let (family, tag) = lower
             .split_once(':')
             .unwrap_or((lower.as_str(), OLLAMA_DEFAULT_TAG));
-        if tag != OLLAMA_DEFAULT_TAG {
-            continue;
+        if tag == OLLAMA_DEFAULT_TAG {
+            tag_matching_names.insert(family.to_string());
+            for size in size_tokens_from_parameter_size(&m.details.parameter_size) {
+                tag_matching_names.insert(format!("{family}:{size}"));
+            }
         }
-        set.insert(family.to_string());
-        for size in size_tokens_from_parameter_size(&m.details.parameter_size) {
-            set.insert(format!("{family}:{size}"));
-        }
+        matching_names.extend(tag_matching_names.iter().cloned());
+        matching_names_by_tag.insert(lower, tag_matching_names);
     }
-    (set, count)
+    OllamaInstalledSnapshot {
+        tags,
+        matching_names,
+        matching_names_by_tag,
+        count,
+    }
+}
+
+#[cfg(test)]
+fn build_installed_set(models: Vec<OllamaModel>) -> (HashSet<String>, usize) {
+    let snapshot = build_installed_snapshot(models);
+    (snapshot.matching_names, snapshot.count)
 }
 
 #[derive(serde::Deserialize)]
@@ -487,7 +526,8 @@ struct OpenAiModel {
     /// Model id, e.g. "meta-llama/Llama-3.1-8B-Instruct".
     id: String,
     /// OpenAI-compatible providers may include an owner string. oMLX uses
-    /// `owned_by: "omlx"`, which lets us disambiguate it from vLLM.
+    /// `owned_by: "omlx"` and Rapid-MLX uses `owned_by: "rapid-mlx"`, which
+    /// lets us disambiguate them from vLLM.
     owned_by: Option<String>,
 }
 
@@ -577,13 +617,24 @@ pub(crate) fn fetch_openai_model_list(
     Some((list, identity))
 }
 
-fn openai_model_list_is_omlx(list: &OpenAiModelList) -> bool {
+fn openai_model_list_owned_by(list: &OpenAiModelList, owner_name: &str) -> bool {
     list.data.iter().any(|model| {
         model
             .owned_by
             .as_deref()
-            .is_some_and(|owner| owner.eq_ignore_ascii_case("omlx"))
+            .is_some_and(|owner| owner.eq_ignore_ascii_case(owner_name))
     })
+}
+
+fn openai_model_list_is_omlx(list: &OpenAiModelList) -> bool {
+    openai_model_list_owned_by(list, "omlx")
+}
+
+/// Rapid-MLX (`rapid-mlx serve <model> --port 8000`) lists every model with
+/// `owned_by: "rapid-mlx"`: the `mlx-community/*` repo id plus any short alias
+/// it was served under. Measured 2026-12-17.
+fn openai_model_list_is_rapid_mlx(list: &OpenAiModelList) -> bool {
+    openai_model_list_owned_by(list, "rapid-mlx")
 }
 
 pub(crate) fn openai_model_ids(list: &OpenAiModelList) -> impl Iterator<Item = &str> {
@@ -784,7 +835,12 @@ impl MlxProvider {
         if identity != OpenAiEndpointIdentity::Unrecognized {
             return None;
         }
-        if candidate.require_omlx_identity && !has_omlx_status && !openai_model_list_is_omlx(&list)
+        // The port-8000 candidate is shared with vLLM and other servers, so
+        // only a known MLX server (oMLX or Rapid-MLX) is accepted there.
+        if candidate.require_omlx_identity
+            && !has_omlx_status
+            && !openai_model_list_is_omlx(&list)
+            && !openai_model_list_is_rapid_mlx(&list)
         {
             return None;
         }
@@ -1475,6 +1531,15 @@ impl LlamaCppProvider {
             .collect();
         fitting.sort_by_key(|(_, s)| *s);
         fitting.last().map(|(f, s)| (f.clone(), *s))
+    }
+
+    /// Pick the smallest model for the CLI's over-budget fallback.
+    /// As in `select_best_gguf`, size zero means unknown.
+    pub fn select_smallest_gguf(files: &[(String, u64)]) -> Option<(String, u64)> {
+        build_gguf_candidates(files)
+            .into_iter()
+            .filter(|(_, size)| *size > 0)
+            .min_by_key(|(_, size)| *size)
     }
 
     /// Native-ternary GGUF quant tags (i2_s / TQ1_0 / TQ2_0), in bitnet.cpp
@@ -6490,6 +6555,47 @@ mod tests {
     }
 
     #[test]
+    fn test_select_smallest_gguf_compares_total_sizes() {
+        let files = vec![
+            ("model-Q5_K_M-00001-of-00002.gguf".to_string(), 40),
+            ("model-Q5_K_M-00002-of-00002.gguf".to_string(), 2),
+            ("model-Q4_K_M.gguf".to_string(), 35),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_smallest_gguf(&files),
+            Some(files[2].clone())
+        );
+    }
+
+    #[test]
+    fn test_select_smallest_gguf_returns_first_shard_and_total() {
+        let files = vec![
+            ("model-Q8_0.gguf".to_string(), 60),
+            ("model-Q5_K_M-00002-of-00002.gguf".to_string(), 2),
+            ("model-Q5_K_M-00001-of-00002.gguf".to_string(), 40),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_smallest_gguf(&files),
+            Some((files[2].0.clone(), 42))
+        );
+    }
+
+    #[test]
+    fn test_select_smallest_gguf_skips_projectors_and_unknown_sizes() {
+        let files = vec![
+            ("mmproj-F16.gguf".to_string(), 1),
+            ("model-F16.gguf".to_string(), 0),
+            ("model-Q4_K_M.gguf".to_string(), 35),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_smallest_gguf(&files),
+            Some(files[2].clone())
+        );
+        assert!(LlamaCppProvider::select_smallest_gguf(&files[..2]).is_none());
+        assert!(LlamaCppProvider::select_smallest_gguf(&files[..1]).is_none());
+    }
+
+    #[test]
     fn test_select_best_gguf_prefers_shard_group_over_lower_quant() {
         // A complete Q4_K_M shard set should beat a non-shard Q2_K when both
         // fit in the budget (Q4 > Q2 in the preference order).
@@ -8044,12 +8150,37 @@ mod tests {
         let addr = listener.local_addr().expect("test listener addr");
         std::thread::spawn(move || {
             while let Ok((mut stream, _)) = listener.accept() {
-                let mut request = [0u8; 1024];
-                let count = stream.read(&mut request).expect("read test request");
-                let body = if request[..count].starts_with(b"GET /api/tags ") {
+                // Read the whole request, body included. Closing a socket
+                // with unread bytes makes Windows reset the connection, and
+                // the client then sees an error instead of the response.
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let count = stream.read(&mut chunk).expect("read test request");
+                    request.extend_from_slice(&chunk[..count]);
+                    let text = String::from_utf8_lossy(&request);
+                    let Some(head_end) = text.find("\r\n\r\n") else {
+                        if count == 0 {
+                            break;
+                        }
+                        continue;
+                    };
+                    let body_len = text[..head_end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if count == 0 || request.len() >= head_end + 4 + body_len {
+                        break;
+                    }
+                }
+                let body = if request.starts_with(b"GET /api/tags ") {
                     r#"{"models":[]}"#
                 } else {
-                    assert!(request[..count].starts_with(b"POST /api/pull "));
+                    assert!(request.starts_with(b"POST /api/pull "));
                     "{\"status\":\"success\"}\n"
                 };
                 let response = format!(
@@ -8114,6 +8245,31 @@ mod tests {
         assert!(installed.contains("qwen3:8b"));
         assert_eq!(provider.base_url, fallback);
         assert_eq!(provider.fallback_url, None);
+    }
+
+    #[test]
+    fn test_ollama_validated_fallback_keeps_inferred_aliases_out_of_installed_tags() {
+        let primary = serve_fixture(r#"{"models":[{"name":"stale:7b","size":1},{"name":" "}]}"#);
+        let fallback = serve_fixture(
+            r#"{"models":[{"name":"qwen3:latest","size":1,"details":{"parameter_size":"8.2B"}}]}"#,
+        );
+        let mut provider = OllamaProvider {
+            base_url: primary,
+            fallback_url: Some(fallback.clone()),
+        };
+
+        let tags = HashSet::from(["qwen3:latest".to_string()]);
+        assert_eq!(provider.installed_models(), tags);
+        let (available, snapshot) = provider.detect_with_installed_snapshot();
+        assert!(available);
+        assert_eq!(provider.base_url, fallback);
+        assert_eq!(snapshot.count, 1);
+        assert_eq!(snapshot.tags, tags);
+        assert!(snapshot.matching_names.contains("qwen3:8b"));
+        assert_eq!(
+            snapshot.matching_names_by_tag["qwen3:latest"],
+            snapshot.matching_names
+        );
     }
 
     #[test]
@@ -8596,6 +8752,49 @@ mod tests {
         assert_eq!(count, 0);
     }
 
+    /// `/v1/models` body shape served by Rapid-MLX, captured 2026-12-17.
+    const RAPID_MLX_MODELS_FIXTURE: &str = r#"{"object":"list","data":[{"id":"mlx-community/Qwen3.5-4B-MLX-4bit","object":"model","created":1797495847,"owned_by":"rapid-mlx"}]}"#;
+
+    #[test]
+    fn test_openai_model_list_detects_rapid_mlx_owner() {
+        let list: OpenAiModelList =
+            serde_json::from_str(RAPID_MLX_MODELS_FIXTURE).expect("test payload should parse");
+        assert!(openai_model_list_is_rapid_mlx(&list));
+        assert!(!openai_model_list_is_omlx(&list));
+    }
+
+    // The port-8000 MLX candidate imports a Rapid-MLX server's models but
+    // still rejects an unmarked OpenAI-compatible server on the same port.
+    #[test]
+    fn test_mlx_identity_candidate_accepts_rapid_mlx() {
+        let base = serve_routes(&[("/v1/models", "application/json", RAPID_MLX_MODELS_FIXTURE)]);
+        let candidate = MlxServerCandidate {
+            base_url: &base,
+            require_omlx_identity: true,
+        };
+        let list =
+            MlxProvider::fetch_candidate_models(&candidate, std::time::Duration::from_secs(2))
+                .expect("Rapid-MLX endpoint should be accepted");
+        assert_eq!(
+            openai_model_ids(&list).collect::<Vec<_>>(),
+            vec!["mlx-community/Qwen3.5-4B-MLX-4bit"]
+        );
+
+        let unmarked = serve_routes(&[(
+            "/",
+            "application/json",
+            r#"{"object":"list","data":[{"id":"some-model","object":"model"}]}"#,
+        )]);
+        let candidate = MlxServerCandidate {
+            base_url: &unmarked,
+            require_omlx_identity: true,
+        };
+        assert!(
+            MlxProvider::fetch_candidate_models(&candidate, std::time::Duration::from_secs(2))
+                .is_none()
+        );
+    }
+
     #[test]
     fn test_openai_model_list_without_owner_is_not_omlx() {
         let list: OpenAiModelList = serde_json::from_value(serde_json::json!({
@@ -8893,6 +9092,18 @@ mod tests {
         assert!(installed.contains("qwen3:8b"));
         assert!(is_model_installed("Qwen/Qwen3-8B", &installed));
         assert!(!is_model_installed("Qwen/Qwen3-32B", &installed));
+    }
+
+    #[test]
+    fn latest_install_keeps_inferred_names_linked_to_its_real_tag() {
+        let snapshot = build_installed_snapshot(vec![ollama_entry_sized("qwen3:latest", "8.2B")]);
+        let names = snapshot.matching_names_by_tag.get("qwen3:latest").unwrap();
+
+        assert!(names.contains("qwen3:latest"));
+        assert!(names.contains("qwen3"));
+        assert!(names.contains("qwen3:8b"));
+        assert!(names.contains("qwen3:8.2b"));
+        assert!(!names.contains("qwen3:32b"));
     }
 
     #[test]

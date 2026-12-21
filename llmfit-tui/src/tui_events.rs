@@ -11,7 +11,7 @@ use crate::tui_app::{App, InputMode};
 /// Also used once at startup, before the first frame is drawn.
 pub fn update_model_viewport(app: &mut App, terminal_area: ratatui::layout::Rect) {
     if app.show_bench && app.bench_view_mode == crate::tui_app::BenchViewMode::Results {
-        let table_area = crate::tui_ui::main_layout(terminal_area)[2];
+        let table_area = crate::tui_ui::app_layout(app, terminal_area)[2];
         let (table_area, _) =
             crate::tui_ui::bench_results_layout(table_area, app.bench_show_detail);
         let viewport = crate::tui_ui::model_table_viewport(
@@ -35,7 +35,7 @@ pub fn update_model_viewport(app: &mut App, terminal_area: ratatui::layout::Rect
     {
         return;
     }
-    let table_area = crate::tui_ui::main_layout(terminal_area)[2];
+    let table_area = crate::tui_ui::app_layout(app, terminal_area)[2];
     let viewport = crate::tui_ui::model_table_viewport(
         app.filtered_fits.len(),
         app.selected_row,
@@ -193,7 +193,7 @@ fn handle_mouse_at(app: &mut App, mouse: MouseEvent, terminal_area: Rect, now: I
         return false;
     }
     let position = Position::new(mouse.column, mouse.row);
-    let layout = crate::tui_ui::main_layout(terminal_area);
+    let layout = crate::tui_ui::app_layout(app, terminal_area);
     let click = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
     // The visible footer belongs to the active mode, including subdialogs
     let keys_area = crate::tui_ui::status_key_area(app, layout[3]);
@@ -300,10 +300,13 @@ fn handle_mouse_at(app: &mut App, mouse: MouseEvent, terminal_area: Rect, now: I
             return true;
         }
     }
-    let top = crate::tui_ui::search_and_filter_layout(layout[1]);
-    if click && let Some(index) = top.iter().position(|rect| rect.contains(position)) {
+    if click && layout[1].contains(position) {
+        let top = crate::tui_ui::search_and_filter_layout(app, layout[1]);
+        let Some(key) = top.key_at(position) else {
+            return false;
+        };
         if app.input_mode == InputMode::Benchmarks {
-            if index == 0 {
+            if key == '/' {
                 app.bench_search_start();
                 return true;
             }
@@ -315,23 +318,20 @@ fn handle_mouse_at(app: &mut App, mouse: MouseEvent, terminal_area: Rect, now: I
         ) {
             return false;
         }
-        let search_cursor = crate::tui_ui::search_cursor_at(
-            &app.search_query,
-            app.cursor_position,
-            usize::from(top[0].width.saturating_sub(2)),
-            usize::from(mouse.column.saturating_sub(top[0].x + 1)),
-        );
+        let search_cursor = (key == '/').then(|| {
+            let input = top.search_input();
+            crate::tui_ui::search_cursor_at(
+                &app.search_query,
+                app.cursor_position,
+                usize::from(input.width),
+                usize::from(mouse.column.saturating_sub(input.x)),
+            )
+        });
         if app.input_mode == InputMode::Search {
             app.exit_search();
         }
-        let key = ['/', 'P', 'U', 'C', 's', 'f', 'a', 'T', 't'][index];
-        let key = if index == 5 && mouse.row == top[index].y && mouse.column >= top[index].x + 9 {
-            'F'
-        } else {
-            key
-        };
         handle_normal_mode(app, KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
-        if index == 0 {
+        if let Some(search_cursor) = search_cursor {
             app.cursor_position = search_cursor;
         }
         return true;
@@ -764,6 +764,7 @@ fn handle_popup_mouse(app: &mut App, mouse: MouseEvent, area: Rect) -> bool {
                 9 => (FilterPopupField::SortDirection, 0),
                 12 => (FilterPopupField::FitFilter, 0),
                 15 => (FilterPopupField::Availability, 0),
+                16 => (FilterPopupField::Uncensored, 0),
                 _ => return false,
             };
             app.filter_field = field;
@@ -773,6 +774,7 @@ fn handle_popup_mouse(app: &mut App, mouse: MouseEvent, area: Rect) -> bool {
                 FilterPopupField::SortDirection
                     | FilterPopupField::FitFilter
                     | FilterPopupField::Availability
+                    | FilterPopupField::Uncensored
             ) {
                 handle_key(app, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
             }
@@ -1664,6 +1666,7 @@ fn handle_filter_popup_mode(app: &mut App, key: KeyEvent) {
                 crate::tui_app::FilterPopupField::SortDirection
                     | crate::tui_app::FilterPopupField::FitFilter
                     | crate::tui_app::FilterPopupField::Availability
+                    | crate::tui_app::FilterPopupField::Uncensored
             ) {
                 return;
             }
@@ -1687,6 +1690,11 @@ fn handle_filter_popup_mode(app: &mut App, key: KeyEvent) {
             if app.filter_field == crate::tui_app::FilterPopupField::Availability =>
         {
             app.cycle_filter_availability()
+        }
+
+        // Uncensored filter cycling (All / Only / Hide)
+        KeyCode::Char(' ') if app.filter_field == crate::tui_app::FilterPopupField::Uncensored => {
+            app.cycle_filter_uncensored()
         }
 
         // Numeric input
@@ -1761,11 +1769,16 @@ fn handle_benchmarks_mode(app: &mut App, key: KeyEvent) {
 }
 
 fn handle_cluster_plan_mode(app: &mut App, key: KeyEvent) {
-    // `/` family box captures keystrokes while active
+    use crate::tui_app::{ClusterPlanField, Step};
+    // The model box captures keystrokes while active. ↑/↓ walk the list of
+    // matching families under it.
     if app.cluster_plan_family_active {
         match key.code {
-            KeyCode::Esc => app.cluster_plan_family_clear(),
+            KeyCode::Esc => app.cluster_plan_family_cancel(),
             KeyCode::Enter => app.cluster_plan_family_accept(),
+            KeyCode::Tab => app.cluster_plan_family_complete(),
+            KeyCode::Up => app.cluster_plan_suggestion_up(),
+            KeyCode::Down => app.cluster_plan_suggestion_down(),
             KeyCode::Backspace => app.cluster_plan_family_backspace(),
             KeyCode::Char(c) if allows_search_text_input(key.modifiers) => {
                 app.cluster_plan_family_input(c)
@@ -1778,10 +1791,22 @@ fn handle_cluster_plan_mode(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => app.close_cluster_plan(),
         KeyCode::Char('/') => app.cluster_plan_family_start(),
+        KeyCode::Enter if app.cluster_plan_focus == ClusterPlanField::Models => {
+            app.cluster_plan_family_start()
+        }
+        // Several models on one cluster: add one, take one out, clear all.
+        KeyCode::Char('a') => app.cluster_plan_add_model(),
+        KeyCode::Char('x') => app.cluster_plan_remove_model(),
+        KeyCode::Char('X') => app.cluster_plan_family_clear(),
         KeyCode::Up | KeyCode::Char('k') => app.cluster_plan_move_up(),
         KeyCode::Down | KeyCode::Char('j') => app.cluster_plan_move_down(),
         KeyCode::Char('r') => app.refresh_cluster_plan(),
-        // Planning settings, one key each, the same knobs as `cluster plan`.
+        // Tab walks the settings; the arrows lower and raise the one it is on.
+        KeyCode::Tab => app.cluster_plan_focus_next(),
+        KeyCode::BackTab => app.cluster_plan_focus_prev(),
+        KeyCode::Left | KeyCode::Char('h') => app.cluster_plan_step_focused(Step::Down),
+        KeyCode::Right | KeyCode::Char('l') => app.cluster_plan_step_focused(Step::Up),
+        // The same settings, one key each, the same knobs as `cluster plan`.
         KeyCode::Char('p') => app.cluster_plan_cycle_precision(),
         KeyCode::Char('n') => app.cluster_plan_cycle_nodes(),
         KeyCode::Char('f') => app.cluster_plan_cycle_min_fit(),
@@ -1914,10 +1939,10 @@ mod tests {
     #[test]
     fn click_queued_behind_a_wheel_burst_waits_for_the_next_frame() {
         let area = Rect::new(0, 0, 160, 24);
-        let table = crate::tui_ui::main_layout(area)[2];
         let mut app = normal_mode_app();
         app.filtered_fits = (0..app.all_fits.len().min(100)).collect();
         app.selected_row = 0;
+        let table = crate::tui_ui::app_layout(&app, area)[2];
         update_model_viewport(&mut app, area);
 
         let wheel = Event::Mouse(mouse(MouseEventKind::ScrollDown, table.x + 4, table.y + 2));
@@ -1945,7 +1970,7 @@ mod tests {
     #[test]
     fn wheel_burst_without_frames_scrolls_as_far_as_one_per_frame() {
         let area = Rect::new(0, 0, 160, 24);
-        let table = crate::tui_ui::main_layout(area)[2];
+        let table = crate::tui_ui::app_layout(&normal_mode_app(), area)[2];
         let wheel = mouse(MouseEventKind::ScrollDown, table.x + 4, table.y + 2);
         let fresh = || {
             let mut app = normal_mode_app();
@@ -1984,7 +2009,7 @@ mod tests {
 
         // A resize between frames must not leave hit testing on the old offset
         let area = Rect::new(0, 0, 160, 20);
-        let table = crate::tui_ui::main_layout(area)[2];
+        let table = crate::tui_ui::app_layout(&app, area)[2];
         let capacity = usize::from(table.height - 3);
         let click = mouse(
             MouseEventKind::Down(MouseButton::Left),
@@ -2062,7 +2087,7 @@ mod tests {
                 app.sort_ascending = false;
                 let area = Rect::new(0, 0, width, 24);
                 update_model_viewport(&mut app, area);
-                let y = crate::tui_ui::main_layout(area)[2].y + 1;
+                let y = crate::tui_ui::app_layout(&app, area)[2].y + 1;
                 let x = rendered_position_in(&mut app, area, "Score", y..y + 1).x;
                 assert!(
                     click_at(&mut app, area, x, y),
@@ -2083,7 +2108,7 @@ mod tests {
         app.filtered_fits = vec![0, 1, 2];
         app.selected_row = 0;
         let area = Rect::new(0, 0, 160, 24);
-        let table = crate::tui_ui::main_layout(area)[2];
+        let table = crate::tui_ui::app_layout(&app, area)[2];
         let click = mouse(
             MouseEventKind::Down(MouseButton::Left),
             table.x + 4,
@@ -2263,7 +2288,7 @@ mod tests {
                 }
             }
         }
-        panic!("missing visible label: {label}");
+        panic!("missing visible label at {} columns: {label}", area.width);
     }
 
     fn click_label(app: &mut App, area: Rect, label: &str) {
@@ -2276,6 +2301,379 @@ mod tests {
             ),
             "label: {label}"
         );
+    }
+
+    fn rendered_filter_bar(
+        app: &mut App,
+        terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+        width: u16,
+    ) -> (String, String) {
+        let area = Rect::new(0, 0, width, 30);
+        terminal.backend_mut().resize(area.width, area.height);
+        let top = crate::tui_ui::app_layout(app, area)[1];
+        terminal
+            .draw(|frame| crate::tui_ui::draw(frame, app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = |y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        };
+        (row(top.y), row(top.y + 1))
+    }
+
+    #[test]
+    fn responsive_filter_bar_renders_complete_labels_and_values() {
+        use crate::theme::Theme;
+        use crate::tui_app::{AvailabilityFilter, FitFilter, TpFilter};
+        use llmfit_core::fit::SortColumn;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = normal_mode_app();
+        app.theme = Theme::Default;
+        app.providers.resize(1000, "fixture-provider".into());
+        app.selected_providers = vec![true; 1000];
+        app.selected_use_cases.fill(true);
+        app.selected_capabilities.fill(true);
+        app.fit_filter = FitFilter::All;
+        app.availability_filter = AvailabilityFilter::All;
+        app.tp_filter = TpFilter::All;
+        app.filter_params_max_input.clear();
+        app.filter_params_min_input.clear();
+        app.filter_mem_pct_max_input.clear();
+        app.filter_mem_pct_min_input.clear();
+        app.search_query.clear();
+        app.cursor_position = 0;
+        app.sort_column = SortColumn::Score;
+        app.sort_ascending = false;
+        let mut terminal = Terminal::new(TestBackend::new(220, 30)).unwrap();
+        let wide = rendered_filter_bar(&mut app, &mut terminal, 220);
+        for width in [
+            220, 200, 170, 169, 163, 162, 161, 160, 150, 120, 100, 98, 97, 96, 80,
+        ] {
+            let (titles, values) = rendered_filter_bar(&mut app, &mut terminal, width);
+            println!("default {width:3} {titles}\n            {values}");
+            if width < 97 {
+                assert!(titles.contains("Search") && !titles.contains("[F]"));
+                assert!(values.contains("Not enough space for filters. Widen the terminal."));
+                continue;
+            }
+            for label in [
+                "(P)",
+                "(U)",
+                "(C)",
+                "[s]",
+                "[a]",
+                "[T]",
+                "[t]",
+                "Search",
+                "Fit[f] Filter[F]",
+            ] {
+                assert!(
+                    titles.contains(label),
+                    "{width}: missing {label} in {titles}"
+                );
+            }
+            assert_eq!(
+                values
+                    .split('│')
+                    .filter(|value| value.trim() == "All")
+                    .count(),
+                6,
+                "{width}: {values}"
+            );
+            assert!(
+                values.contains("Default") && values.contains("Score ↓"),
+                "{values}"
+            );
+            if width == 97 {
+                assert!(titles.contains("Prov(P)") && titles.contains("Use Case(U)"));
+            }
+            if width >= 120 {
+                assert!(titles.contains("Providers (P)") && titles.contains("Use Case (U)"));
+            }
+        }
+        assert_eq!(rendered_filter_bar(&mut app, &mut terminal, 220), wide);
+
+        app.providers.resize(3, "provider".into());
+        app.use_cases.truncate(4);
+        app.selected_providers = vec![true, false, false];
+        app.selected_use_cases = vec![true, true, false, false];
+        app.selected_capabilities = vec![true, true, true, false];
+        app.tp_filter = TpFilter::Tp4;
+        app.availability_filter = AvailabilityFilter::HasGguf;
+        app.fit_filter = FitFilter::Good;
+        app.filter_params_max_input = "2".into();
+        app.filter_mem_pct_min_input = "50".into();
+        app.theme = Theme::CatppuccinMacchiato;
+        app.sort_column = SortColumn::Provider;
+        for width in [220, 170, 169, 168, 167, 160, 150, 120, 113, 112, 111] {
+            let (titles, values) = rendered_filter_bar(&mut app, &mut terminal, width);
+            println!("active  {width:3} {titles}\n            {values}");
+            if width == 111 {
+                assert!(
+                    !titles.contains("[F]") && values.contains("Not enough space for filters.")
+                );
+                continue;
+            }
+            assert_eq!(titles.starts_with("┌ Search "), width >= 169, "{titles}");
+            assert!(titles.contains("Fit[f] Filter[F]"), "{titles}");
+            for value in [
+                "1/3",
+                "2/4",
+                "3/4",
+                "TP=4",
+                "GGUF Avail",
+                "Provider ↑",
+                "Catppuccin Macchiato",
+                "Good ≤2B mem≥50%",
+            ] {
+                assert!(
+                    values.contains(value),
+                    "{width}: missing {value} in {values}"
+                );
+            }
+        }
+        app.filter_mem_pct_min_input = "50.123456".into();
+        let (_, values) = rendered_filter_bar(&mut app, &mut terminal, 120);
+        assert!(values.contains("Good F:on"), "{values}");
+        assert!(!values.contains("50.123"), "{values}");
+    }
+
+    #[test]
+    fn responsive_filter_bar_mouse_targets_follow_visible_titles() {
+        use crate::theme::Theme;
+        let mut app = normal_mode_app();
+        app.theme = Theme::Default;
+        for width in [220, 170, 169, 162, 161, 150, 120, 100] {
+            let area = Rect::new(0, 0, width, 30);
+            let y = crate::tui_ui::app_layout(&app, area)[1].y;
+            let click_title = |app: &mut App, label| {
+                let p = rendered_position_in(app, area, label, y..y + 1);
+                assert!(click_at(app, area, p.x, p.y), "{width}: {label}");
+            };
+            for (label, mode) in [
+                ("(P)", InputMode::ProviderPopup),
+                ("(U)", InputMode::UseCasePopup),
+                ("(C)", InputMode::CapabilityPopup),
+                ("Filter", InputMode::FilterPopup),
+                ("[F]", InputMode::FilterPopup),
+            ] {
+                let fit = app.fit_filter;
+                click_title(&mut app, label);
+                assert_eq!(app.input_mode, mode, "{width}: {label}");
+                assert_eq!(app.fit_filter, fit);
+                handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                assert_eq!(app.input_mode, InputMode::Normal, "{width}: {label}");
+            }
+            for label in ["Fit", "[f]"] {
+                let fit = app.fit_filter;
+                click_title(&mut app, label);
+                assert_eq!(app.input_mode, InputMode::Normal);
+                assert_eq!(app.fit_filter, fit.next());
+            }
+            let sort = app.sort_column;
+            let availability = app.availability_filter;
+            let tp = app.tp_filter;
+            click_title(&mut app, "[s]");
+            click_title(&mut app, "[a]");
+            click_title(&mut app, "[T]");
+            assert_eq!(app.sort_column, sort.next());
+            assert_eq!(app.availability_filter, availability.next());
+            assert_eq!(app.tp_filter, tp.next());
+
+            // Check the theme hit without persisting the test theme to disk.
+            let p = rendered_position_in(&mut app, area, "[t]", y..y + 1);
+            let top = crate::tui_ui::app_layout(&app, area)[1];
+            assert_eq!(
+                crate::tui_ui::search_and_filter_layout(&app, top).key_at(p),
+                Some('t')
+            );
+            click_title(&mut app, "Search");
+            assert_eq!(app.input_mode, InputMode::Search);
+            handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
+
+        app.sort_column = llmfit_core::fit::SortColumn::Score;
+        app.availability_filter = crate::tui_app::AvailabilityFilter::All;
+        let area = Rect::new(0, 0, 80, 30);
+        let y = crate::tui_ui::app_layout(&app, area)[1].y + 1;
+        let p = rendered_position_in(&mut app, area, "Not enough space for filters.", y..y + 1);
+        let fit = app.fit_filter;
+        assert!(!click_at(&mut app, area, p.x, p.y));
+        assert_eq!(app.fit_filter, fit);
+        handle_key(&mut app, plain('f'));
+        assert_eq!(app.fit_filter, fit.next());
+        handle_key(&mut app, plain('F'));
+        assert_eq!(app.input_mode, InputMode::FilterPopup);
+        assert_eq!(app.fit_filter, fit.next());
+    }
+
+    #[test]
+    fn responsive_filter_bar_resize_keeps_query_and_selection() {
+        use crate::tui_app::{FitFilter, TpFilter};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = normal_mode_app();
+        let query = "prefix-abcdefghijklmnopqrstuvwxyz-你好-tail";
+        app.search_query = query.into();
+        app.cursor_position = query.len();
+        app.fit_filter = FitFilter::Runnable;
+        app.tp_filter = TpFilter::Tp2;
+        app.filter_params_max_input = "2".into();
+        app.selected_row = 1;
+        let selected = app
+            .selected_fit()
+            .expect("selected model")
+            .model
+            .name
+            .clone();
+        app.enter_search();
+        let mut terminal = Terminal::new(TestBackend::new(220, 30)).unwrap();
+        for width in [220, 169, 120, 100, 80, 220] {
+            let area = Rect::new(0, 0, width, 30);
+            assert!(handle_event(&mut app, Event::Resize(width, 30), area));
+            update_model_viewport(&mut app, area);
+            let (_, values) = rendered_filter_bar(&mut app, &mut terminal, width);
+            assert!(values.contains("tail"), "{width}: {values}");
+            let top = crate::tui_ui::app_layout(&app, area)[1];
+            let search = crate::tui_ui::search_and_filter_layout(&app, top).search_input();
+            let backend = terminal.backend();
+            assert!(backend.cursor_visible() && search.contains(backend.cursor_position()));
+            assert_eq!(app.input_mode, InputMode::Search);
+            assert_eq!(app.search_query, query);
+            assert_eq!(app.cursor_position, query.len());
+            assert_eq!(app.fit_filter, FitFilter::Runnable);
+            assert_eq!(app.tp_filter, TpFilter::Tp2);
+            assert_eq!(app.filter_params_max_input, "2");
+            assert_eq!(app.selected_fit().unwrap().model.name, selected);
+
+            let p = rendered_position_in(&mut app, area, "tail", search.y..search.y + 1);
+            assert!(click_at(&mut app, area, p.x, p.y));
+            assert_eq!(app.cursor_position, query.len() - "tail".len());
+            for _ in "tail".chars() {
+                handle_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+            }
+        }
+        handle_key(&mut app, plain('x'));
+        assert_eq!(app.search_query, format!("{query}x"));
+    }
+
+    #[test]
+    fn responsive_filter_bar_ignores_unusable_mouse_targets_and_keeps_cursor_in_bounds() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = normal_mode_app();
+        app.search_query = "你好".into();
+        app.cursor_position = app.search_query.len();
+        for (width, height) in [(1, 1), (2, 24), (4, 30), (7, 8), (120, 2), (169, 4)] {
+            let area = Rect::new(0, 0, width, height);
+            let top = crate::tui_ui::app_layout(&app, area)[1];
+            for mode in [InputMode::Search, InputMode::Benchmarks] {
+                app.input_mode = mode;
+                app.bench_search_active = mode == InputMode::Benchmarks;
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| crate::tui_ui::draw(frame, &mut app))
+                    .unwrap();
+                let backend = terminal.backend();
+                if backend.cursor_visible() {
+                    let search = crate::tui_ui::search_and_filter_layout(&app, top).search_input();
+                    assert!(
+                        search.contains(backend.cursor_position()),
+                        "{width}×{height}"
+                    );
+                }
+            }
+            app.input_mode = InputMode::Normal;
+            let search = crate::tui_ui::search_and_filter_layout(&app, top).search_input();
+            for y in top.y..top.bottom() {
+                for x in top.x..top.right() {
+                    let visible_search = search.contains(Position::new(x, y));
+                    assert_eq!(
+                        click_at(&mut app, area, x, y),
+                        visible_search,
+                        "{width}×{height} at ({x}, {y})"
+                    );
+                    assert_eq!(
+                        app.input_mode,
+                        if visible_search {
+                            InputMode::Search
+                        } else {
+                            InputMode::Normal
+                        }
+                    );
+                    app.input_mode = InputMode::Normal;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn responsive_filter_bar_narrow_notice_preserves_search_in_both_views() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = normal_mode_app();
+        app.theme = crate::theme::Theme::Default;
+        app.search_query = "model-tail".into();
+        app.cursor_position = app.search_query.len();
+        app.enter_search();
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        for (width, hint) in [
+            (80, "Not enough space for filters. Widen the terminal."),
+            (50, "Widen terminal for filters."),
+            (28, "Widen for filters"),
+            (14, "Widen"),
+            (7, ""),
+        ] {
+            let area = Rect::new(0, 0, width, 30);
+            let (titles, values) = rendered_filter_bar(&mut app, &mut terminal, width);
+            println!("search {width:3} {titles}\n           {values}");
+            assert!(!titles.contains("[F]"));
+            assert!(values.contains("tail"), "{width}: {values}");
+            assert_eq!(
+                values.contains("Widen"),
+                !hint.is_empty(),
+                "{width}: {values}"
+            );
+            assert!(values.ends_with(hint), "{width}: {values}");
+            let top = crate::tui_ui::app_layout(&app, area)[1];
+            let search = crate::tui_ui::search_and_filter_layout(&app, top).search_input();
+            assert!(search.contains(terminal.backend().cursor_position()));
+            for y in top.y..top.bottom() {
+                for x in search.right() + 1..top.right() {
+                    assert!(!click_at(&mut app, area, x, y), "{width}: ({x}, {y})");
+                }
+            }
+            assert_eq!(app.search_query, "model-tail");
+        }
+        // At 7 columns the unboxed input still shows edits.
+        handle_key(&mut app, plain('x'));
+        assert_eq!(app.search_query, "model-tailx");
+        assert!(
+            rendered_filter_bar(&mut app, &mut terminal, 7)
+                .1
+                .contains("tailx")
+        );
+
+        app.show_benchmarks = true;
+        app.input_mode = InputMode::Benchmarks;
+        let main_query = std::mem::take(&mut app.search_query);
+        let (_, values) = rendered_filter_bar(&mut app, &mut terminal, 7);
+        assert!(values.starts_with('/'), "{values}");
+        app.search_query = main_query;
+        let area = Rect::new(0, 0, 60, 30);
+        click_label(&mut app, area, "Search");
+        for c in "bench-tail".chars() {
+            handle_key(&mut app, plain(c));
+        }
+        let (titles, values) = rendered_filter_bar(&mut app, &mut terminal, area.width);
+        assert!(!titles.contains("[F]") && values.contains("tail"));
+        assert_eq!(app.bench_search_query, "bench-tail");
+        assert_eq!(app.search_query, "model-tailx");
+        let (titles, values) = rendered_filter_bar(&mut app, &mut terminal, 170);
+        assert!(titles.contains("Fit[f] Filter[F]") && values.contains("bench-tail"));
     }
 
     #[test]
@@ -2313,6 +2711,27 @@ mod tests {
     }
 
     #[test]
+    fn uncensored_filter_row_is_visible_and_clickable_on_80x24() {
+        let area = Rect::new(0, 0, 80, 24);
+        let mut app = normal_mode_app();
+        app.uncensored_filter = crate::tui_app::UncensoredFilter::All;
+        app.open_filter_popup();
+        click_label(&mut app, area, "Uncensored:");
+        assert_eq!(
+            app.filter_field,
+            crate::tui_app::FilterPopupField::Uncensored
+        );
+        assert_eq!(
+            app.uncensored_filter,
+            crate::tui_app::UncensoredFilter::Only
+        );
+        rendered_position(&mut app, area, "Only");
+        click_label(&mut app, area, "Esc:cancel");
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.uncensored_filter, crate::tui_app::UncensoredFilter::All);
+    }
+
+    #[test]
     fn mouse_headers_only_sort_and_keep_the_selected_model() {
         let area = Rect::new(0, 0, 300, 30);
         let mut app = normal_mode_app();
@@ -2321,7 +2740,7 @@ mod tests {
         let use_cases = app.selected_use_cases.clone();
         let fit = app.fit_filter;
         let availability = app.availability_filter;
-        let y = crate::tui_ui::main_layout(area)[2].y + 1;
+        let y = crate::tui_ui::app_layout(&app, area)[2].y + 1;
         for (column, label) in [
             (1, "Inst"),
             (2, "Model"),
@@ -2467,7 +2886,7 @@ mod tests {
         app.filtered_fits = (0..app.all_fits.len().min(100)).collect();
         app.selected_row = 0;
         let area = Rect::new(0, 0, 160, 24);
-        let table = crate::tui_ui::main_layout(area)[2];
+        let table = crate::tui_ui::app_layout(&app, area)[2];
         let click = mouse(MouseEventKind::Down(MouseButton::Left), 10, table.y + 2);
         let now = Instant::now();
         assert!(handle_mouse_at(&mut app, click, area, now));
@@ -2560,7 +2979,8 @@ mod tests {
         app.show_downloads = true;
         app.input_mode = InputMode::DownloadManager;
         app.dm_focus = DownloadManagerFocus::Config;
-        let config = crate::tui_ui::download_manager_layout(crate::tui_ui::main_layout(area)[2])[1];
+        let config =
+            crate::tui_ui::download_manager_layout(crate::tui_ui::app_layout(&app, area)[2])[1];
         assert!(!handle_mouse(
             &mut app,
             mouse(MouseEventKind::Moved, config.x + 2, config.y),
@@ -2639,7 +3059,7 @@ mod tests {
     fn mouse_status_shortcuts_and_simulation_respect_popups() {
         let area = Rect::new(0, 0, 160, 30);
         let mut app = normal_mode_app();
-        let footer = crate::tui_ui::main_layout(area)[3];
+        let footer = crate::tui_ui::app_layout(&app, area)[3];
         app.table_follow_selection = false;
         *app.table_state.offset_mut() = 10;
         let click = mouse(
@@ -2721,7 +3141,7 @@ mod tests {
         for width in [80, 160] {
             let area = Rect::new(0, 0, width, 60);
             let p = rendered_position(&mut app, area, "press d");
-            let table = crate::tui_ui::main_layout(area)[2];
+            let table = crate::tui_ui::app_layout(&app, area)[2];
             assert!(crate::tui_ui::detail_pull_at(&app, table, p));
             let text = rendered_position(&mut app, area, "Installed:");
             assert!(!click_at(&mut app, area, text.x, text.y));
@@ -2773,7 +3193,7 @@ mod tests {
             now + Duration::from_millis(900)
         ));
         assert!(app.bench_show_detail);
-        let y = crate::tui_ui::main_layout(area)[2].y;
+        let y = crate::tui_ui::app_layout(&app, area)[2].y;
         let p = rendered_position_in(&mut app, area, "Enter/q=close detail", y..y + 1);
         assert!(click_at(&mut app, area, p.x, p.y));
         assert!(!app.bench_show_detail);
@@ -2783,7 +3203,7 @@ mod tests {
         let p = rendered_position_in(&mut app, area, "r=results", y..y + 1);
         assert!(click_at(&mut app, area, p.x, p.y));
         assert_eq!(app.bench_view_mode, BenchViewMode::Results);
-        let y = crate::tui_ui::main_layout(area)[2].y;
+        let y = crate::tui_ui::app_layout(&app, area)[2].y;
         let p = rendered_position_in(&mut app, area, "Quality", y..y + 1);
         assert!(!click_at(&mut app, area, p.x, p.y));
         assert!(!app.should_quit);
@@ -3015,7 +3435,7 @@ mod tests {
                 );
             }
             let cursor = app.bench_cursor;
-            let table = crate::tui_ui::main_layout(area)[2];
+            let table = crate::tui_ui::app_layout(&app, area)[2];
             let _ = click_at(&mut app, area, table.x + 1, table.y + 2);
             assert_eq!(app.bench_cursor, cursor);
         }
@@ -3042,13 +3462,19 @@ mod tests {
         handle_key(&mut app, plain('k'));
         assert_eq!(app.bench_cursor, 28);
 
-        handle_key(&mut app, plain('/'));
+        click_label(&mut app, area, "Search");
+        assert!(app.bench_search_active);
         for c in "row-1".chars() {
             handle_key(&mut app, plain(c));
         }
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.bench_visible_indices().len(), 10);
         assert_eq!((app.bench_cursor, app.bench_scroll), (0, 0));
+        let wide = Rect::new(0, 0, 169, 24);
+        click_label(&mut app, wide, "Search");
+        assert!(app.bench_search_active);
+        assert_eq!(app.bench_search_query, "row-1");
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         click_label(&mut app, area, "row-14");
         assert_eq!(app.bench_visible_indices()[app.bench_cursor], 14);
         let search_position = (app.bench_cursor, app.bench_scroll);
@@ -3099,7 +3525,7 @@ mod tests {
         let query = "no match";
         app.bench_search_query = query.to_owned();
         let visible = rendered_position(&mut app, wide, label);
-        let dy = visible.y - crate::tui_ui::main_layout(wide)[2].y;
+        let dy = visible.y - crate::tui_ui::app_layout(&app, wide)[2].y;
         let mut hidden_hits = Vec::new();
         for (width, height) in [(71, 24), (60, 15), (120, 6), (72, 7)] {
             app.bench_search_query = query.to_owned();
@@ -3125,7 +3551,7 @@ mod tests {
                 assert!(screen.contains("Not enough space for leaderboard"));
             }
             // Use the offset of the real visible action in the full-size frame.
-            let y = crate::tui_ui::main_layout(area)[2].y + dy;
+            let y = crate::tui_ui::app_layout(&app, area)[2].y + dy;
             let hit = click_at(&mut app, area, visible.x, y);
             if hit || app.bench_search_query != query || !app.bench_search_active {
                 hidden_hits.push(format!(
@@ -3165,7 +3591,7 @@ mod tests {
             assert!(!app.bench_hw_picker_open);
             app.bench_error = Some("Example error".to_string());
             let p = rendered_position(&mut app, area, "r:retry");
-            let table = crate::tui_ui::main_layout(area)[2];
+            let table = crate::tui_ui::app_layout(&app, area)[2];
             let (notice_area, lines, key) =
                 crate::tui_ui::leaderboard_notice(&app, table).expect("error notice");
             assert_eq!(key, "r");
@@ -3226,13 +3652,13 @@ mod tests {
         app.selected_row = app.filtered_fits.len() - 1;
         let area = Rect::new(0, 0, 160, 24);
         update_model_viewport(&mut app, area);
-        let capacity = usize::from(crate::tui_ui::main_layout(area)[2].height - 3);
+        let capacity = usize::from(crate::tui_ui::app_layout(&app, area)[2].height - 3);
         assert_eq!(app.table_state.offset(), app.selected_row + 1 - capacity);
 
         // Resizing changes persistent scrolling only during event handling.
         let resized = Rect::new(0, 0, 160, 20);
         update_model_viewport(&mut app, resized);
-        let capacity = usize::from(crate::tui_ui::main_layout(resized)[2].height - 3);
+        let capacity = usize::from(crate::tui_ui::app_layout(&app, resized)[2].height - 3);
         assert_eq!(app.table_state.offset(), app.selected_row + 1 - capacity);
         let state = app.table_state.clone();
         let selected = app.selected_row;
@@ -3262,7 +3688,7 @@ mod tests {
         terminal
             .draw(|f| crate::tui_ui::draw(f, &mut app))
             .expect("empty table");
-        let footer = crate::tui_ui::main_layout(resized)[3];
+        let footer = crate::tui_ui::app_layout(&app, resized)[3];
         let text = (0..resized.width)
             .map(|x| terminal.backend().buffer()[(x, footer.y)].symbol())
             .collect::<String>();
@@ -3526,6 +3952,8 @@ mod tests {
         let mut app = bench_app_with_response(&words.join(" "));
 
         let rows = bench_rows_80(&mut app, 60);
+        let pane = crate::tui_ui::app_layout(&app, Rect::new(0, 0, 80, 60))[2];
+        let rows = &rows[usize::from(pane.y)..usize::from(pane.bottom())];
         // Every row of the response keeps the rubric border and its indent,
         // inside the frame of the view.
         let text_rows: Vec<&str> = rows
@@ -3538,7 +3966,7 @@ mod tests {
             .flat_map(|r| r.trim_end_matches('│').split_whitespace())
             .collect();
         assert_eq!(shown, words.iter().map(String::as_str).collect::<Vec<_>>());
-        for row in &rows {
+        for row in rows {
             assert!(row.ends_with('│') || !row.starts_with('│'), "{row:?}");
         }
     }
@@ -3708,5 +4136,54 @@ mod tests {
             app.bench_model_done(result(&tests));
             assert_eq!(app.live_bench_scroll, scroll, "{scroll} {row} {detail}");
         }
+    }
+
+    /// Cluster Plan keys: Tab moves between settings, the arrows change the
+    /// one in focus, and the model box takes Tab and the arrows for itself.
+    #[test]
+    fn cluster_plan_keys_move_focus_change_settings_and_drive_the_picker() {
+        use crate::tui_app::ClusterPlanField;
+        let press = |app: &mut App, code: KeyCode| {
+            handle_cluster_plan_mode(app, KeyEvent::new(code, KeyModifiers::NONE))
+        };
+        let mut app = App::with_specs_context_and_config(
+            llmfit_core::cluster::ClusterConfig::from_nodes("10.0.0.1", Vec::new())
+                .to_system_specs(),
+            None,
+            None,
+        );
+        app.input_mode = InputMode::ClusterPlan;
+
+        for _ in 0..8 {
+            press(&mut app, KeyCode::Tab);
+        }
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Users);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.cluster_plan_users, Some(2));
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.cluster_plan_users, Some(1));
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Kv);
+
+        // `/` opens the model box; there Tab and the arrows belong to the
+        // picker, and Esc leaves the box, not the page.
+        press(&mut app, KeyCode::Char('/'));
+        assert!(app.cluster_plan_family_active);
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Models);
+        for c in "glm53".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.cluster_plan_family, "GLM-5.3");
+        assert_eq!(app.cluster_plan_focus, ClusterPlanField::Models);
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.cluster_plan_family_active);
+        assert!(app.cluster_plan_family.is_empty());
+        assert_eq!(app.input_mode, InputMode::ClusterPlan);
+
+        // Enter on the model line opens the box as well.
+        press(&mut app, KeyCode::Enter);
+        assert!(app.cluster_plan_family_active);
     }
 }

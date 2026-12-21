@@ -9,6 +9,12 @@ permissions:
   contents: write
   pull-requests: write
 
+# Runs rewrite the same release branch. Queue them so a burst of merges
+# does not make them race on it.
+concurrency:
+  group: release-please-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release-please:
     runs-on: ubuntu-latest

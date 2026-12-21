@@ -1,0 +1,42 @@
+{
+  "hardware": {
+    "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "cpuCores": 32,
+    "gpuCount": 1,
+    "hardwareName": "Radeon Graphics / Radeon 8050S Graphics / Radeon 8060S Graphics",
+    "hwClass": "UNIFIED",
+    "memTierGb": 128,
+    "os": "linux",
+    "pcieLinks": [
+      {
+        "generation": null,
+        "index": null,
+        "max_generation": null,
+        "max_width": 16,
+        "width": 16
+      }
+    ],
+    "ramGb": 125.44,
+    "unifiedMemory": true,
+    "vramGb": 125.44
+  },
+  "results": [
+    {
+      "avgOutputTokens": 300.0,
+      "avgTotalMs": 4741.01,
+      "avgTps": 64.49,
+      "avgTtftMs": 83.04,
+      "maxTps": 64.77,
+      "minTps": 64.27,
+      "model": "qwen3.5:35b",
+      "numRuns": 3,
+      "provider": "ollama"
+    }
+  ],
+  "schemaVersion": 1,
+  "submittedAtUnix": 1797259083,
+  "tool": {
+    "name": "llmfit",
+    "version": "1.1.25"
+  }
+}

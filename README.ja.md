@@ -33,6 +33,7 @@ LLM モデルをシステムの RAM、CPU、GPU に合わせて最適化する�
 その他: [ダウンロードマネージャー](#ダウンロードマネージャー-d)（`D`）、[詳細設定](#詳細設定-a)（`A`）、[ハードウェアシミュレーション](#ハードウェアシミュレーション-s) — `D` を押すとダウンロードの管理、履歴の閲覧、モデルの削除、ダウンロードディレクトリの設定ができます。`A` を押すと TPS 効率、実行モード係数、スコアリングの重みを調整できます。`S` を押すと別のハードウェアをシミュレーションできます。
 
 > **姉妹プロジェクト:**
+> - [narsil](https://github.com/AlexsJones/narsil) — クラッシュや再起動、ターミナルを閉じた後もエージェントを動かし続けるエージェントセッションエンジン。モデルを問わず動作。
 > - [sympozium](https://github.com/sympozium-ai/sympozium/) — Kubernetes でエージェントを管理。
 > - [llmserve](https://github.com/AlexsJones/llmserve) — ローカル LLM モデルをサーブするためのシンプルな TUI。モデルを選び、バックエンドを選び、サーブする。
 > - [llama-panel](https://github.com/AlexsJones/llama-panel) — ローカルの llama-server インスタンスを管理するネイティブ macOS アプリ。
@@ -44,6 +45,15 @@ LLM モデルをシステムの RAM、CPU、GPU に合わせて最適化する�
 ## インストール
 
 ### Windows
+
+#### WinGet
+
+```sh
+winget install --exact --id AlexsJones.llmfit
+```
+
+#### Scoop
+
 ```sh
 scoop install llmfit
 ```

@@ -420,14 +420,14 @@ pub(crate) fn pipeline_busiest_stage(
     const STAGE_OVERHEAD_GB: f64 = 0.5;
     let pp = pp.max(1);
     let bpp = models::quant_bpp(quant);
-    let weights = model.params_b() * bpp;
+    let weights = models::weights_gib(model.params_b(), bpp);
     // One vocab x hidden table on each edge stage: the embedding on the
     // first, the LM head on the last. The parameter count is taken to
     // include one such table, so a tied model is sized with the extra copy
     // the last stage needs, and an untied one slightly over.
     let edge_gb = match (model.vocab_size, model.hidden_size) {
         (Some(v), Some(h)) if v > 0 && h > 0 => {
-            (f64::from(v) * f64::from(h) / 1e9 * bpp).min(weights / 2.0)
+            models::weights_gib(f64::from(v) * f64::from(h) / 1e9, bpp).min(weights / 2.0)
         }
         _ => 0.0,
     };
@@ -794,6 +794,26 @@ pub struct ModelFit {
 }
 
 impl ModelFit {
+    /// Estimate memory at the requested context and weight quant with an fp16
+    /// KV cache. For a local llama.cpp GGUF fit on the GPU path, use the
+    /// VRAM footprint. Other paths use the full model estimate.
+    pub fn estimate_memory_gb_at_context(
+        &self,
+        system: &SystemSpecs,
+        quant: &str,
+        context: u32,
+    ) -> f64 {
+        let full_gb = self.model.estimate_memory_gb(quant, context);
+        if self.run_mode == RunMode::Gpu
+            && !system.cluster_mode
+            && uses_llama_cpp_gguf(&self.model, self.runtime)
+        {
+            crate::plan::gpu_path_memory_gb(&self.model, quant, full_gb, system)
+        } else {
+            full_gb
+        }
+    }
+
     pub fn analyze(model: &LlmModel, system: &SystemSpecs) -> Self {
         Self::analyze_with_context_limit(model, system, None)
     }
@@ -873,6 +893,17 @@ impl ModelFit {
             Some(limit) => limit.min(model.context_length),
             None => model.context_length.min(DEFAULT_ESTIMATION_CTX),
         };
+
+        // A limit above the model's window is sized at the window; say so, or
+        // the result reads as if the model held the context that was asked for.
+        if let Some(limit) = context_limit
+            && limit > model.context_length
+        {
+            notes.push(format!(
+                "Context limit {limit} exceeds this model's window of {} tokens: sized at the window, the model cannot hold a context that long",
+                model.context_length
+            ));
+        }
 
         // Also respect the user-configured context cap if set.
         let estimation_ctx = match config.context_cap {
@@ -1007,6 +1038,29 @@ impl ModelFit {
         };
         let choose_quant = |pool: f64| {
             best_quant_for_runtime_budget(model, runtime, quant_budget(pool), estimation_ctx)
+        };
+        // On a discrete GPU, llama.cpp keeps an untied model's input embedding
+        // in system RAM, so it does not count against VRAM. `plan` sizes its
+        // GPU path the same way.
+        let llama_cpp_gguf = uses_llama_cpp_gguf(model, runtime);
+        let llama_gpu_mem = |quant: &str, ctx: u32| {
+            let mem = model.estimate_memory_gb(quant, ctx);
+            crate::plan::gpu_path_memory_gb(model, quant, mem, system)
+        };
+        let llama_gpu_quant = |pool: f64| {
+            LlmModel::best_quant_for_budget_sized(
+                quant_budget(pool),
+                estimation_ctx,
+                quant_hierarchy_for(model, runtime),
+                llama_gpu_mem,
+            )
+        };
+        let choose_vram_quant = |pool: f64| {
+            if llama_cpp_gguf {
+                llama_gpu_quant(pool).map(|(quant, required)| (quant.to_string(), required))
+            } else {
+                choose_quant(pool)
+            }
         };
 
         // The quant and offloaded RAM the MoE offload path settled on, if it ran.
@@ -1369,7 +1423,7 @@ impl ModelFit {
                     // Load every expert at the best quant that fits, else offload experts.
                     // Many runtimes (llama.cpp, Ollama) load ALL experts into VRAM when
                     // the quantized model file fits, avoiding DDR bandwidth bottleneck.
-                    if let Some((best_q, best_mem)) = choose_quant(system_vram) {
+                    if let Some((best_q, best_mem)) = choose_vram_quant(system_vram) {
                         notes.push("GPU: all MoE experts loaded into VRAM".to_string());
                         notes.push(format!(
                             "MoE: all {} experts in VRAM at {} ({:.1} GB)",
@@ -1391,7 +1445,7 @@ impl ModelFit {
                         moe_offload_choice = choice;
                         (mode, required, available)
                     }
-                } else if let Some((_, best_mem)) = choose_quant(system_vram) {
+                } else if let Some((_, best_mem)) = choose_vram_quant(system_vram) {
                     notes.push("GPU: model loaded into VRAM".to_string());
                     (RunMode::Gpu, best_mem, system_vram)
                 } else if let Some((_, best_mem)) = choose_quant(system.available_ram_gb) {
@@ -1483,8 +1537,13 @@ impl ModelFit {
         } else {
             let budget = quant_budget(mem_available);
             let hierarchy = quant_hierarchy_for(model, runtime);
-            model
-                .best_quant_for_budget_with(budget, estimation_ctx, hierarchy)
+            let picked = if run_mode == RunMode::Gpu && llama_cpp_gguf {
+                // Sized as the GPU path above picked it.
+                llama_gpu_quant(mem_available)
+            } else {
+                model.best_quant_for_budget_with(budget, estimation_ctx, hierarchy)
+            };
+            picked
                 .or_else(|| {
                     // Fall back to GGUF hierarchy if MLX quants don't fit
                     if runtime == InferenceRuntime::Mlx {
@@ -1639,6 +1698,9 @@ impl ModelFit {
                         .unwrap_or_else(|| model.estimate_memory_gb(&best_quant_str, 0)),
                     1.0,
                 )],
+                (None, RunMode::Gpu) if llama_cpp_gguf => {
+                    vec![(llama_gpu_mem(&best_quant_str, 0), 1.0)]
+                }
                 _ => vec![(model.estimate_memory_gb(&best_quant_str, 0), 1.0)],
             };
             stages
@@ -1727,6 +1789,15 @@ impl ModelFit {
     /// does not: displays show `-` rather than its `estimated_tps` of 0.
     pub fn reports_speed(&self) -> bool {
         !self.tp_layout_invalid && self.layout_refusal.is_none()
+    }
+
+    /// The cluster layout this fit plans, for matching measured results
+    /// taken at the same layout. `None` when no layout was chosen.
+    pub fn serving_layout(&self) -> Option<crate::benchmarks::ServingLayout> {
+        Some(crate::benchmarks::ServingLayout {
+            tp_size: self.tp_size?,
+            pp_size: self.pp_size?,
+        })
     }
 
     /// Attach a measured throughput, unless this is a cluster layout vLLM
@@ -1891,7 +1962,13 @@ fn cpu_path(
     notes.push("CPU-only: model loaded into system RAM".to_string());
     if model.is_moe {
         // All experts stay in RAM; size them at the selected quant.
-        notes.push("MoE architecture, but expert offloading requires a GPU".to_string());
+        notes.push(if system.has_gpu {
+            // The GPU is there but this run does not use it, such as for a
+            // model too large for a unified pool below RAM.
+            "MoE: all experts stay in system RAM, expert offloading is not used".to_string()
+        } else {
+            "MoE architecture, but expert offloading requires a GPU".to_string()
+        });
     }
 
     if let Some((_, best_mem)) = best_quant_for_runtime_budget(
@@ -2018,6 +2095,13 @@ fn moe_memory_for_quant(model: &LlmModel, quant: &str) -> Option<(f64, f64)> {
     let offloaded_ram = (inactive_params * bpp) / (1024.0 * 1024.0 * 1024.0);
 
     Some((active_vram, offloaded_ram))
+}
+
+/// Whether llama.cpp sizing applies to the model's GGUF weights.
+pub(crate) fn uses_llama_cpp_gguf(model: &LlmModel, runtime: InferenceRuntime) -> bool {
+    runtime == InferenceRuntime::LlamaCpp
+        && model.format == models::ModelFormat::Gguf
+        && !model.is_prequantized()
 }
 
 /// The quantization ladder to search for a model on a runtime.
@@ -3326,6 +3410,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -3881,7 +3966,7 @@ mod tests {
 
     #[test]
     fn pipeline_usable_context_fits_every_stage() {
-        // Greptile on #1241: on 3 x 9.6 GB, Qwen3-32B-AWQ runs at TP=1, PP=3
+        // Greptile on #1241: on 3 x 9 GB, Qwen3-32B-AWQ runs at TP=1, PP=3
         // and an edge stage is busiest at the estimation context, but the
         // middle stage has more layers, so its KV grows faster and it runs
         // out of room first. Usable context must fit every stage.
@@ -3892,7 +3977,7 @@ mod tests {
             .find(|m| m.name == "Qwen/Qwen3-32B-AWQ")
             .expect("catalog model")
             .clone();
-        let fit = ModelFit::analyze(&model, &cluster_system(3, 3, 9.6));
+        let fit = ModelFit::analyze(&model, &cluster_system(3, 3, 9.0));
         assert_eq!(
             (fit.tp_size, fit.pp_size),
             (Some(1), Some(3)),
@@ -4082,31 +4167,33 @@ mod tests {
 
     #[test]
     fn best_quant_is_one_the_verdict_accepts() {
-        // On 24 GB, Q3_K_M of gemma-4-31B needs 23.7 GB (98.7%), above the
-        // Marginal ceiling. Picking it made a 24 GB card Too Tight while a
-        // 23 GB card got Q2_K / Marginal; 24 GB should get Q2_K too.
+        // With the original 32.7B input, Q3_K_M needs 22.61 GiB (98.3%) on a
+        // 23 GB card, above the Marginal ceiling. Both cards must pick Q2_K.
         let db = models::ModelDatabase::embedded();
-        let model = db
+        let mut model = db
             .get_all_models()
             .iter()
             .find(|m| m.name == "google/gemma-4-31B-it")
             .expect("catalog is missing google/gemma-4-31B-it")
             .clone();
-
-        let fit_24 = ModelFit::analyze(
-            &model,
-            &test_system_with_gpu(64.0, 24.0, "NVIDIA GeForce RTX 4090"),
-        );
-        assert_eq!(fit_24.run_mode, RunMode::Gpu);
-        assert_eq!(fit_24.best_quant, "Q2_K");
-        assert_eq!(fit_24.fit_level, FitLevel::Good);
+        // Pin the parameter count that reproduces this threshold regression.
+        model.parameters_raw = Some(32_682_372_656);
+        model.parameter_count = "32.7B".into();
 
         let fit_23 = ModelFit::analyze(
             &model,
             &test_system_with_gpu(64.0, 23.0, "NVIDIA GeForce RTX 4090"),
         );
+        assert_eq!(fit_23.run_mode, RunMode::Gpu);
         assert_eq!(fit_23.best_quant, "Q2_K");
-        assert_eq!(fit_23.fit_level, FitLevel::Marginal);
+        assert_eq!(fit_23.fit_level, FitLevel::Good);
+
+        let fit_22 = ModelFit::analyze(
+            &model,
+            &test_system_with_gpu(64.0, 22.0, "NVIDIA GeForce RTX 4090"),
+        );
+        assert_eq!(fit_22.best_quant, "Q2_K");
+        assert_eq!(fit_22.fit_level, FitLevel::Marginal);
     }
 
     #[test]
@@ -4174,12 +4261,14 @@ mod tests {
         // charged that figure whatever quant it picked: Q5_K_M on 24 GB and
         // Q6_K on 28 GB were rated at 15.6 GB, and 15.6 GB itself was 100%.
         let db = models::ModelDatabase::embedded();
-        let model = db
+        let mut model = db
             .get_all_models()
             .iter()
             .find(|m| m.name == "Qwen/Qwen3-30B-A3B")
             .expect("catalog is missing Qwen/Qwen3-30B-A3B")
             .clone();
+
+        model.tie_word_embeddings = None;
 
         for vram in [12.6, 15.6, 24.0, 28.0] {
             let fit = ModelFit::analyze(
@@ -4199,6 +4288,22 @@ mod tests {
             );
             assert_ne!(fit.fit_level, FitLevel::TooTight, "{vram} GB");
         }
+
+        // llama.cpp keeps an untied model's input embedding in system RAM, so
+        // on 24.35 GB every expert loads at Q6_K, sized without that table. A
+        // model whose tying is unknown stays at Q5_K_M there.
+        let untied = LlmModel {
+            tie_word_embeddings: Some(false),
+            ..model.clone()
+        };
+        let system = test_system_with_gpu(64.0, 24.35, "NVIDIA GeForce RTX 4090");
+        assert_eq!(ModelFit::analyze(&model, &system).best_quant, "Q5_K_M");
+        let fit = ModelFit::analyze(&untied, &system);
+        assert_eq!(fit.run_mode, RunMode::Gpu);
+        assert_eq!(fit.best_quant, "Q6_K");
+        let need = untied.estimate_memory_gb("Q6_K", fit.effective_context_length);
+        let gpu_need = crate::plan::gpu_path_memory_gb(&untied, "Q6_K", need, &system);
+        assert_eq!(fit.memory_required_gb, gpu_need);
 
         // Unified memory: Qwen3.5-122B-A10B (min_vram 64.1 GB) fits a 64 GB
         // pool at a lower quant instead of being Too Tight at the catalog figure.
@@ -4283,14 +4388,14 @@ mod tests {
     #[test]
     fn test_model_fit_gpu_path() {
         let model = test_model("7B", 4.0, Some(4.0));
-        let system = test_system(16.0, true, Some(8.0));
+        let system = test_system(16.0, true, Some(10.0));
 
         let fit = ModelFit::analyze(&model, &system);
 
         // Should use GPU path
         assert_eq!(fit.run_mode, RunMode::Gpu);
         assert!(matches!(fit.fit_level, FitLevel::Good | FitLevel::Perfect));
-        assert_eq!(fit.memory_available_gb, 8.0);
+        assert_eq!(fit.memory_available_gb, 10.0);
     }
 
     #[test]
@@ -4386,6 +4491,39 @@ mod tests {
     }
 
     #[test]
+    fn test_moe_cpu_note_only_asks_for_a_gpu_when_there_is_none() {
+        // The MoE model is larger than the 16 GB pool and fits the 25.6 GB of
+        // available RAM, so it runs on the CPU with and without the GPU. Only
+        // the machine without one may be told that offloading requires a GPU.
+        let requires_gpu = |fit: &ModelFit| {
+            fit.notes
+                .iter()
+                .any(|n| n.contains("expert offloading requires a GPU"))
+        };
+        let mut model = test_model("50B", 30.0, Some(30.0));
+        model.is_moe = true;
+        model.num_experts = Some(64);
+        model.active_experts = Some(8);
+        model.active_parameters = Some(5_000_000_000);
+
+        let with_gpu = ModelFit::analyze(&model, &unified_system_with_pool(32.0, 16.0));
+        assert_eq!(with_gpu.run_mode, RunMode::CpuOnly);
+        assert!(!requires_gpu(&with_gpu), "notes: {:?}", with_gpu.notes);
+        assert!(
+            with_gpu
+                .notes
+                .iter()
+                .any(|n| n.contains("all experts stay in system RAM")),
+            "notes: {:?}",
+            with_gpu.notes
+        );
+
+        let without_gpu = ModelFit::analyze(&model, &test_system(32.0, false, None));
+        assert_eq!(without_gpu.run_mode, RunMode::CpuOnly);
+        assert!(requires_gpu(&without_gpu), "notes: {:?}", without_gpu.notes);
+    }
+
+    #[test]
     fn test_model_fit_unified_pool_below_ram_still_prefers_the_pool() {
         // The same machine keeps a model that fits the pool on the GPU.
         let model = test_model("7B", 4.0, Some(4.0));
@@ -4421,7 +4559,7 @@ mod tests {
         for backend in [GpuBackend::Metal, GpuBackend::Vulkan] {
             let mut system = unified_system_with_pool(32.0, 32.0);
             system.backend = backend;
-            for params in ["50B", "70B", "85B", "120B"] {
+            for params in ["50B", "70B", "90B", "120B"] {
                 let model = test_model(params, 30.0, Some(30.0));
 
                 let fit = ModelFit::analyze(&model, &system);
@@ -4514,9 +4652,10 @@ mod tests {
     fn test_autoround_fixed_quant_respects_memory_budget() {
         let mut model = test_model("8B", 4.5, Some(4.5));
         model.format = models::ModelFormat::Autoround;
-        for (quant, required_gb) in [("AutoRound-4bit", 4.5), ("AutoRound-8bit", 8.5)] {
+        for (quant, weights_gb) in [("AutoRound-4bit", 4.0), ("AutoRound-8bit", 8.0)] {
             model.quantization = quant.to_string();
-            // Full weights plus 0.5 GB overhead, without context-scaled KV cache.
+            // Full weights in GiB plus 0.5 overhead, without context-scaled KV cache.
+            let required_gb = weights_gb * 1e9 / 1_073_741_824.0 + 0.5;
             let fitting =
                 best_quant_for_runtime_budget(&model, InferenceRuntime::Vllm, required_gb, 0)
                     .expect("fixed quant fits at its required capacity");
@@ -4585,6 +4724,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         };
@@ -4630,6 +4770,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         };
@@ -5120,6 +5261,41 @@ mod tests {
         assert!(capped.notes.iter().any(|n| n.contains("Context capped at")));
     }
 
+    #[test]
+    fn test_context_limit_above_the_model_window_says_the_model_cannot_hold_it() {
+        let mut model = test_model("7B", 4.0, Some(4.0));
+        model.context_length = 8192;
+        let system = test_system(32.0, true, Some(16.0));
+
+        let fit = ModelFit::analyze_with_context_limit(&model, &system, Some(28_672));
+
+        // Still sized at what the model can hold, but the shortfall is named.
+        assert_eq!(fit.effective_context_length, 8192);
+        assert!(
+            fit.notes
+                .iter()
+                .any(|n| n.contains("28672") && n.contains("8192") && n.contains("cannot hold")),
+            "{:?}",
+            fit.notes
+        );
+    }
+
+    #[test]
+    fn test_context_limit_within_the_model_window_adds_no_window_note() {
+        let mut model = test_model("7B", 4.0, Some(4.0));
+        model.context_length = 32_768;
+        let system = test_system(32.0, true, Some(16.0));
+
+        for limit in [None, Some(4096), Some(32_768)] {
+            let fit = ModelFit::analyze_with_context_limit(&model, &system, limit);
+            assert!(
+                !fit.notes.iter().any(|n| n.contains("cannot hold")),
+                "limit {limit:?}: {:?}",
+                fit.notes
+            );
+        }
+    }
+
     // ── Estimate calibration against measured community benchmarks ──────
 
     /// Build simulated SystemSpecs for a leaderboard hardware preset label
@@ -5451,13 +5627,13 @@ mod tests {
         assert_eq!(fit.usable_context, 50_385);
 
         // The same model in a pool that holds every weight keeps charging the
-        // whole model: Q5_K_M is 30 * 0.68 = 20.4 GB of weights + 0.5 of
-        // overhead, so (23.52 - 20.9) / 9.1553e-5 = 28,617.
+        // whole model: Q5_K_M is 30 * 0.68 = 20.4 GB of weights, 19.00 GiB,
+        // + 0.5 of overhead, so (23.52 - 19.4990) / 9.1553e-5 = 43,920.
         let system = test_system_with_gpu(64.0, 24.0, "NVIDIA GeForce RTX 4090");
         let fit = ModelFit::analyze(&model, &system);
         assert_eq!(fit.run_mode, RunMode::Gpu);
         assert_eq!(fit.best_quant, "Q5_K_M");
-        assert_eq!(fit.usable_context, 28_617);
+        assert_eq!(fit.usable_context, 43_920);
     }
 
     #[test]
@@ -5473,7 +5649,8 @@ mod tests {
             full: 10,
             linear: 30,
         });
-        let system = test_system(32.0, true, Some(8.0));
+        // Both pick Q6_K here, so the difference is the attention fraction alone.
+        let system = test_system(32.0, true, Some(7.5));
 
         let dense_fit = ModelFit::analyze(&dense, &system);
         let hybrid_fit = ModelFit::analyze(&hybrid, &system);
@@ -6328,6 +6505,7 @@ mod tests {
         sourced.gguf_sources = vec![models::GgufSource {
             repo: "example/Qwen3-8B-GGUF".to_string(),
             provider: "example".to_string(),
+            has_mmproj: None,
         }];
         assert!(!sourced.is_prequantized());
 
@@ -6477,6 +6655,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -6765,6 +6944,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -7051,6 +7231,7 @@ mod tests {
             hidden_size: Some(hidden_size),
             moe_intermediate_size: Some(moe_intermediate_size),
             vocab_size: Some(vocab_size),
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: if shared_expert_intermediate_size > 0 {
                 Some(shared_expert_intermediate_size)
             } else {
@@ -8228,7 +8409,7 @@ mod tests {
                 fit.best_quant,
                 fit.memory_required_gb
             );
-            assert_eq!(fit.fit_level, FitLevel::Marginal, "{ram} GB");
+            assert_eq!(fit.fit_level, FitLevel::Good, "{ram} GB");
         }
     }
 }

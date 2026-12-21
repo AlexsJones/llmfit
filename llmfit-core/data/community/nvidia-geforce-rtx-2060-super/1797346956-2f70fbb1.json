@@ -1,0 +1,42 @@
+{
+  "hardware": {
+    "cpu": "AMD Ryzen 7 3700X 8-Core Processor",
+    "cpuCores": 16,
+    "gpuCount": 1,
+    "hardwareName": "NVIDIA GeForce RTX 2060 SUPER",
+    "hwClass": "DISCRETE_GPU",
+    "memTierGb": 8,
+    "os": "windows",
+    "pcieLinks": [
+      {
+        "generation": 3,
+        "index": 0,
+        "max_generation": 3,
+        "max_width": 16,
+        "width": 16
+      }
+    ],
+    "ramGb": 31.91,
+    "unifiedMemory": false,
+    "vramGb": 8.0
+  },
+  "results": [
+    {
+      "avgOutputTokens": 267.67,
+      "avgTotalMs": 20805.05,
+      "avgTps": 13.88,
+      "avgTtftMs": 1049.05,
+      "maxTps": 15.03,
+      "minTps": 11.86,
+      "model": "qwen4-35b-a3b:128k-f16",
+      "numRuns": 3,
+      "provider": "ollama"
+    }
+  ],
+  "schemaVersion": 1,
+  "submittedAtUnix": 1797369426,
+  "tool": {
+    "name": "llmfit",
+    "version": "1.1.26"
+  }
+}

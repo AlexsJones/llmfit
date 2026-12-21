@@ -87,3 +87,49 @@ fn the_quality_bench_and_the_probe_ask_for_a_model() {
         );
     }
 }
+
+#[test]
+fn a_provider_only_speed_bench_does_not_start_the_tui() {
+    let stderr = bench_fails(&["--provider", "ollama"]);
+    assert!(
+        stderr.contains("Error: model name required for ollama bench"),
+        "{stderr}",
+    );
+}
+
+#[test]
+fn an_explicit_default_provider_still_refuses_agent_sizing_flags() {
+    let out = Command::cargo_bin("llmfit")
+        .expect("failed to locate llmfit test binary")
+        .args([
+            "--no-dashboard",
+            "--agent-turns",
+            "2",
+            "--agent-turn-tokens",
+            "100",
+            "bench",
+            "--provider",
+            "auto",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .stderr
+        .clone();
+    let stderr = String::from_utf8_lossy(&out);
+    assert!(
+        stderr.contains("which this subcommand does not make"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn cluster_layout_flags_reach_cli_validation_instead_of_starting_the_tui() {
+    for args in [["--tp", "2"], ["--interconnect", "400GbE"]] {
+        let stderr = bench_fails(&args);
+        assert!(
+            stderr.contains("llmfit --cluster bench"),
+            "{args:?}: {stderr}"
+        );
+    }
+}

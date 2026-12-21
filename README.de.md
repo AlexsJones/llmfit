@@ -44,13 +44,10 @@ Enthält eine interaktive TUI (Standard) und einen klassischen CLI-Modus. Unters
 
 ## Verwandte Projekte
 
+- [narsil](https://github.com/AlexsJones/narsil) — eine Agent-Session-Engine, die Agenten über Abstürze, Neustarts und geschlossene Terminals hinweg weiterarbeiten lässt, mit jedem Modell.
 - [sympozium](https://github.com/sympozium-ai/sympozium/) — Agenten in Kubernetes verwalten.
 - [llmserve](https://github.com/AlexsJones/llmserve) — eine einfache TUI zum Bereitstellen lokaler LLMs. Modell wählen, Backend wählen, starten.
 - [llama-panel](https://github.com/AlexsJones/llama-panel) — eine native macOS-App zum Verwalten lokaler llama-server-Instanzen.
-
-## Community
-
-- [llmfit-gui](https://github.com/raiyyan729-cloud/llmfit-gui) — eine von der Community gepflegte Windows-Beta (PowerShell + WinForms). Das llmfit-Projekt betreut sie nicht. Sie zeigt Empfehlungen, lädt Modelle für LM Studio oder Ollama herunter und startet Benchmarks.
 
 ---
 
@@ -61,7 +58,7 @@ Die verlinkten ausführlichen Anleitungen sind auf Englisch.
 |  |  |
 |---|---|
 | **Erste Schritte** | [Installation](#installation) · [Verwendung](#verwendung) · [Funktionsweise](#funktionsweise) |
-| **Anleitungen** | [TUI-Anleitung](docs/tui.md) · [Benchmarks Schritt für Schritt](docs/benchmarking.md) · [CLI und Automatisierung](docs/cli.md) · [Laufzeitumgebungen](docs/providers.md) · [OpenClaw-Integration](docs/openclaw.md) |
+| **Anleitungen** | [TUI-Anleitung](docs/tui.md) · [Benchmarks Schritt für Schritt](docs/benchmarking.md) · [CLI und Automatisierung](docs/cli.md) · [Cluster-Modus](docs/cluster.md) · [Laufzeitumgebungen](docs/providers.md) · [OpenClaw-Integration](docs/openclaw.md) |
 | **Referenz** | [Funktionsweise im Detail](docs/how-it-works.md) · [Plattform- und GPU-Unterstützung](docs/platform-support.md) · [JSON-Ausgabe](docs/json-output.md) · [Eigene Modelle](docs/custom-models.md) · [Entwicklung](docs/development.md) |
 | **Projekt** | [Mitwirken](#mitwirken) · [Alternativen](#alternativen) · [Codesignierung](#codesignierung) · [Lizenz](#lizenz) |
 
@@ -253,6 +250,17 @@ llmfit serve                  # API und Weboberfläche starten
 Vollständige Referenz: [CLI und Automatisierung](docs/cli.md).
 
 Im Web-Dashboard und in der Desktop-App kannst du im Sprachmenü **Deutsch** auswählen. Eine deutsche Browsersprache wird automatisch erkannt; eine manuelle Auswahl wird gespeichert.
+
+### Cluster-Modus
+
+Prüfe, was auf mehreren Rechnern zusammen läuft, bevor du vLLM darauf startest. llmfit liest einen Kubernetes-Cluster, ein Ray-Dashboard oder eine von Hand geschriebene `cluster.toml` und startet oder plant selbst nichts.
+
+```sh
+llmfit cluster init --kubernetes     # oder --ray-url http://<head>:8265
+llmfit cluster plan GLM-5.3
+```
+
+Anleitungen, Replica-Layouts und die aktuellen Grenzen stehen in der [Cluster-Anleitung](docs/cluster.md).
 
 ---
 

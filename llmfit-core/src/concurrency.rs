@@ -16,9 +16,10 @@
 //! actually held in the pool for the run mode: the full model
 //! ([`crate::models::LlmModel::estimate_memory_gb`] at context 0, weights plus
 //! one-time overhead, no KV) for a resident model, or only the active experts
-//! under MoE offload. This is a memory-capacity ceiling, not a throughput
-//! figure: it says how many sessions can be *resident*, not how fast they run
-//! under concurrent load.
+//! under MoE offload. [`estimate_fit_concurrency`] also accounts for an untied
+//! input embedding kept in system RAM on llama.cpp's discrete-GPU path.
+//! This is a memory-capacity ceiling: it says how many sessions can be
+//! *resident*, not how fast they run under concurrent load.
 //!
 //! [`estimate_instances`] answers the other question (issue #542): how many
 //! separate instances fit side by side, each with its own weights, runtime
@@ -36,7 +37,7 @@
 
 use serde::Serialize;
 
-use crate::fit::{InferenceRuntime, RunMode};
+use crate::fit::{InferenceRuntime, ModelFit, RunMode, uses_llama_cpp_gguf};
 use crate::hardware::SystemSpecs;
 use crate::models::{KvQuant, LlmModel};
 
@@ -70,7 +71,9 @@ pub struct ConcurrencyEstimate {
     /// Memory pool the sessions share, in GB.
     pub pool_gb: f64,
     /// Resident weight held in the pool, in GB: the full model plus one-time
-    /// runtime overhead, or only the active experts under MoE offload.
+    /// runtime overhead, or only the active experts under MoE offload. On
+    /// llama.cpp's discrete-GPU path, an untied model's input embedding is
+    /// left out, as [`estimate_fit_concurrency`] charges it.
     pub weights_resident_gb: f64,
     /// Pool left for KV caches after the resident weights, in GB.
     pub kv_budget_gb: f64,
@@ -110,6 +113,9 @@ impl ConcurrencyEstimate {
 /// offload). Contexts above the effective ceiling (the native window, further
 /// capped by `context_cap` / `--max-context` when set) are clamped down to it,
 /// while `requested_context` keeps the asked value, mirroring `usable_context`.
+///
+/// For a [`crate::fit::ModelFit`], use [`estimate_fit_concurrency`], which
+/// charges the weights the way `fit` sized them.
 pub fn estimate_concurrency(
     model: &LlmModel,
     pool_gb: f64,
@@ -163,6 +169,78 @@ pub fn estimate_tensor_parallel_concurrency(
             .unwrap_or_else(|| model.estimate_memory_gb(quant, 0)),
         _ => model.estimate_memory_gb(quant, 0),
     };
+    estimate_with_weights(
+        model,
+        (pool_gb, weights_resident_gb),
+        quant,
+        kv,
+        contexts,
+        context_cap,
+        kv_copies,
+    )
+}
+
+/// [`estimate_concurrency`] for `fit`'s model in the pool and run mode `fit`
+/// chose on `system`, with the weights charged as `fit` sized them. On
+/// llama.cpp's discrete-GPU path an untied model's input embedding stays in
+/// system RAM, so it is not charged to VRAM.
+pub fn estimate_fit_concurrency(
+    fit: &ModelFit,
+    system: &SystemSpecs,
+    quant: &str,
+    kv: KvQuant,
+    contexts: &[u32],
+    context_cap: Option<u32>,
+) -> ConcurrencyEstimate {
+    let (model, pool_gb) = (&fit.model, fit.memory_available_gb);
+    if fit.run_mode == RunMode::Gpu && uses_llama_cpp_gguf(model, fit.runtime) {
+        let full_gb = model.estimate_memory_gb(quant, 0);
+        let weights_gb = crate::plan::gpu_path_memory_gb(model, quant, full_gb, system);
+        return estimate_with_weights(
+            model,
+            (pool_gb, weights_gb),
+            quant,
+            kv,
+            contexts,
+            context_cap,
+            1.0,
+        );
+    }
+    let tp = fit.tp_size.unwrap_or(1);
+    // A pipeline fit reports the memory pool of one stage.
+    if let Some(pp) = fit.pp_size.filter(|&pp| pp > 1) {
+        return estimate_pipeline_concurrency(
+            model,
+            pool_gb,
+            quant,
+            kv,
+            contexts,
+            context_cap,
+            tp,
+            pp,
+        );
+    }
+    estimate_tensor_parallel_concurrency(
+        model,
+        pool_gb,
+        quant,
+        kv,
+        contexts,
+        fit.run_mode,
+        context_cap,
+        tp,
+    )
+}
+
+fn estimate_with_weights(
+    model: &LlmModel,
+    (pool_gb, weights_resident_gb): (f64, f64),
+    quant: &str,
+    kv: KvQuant,
+    contexts: &[u32],
+    context_cap: Option<u32>,
+    kv_copies: f64,
+) -> ConcurrencyEstimate {
     let kv_budget_gb = (pool_gb - weights_resident_gb).max(0.0);
     let native_context = model.context_length;
     // Requested contexts are clamped to the effective ceiling: the native window,
@@ -484,7 +562,9 @@ pub struct InstanceRow {
     /// sequence, whose recurrent state on hybrid models sits in that fixed
     /// overhead, so the per-session recurrent term `estimate_concurrency` adds
     /// for each extra session does not apply. The whole model is resident: MoE
-    /// expert offload and CPU offload are not modelled here.
+    /// expert offload and CPU offload are not modelled here. With
+    /// [`estimate_fit_instances`], an untied GGUF input embedding that stays in
+    /// RAM on llama.cpp's discrete-GPU path is omitted from the VRAM figure.
     pub per_instance_gb: f64,
     /// Full instances that fit side by side.
     pub instances: u32,
@@ -525,7 +605,8 @@ pub struct InstancesEstimate {
 /// Estimate how many separate instances of `model` fit side by side in
 /// `pools`, at each quantization in `quants`, at `requested_context` (clamped
 /// like [`estimate_concurrency`]: to the native window, further capped by
-/// `context_cap` when set).
+/// `context_cap` when set). Use [`estimate_fit_instances`] to size against
+/// the run mode and runtime that `fit` selects at that context.
 pub fn estimate_instances(
     model: &LlmModel,
     pools: &InstancePools,
@@ -534,13 +615,70 @@ pub fn estimate_instances(
     requested_context: u32,
     context_cap: Option<u32>,
 ) -> InstancesEstimate {
+    estimate_instances_sized(
+        model,
+        pools,
+        quants,
+        kv,
+        requested_context,
+        context_cap,
+        |full, _| full,
+    )
+}
+
+/// Estimate separate instances in the pools selected by fitting `model` at
+/// the effective context. A fully GPU-resident llama.cpp GGUF run on discrete
+/// GPUs charges the same footprint as `fit`.
+pub fn estimate_fit_instances(
+    model: &LlmModel,
+    specs: &SystemSpecs,
+    quants: &[String],
+    kv: KvQuant,
+    requested_context: u32,
+    context_cap: Option<u32>,
+) -> InstancesEstimate {
+    let effective = instances_context(model, requested_context, context_cap);
+    let fit = ModelFit::analyze_with_context_limit(model, specs, Some(effective));
+    let pools = instance_pools(specs, fit.runtime, fit.run_mode);
+    // A card row models a complete GPU instance with its own quant and KV
+    // cache, even when the fit's default KV cache selected an offload path.
+    let size_gpu_path = pools.kind == InstancePoolKind::GpuCards
+        && !specs.cluster_mode
+        && uses_llama_cpp_gguf(model, fit.runtime);
+    estimate_instances_sized(
+        model,
+        &pools,
+        quants,
+        kv,
+        requested_context,
+        context_cap,
+        |full, quant| {
+            if size_gpu_path {
+                crate::plan::gpu_path_memory_gb(model, quant, full, specs)
+            } else {
+                full
+            }
+        },
+    )
+}
+
+fn estimate_instances_sized(
+    model: &LlmModel,
+    pools: &InstancePools,
+    quants: &[String],
+    kv: KvQuant,
+    requested_context: u32,
+    context_cap: Option<u32>,
+    size: impl Fn(f64, &str) -> f64,
+) -> InstancesEstimate {
     let native_context = model.context_length;
     let effective_ceiling = context_cap.map_or(native_context, |cap| cap.min(native_context));
     let effective_context = instances_context(model, requested_context, context_cap);
     let rows = quants
         .iter()
         .map(|quant| {
-            let per_instance_gb = model.estimate_memory_gb_with_kv(quant, effective_context, kv);
+            let full_gb = model.estimate_memory_gb_with_kv(quant, effective_context, kv);
+            let per_instance_gb = size(full_gb, quant);
             let packed = pack_instances(&pools.pools_gb, per_instance_gb, pools.pooled_fallback);
             InstanceRow {
                 quant: quant.clone(),
@@ -731,6 +869,7 @@ mod tests {
             hidden_size: Some(4096),
             moe_intermediate_size: None,
             vocab_size: Some(32000),
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -952,9 +1091,10 @@ mod tests {
 
     // ── separate instances (issue #542) ──────────────────────────────────
 
-    /// `calibrated_model` at Q4_K_M, 4k, fp16 KV: 7 * 0.58 GB of weights,
-    /// 0.5 GB of KV cache and 0.5 GB of runtime overhead = 5.06 GB.
-    const CALIBRATED_PER_INSTANCE_GB: f64 = 5.06;
+    /// `calibrated_model` at Q4_K_M, 4k, fp16 KV: 7 * 0.58 GB of weights
+    /// (3.78 GiB), 0.5 GiB of KV cache and 0.5 GiB of runtime overhead =
+    /// 4.78 GiB.
+    const CALIBRATED_PER_INSTANCE_GB: f64 = 7.0 * 0.58 * 1e9 / 1_073_741_824.0 + 1.0;
 
     fn card_pools(cards: &[f64]) -> InstancePools {
         InstancePools {
@@ -988,7 +1128,7 @@ mod tests {
 
     #[test]
     fn instances_pack_per_card() {
-        // Two 5.06 GB instances on each 12 GB card, none on the 4 GB one.
+        // Two 4.78 GiB instances on each 12 GB card, none on the 4 GB one.
         let row = instances_on(&[12.0, 12.0, 4.0]);
         assert_eq!(row.per_pool, vec![2, 2, 0]);
         assert_eq!(row.instances, 4);
@@ -999,15 +1139,15 @@ mod tests {
 
     #[test]
     fn a_card_keeps_the_fit_headroom() {
-        // 5.06 / 5.10 = 0.992 of the card: above the 0.98 ceiling `fit`
-        // applies, so it does not load there. 5.06 / 5.17 = 0.979 does.
-        let tight = instances_on(&[5.10]);
+        // 4.78 / 4.85 = 0.986 of the card: above the 0.98 ceiling `fit`
+        // applies, so it does not load there. 4.78 / 4.90 = 0.976 does.
+        let tight = instances_on(&[4.85]);
         assert_eq!(tight.instances, 0);
-        assert!((tight.left_over_gb - 5.10).abs() < 1e-9);
-        assert_eq!(instances_on(&[5.17]).instances, 1);
-        // Same rule for two instances on one card: 10.12 / 10.3 = 0.983.
-        assert_eq!(instances_on(&[10.3]).instances, 1);
-        assert_eq!(instances_on(&[10.4]).instances, 2);
+        assert!((tight.left_over_gb - 4.85).abs() < 1e-9);
+        assert_eq!(instances_on(&[4.90]).instances, 1);
+        // Same rule for two instances on one card: 9.56 / 9.7 = 0.986.
+        assert_eq!(instances_on(&[9.7]).instances, 1);
+        assert_eq!(instances_on(&[9.8]).instances, 2);
     }
 
     #[test]
@@ -1022,7 +1162,7 @@ mod tests {
 
     #[test]
     fn instance_too_big_for_any_card_falls_back_to_pooled_vram() {
-        // 5.06 GB fits neither 4 GB card, but fits the 8 GB they hold together.
+        // 4.78 GiB fits neither 4 GB card, but fits the 8 GB they hold together.
         let row = instances_on(&[4.0, 4.0]);
         assert!(row.pooled);
         assert_eq!(row.instances, 1);
@@ -1155,6 +1295,70 @@ mod tests {
             cluster_node_count: 0,
             cluster_node_gpu_counts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn instances_use_fit_gpu_memory_for_untied_gguf() {
+        let db = models::ModelDatabase::embedded();
+        let mut model = db
+            .get_all_models()
+            .iter()
+            .find(|m| m.name == "Qwen/Qwen3.8-27B")
+            .expect("catalog is missing Qwen/Qwen3.8-27B")
+            .clone();
+        model.tie_word_embeddings = Some(false);
+        // 18.5 GB holds the untied Q5_K_M instance but not the full-size one.
+        let specs = test_specs(vec![test_gpu(18.5, 1, &[])], false);
+        let quant = ["Q5_K_M".to_string()];
+        let fit = ModelFit::analyze_with_context_limit(&model, &specs, Some(8192));
+        let pools = instance_pools_at(&model, &specs, 8192);
+        let old = estimate_instances(&model, &pools, &quant, KvQuant::Fp16, 8192, None);
+        let new = estimate_fit_instances(&model, &specs, &quant, KvQuant::Fp16, 8192, None);
+        assert_eq!(new.pool_kind, InstancePoolKind::GpuCards);
+        assert_eq!(fit.run_mode, RunMode::Gpu);
+        assert_eq!(new.rows[0].per_instance_gb, fit.memory_required_gb);
+        assert_eq!(new.rows[0].instances, 1);
+        assert_eq!(old.rows[0].instances, 0);
+
+        // The instance can fit with a smaller KV cache even when the
+        // fp16 fit, including its half-context retry, selects CPU offload.
+        let q2 = ["Q2_K".to_string()];
+        let gpu_gb = |context, kv| {
+            let full = model.estimate_memory_gb_with_kv(&q2[0], context, kv);
+            crate::plan::gpu_path_memory_gb(&model, &q2[0], full, &specs)
+        };
+        let reduced = gpu_gb(8192, KvQuant::Q4_0);
+        let half_fp16 = gpu_gb(4096, KvQuant::Fp16);
+        assert!(reduced < half_fp16);
+        let budget = (reduced + half_fp16) / 2.0;
+        let vram = budget / crate::fit::quant_budget(1.0);
+        let narrow = test_specs(vec![test_gpu(vram, 1, &[])], false);
+        let offload = ModelFit::analyze_with_context_limit(&model, &narrow, Some(8192));
+        assert_eq!(offload.run_mode, RunMode::CpuOffload);
+        let smaller_kv = estimate_fit_instances(&model, &narrow, &q2, KvQuant::Q4_0, 8192, None);
+        assert_eq!(smaller_kv.pool_kind, InstancePoolKind::GpuCards);
+        assert_eq!(smaller_kv.rows[0].per_instance_gb, reduced);
+        assert_eq!(smaller_kv.rows[0].instances, 1);
+
+        // ONNX also searches Q labels under the default discrete-GPU runtime.
+        // It must keep the full input embedding in all three estimates.
+        model.format = models::ModelFormat::Onnx;
+        let fit = ModelFit::analyze_with_context_limit(&model, &specs, Some(8192));
+        assert_eq!(fit.runtime, InferenceRuntime::LlamaCpp);
+        assert_eq!(fit.run_mode, RunMode::Gpu);
+        let quant = [fit.best_quant.clone()];
+        assert_eq!(
+            fit.memory_required_gb,
+            model.estimate_memory_gb(&quant[0], 8192)
+        );
+        let sessions =
+            estimate_fit_concurrency(&fit, &specs, &quant[0], KvQuant::Fp16, &[8192], None);
+        assert_eq!(
+            sessions.weights_resident_gb,
+            model.estimate_memory_gb(&quant[0], 0)
+        );
+        let new = estimate_fit_instances(&model, &specs, &quant, KvQuant::Fp16, 8192, None);
+        assert_eq!(new.rows[0].per_instance_gb, fit.memory_required_gb);
     }
 
     #[test]
@@ -1355,12 +1559,12 @@ mod tests {
 
         let smallest = models::QUANT_HIERARCHY.last().expect("ladder");
         // On the 16 GB shared pool with 40 GB of RAM available: 7B fits the
-        // pool at every context below; 50B fits only RAM. 37B fits the pool
+        // pool at every context below; 50B fits only RAM. 40B fits the pool
         // up to 8k but not at 16k, so at 32k (where `fit` also tries half the
         // context) it runs on the CPU, while at 4k it stays on the pool: the
         // run mode must come from the rows' context, not `fit`'s default 8k.
         let small = calibrated_model(262_144);
-        let mid = sized_model(37);
+        let mid = sized_model(40);
         let large = sized_model(50);
         assert!(mid.estimate_memory_gb(smallest, 8_192) <= quant_budget(16.0));
         assert!(mid.estimate_memory_gb(smallest, 16_384) > quant_budget(16.0));
