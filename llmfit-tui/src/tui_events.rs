@@ -1820,7 +1820,7 @@ mod tests {
     use llmfit_core::hardware::{GpuBackend, SystemSpecs};
 
     fn plan_mode_app() -> App {
-        let mut app = App::with_specs_context_and_config(
+        let mut app = App::for_test(
             SystemSpecs {
                 total_ram_gb: 16.0,
                 available_ram_gb: 12.0,
@@ -4053,7 +4053,7 @@ mod tests {
         let press = |app: &mut App, code: KeyCode| {
             handle_cluster_plan_mode(app, KeyEvent::new(code, KeyModifiers::NONE))
         };
-        let mut app = App::with_specs_context_and_config(
+        let mut app = App::for_test(
             llmfit_core::cluster::ClusterConfig::from_nodes("10.0.0.1", Vec::new())
                 .to_system_specs(),
             None,

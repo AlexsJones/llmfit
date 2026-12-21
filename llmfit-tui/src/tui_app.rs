@@ -1538,6 +1538,12 @@ pub struct App {
     provider_detection_rx: mpsc::Receiver<ProviderDetectionMsg>,
     /// True while background provider detection is still in progress.
     pub providers_loading: bool,
+    /// Whether the app reads and writes the user's saved state: filters,
+    /// theme, download history, bench cache, cluster config, custom models,
+    /// the model update cache, stored benchmark runs, and the cached GitHub
+    /// token. Disabled in unit tests so tests never read or overwrite the
+    /// developer's state.
+    persist_user_state: bool,
 }
 
 impl App {
@@ -1552,12 +1558,59 @@ impl App {
         context_limit: Option<u32>,
         profile_config: Option<CalcConfig>,
     ) -> Self {
+        Self::build_with_persisted(
+            specs,
+            context_limit,
+            profile_config,
+            FilterConfig::load(),
+            DownloadHistory::load(),
+            Theme::load(),
+            true,
+        )
+    }
+
+    /// Construct an `App` for unit tests without reading or writing persisted
+    /// user state (`filters.json`, `theme`, `download_history.json`,
+    /// `bench-cache.json`, `cluster.toml`, custom models, the update cache,
+    /// stored benchmark runs, and the cached GitHub token). Models come from
+    /// the embedded catalog only.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        specs: SystemSpecs,
+        context_limit: Option<u32>,
+        profile_config: Option<CalcConfig>,
+    ) -> Self {
+        Self::build_with_persisted(
+            specs,
+            context_limit,
+            profile_config,
+            FilterConfig::default(),
+            DownloadHistory::default(),
+            Theme::Default,
+            false,
+        )
+    }
+
+    fn build_with_persisted(
+        specs: SystemSpecs,
+        context_limit: Option<u32>,
+        profile_config: Option<CalcConfig>,
+        saved: FilterConfig,
+        download_history: DownloadHistory,
+        theme: Theme,
+        persist_user_state: bool,
+    ) -> Self {
         let real_specs = specs.clone();
-        let db = ModelDatabase::new();
+        // Custom models and the `llmfit update` cache are user state too.
+        let db = if persist_user_state {
+            ModelDatabase::new()
+        } else {
+            ModelDatabase::embedded()
+        };
 
         // Detect llama.cpp synchronously (local filesystem check, fast)
         let mut llamacpp = LlamaCppProvider::new();
-        if let Some(ref dir) = FilterConfig::load().download_dir {
+        if let Some(ref dir) = saved.download_dir {
             let path = std::path::PathBuf::from(dir);
             if path.is_dir() {
                 llamacpp.set_models_dir(path);
@@ -1682,7 +1735,11 @@ impl App {
         // Only analyze models that can actually run on this hardware.
         // Measured sources, most trustworthy first: your own runs, llmfit
         // community submissions with matching CPU and GPU, localmaxxing presets.
-        let local_index = llmfit_core::share::LocalBenchIndex::load(&specs);
+        let local_index = if persist_user_state {
+            llmfit_core::share::LocalBenchIndex::load(&specs)
+        } else {
+            None
+        };
         let community_index = llmfit_core::benchmarks::CommunityBenchIndex::for_specs(&specs);
         let measured_index = llmfit_core::benchmarks::MeasuredTpsIndex::for_specs(&specs);
         let mut all_fits: Vec<ModelFit> =
@@ -1813,8 +1870,6 @@ impl App {
         let mut selected_runtimes = vec![true; model_runtimes.len()];
 
         // ── Restore persisted filters ────────────────────────────────
-        let saved = FilterConfig::load();
-
         let fit_filter = saved
             .fit_filter
             .as_deref()
@@ -1977,7 +2032,7 @@ impl App {
             confirm_download: false,
             show_downloads: false,
             dm_focus: DownloadManagerFocus::History,
-            download_history: DownloadHistory::load(),
+            download_history,
             dm_history_cursor: 0,
             dm_history_scroll: 0,
             dm_confirm_delete: false,
@@ -2010,7 +2065,7 @@ impl App {
             sim_cpu_input: String::new(),
             sim_cursor_position: 0,
             context_limit,
-            theme: Theme::load(),
+            theme,
             backend_hidden_count,
             // Advanced configuration: seeded from `--profile` when given,
             // otherwise the estimator defaults. The popup re-reads every input
@@ -2129,10 +2184,10 @@ impl App {
             cluster_plan_placement: None,
             provider_detection_rx,
             providers_loading: true,
+            persist_user_state,
         };
 
         // Restore persisted range filters
-        let saved = FilterConfig::load();
         if let Some(ref v) = saved.filter_params_min {
             app.filter_params_min_input = v.clone();
         }
@@ -2181,6 +2236,9 @@ impl App {
 
     /// Persist the current filter state to disk.
     pub fn save_filters(&self) {
+        if !self.persist_user_state {
+            return;
+        }
         let use_case_names: Vec<String> = self
             .use_cases
             .iter()
@@ -2710,7 +2768,9 @@ impl App {
 
     pub fn cycle_theme(&mut self) {
         self.theme = self.theme.next();
-        self.theme.save();
+        if self.persist_user_state {
+            self.theme.save();
+        }
     }
 
     pub fn enter_search(&mut self) {
@@ -2853,10 +2913,28 @@ impl App {
         self.llamacpp.set_models_dir(path);
         self.pull_status = Some(format!("Models dir set to: {}", self.dm_dir_input));
         // Persist via FilterConfig
-        let mut saved = FilterConfig::load();
-        saved.download_dir = Some(self.dm_dir_input.clone());
-        saved.save();
+        if self.persist_user_state {
+            let mut saved = FilterConfig::load();
+            saved.download_dir = Some(self.dm_dir_input.clone());
+            saved.save();
+        }
         self.refresh_installed();
+    }
+
+    fn record_download(&mut self, record: DownloadRecord) {
+        if self.persist_user_state {
+            self.download_history.add_record(record);
+        } else {
+            self.download_history.push_record(record);
+        }
+    }
+
+    fn remove_download_record(&mut self, index: usize) {
+        if self.persist_user_state {
+            self.download_history.remove(index);
+        } else {
+            self.download_history.remove_record(index);
+        }
     }
 
     pub fn delete_selected_download(&mut self) {
@@ -2876,7 +2954,7 @@ impl App {
         // on disk or in the provider to clean up.
         if was_error {
             self.pull_status = Some(format!("Removed {} from history", model_name));
-            self.download_history.remove(actual_idx);
+            self.remove_download_record(actual_idx);
             self.clamp_dm_cursor();
             return;
         }
@@ -2903,7 +2981,7 @@ impl App {
         match result {
             Ok(()) => {
                 self.pull_status = Some(format!("Deleted {}", model_name));
-                self.download_history.remove(actual_idx);
+                self.remove_download_record(actual_idx);
                 self.clamp_dm_cursor();
                 self.refresh_installed();
             }
@@ -3048,13 +3126,17 @@ impl App {
                 self.bench_offer_state = BenchOfferState::Offer;
                 self.bench_offer_model = name;
                 self.bench_offer_providers = providers;
-                self.bench_offer_pending = llmfit_core::share::pending_benchmarks().len();
+                self.bench_offer_pending = if self.persist_user_state {
+                    llmfit_core::share::pending_benchmarks().len()
+                } else {
+                    0
+                };
                 // Cheap offline check (env var + cached-token file) so the
                 // modal can flag missing credentials before a bench starts.
+                let has_token = self.persist_user_state
+                    && llmfit_core::share::resolve_token_noninteractive().is_some();
                 self.bench_offer_share_unavailable =
-                    if llmfit_core::share::resolve_token_noninteractive().is_some()
-                        || llmfit_core::share::oauth_client_id().is_some()
-                    {
+                    if has_token || llmfit_core::share::oauth_client_id().is_some() {
                         None
                     } else {
                         Some("no GitHub credentials (set GITHUB_TOKEN)".to_string())
@@ -3197,7 +3279,12 @@ impl App {
     pub fn refresh_local_measured_tps(&mut self) {
         // Same specs the fits were built with: under simulated hardware the
         // stored runs won't match, so simulated estimates stay untouched.
-        if let Some(idx) = llmfit_core::share::LocalBenchIndex::load(&self.specs) {
+        let local_index = if self.persist_user_state {
+            llmfit_core::share::LocalBenchIndex::load(&self.specs)
+        } else {
+            None
+        };
+        if let Some(idx) = local_index {
             for fit in &mut self.all_fits {
                 if let Some(m) = idx.lookup(&fit.model.name, fit.serving_layout()) {
                     fit.set_measured_tps(Some(m));
@@ -3221,10 +3308,14 @@ impl App {
             return;
         }
 
-        let stores = [
-            ("you (local)", llmfit_core::share::pending_benchmarks()),
-            ("you (shared)", llmfit_core::share::shared_benchmarks()),
-        ];
+        let stores = if self.persist_user_state {
+            [
+                ("you (local)", llmfit_core::share::pending_benchmarks()),
+                ("you (shared)", llmfit_core::share::shared_benchmarks()),
+            ]
+        } else {
+            [("you (local)", Vec::new()), ("you (shared)", Vec::new())]
+        };
         let mut local = local_pinned_rows(&stores, self.specs.cluster_mode);
 
         // Embedded community submissions with matching CPU and GPU. Place them below your
@@ -3400,9 +3491,15 @@ impl App {
 
     /// Load the saved `cluster.toml`. `Ok(None)` and `Err` both clear the
     /// config and set `cluster_plan_error`; the view still opens either way
-    /// so the message is visible rather than a silent empty screen.
+    /// so the message is visible rather than a silent empty screen. Without
+    /// persisted user state (unit tests), no cluster is configured.
     fn load_cluster_plan_config(&mut self) {
-        match llmfit_core::cluster::ClusterConfig::load() {
+        let loaded = if self.persist_user_state {
+            llmfit_core::cluster::ClusterConfig::load()
+        } else {
+            Ok(None)
+        };
+        match loaded {
             Ok(Some(cfg)) => {
                 self.cluster_plan_config = Some(cfg);
                 self.cluster_plan_error = None;
@@ -5996,7 +6093,7 @@ impl App {
                     self.pull_status = Some(done_msg);
 
                     // Record in download history
-                    self.download_history.add_record(DownloadRecord {
+                    self.record_download(DownloadRecord {
                         model_name: self
                             .pull_model_name
                             .clone()
@@ -6021,7 +6118,7 @@ impl App {
                     self.pull_status = Some(format!("Error: {}", e));
 
                     // Record failure in download history
-                    self.download_history.add_record(DownloadRecord {
+                    self.record_download(DownloadRecord {
                         model_name: self
                             .pull_model_name
                             .clone()
@@ -6434,7 +6531,7 @@ impl App {
             Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
         };
         self.bench_discovery_rx = None;
-        let cache = Self::bench_cache_path();
+        let cache = self.user_bench_cache_path();
         self.apply_bench_discovery(then, targets, cache.as_deref());
     }
 
@@ -6822,8 +6919,18 @@ impl App {
         format!("{:?}", self.installed_bench_models())
     }
 
+    /// The bench cache file for this session, or `None` when the app must
+    /// not touch persisted user state (unit tests).
+    fn user_bench_cache_path(&self) -> Option<std::path::PathBuf> {
+        if self.persist_user_state {
+            Self::bench_cache_path()
+        } else {
+            None
+        }
+    }
+
     fn save_bench_cache(&self) {
-        if let Some(path) = Self::bench_cache_path() {
+        if let Some(path) = self.user_bench_cache_path() {
             self.write_bench_cache(&path);
         }
     }
@@ -7342,7 +7449,7 @@ mod tests {
     }
 
     fn test_app() -> App {
-        App::with_specs_context_and_config(
+        App::for_test(
             SystemSpecs {
                 total_ram_gb: 16.0,
                 available_ram_gb: 12.0,
@@ -7392,7 +7499,7 @@ mod tests {
     fn cached_rows_for_gpu(gpu: &str) -> Option<usize> {
         let mut specs = unified_specs();
         specs.gpu_name = Some(gpu.to_string());
-        let app = App::with_specs_context_and_config(specs, None, None);
+        let app = App::for_test(specs, None, None);
         app.find_cached_for_specs().map(|c| c.rows.len())
     }
 
@@ -7420,7 +7527,7 @@ mod tests {
             "catalog has no demoted entries to hide"
         );
 
-        let app = App::with_specs_context_and_config(unified_specs(), None, None);
+        let app = App::for_test(unified_specs(), None, None);
 
         assert!(!app.all_fits.is_empty(), "expected some ranked fits");
         let leaked: Vec<&str> = app
@@ -7444,8 +7551,7 @@ mod tests {
             gpu_bandwidth_gbps_override: Some(777.0),
             ..CalcConfig::default()
         };
-        let mut app =
-            App::with_specs_context_and_config(unified_specs(), None, Some(config.clone()));
+        let mut app = App::for_test(unified_specs(), None, Some(config.clone()));
 
         let bandwidths: Vec<f64> = app
             .all_fits
@@ -7544,7 +7650,6 @@ mod tests {
     #[test]
     fn score_sort_ascending_keeps_too_tight_last() {
         let mut app = test_app();
-        clear_persisted_filters(&mut app);
         app.all_fits = vec![
             test_fit("a-high", FitLevel::Good, 90.0),
             test_fit("b-tootight", FitLevel::TooTight, 10.0),
@@ -7576,7 +7681,6 @@ mod tests {
     #[test]
     fn score_sort_keeps_installed_first_in_both_directions() {
         let mut app = test_app();
-        clear_persisted_filters(&mut app);
         let mut installed_high = test_fit("a-installed", FitLevel::Good, 95.0);
         installed_high.installed = true;
         let not_installed_low = test_fit("b-remote", FitLevel::Good, 40.0);
@@ -7602,7 +7706,6 @@ mod tests {
     #[test]
     fn uncensored_filter_shows_only_or_hides_uncensored_models() {
         let mut app = test_app();
-        clear_persisted_filters(&mut app);
         app.all_fits = vec![
             test_fit("org/Model-abliterated", FitLevel::Good, 80.0),
             test_fit("org/Model", FitLevel::Good, 70.0),
@@ -7636,7 +7739,6 @@ mod tests {
     #[test]
     fn uncensored_filter_counts_as_active_and_is_spelled_out() {
         let mut app = test_app();
-        clear_persisted_filters(&mut app);
         assert!(!app.has_advanced_filters_active());
         assert!(!app.main_list_is_narrowed());
         app.uncensored_filter = UncensoredFilter::Only;
@@ -7657,7 +7759,6 @@ mod tests {
             assert_eq!(UncensoredFilter::from_label(f.label()), f);
         }
         let mut app = test_app();
-        clear_persisted_filters(&mut app);
         app.open_filter_popup();
         app.cycle_filter_uncensored();
         app.close_filter_popup();
@@ -7971,42 +8072,6 @@ mod tests {
         assert_eq!(app.dm_dir_cursor, 0);
     }
 
-    // Reset every filter that `with_specs_and_context` may restore from a
-    // persisted filters.json so search tests are deterministic regardless of
-    // the developer's saved llmfit state.
-    fn clear_persisted_filters(app: &mut App) {
-        app.header_sort_column = None;
-        app.search_query.clear();
-        app.cursor_position = 0;
-        app.fit_filter = FitFilter::All;
-        app.availability_filter = AvailabilityFilter::All;
-        app.uncensored_filter = UncensoredFilter::All;
-        app.tp_filter = TpFilter::All;
-        app.filter_params_min_input.clear();
-        app.filter_params_max_input.clear();
-        app.filter_mem_pct_min_input.clear();
-        app.filter_mem_pct_max_input.clear();
-        // Persisted use-case / provider / quant / run-mode / capability
-        // toggles load from the real config dir and can zero out
-        // filtered_fits under a developer machine. Reset them all so unit
-        // tests don't depend on ~/.config/llmfit/filters.json.
-        for selected in &mut app.selected_use_cases {
-            *selected = true;
-        }
-        for selected in &mut app.selected_providers {
-            *selected = true;
-        }
-        for selected in &mut app.selected_quants {
-            *selected = true;
-        }
-        for selected in &mut app.selected_run_modes {
-            *selected = true;
-        }
-        for selected in &mut app.selected_capabilities {
-            *selected = true;
-        }
-    }
-
     #[test]
     fn cluster_run_modes_are_available_in_filter() {
         let app = test_app();
@@ -8021,7 +8086,6 @@ mod tests {
     #[test]
     fn cluster_run_mode_filter_matches_each_layout_independently() {
         let mut app = test_app();
-        clear_persisted_filters(&mut app);
         let mut gpu = test_fit("gpu", FitLevel::Good, 90.0);
         gpu.run_mode = RunMode::Gpu;
         let mut tp = test_fit("tp", FitLevel::Good, 80.0);
@@ -8063,7 +8127,6 @@ mod tests {
     #[test]
     fn changing_search_query_resets_selection_to_top() {
         let mut app = test_app();
-        clear_persisted_filters(&mut app);
         app.all_fits = vec![
             test_fit("gemma-2b", FitLevel::Good, 90.0),
             test_fit("gemma-7b", FitLevel::Good, 80.0),
@@ -8101,7 +8164,6 @@ mod tests {
     #[test]
     fn search_query_with_no_matches_keeps_selection_at_zero() {
         let mut app = test_app();
-        clear_persisted_filters(&mut app);
         app.all_fits = vec![test_fit("gemma-2b", FitLevel::Good, 90.0)];
         app.providers = vec!["Test".to_string()];
         app.selected_providers = vec![true];
@@ -8809,7 +8871,6 @@ mod tests {
         use llmfit_core::models::{Capability, GgufSource};
 
         let mut app = test_app();
-        clear_persisted_filters(&mut app);
 
         let mut fit_a = test_fit("generic-model-a", FitLevel::Good, 80.0);
         fit_a.model.provider = "Meta".to_string();
@@ -8849,7 +8910,6 @@ mod tests {
     fn test_benchmark_apply_filters_performance() {
         use std::time::{Duration, Instant};
         let mut app = test_app();
-        clear_persisted_filters(&mut app);
 
         // Build 100 model fits with realistic capabilities and gguf sources
         let mut fits = Vec::with_capacity(100);
@@ -9054,7 +9114,6 @@ mod tests {
         // The 14B distill is told from the 671B model by the names inferred
         // from its tag, which are kept under the lowercased tag.
         let mut app = test_app();
-        clear_persisted_filters(&mut app);
         app.bench_targets = vec![ollama_target("DeepSeek-R1:14b")];
         app.ollama_bench_matches_by_tag.insert(
             "deepseek-r1:14b".to_string(),
@@ -9899,7 +9958,6 @@ mod tests {
     /// and an unrelated one. No search or filter is set.
     fn bench_app_with_list() -> App {
         let mut app = bench_rows_app(&["llama3.1:8b", "qwen2.5:7b"], &[]);
-        clear_persisted_filters(&mut app);
         let mut llama = test_fit("test/llama-3.1-8b", FitLevel::Good, 90.0);
         llama.installed = true;
         let other = test_fit("test/other-model", FitLevel::Good, 80.0);
@@ -9966,7 +10024,6 @@ mod tests {
         // `deepseek-r1` is both the 671B model's tag and the family prefix of
         // the 14B distill; the Installed column tells them apart by size.
         let mut app = bench_rows_app(&["deepseek-r1:14b", "deepseek-r1:671b"], &[]);
-        clear_persisted_filters(&mut app);
         let mut r1 = test_fit("deepseek-ai/DeepSeek-R1", FitLevel::Good, 90.0);
         r1.model.parameters_raw = Some(684_500_000_000);
         r1.installed = true;
@@ -11244,5 +11301,108 @@ mod tests {
         };
         assert_eq!(models(false), vec!["single"]);
         assert_eq!(models(true), vec!["cluster"]);
+    }
+
+    #[test]
+    fn for_test_starts_with_clean_defaults_and_skips_disk_persistence() {
+        let mut app = test_app();
+        assert_eq!(app.fit_filter, FitFilter::All);
+        assert_eq!(app.availability_filter, AvailabilityFilter::All);
+        assert_eq!(app.uncensored_filter, UncensoredFilter::All);
+        assert_eq!(app.tp_filter, TpFilter::All);
+        assert_eq!(app.sort_column, SortColumn::Score);
+        assert!(!app.sort_ascending);
+        assert!(!app.installed_first);
+        assert!(app.search_query.is_empty());
+        assert_eq!(app.theme, Theme::Default);
+        assert!(app.download_history.records.is_empty());
+        assert!(
+            !app.filtered_fits.is_empty(),
+            "clean CPU-only test app should have visible models"
+        );
+        assert!(!app.persist_user_state);
+        assert_eq!(app.user_bench_cache_path(), None);
+
+        // Mutations update in-memory state cleanly without persisting to disk.
+        app.cycle_theme();
+        assert_eq!(app.theme, Theme::Dracula);
+        app.save_filters();
+        app.save_bench_cache();
+        app.record_download(DownloadRecord {
+            model_name: "test/model".to_string(),
+            provider: "Ollama".to_string(),
+            result: DownloadResult::Success,
+            timestamp: 1,
+            file_path: None,
+        });
+        assert_eq!(app.download_history.records.len(), 1);
+        app.remove_download_record(0);
+        assert!(app.download_history.records.is_empty());
+
+        // A saved cluster.toml on the developer's machine is not read.
+        app.load_cluster_plan_config();
+        assert!(app.cluster_plan_config.is_none());
+        assert!(app.cluster_plan_error.is_some());
+    }
+
+    #[test]
+    fn build_with_persisted_restores_saved_filters_theme_and_history() {
+        let saved = FilterConfig {
+            fit_filter: Some("Perfect".to_string()),
+            sort_column: Some("Mem%".to_string()),
+            sort_ascending: Some(true),
+            installed_first: Some(true),
+            search_query: Some("qwen".to_string()),
+            filter_params_min: Some("3".to_string()),
+            filter_params_max: Some("14".to_string()),
+            filter_mem_pct_min: Some("10".to_string()),
+            filter_mem_pct_max: Some("90".to_string()),
+            ..FilterConfig::default()
+        };
+        let history = DownloadHistory {
+            records: vec![DownloadRecord {
+                model_name: "Qwen/Qwen3-8B".to_string(),
+                provider: "Ollama".to_string(),
+                result: DownloadResult::Success,
+                timestamp: 42,
+                file_path: None,
+            }],
+        };
+        let specs = SystemSpecs {
+            total_ram_gb: 16.0,
+            available_ram_gb: 12.0,
+            total_cpu_cores: 8,
+            cpu_name: "Test CPU".to_string(),
+            has_gpu: false,
+            gpu_vram_gb: None,
+            total_gpu_vram_gb: None,
+            gpu_available_gb: None,
+            gpu_name: None,
+            gpu_count: 0,
+            unified_memory: false,
+            backend: GpuBackend::CpuX86,
+            gpus: Vec::new(),
+            cluster_mode: false,
+            cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
+        };
+
+        let app = App::build_with_persisted(specs, None, None, saved, history, Theme::Nord, false);
+
+        assert_eq!(app.fit_filter, FitFilter::Perfect);
+        assert_eq!(app.sort_column, SortColumn::MemPct);
+        assert!(app.sort_ascending);
+        assert!(app.installed_first);
+        assert_eq!(app.search_query, "qwen");
+        assert_eq!(app.filter_params_min_input, "3");
+        assert_eq!(app.filter_params_max_input, "14");
+        assert_eq!(app.filter_mem_pct_min_input, "10");
+        assert_eq!(app.filter_mem_pct_max_input, "90");
+        assert_eq!(app.theme, Theme::Nord);
+        assert_eq!(app.download_history.records.len(), 1);
+        // CPU-only hardware caps at Good, so a persisted Perfect filter leaves
+        // no visible rows — the exact failure mode that broke unit tests when
+        // tests loaded the developer's filters.json.
+        assert!(app.filtered_fits.is_empty());
     }
 }

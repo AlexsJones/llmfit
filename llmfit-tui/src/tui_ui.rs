@@ -8688,7 +8688,7 @@ mod cluster_plan_grid_tests {
     fn cluster_plan_page_draws_several_models_on_one_grid() {
         use ratatui::{Terminal, backend::TestBackend};
 
-        let mut app = crate::tui_app::App::with_specs_context_and_config(
+        let mut app = crate::tui_app::App::for_test(
             ClusterConfig::from_nodes("10.0.0.1", Vec::new()).to_system_specs(),
             None,
             None,
@@ -8801,7 +8801,7 @@ mod cluster_plan_grid_tests {
     fn cluster_plan_page_keeps_every_setting_and_the_occupancy_warning() {
         use ratatui::{Terminal, backend::TestBackend};
 
-        let mut app = crate::tui_app::App::with_specs_context_and_config(
+        let mut app = crate::tui_app::App::for_test(
             ClusterConfig::from_nodes("10.0.0.1", Vec::new()).to_system_specs(),
             None,
             None,
@@ -8852,7 +8852,7 @@ mod cluster_plan_grid_tests {
     fn placement_summary_stays_visible_on_a_small_terminal() {
         use ratatui::{Terminal, backend::TestBackend};
 
-        let mut app = crate::tui_app::App::with_specs_context_and_config(
+        let mut app = crate::tui_app::App::for_test(
             ClusterConfig::from_nodes("10.0.0.1", Vec::new()).to_system_specs(),
             None,
             None,
@@ -8900,7 +8900,7 @@ mod cluster_plan_grid_tests {
     fn cluster_plan_page_draws_replicas_with_their_summary() {
         use ratatui::{Terminal, backend::TestBackend};
 
-        let mut app = crate::tui_app::App::with_specs_context_and_config(
+        let mut app = crate::tui_app::App::for_test(
             ClusterConfig::from_nodes("10.0.0.1", Vec::new()).to_system_specs(),
             None,
             None,
@@ -8999,7 +8999,7 @@ mod cluster_plan_grid_tests {
     fn cluster_plan_page_renders_its_error_without_a_cluster() {
         use ratatui::{Terminal, backend::TestBackend};
 
-        let mut app = crate::tui_app::App::with_specs_context_and_config(
+        let mut app = crate::tui_app::App::for_test(
             llmfit_core::hardware::SystemSpecs {
                 total_ram_gb: 16.0,
                 available_ram_gb: 12.0,
