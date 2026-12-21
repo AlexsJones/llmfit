@@ -466,6 +466,13 @@ mod sanitization_gate_tests {
         }
     }
 
+    fn specs_with_gpu_name(gpu_name: &str) -> SystemSpecs {
+        SystemSpecs {
+            gpu_name: Some(gpu_name.to_string()),
+            ..specs_with_gpu()
+        }
+    }
+
     fn demoted_names(db: &ModelDatabase) -> std::collections::HashSet<String> {
         let names: std::collections::HashSet<String> = db
             .get_all_models()
@@ -523,5 +530,43 @@ mod sanitization_gate_tests {
             rankable.len() < db.get_all_models().len(),
             "rankable_models should be a strict subset of the catalog"
         );
+    }
+
+    #[test]
+    fn pascal_does_not_rank_autoround_vllm_models() {
+        // Issue #1459: both catalog entries were in the GTX 1070 Ti top five.
+        let db = ModelDatabase::new();
+        let reported = [
+            "letechlead/MiMo-V2.6-Distill-Qwen-9B-INT4-W4A16-AutoRound",
+            "winninghealth/olmOCR-2-7B-1025-INT4",
+        ];
+
+        let pascal = specs_with_gpu_name("NVIDIA GeForce GTX 1070 Ti");
+        let pascal_rankable: std::collections::HashSet<&str> =
+            rankable_models(db.get_all_models(), &pascal)
+                .map(|m| m.name.as_str())
+                .collect();
+        for name in reported {
+            assert!(
+                !pascal_rankable.contains(name),
+                "{name} must not be recommended on Pascal"
+            );
+        }
+
+        // The same entries stay in the ranked sweep at vLLM's 7.5 floor and
+        // on Ampere; the runtime check must not hide them there.
+        for gpu in ["Tesla T4", "NVIDIA A100"] {
+            let specs = specs_with_gpu_name(gpu);
+            let rankable: std::collections::HashSet<&str> =
+                rankable_models(db.get_all_models(), &specs)
+                    .map(|m| m.name.as_str())
+                    .collect();
+            for name in reported {
+                assert!(
+                    rankable.contains(name),
+                    "{name} should stay rankable on {gpu}"
+                );
+            }
+        }
     }
 }
