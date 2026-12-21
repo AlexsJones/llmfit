@@ -263,8 +263,12 @@ fn openai_request_body(
         "stream": false,
     });
     // Ask llama.cpp to reserve the token budget for the answer, like Ollama.
+    // Templates that honour `enable_thinking` ignore the budget, and models
+    // that ignore the kwarg (Ministral 3) stop thinking after one token
+    // (issue #1434).
     if matches!(provider, "llama.cpp" | "llamacpp" | "llama-server") {
         body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
+        body["thinking_budget_tokens"] = serde_json::json!(1);
     }
     body
 }
@@ -902,10 +906,13 @@ roles:
         for provider in ["llama.cpp", "llamacpp", "llama-server"] {
             let body = request(provider);
             assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+            assert_eq!(body["thinking_budget_tokens"], 1);
         }
 
         for provider in ["vLLM", "MLX", "Ferrum", "LM Studio"] {
-            assert!(request(provider).get("chat_template_kwargs").is_none());
+            let body = request(provider);
+            assert!(body.get("chat_template_kwargs").is_none());
+            assert!(body.get("thinking_budget_tokens").is_none());
         }
     }
 
