@@ -12,7 +12,7 @@ mod tui_app;
 mod tui_events;
 mod tui_ui;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::process::Stdio;
@@ -4988,28 +4988,11 @@ fn sizing_conflict(cli: &Cli) -> Option<(&'static str, &'static str)> {
 
 /// Subcommands that size memory from the context limit. Any other would
 /// accept `--agent-*` and ignore it, or report a context it does not use.
-fn estimates_memory(command: Option<&Commands>) -> bool {
+fn estimates_memory(command: Option<&Commands>, bare_bench: bool) -> bool {
     match command {
         // Only the bare `bench` TUI reads the context limit; every other form
         // benchmarks a running model and sizes nothing.
-        Some(Commands::Bench {
-            model,
-            all,
-            json,
-            quality,
-            routing,
-            tool_calls,
-            share,
-            ..
-        }) => bench_is_bare(
-            model.is_none(),
-            *all,
-            *json,
-            *quality,
-            *routing,
-            *tool_calls,
-            *share,
-        ),
+        Some(Commands::Bench { .. }) => bare_bench,
         command => matches!(
             command,
             None | Some(
@@ -5025,25 +5008,33 @@ fn estimates_memory(command: Option<&Commands>) -> bool {
     }
 }
 
-/// `llmfit bench` with no model and no flag launches the bench TUI; any other
-/// form runs a benchmark. One definition for the dispatch and the refusal of
-/// `--agent-*`, so the two cannot drift.
-fn bench_is_bare(
-    no_model: bool,
-    all: bool,
-    json: bool,
-    quality: bool,
-    routing: bool,
-    tool_calls: bool,
-    share: bool,
-) -> bool {
-    no_model && !all && !json && !quality && !routing && !tool_calls && !share
+/// The bench TUI must not swallow explicit target or run flags, even if their
+/// values match the CLI defaults. Use one decision for dispatch and context sizing.
+fn bench_is_bare(matches: &clap::ArgMatches) -> bool {
+    matches.subcommand_matches("bench").is_some_and(|bench| {
+        ![
+            "model",
+            "provider",
+            "url",
+            "runs",
+            "all",
+            "json",
+            "quality",
+            "routing",
+            "tool_calls",
+            "share",
+            "tp",
+            "interconnect",
+        ]
+        .iter()
+        .any(|id| bench.value_source(id) == Some(clap::parser::ValueSource::CommandLine))
+    })
 }
 
 /// Refusal for `--agent-*` flags, checked on the merged values: clap's own
 /// `requires` and `conflicts_with` do not see a global flag given on the other
 /// side of the subcommand.
-fn agent_flag_error(cli: &Cli) -> Option<String> {
+fn agent_flag_error(cli: &Cli, bare_bench: bool) -> Option<String> {
     match (cli.agent_turns, cli.agent_turn_tokens) {
         (None, None) => return None,
         (Some(_), None) => {
@@ -5059,7 +5050,7 @@ fn agent_flag_error(cli: &Cli) -> Option<String> {
             "the argument '--agent-turns' cannot be used with '--max-context'".to_string(),
         );
     }
-    if !estimates_memory(cli.command.as_ref()) {
+    if !estimates_memory(cli.command.as_ref(), bare_bench) {
         return Some(
             "--agent-turns sizes a memory estimate, which this subcommand does not make \
              (`plan` takes its own --context; only the bare `bench` TUI sizes memory)"
@@ -5150,8 +5141,10 @@ fn json_misuse(cli: &Cli) -> Option<&'static str> {
 }
 
 fn main() {
-    let cli = Cli::parse();
-    if let Some(message) = agent_flag_error(&cli) {
+    let matches = Cli::command().get_matches();
+    let bare_bench = bench_is_bare(&matches);
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    if let Some(message) = agent_flag_error(&cli, bare_bench) {
         <Cli as clap::CommandFactory>::command()
             .error(clap::error::ErrorKind::ArgumentConflict, message)
             .exit();
@@ -5645,20 +5638,7 @@ fn main() {
                 pp,
                 interconnect,
             } => {
-                // No model/flags → launch bench TUI view
-                // The layout flags describe a benchmark run, which the TUI
-                // view would drop: bench the auto-detected model instead.
-                let is_bare = bench_is_bare(
-                    model.is_none(),
-                    all,
-                    json,
-                    quality,
-                    routing,
-                    tool_calls,
-                    share,
-                ) && tp.is_none()
-                    && interconnect.is_none();
-                if is_bare {
+                if bare_bench {
                     if let Err(e) = run_tui_bench(&overrides, context_limit, cli.api_key) {
                         eprintln!("Error running bench TUI: {}", e);
                         std::process::exit(1);
@@ -5748,6 +5728,29 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explicit_bench_targets_and_runs_are_not_bare() {
+        let classify = |args: &[&str]| {
+            let matches = Cli::command()
+                .try_get_matches_from(args)
+                .expect("parse bench");
+            bench_is_bare(&matches)
+        };
+        assert!(classify(&["llmfit", "bench"]));
+        assert!(!classify(&["llmfit", "bench", "--provider", "ollama"]));
+        assert!(!classify(&["llmfit", "bench", "--provider", "auto"]));
+        assert!(!classify(&["llmfit", "bench", "--runs", "3"]));
+        assert!(!classify(&[
+            "llmfit",
+            "bench",
+            "--url",
+            "http://127.0.0.1:9"
+        ]));
+        assert!(!classify(&["llmfit", "bench", "model"]));
+        assert!(!classify(&["llmfit", "bench", "--json"]));
+        assert!(!classify(&["llmfit", "system"]));
+    }
+
     /// A Kubernetes-discovered config is not told that Ray reported no
     /// VRAM (#1365).
     #[test]
