@@ -198,11 +198,11 @@ One object per recommendation, best rank first. `name` is the catalog id
 | `llamacpp_command` | string, optional | Present only with `--output-llamacpp`, and only when the runtime is llama.cpp, a GGUF source exists, and the run mode is not tensor-parallel. Absent otherwise. Not `null`. |
 
 When a quantization fits, `GPU`, `CPU+GPU`, `CPU`, and `TP` set
-`memory_required_gb` from `estimate_memory_gb`: the same decimal-GB weight
-product as `disk_size_gb`, plus KV cache, plus 0.5. The precise KV term is
-bytes/1024³. `MoE` does not. Its `memory_required_gb` is active-expert
-bytes / 1024³, times 1.1, and at least 0.5: no full-model decimal weight
-product, no KV cache, and no added 0.5. Inactive experts are
+`memory_required_gb` from `estimate_memory_gb`: the weight product of
+`disk_size_gb` converted to GiB (times 10^9 / 1024³), plus KV cache, plus 0.5.
+The precise KV term is bytes/1024³. `MoE` does not. Its `memory_required_gb`
+is active-expert bytes / 1024³, times 1.1, and at least 0.5: no full-model
+weight product, no KV cache, and no added 0.5. Inactive experts are
 `moe_offloaded_gb`. A MoE model that cannot offload is reported as
 `CPU+GPU` or `GPU` with the catalog `min_ram_gb` or `min_vram_gb`. A MoE
 model with no GPU is `CPU` and uses `min_ram_gb`.

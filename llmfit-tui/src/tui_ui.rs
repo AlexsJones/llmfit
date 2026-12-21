@@ -8000,16 +8000,16 @@ mod tests {
             .expect("catalog model")
             .clone();
         model.tie_word_embeddings = Some(false);
-        // At 16K the GPU footprint is just over 19.5 GB. Only the
-        // discounted estimate fits in 20 GB of RAM. The full model does not.
+        // At 16K the GPU footprint is just over 18.2 GB. Only the
+        // discounted estimate fits in 18.7 GB of RAM. The full model does not.
         let specs = SystemSpecs {
-            total_ram_gb: 20.0,
-            available_ram_gb: 20.0,
+            total_ram_gb: 18.7,
+            available_ram_gb: 18.7,
             total_cpu_cores: 8,
             cpu_name: "Test CPU".into(),
             has_gpu: true,
-            gpu_vram_gb: Some(19.5),
-            total_gpu_vram_gb: Some(19.5),
+            gpu_vram_gb: Some(18.2),
+            total_gpu_vram_gb: Some(18.2),
             gpu_available_gb: None,
             gpu_name: Some("Test GPU".into()),
             gpu_count: 1,

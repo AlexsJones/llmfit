@@ -70,6 +70,18 @@ pub fn quant_bpp(quant: &str) -> f64 {
     }
 }
 
+/// Bytes in one GiB.
+const BYTES_PER_GIB: f64 = 1_073_741_824.0;
+
+/// Memory, in GiB, that `params_b` billion weights take at `bpp` bytes each.
+///
+/// `params_b * bpp` alone is in 10^9 bytes, the unit of a file on disk
+/// (`estimate_disk_gb`). The VRAM and RAM pools a requirement is graded
+/// against, and the KV cache, are in GiB, as are the MoE expert terms.
+pub fn weights_gib(params_b: f64, bpp: f64) -> f64 {
+    params_b * bpp * 1e9 / BYTES_PER_GIB
+}
+
 /// True for GGUF-style quant labels (`Q8_0`, `Q4_K_M`, `UD-Q4_K_M`, `TQ2_0`,
 /// ...), as opposed to native formats (`mlx-4bit`, `AWQ-4bit`, `nvfp4`, ...).
 /// Used to catch a `best_quant` that leaked llama.cpp's naming onto a model
@@ -1585,11 +1597,12 @@ impl LlmModel {
     }
 
     /// Estimate memory required (GB) with an explicit KV cache quantization.
-    /// Formula: model_weights + KV_cache + runtime_overhead
+    /// Formula: model_weights + KV_cache + runtime_overhead, in GiB like the
+    /// pools it is graded against (`weights_gib`).
     pub fn estimate_memory_gb_with_kv(&self, quant: &str, ctx: u32, kv: KvQuant) -> f64 {
         let bpp = quant_bpp(quant);
         let params = self.params_b();
-        let model_mem = params * bpp;
+        let model_mem = weights_gib(params, bpp);
         let kv_cache = self.kv_cache_gb(ctx, kv);
         // Runtime overhead (CUDA/Metal context, buffers, and fixed recurrent
         // state for hybrid models). Recurrent state is not context-scaled KV.
@@ -4592,7 +4605,7 @@ mod tests {
         model.active_parameters = Some(2_000_000_000);
 
         // Eight billion stored parameters occupy 4 GB at four bits and 8 GB
-        // at eight bits, regardless of how many experts are active.
+        // at eight bits on disk, regardless of how many experts are active.
         for (quant, weights_gb, active_bytes, inactive_bytes) in [
             ("AutoRound-4bit", 4.0, 1_000_000_000.0, 3_000_000_000.0),
             ("AutoRound-8bit", 8.0, 2_000_000_000.0, 6_000_000_000.0),
@@ -4600,7 +4613,11 @@ mod tests {
             model.quantization = quant.to_string();
             assert_eq!(model.estimate_disk_gb(quant), weights_gb);
             // Context zero removes KV cache; the fixed runtime overhead is 0.5 GB.
-            assert_eq!(model.estimate_memory_gb(quant, 0), weights_gb + 0.5);
+            // In memory the weights are GiB, like the pools they are graded against.
+            assert_eq!(
+                model.estimate_memory_gb(quant, 0),
+                weights_gb * 1e9 / 1_073_741_824.0 + 0.5
+            );
             let active_vram = model.moe_active_vram_gb().expect("active MoE weights");
             let offloaded_ram = model.moe_offloaded_ram_gb().expect("inactive MoE weights");
             assert!((active_vram - active_bytes / 1_073_741_824.0 * 1.1).abs() < 1e-9);

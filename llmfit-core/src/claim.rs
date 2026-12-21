@@ -8,7 +8,7 @@
 //! kube-scheduler can evaluate fit at claim time. Nothing here runs in the
 //! serving path — the output is plain YAML for kubectl/GitOps.
 
-use crate::models::{LlmModel, quant_bpp, quant_is_recognized};
+use crate::models::{LlmModel, quant_bpp, quant_is_recognized, weights_gib};
 
 /// Attribute/driver domain used by llmfit-dra.
 pub const DRIVER_DOMAIN: &str = "llmfit.ai";
@@ -92,16 +92,18 @@ pub fn fit_bounds(model: &LlmModel, target: &ClaimTarget) -> Result<FitBounds, S
     // database's min_vram_gb is the scraper's weights-only figure (params ×
     // 0.5 B × 1.1), so on its own it admits devices `fit` grades TooTight.
     // For the entry's own quant it still acts as a lower bound; a quant
-    // override keeps the weights × headroom bound.
+    // override keeps the weights × headroom bound. The floor is in GiB like
+    // `memory_gi`, so it takes the weights in GiB, not the file size.
     let ctx = model.context_length.min(crate::fit::DEFAULT_ESTIMATION_CTX);
     let fit_need_gb = model.estimate_memory_gb(&quant, ctx);
+    let resident_gb = weights_gib(model.params_b(), quant_bpp(&quant));
     let memory_gb = if quant == model.quantization {
         model
             .min_vram_gb
             .unwrap_or(model.min_ram_gb)
-            .max(weights_gb)
+            .max(resident_gb)
     } else {
-        weights_gb * WEIGHTS_HEADROOM
+        resident_gb * WEIGHTS_HEADROOM
     }
     .max(fit_need_gb);
     // MoE decode reads only the active experts per token (fit.rs estimate_tps).
@@ -315,10 +317,20 @@ mod tests {
             quant: Some("Q8_0".to_string()),
             ..ClaimTarget::default()
         };
-        // Q8_0: 7B × 1.05 bpp = 7.35 GB weights; ×1.2 headroom = 8.82 → 9 Gi.
+        // Q8_0: 7B × 1.05 bpp = 7.35 GB of weights, 6.85 GiB; ×1.2 headroom =
+        // 8.21 → 9 Gi. Bandwidth reads the 7.35 GB.
         let b = fit_bounds(&model("Q4_K_M", Some(6.0)), &t).unwrap();
         assert_eq!(b.memory_gi, 9);
         assert_eq!(b.min_bandwidth_gbs, 268); // 20 × 7.35 / 0.55 = 267.3…
+
+        // F16: 14 GB of weights, 13.04 GiB; ×1.2 = 15.65 → 16 Gi, where the
+        // file size would ask for 17.
+        let t = ClaimTarget {
+            quant: Some("F16".to_string()),
+            ..ClaimTarget::default()
+        };
+        let b = fit_bounds(&model("Q4_K_M", Some(6.0)), &t).unwrap();
+        assert_eq!(b.memory_gi, 16);
     }
 
     /// Qwen3-14B-shaped entry: 40 layers, 8 KV heads, head_dim 128, and the
@@ -338,12 +350,12 @@ mod tests {
     fn memory_floor_covers_kv_cache_and_runtime_overhead() {
         // The claim promises "weights + KV/runtime headroom", so a device it
         // admits must hold what `fit` sizes for the same quant: weights
-        // (8.57) + fp16 KV at the 8192-token estimation context (1.25) +
-        // 0.5 runtime overhead = 10.32 GB. Bare weights round up to 9 Gi.
+        // (8.57 GB, 7.98 GiB) + fp16 KV at the 8192-token estimation context
+        // (1.25) + 0.5 runtime overhead = 9.73 GiB. Bare weights round up to 8 Gi.
         let m = qwen3_14b_like();
         let ctx = m.context_length.min(crate::fit::DEFAULT_ESTIMATION_CTX);
         let need = m.estimate_memory_gb("Q4_K_M", ctx);
-        assert!((need - 10.32).abs() < 0.01, "fit estimate {need:.2}");
+        assert!((need - 9.73).abs() < 0.01, "fit estimate {need:.2}");
 
         let b = fit_bounds(&m, &ClaimTarget::default()).unwrap();
         assert!(
@@ -352,8 +364,8 @@ mod tests {
             b.memory_gi
         );
 
-        // Same for a quant override. At Q2_K, weights × 1.2 (6.55 GB) rounds
-        // up to 7 Gi, below the 7.21 GB fit estimate.
+        // Same for a quant override. At Q2_K, weights × 1.2 (6.11 GiB) is
+        // below the 6.84 GiB fit estimate.
         let t = ClaimTarget {
             quant: Some("Q2_K".to_string()),
             ..ClaimTarget::default()
@@ -396,9 +408,10 @@ mod tests {
         moe.is_moe = true;
         moe.active_parameters = Some(3_000_000_000);
         let b = fit_bounds(&moe, &ClaimTarget::default()).unwrap();
-        // 30B × 0.58 bpp = 17.4 GB weights + 1.97 KV (no layer metadata, so
-        // the linear fallback at 8192 ctx) + 0.5 overhead = 19.87 → 20 Gi.
-        assert_eq!(b.memory_gi, 20);
+        // 30B × 0.58 bpp = 17.4 GB of weights, 16.21 GiB, + 1.97 KV (no layer
+        // metadata, so the linear fallback at 8192 ctx) + 0.5 overhead =
+        // 18.68 → 19 Gi.
+        assert_eq!(b.memory_gi, 19);
         // bw ≥ 20 × (3B × 0.58) / 0.55 = 63.27… → 64
         assert_eq!(b.min_bandwidth_gbs, 64);
 

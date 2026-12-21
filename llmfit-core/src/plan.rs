@@ -4,7 +4,7 @@ use crate::fit::{
 use crate::hardware::{GpuBackend, SystemSpecs};
 use crate::models::{
     KvQuant, LlmModel, canonical_quant_label, is_gguf_quant_label, quant_bpp,
-    quant_speed_multiplier,
+    quant_speed_multiplier, weights_gib,
 };
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -273,9 +273,8 @@ pub(crate) fn gpu_path_memory_gb(
     // Same table size and cap as the edge stage in `fit::pipeline_busiest_stage`.
     let bpp = quant_bpp(quant);
     let input_embedding_gb = match (model.vocab_size, model.hidden_size) {
-        (Some(v), Some(h)) if v > 0 && h > 0 => {
-            (f64::from(v) * f64::from(h) / 1e9 * bpp).min(model.params_b() * bpp / 2.0)
-        }
+        (Some(v), Some(h)) if v > 0 && h > 0 => weights_gib(f64::from(v) * f64::from(h) / 1e9, bpp)
+            .min(weights_gib(model.params_b(), bpp) / 2.0),
         _ => 0.0,
     };
     model_mem - input_embedding_gb
@@ -2351,7 +2350,8 @@ mod tests {
     // which llmfit reads as 19.98 GB, but was graded TooTight. The model is
     // untied, so llama.cpp leaves its vocab x hidden input table in RAM. A
     // tied table is also the output layer, which goes to the GPU, so a tied or
-    // unknown model keeps it.
+    // unknown model keeps it. With the weights in GiB all three grade Marginal
+    // on that card; 18.5 GB keeps the table's effect visible.
     #[test]
     fn test_plan_gpu_path_leaves_untied_input_embedding_on_cpu() {
         let catalog = crate::models::ModelDatabase::embedded()
@@ -2371,6 +2371,16 @@ mod tests {
             target_tps: None,
             kv_quant: None,
         };
+        for tie in [Some(false), Some(true), None] {
+            let model = LlmModel {
+                tie_word_embeddings: tie,
+                ..catalog.clone()
+            };
+            let plan = estimate_model_plan(&model, &req, &specs).unwrap();
+            assert_eq!(gpu_path_fit(&plan), FitLevel::Marginal, "{tie:?}");
+        }
+        specs.gpu_vram_gb = Some(18.5);
+        specs.total_gpu_vram_gb = Some(18.5);
         let plan_for = |tie_word_embeddings| {
             let model = LlmModel {
                 tie_word_embeddings,
@@ -2412,7 +2422,7 @@ mod tests {
         assert_eq!(fit.memory_required_gb, gpu_gb);
         assert!(fit.usable_context >= 8192, "{}", fit.usable_context);
         // `--concurrency` charges the weights the same way, so that Q5_K_M
-        // has room for 2 sessions at 8,192 tokens (0 at the full size).
+        // has room for 1 session at 8,192 tokens (0 at the full size).
         let sessions = crate::concurrency::estimate_fit_concurrency(
             &fit,
             &specs,
@@ -2421,7 +2431,7 @@ mod tests {
             &[8192],
             None,
         );
-        assert_eq!(sessions.ladder[0].max_sessions, 2, "{sessions:?}");
+        assert_eq!(sessions.ladder[0].max_sessions, 1, "{sessions:?}");
         for tie in [Some(true), None] {
             let (fit, gpu_gb) = fit_for(tie);
             assert_eq!(fit.best_quant, "Q4_K_M", "{tie:?}");
@@ -2437,11 +2447,11 @@ mod tests {
         cpu_only.gpu_vram_gb = None;
         cpu_only.total_gpu_vram_gb = None;
         cpu_only.gpu_count = 0;
-        cpu_only.available_ram_gb = 20.0;
+        cpu_only.available_ram_gb = 18.5;
         let mut offload = specs.clone();
         offload.gpu_vram_gb = Some(8.0);
         offload.total_gpu_vram_gb = Some(8.0);
-        offload.available_ram_gb = 20.0;
+        offload.available_ram_gb = 18.5;
         let mut contexts = Vec::new();
         for tie in [Some(false), None] {
             let model = LlmModel {
@@ -2498,8 +2508,8 @@ mod tests {
         unified.unified_memory = true;
         assert_eq!(gpu_path_memory_gb(&untied, "Q5_K_M", 20.0, &unified), 20.0);
         assert_eq!(gpu_path_memory_gb(&untied, "F16", 60.0, &specs), 60.0);
-        // The table is vocab x hidden at the quant's bytes per weight.
-        let table_gb = 248_320.0 * 5_120.0 / 1e9 * quant_bpp("Q5_K_M");
+        // The table is vocab x hidden at the quant's bytes per weight, in GiB.
+        let table_gb = weights_gib(248_320.0 * 5_120.0 / 1e9, quant_bpp("Q5_K_M"));
         let gpu_gb = gpu_path_memory_gb(&untied, "Q5_K_M", 20.0, &specs);
         assert!((gpu_gb - (20.0 - table_gb)).abs() < 1e-9, "{gpu_gb}");
         // Without a vocab size there is no table to size.
@@ -2513,7 +2523,7 @@ mod tests {
             vocab_size: Some(10_000_000),
             ..untied
         };
-        let half_weights = wide.params_b() * quant_bpp("Q5_K_M") / 2.0;
+        let half_weights = weights_gib(wide.params_b(), quant_bpp("Q5_K_M")) / 2.0;
         assert_eq!(
             gpu_path_memory_gb(&wide, "Q5_K_M", 20.0, &specs),
             20.0 - half_weights

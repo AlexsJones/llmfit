@@ -1843,7 +1843,7 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::OK, "{value}");
             assert_eq!(value["estimate"]["pool_gb"], 48.0);
-            assert_eq!(value["estimate"]["ladder"][0]["max_sessions"], 6);
+            assert_eq!(value["estimate"]["ladder"][0]["max_sessions"], 8);
             assert_eq!(value["max_context_for_target"], 4096);
         });
     }

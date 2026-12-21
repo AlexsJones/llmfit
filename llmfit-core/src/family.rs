@@ -1500,7 +1500,7 @@ mod tests {
         );
         assert_eq!(
             fp8.narrower.as_deref(),
-            Some("TP=4 needs 200 GB per GPU; each GPU has 179 GB")
+            Some("TP=4 needs 187 GB per GPU; each GPU has 179 GB")
         );
         // The fit describes one replica's GPUs, not the whole cluster.
         assert_eq!(fp8.variant.fit.memory_available_gb, 8.0 * 179.0);
