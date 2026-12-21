@@ -1,5 +1,5 @@
 use llmfit_core::bench::{self, BenchTarget};
-use llmfit_core::fit::{CalcConfig, FitLevel, ModelFit, SortColumn};
+use llmfit_core::fit::{CalcConfig, FitLevel, ModelFit, SortColumn, Tradeoff, tradeoff_front};
 use llmfit_core::hardware::SystemSpecs;
 use llmfit_core::models::{Capability, LlmModel, ModelDatabase, UseCase, matches_provider_filter};
 use llmfit_core::plan::{PlanEstimate, PlanRequest, estimate_model_plan_with_config};
@@ -866,6 +866,7 @@ pub enum FitFilter {
     TooTight,
     TurboQuantFit, // TooTight at fp16 but fits with TurboQuant KV compression
     Runnable,      // Perfect + Good + Marginal (excludes TooTight)
+    Tradeoffs,     // Runnable models on the quality/speed/memory Pareto front
 }
 
 impl FitFilter {
@@ -878,6 +879,7 @@ impl FitFilter {
             FitFilter::TooTight => "Too Tight",
             FitFilter::TurboQuantFit => "TQ+ Fit",
             FitFilter::Runnable => "Runnable",
+            FitFilter::Tradeoffs => "Trade-off",
         }
     }
 
@@ -889,6 +891,7 @@ impl FitFilter {
             "Too Tight" => FitFilter::TooTight,
             "TQ+ Fit" => FitFilter::TurboQuantFit,
             "Runnable" => FitFilter::Runnable,
+            "Trade-off" => FitFilter::Tradeoffs,
             _ => FitFilter::All,
         }
     }
@@ -896,7 +899,8 @@ impl FitFilter {
     pub fn next(&self) -> Self {
         match self {
             FitFilter::All => FitFilter::Runnable,
-            FitFilter::Runnable => FitFilter::Perfect,
+            FitFilter::Runnable => FitFilter::Tradeoffs,
+            FitFilter::Tradeoffs => FitFilter::Perfect,
             FitFilter::Perfect => FitFilter::Good,
             FitFilter::Good => FitFilter::Marginal,
             FitFilter::Marginal => FitFilter::TooTight,
@@ -1085,6 +1089,9 @@ fn sort_column_from_label(s: &str) -> SortColumn {
         "Date" => SortColumn::ReleaseDate,
         "Use" => SortColumn::UseCase,
         "Provider" => SortColumn::Provider,
+        "Qual+" => SortColumn::QualityFirst,
+        "Speed+" => SortColumn::SpeedFirst,
+        "Room+" => SortColumn::Headroom,
         _ => SortColumn::Score,
     }
 }
@@ -1197,6 +1204,11 @@ pub struct App {
 
     // Filters
     pub fit_filter: FitFilter,
+    /// Trade-off standing per `all_fits` index, rebuilt by `apply_filters`.
+    pub tradeoffs: Vec<Tradeoff>,
+    /// `all_fits` indices passing every filter but search and the fit
+    /// filter: the pool the trade-off front was computed over.
+    filter_pool: Vec<usize>,
     pub availability_filter: AvailabilityFilter,
     pub uncensored_filter: UncensoredFilter,
     pub tp_filter: TpFilter,
@@ -1885,6 +1897,8 @@ impl App {
             capabilities: model_capabilities,
             selected_capabilities,
             fit_filter,
+            tradeoffs: Vec::new(),
+            filter_pool: Vec::new(),
             availability_filter,
             uncensored_filter,
             tp_filter,
@@ -2248,56 +2262,14 @@ impl App {
     }
 
     pub fn apply_filters(&mut self) {
-        let query = self.search_query.to_lowercase();
-        // Split query into space-separated terms for fuzzy matching
-        let terms: Vec<&str> = query.split_whitespace().collect();
-
-        let term_matches_model = |term: &str, fit: &ModelFit| -> bool {
-            if fit.model.name.to_lowercase().contains(term) {
-                return true;
-            }
-            if fit.model.provider.to_lowercase().contains(term) {
-                return true;
-            }
-            if fit.model.parameter_count.to_lowercase().contains(term) {
-                return true;
-            }
-            if fit.model.use_case.to_lowercase().contains(term) {
-                return true;
-            }
-            if fit.use_case.label().to_lowercase().contains(term) {
-                return true;
-            }
-            if fit
-                .model
-                .capabilities
-                .iter()
-                .any(|c| c.label().to_lowercase().contains(term))
-            {
-                return true;
-            }
-            if let Some(lic) = &fit.model.license {
-                if lic.to_lowercase().contains(term) {
-                    return true;
-                }
-            }
-            fit.model.gguf_sources.iter().any(|gs| {
-                gs.repo.to_lowercase().contains(term) || gs.provider.to_lowercase().contains(term)
-            })
-        };
-
-        self.filtered_fits = self
+        // Pass 1: every filter except search and the fit filter. This is the
+        // pool the trade-off front is computed over, so "best trade-offs among
+        // coding models" works, and typing a search does not move the front.
+        let pool: Vec<usize> = self
             .all_fits
             .iter()
             .enumerate()
             .filter(|(_, fit)| {
-                // Search filter: all terms must match (fuzzy/AND logic)
-                let matches_search = if terms.is_empty() {
-                    true
-                } else {
-                    terms.iter().all(|term| term_matches_model(term, fit))
-                };
-
                 // Provider filter (check primary provider and GGUF source providers)
                 let matches_provider = matches_provider_filter(&fit.model, |provider| {
                     provider_selected(provider, &self.providers, &self.selected_providers)
@@ -2314,17 +2286,6 @@ impl App {
                 if fit.model.is_mlx_only() && !is_apple_silicon {
                     return false;
                 }
-
-                // Fit filter
-                let matches_fit = match self.fit_filter {
-                    FitFilter::All => true,
-                    FitFilter::Perfect => fit.fit_level == FitLevel::Perfect,
-                    FitFilter::Good => fit.fit_level == FitLevel::Good,
-                    FitFilter::Marginal => fit.fit_level == FitLevel::Marginal,
-                    FitFilter::TooTight => fit.fit_level == FitLevel::TooTight,
-                    FitFilter::TurboQuantFit => fit.fits_with_turboquant,
-                    FitFilter::Runnable => fit.fit_level != FitLevel::TooTight,
-                };
 
                 // Availability filter
                 let matches_availability = match self.availability_filter {
@@ -2479,10 +2440,8 @@ impl App {
                     min_ok && max_ok
                 };
 
-                matches_search
-                    && matches_provider
+                matches_provider
                     && matches_use_case
-                    && matches_fit
                     && matches_availability
                     && matches_uncensored
                     && matches_capability
@@ -2496,6 +2455,93 @@ impl App {
                     && matches_mem_range
             })
             .map(|(i, _)| i)
+            .collect();
+
+        // Pass 2: the trade-off front over the pool, indexed by all_fits.
+        let pool_fits: Vec<&ModelFit> = pool.iter().map(|&i| &self.all_fits[i]).collect();
+        let mut tradeoffs = vec![Tradeoff::NotRunnable; self.all_fits.len()];
+        for (k, t) in tradeoff_front(&pool_fits).into_iter().enumerate() {
+            tradeoffs[pool[k]] = match t {
+                Tradeoff::BeatenBy(j) => Tradeoff::BeatenBy(pool[j]),
+                other => other,
+            };
+        }
+        self.tradeoffs = tradeoffs;
+        self.filter_pool = pool;
+
+        self.apply_search_and_fit_filter();
+    }
+
+    /// Pass 3 of [`Self::apply_filters`]: search and the fit filter, over the
+    /// pool and trade-off standings the last full pass left. Neither input
+    /// changes the pool, so a keystroke in search or a press of `f` skips
+    /// recomputing the trade-off front.
+    pub fn apply_search_and_fit_filter(&mut self) {
+        // The cached pool indexes all_fits; if all_fits changed without a
+        // full pass, rebuild everything rather than read stale indices.
+        if self.tradeoffs.len() != self.all_fits.len() {
+            self.apply_filters();
+            return;
+        }
+        let query = self.search_query.to_lowercase();
+        // Split query into space-separated terms for fuzzy matching
+        let terms: Vec<&str> = query.split_whitespace().collect();
+
+        let term_matches_model = |term: &str, fit: &ModelFit| -> bool {
+            if fit.model.name.to_lowercase().contains(term) {
+                return true;
+            }
+            if fit.model.provider.to_lowercase().contains(term) {
+                return true;
+            }
+            if fit.model.parameter_count.to_lowercase().contains(term) {
+                return true;
+            }
+            if fit.model.use_case.to_lowercase().contains(term) {
+                return true;
+            }
+            if fit.use_case.label().to_lowercase().contains(term) {
+                return true;
+            }
+            if fit
+                .model
+                .capabilities
+                .iter()
+                .any(|c| c.label().to_lowercase().contains(term))
+            {
+                return true;
+            }
+            if let Some(lic) = &fit.model.license {
+                if lic.to_lowercase().contains(term) {
+                    return true;
+                }
+            }
+            fit.model.gguf_sources.iter().any(|gs| {
+                gs.repo.to_lowercase().contains(term) || gs.provider.to_lowercase().contains(term)
+            })
+        };
+
+        self.filtered_fits = self
+            .filter_pool
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let fit = &self.all_fits[i];
+                // Search filter: all terms must match (fuzzy/AND logic)
+                let matches_search =
+                    terms.is_empty() || terms.iter().all(|term| term_matches_model(term, fit));
+                let matches_fit = match self.fit_filter {
+                    FitFilter::All => true,
+                    FitFilter::Perfect => fit.fit_level == FitLevel::Perfect,
+                    FitFilter::Good => fit.fit_level == FitLevel::Good,
+                    FitFilter::Marginal => fit.fit_level == FitLevel::Marginal,
+                    FitFilter::TooTight => fit.fit_level == FitLevel::TooTight,
+                    FitFilter::TurboQuantFit => fit.fits_with_turboquant,
+                    FitFilter::Runnable => fit.fit_level != FitLevel::TooTight,
+                    FitFilter::Tradeoffs => self.tradeoffs[i] == Tradeoff::Front,
+                };
+                matches_search && matches_fit
+            })
             .collect();
 
         self.table_follow_selection = true;
@@ -2575,7 +2621,7 @@ impl App {
 
     pub fn cycle_fit_filter(&mut self) {
         self.fit_filter = self.fit_filter.next();
-        self.apply_filters();
+        self.apply_search_and_fit_filter();
     }
 
     pub fn cycle_availability_filter(&mut self) {
@@ -2681,7 +2727,7 @@ impl App {
         // Changing the query should snap the list back to the top so all
         // matches are visible regardless of the prior cursor position.
         self.selected_row = 0;
-        self.apply_filters();
+        self.apply_search_and_fit_filter();
     }
 
     pub fn search_backspace(&mut self) {
@@ -2690,7 +2736,7 @@ impl App {
             self.search_query.drain(prev..self.cursor_position);
             self.cursor_position = prev;
             self.selected_row = 0;
-            self.apply_filters();
+            self.apply_search_and_fit_filter();
         }
     }
 
@@ -2699,7 +2745,7 @@ impl App {
             let next = next_grapheme_boundary(&self.search_query, self.cursor_position);
             self.search_query.drain(self.cursor_position..next);
             self.selected_row = 0;
-            self.apply_filters();
+            self.apply_search_and_fit_filter();
         }
     }
 
@@ -2720,7 +2766,7 @@ impl App {
         self.search_query.clear();
         self.cursor_position = 0;
         self.selected_row = 0;
-        self.apply_filters();
+        self.apply_search_and_fit_filter();
     }
 
     pub fn toggle_downloads(&mut self) {
@@ -4793,7 +4839,7 @@ impl App {
             4 => {
                 self.input_mode = InputMode::ParamsBucketPopup;
             } // Params
-            5 => self.set_or_toggle_sort(SortColumn::Score), // Score
+            5 => self.set_or_toggle_sort(self.score_column_sort()), // Score / Mix
             6 => self.set_or_toggle_sort(SortColumn::Tps), // tok/s
             7 => {
                 self.input_mode = InputMode::QuantPopup;
@@ -4817,7 +4863,10 @@ impl App {
         self.header_sort_column.unwrap_or(match self.sort_column {
             SortColumn::Provider => 3,
             SortColumn::Params => 4,
-            SortColumn::Score => 5,
+            SortColumn::Score
+            | SortColumn::QualityFirst
+            | SortColumn::SpeedFirst
+            | SortColumn::Headroom => 5,
             SortColumn::Tps => 6,
             SortColumn::MemPct => 10,
             SortColumn::Ctx => 11,
@@ -4856,7 +4905,7 @@ impl App {
         let core_column = match column {
             3 => Some(SortColumn::Provider),
             4 => Some(SortColumn::Params),
-            5 => Some(SortColumn::Score),
+            5 => Some(self.score_column_sort()),
             6 => Some(SortColumn::Tps),
             10 => Some(SortColumn::MemPct),
             11 => Some(SortColumn::Ctx),
@@ -4888,6 +4937,17 @@ impl App {
     }
 
     /// Set sort column, or toggle ascending/descending if already on that column.
+    /// The sort the Score column stands for: the active ranking preset while
+    /// one is shown there as "Mix", otherwise the default Score. Clicking the
+    /// column then reverses the preset instead of discarding it.
+    fn score_column_sort(&self) -> SortColumn {
+        if self.sort_column.rank_preset().is_some() {
+            self.sort_column
+        } else {
+            SortColumn::Score
+        }
+    }
+
     fn set_or_toggle_sort(&mut self, col: SortColumn) {
         if self.header_sort_column.is_none() && self.sort_column == col {
             self.sort_ascending = !self.sort_ascending;
@@ -7218,6 +7278,68 @@ mod tests {
     use llmfit_core::fit::{InferenceRuntime, RunMode, ScoreComponents};
     use llmfit_core::hardware::GpuBackend;
     use llmfit_core::models::{GgufSource, LlmModel, ModelFormat, UseCase};
+
+    #[test]
+    fn every_sort_label_restores_its_sort() {
+        // save_filters() writes label(); a label the restore parser does not
+        // know silently comes back as Score after a restart.
+        let mut col = SortColumn::Score;
+        loop {
+            assert_eq!(sort_column_from_label(col.label()), col, "{}", col.label());
+            col = col.next();
+            if col == SortColumn::Score {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn clicking_the_mix_header_reverses_the_preset() {
+        let mut app = test_app();
+        app.sort_column = SortColumn::QualityFirst;
+        app.sort_ascending = false;
+        app.header_sort_column = None;
+        assert!(app.sort_model_table_column(5));
+        assert_eq!(app.sort_column, SortColumn::QualityFirst);
+        assert!(app.sort_ascending);
+
+        // Without a preset the column still means the default Score.
+        app.sort_column = SortColumn::Tps;
+        assert!(app.sort_model_table_column(5));
+        assert_eq!(app.sort_column, SortColumn::Score);
+    }
+
+    #[test]
+    fn search_filters_the_trade_off_list_without_moving_the_front() {
+        let mut app = test_app();
+        app.search_query.clear();
+        app.cursor_position = 0;
+        app.fit_filter = FitFilter::Tradeoffs;
+        app.apply_filters();
+        let front = app.tradeoffs.clone();
+        let unfiltered = app.filtered_fits.len();
+        assert!(unfiltered > 0, "test catalog has a trade-off front");
+        assert!(
+            app.filtered_fits
+                .iter()
+                .all(|&i| app.tradeoffs[i] == Tradeoff::Front)
+        );
+
+        for c in "qwen".chars() {
+            app.search_input(c);
+        }
+        assert_eq!(app.tradeoffs, front);
+        assert!(app.filtered_fits.len() <= unfiltered);
+        assert!(app.filtered_fits.iter().all(|&i| {
+            app.tradeoffs[i] == Tradeoff::Front
+                && format!("{:?}", app.all_fits[i].model)
+                    .to_lowercase()
+                    .contains("qwen")
+        }));
+
+        app.clear_search();
+        assert_eq!(app.filtered_fits.len(), unfiltered);
+    }
 
     fn test_app() -> App {
         App::with_specs_context_and_config(

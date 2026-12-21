@@ -167,6 +167,12 @@ pub enum SortColumn {
     ReleaseDate,
     UseCase,
     Provider,
+    /// Ranking preset: weighted geometric mean leaning on quality.
+    QualityFirst,
+    /// Ranking preset: weighted geometric mean leaning on speed.
+    SpeedFirst,
+    /// Ranking preset: weighted geometric mean leaning on memory headroom.
+    Headroom,
 }
 
 impl SortColumn {
@@ -180,13 +186,29 @@ impl SortColumn {
             SortColumn::ReleaseDate => "Date",
             SortColumn::UseCase => "Use",
             SortColumn::Provider => "Provider",
+            SortColumn::QualityFirst => "Qual+",
+            SortColumn::SpeedFirst => "Speed+",
+            SortColumn::Headroom => "Room+",
+        }
+    }
+
+    /// The ranking preset this sort applies, if it is one.
+    pub fn rank_preset(&self) -> Option<RankPreset> {
+        match self {
+            SortColumn::QualityFirst => Some(RankPreset::QualityFirst),
+            SortColumn::SpeedFirst => Some(RankPreset::SpeedFirst),
+            SortColumn::Headroom => Some(RankPreset::Headroom),
+            _ => None,
         }
     }
 
     pub fn next(&self) -> Self {
         match self {
             SortColumn::Params => SortColumn::Score,
-            SortColumn::Score => SortColumn::Tps,
+            SortColumn::Score => SortColumn::QualityFirst,
+            SortColumn::QualityFirst => SortColumn::SpeedFirst,
+            SortColumn::SpeedFirst => SortColumn::Headroom,
+            SortColumn::Headroom => SortColumn::Tps,
             SortColumn::Tps => SortColumn::MemPct,
             SortColumn::MemPct => SortColumn::Ctx,
             SortColumn::Ctx => SortColumn::ReleaseDate,
@@ -2322,6 +2344,13 @@ pub fn rank_models_by_fit_opts_col_dir(
                     dir(cmp)
                 }
             }
+            SortColumn::QualityFirst | SortColumn::SpeedFirst | SortColumn::Headroom => {
+                let preset = sort_column
+                    .rank_preset()
+                    .expect("preset sort columns map to a preset");
+                dir(rank_preset_score(b, preset).total_cmp(&rank_preset_score(a, preset)))
+                    .then_with(|| dir(b.score.total_cmp(&a.score)))
+            }
             SortColumn::Provider => {
                 let cmp = a
                     .model
@@ -3335,6 +3364,134 @@ fn context_score(model: &LlmModel, use_case: UseCase) -> f64 {
     } else {
         30.0
     }
+}
+
+/// A named mix of what matters when ranking models that already fit.
+///
+/// Unlike the default `score` (a weighted *sum*), a preset combines its
+/// factors as a weighted *geometric mean*, so a model has to be decent on
+/// every factor: a brilliant model at 1 tok/s cannot win on quality alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RankPreset {
+    QualityFirst,
+    SpeedFirst,
+    Headroom,
+}
+
+impl RankPreset {
+    /// Full name for the detail view; the sort label is kept short so the
+    /// filter bar still fits an 80-100 column terminal.
+    pub fn name(self) -> &'static str {
+        match self {
+            RankPreset::QualityFirst => "quality first",
+            RankPreset::SpeedFirst => "speed first",
+            RankPreset::Headroom => "leave headroom",
+        }
+    }
+
+    /// Weights for (quality, speed, headroom).
+    fn weights(self) -> (f64, f64, f64) {
+        match self {
+            RankPreset::QualityFirst => (3.0, 1.0, 0.5),
+            RankPreset::SpeedFirst => (1.0, 3.0, 0.5),
+            RankPreset::Headroom => (1.0, 1.0, 3.0),
+        }
+    }
+}
+
+/// Speed factor in 0..=1, log-scaled so going from 2 to 20 tok/s counts as
+/// much as 20 to 200: doubling a slow model matters more than a fast one.
+fn speed_factor(tps: f64) -> f64 {
+    const CEILING_TPS: f64 = 200.0;
+    ((1.0 + tps.max(0.0)).ln() / (1.0 + CEILING_TPS).ln()).clamp(0.0, 1.0)
+}
+
+/// A model's score under a ranking preset, 0-100. TooTight fits score 0.
+pub fn rank_preset_score(fit: &ModelFit, preset: RankPreset) -> f64 {
+    if fit.fit_level == FitLevel::TooTight {
+        return 0.0;
+    }
+    // Floor each factor so one zero does not erase the whole product.
+    const FLOOR: f64 = 0.01;
+    let quality = (fit.score_components.quality / 100.0).clamp(FLOOR, 1.0);
+    let speed = speed_factor(fit.estimated_tps).max(FLOOR);
+    let headroom = (1.0 - fit.utilization_pct / 100.0).clamp(FLOOR, 1.0);
+    let (wq, ws, wh) = preset.weights();
+    let log_mean = (wq * quality.ln() + ws * speed.ln() + wh * headroom.ln()) / (wq + ws + wh);
+    log_mean.exp() * 100.0
+}
+
+/// Where a model stands on the quality / speed / memory trade-off.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tradeoff {
+    /// Not considered: the model does not run on this hardware.
+    NotRunnable,
+    /// No other considered model has higher-or-equal quality and speed and
+    /// lower-or-equal memory with at least one strictly better.
+    Front,
+    /// Beaten on all three axes by the model at this index of the input.
+    BeatenBy(usize),
+}
+
+fn tradeoff_axes(fit: &ModelFit) -> (f64, f64, f64) {
+    (
+        fit.score_components.quality,
+        fit.estimated_tps,
+        fit.memory_required_gb,
+    )
+}
+
+/// True when `a` beats `b`: at least as good on quality, speed and memory,
+/// and strictly better on one of them.
+fn dominates(a: (f64, f64, f64), b: (f64, f64, f64)) -> bool {
+    let ge = a.0 >= b.0 && a.1 >= b.1 && a.2 <= b.2;
+    let gt = a.0 > b.0 || a.1 > b.1 || a.2 < b.2;
+    ge && gt
+}
+
+/// The Pareto front over quality, estimated speed and required memory.
+///
+/// Returns one entry per input fit. TooTight fits are left out of the
+/// comparison. A model off the front names the front model that beats it
+/// with the highest `score`, which is the most useful one to suggest.
+///
+/// Runs in O(n log n + n·f) for a front of size f by visiting models in
+/// lexicographic order: a model can only be beaten by one visited earlier.
+pub fn tradeoff_front(fits: &[&ModelFit]) -> Vec<Tradeoff> {
+    let mut out = vec![Tradeoff::NotRunnable; fits.len()];
+    let mut order: Vec<usize> = (0..fits.len())
+        .filter(|&i| fits[i].fit_level != FitLevel::TooTight)
+        .collect();
+    let axes: Vec<(f64, f64, f64)> = fits.iter().map(|f| tradeoff_axes(f)).collect();
+    order.sort_by(|&i, &j| {
+        let (a, b) = (axes[i], axes[j]);
+        b.0.total_cmp(&a.0)
+            .then(b.1.total_cmp(&a.1))
+            .then(a.2.total_cmp(&b.2))
+    });
+    let mut front: Vec<usize> = Vec::new();
+    for &i in &order {
+        if !front.iter().any(|&f| dominates(axes[f], axes[i])) {
+            front.push(i);
+        }
+    }
+    for &i in &front {
+        out[i] = Tradeoff::Front;
+    }
+    for &i in &order {
+        if out[i] == Tradeoff::Front {
+            continue;
+        }
+        let best = front
+            .iter()
+            .copied()
+            .filter(|&f| dominates(axes[f], axes[i]))
+            .max_by(|&x, &y| fits[x].score.total_cmp(&fits[y].score));
+        if let Some(f) = best {
+            out[i] = Tradeoff::BeatenBy(f);
+        }
+    }
+    out
 }
 
 /// Weighted composite score based on use-case category.
@@ -4384,6 +4541,83 @@ mod tests {
     // ────────────────────────────────────────────────────────────────────
     // ModelFit::analyze tests
     // ────────────────────────────────────────────────────────────────────
+
+    /// A runnable fit with the three trade-off axes set by hand.
+    fn tradeoff_fit(name: &str, quality: f64, tps: f64, mem_gb: f64) -> ModelFit {
+        let model = test_model("7B", 4.0, Some(4.0));
+        let system = test_system(16.0, true, Some(10.0));
+        let mut fit = ModelFit::analyze(&model, &system);
+        fit.model.name = name.to_string();
+        fit.fit_level = FitLevel::Good;
+        fit.score_components.quality = quality;
+        fit.estimated_tps = tps;
+        fit.memory_required_gb = mem_gb;
+        fit.utilization_pct = mem_gb * 10.0;
+        fit
+    }
+
+    #[test]
+    fn tradeoff_front_keeps_only_unbeaten_models() {
+        let fits = [
+            tradeoff_fit("big-smart", 90.0, 10.0, 8.0),
+            tradeoff_fit("small-fast", 60.0, 80.0, 2.0),
+            tradeoff_fit("middle", 75.0, 30.0, 4.0),
+            // Worse than "middle" on every axis.
+            tradeoff_fit("beaten", 70.0, 25.0, 5.0),
+        ];
+        let refs: Vec<&ModelFit> = fits.iter().collect();
+        let t = tradeoff_front(&refs);
+        assert_eq!(t[0], Tradeoff::Front);
+        assert_eq!(t[1], Tradeoff::Front);
+        assert_eq!(t[2], Tradeoff::Front);
+        assert_eq!(t[3], Tradeoff::BeatenBy(2));
+    }
+
+    #[test]
+    fn tradeoff_front_skips_too_tight_and_keeps_exact_ties() {
+        let mut huge = tradeoff_fit("huge", 99.0, 99.0, 1.0);
+        huge.fit_level = FitLevel::TooTight;
+        let fits = [
+            huge,
+            tradeoff_fit("twin-a", 70.0, 20.0, 4.0),
+            tradeoff_fit("twin-b", 70.0, 20.0, 4.0),
+        ];
+        let refs: Vec<&ModelFit> = fits.iter().collect();
+        let t = tradeoff_front(&refs);
+        assert_eq!(t[0], Tradeoff::NotRunnable);
+        assert_eq!(t[1], Tradeoff::Front);
+        assert_eq!(t[2], Tradeoff::Front);
+    }
+
+    #[test]
+    fn rank_presets_reorder_by_their_emphasis() {
+        let smart = tradeoff_fit("smart", 90.0, 8.0, 7.0);
+        let fast = tradeoff_fit("fast", 60.0, 120.0, 3.0);
+        assert!(
+            rank_preset_score(&smart, RankPreset::QualityFirst)
+                > rank_preset_score(&fast, RankPreset::QualityFirst)
+        );
+        assert!(
+            rank_preset_score(&fast, RankPreset::SpeedFirst)
+                > rank_preset_score(&smart, RankPreset::SpeedFirst)
+        );
+        assert!(
+            rank_preset_score(&fast, RankPreset::Headroom)
+                > rank_preset_score(&smart, RankPreset::Headroom)
+        );
+    }
+
+    #[test]
+    fn rank_preset_geometric_mean_punishes_one_bad_factor() {
+        // Excellent quality at a crawl loses to a balanced model even when
+        // quality is weighted 3:1.
+        let crawler = tradeoff_fit("crawler", 100.0, 0.5, 5.0);
+        let balanced = tradeoff_fit("balanced", 70.0, 30.0, 5.0);
+        assert!(
+            rank_preset_score(&balanced, RankPreset::QualityFirst)
+                > rank_preset_score(&crawler, RankPreset::QualityFirst)
+        );
+    }
 
     #[test]
     fn test_model_fit_gpu_path() {
