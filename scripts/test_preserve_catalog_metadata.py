@@ -1048,7 +1048,13 @@ def test_whisper_discovery_reports_metadata_failures_only():
         with _FakeHF([_FakeResponse(b'{"max_target_positions":448}', None)]):
             packed = {**listing, "id": "org/whisper-4bit"}
             assert shm._build_discovered_model_safely(packed) is None
-        assert shm.DISCOVERY_SKIPPED[start:] == [listing["id"]] * 3
+
+        openai = {**listing, "id": "openai/whisper-medium", "config": {}}
+        with _FakeHF([_FakeResponse(b"{}", None)]) as hf:
+            assert shm._build_discovered_model_safely(openai) is None
+        assert openai["id"] in hf.stderr.getvalue()
+        assert "max_target_positions" in hf.stderr.getvalue()
+        assert shm.DISCOVERY_SKIPPED[start:] == [listing["id"]] * 3 + [openai["id"]]
     finally:
         del shm.DISCOVERY_SKIPPED[start:]
 

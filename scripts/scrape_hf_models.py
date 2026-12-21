@@ -1647,31 +1647,29 @@ def _build_model(
 
     # Fetch full config.json for accurate context length
     full_config = fetch_config_json(repo_id)
+    is_openai_whisper = repo_id.startswith("openai/whisper-")
+    if is_openai_whisper:
+        pipeline_tag = "automatic-speech-recognition"
+
     architecture = config.get("model_type", "unknown")
     decoder_limit = None
     if pipeline_tag == "automatic-speech-recognition":
         architecture = (full_config or {}).get("model_type") or architecture
-        if architecture == "whisper":
-            decoder_limit = (full_config or {}).get("max_target_positions")
-            if type(decoder_limit) is not int or not 0 < decoder_limit < 2**32:
-                reason = ("could not read config.json" if full_config is None
-                          else "missing or invalid max_target_positions")
-                if discovered:
-                    raise ValueError(reason)
-                print(f"  ⚠ {repo_id}: skipped, {reason}", file=sys.stderr)
-                return None
-
-    is_whisper = repo_id.startswith("openai/whisper-")
-    if is_whisper:
-        # Keep the retained entry if the decoder limit cannot be refreshed.
+    if is_openai_whisper:
+        architecture = "whisper"
+    if pipeline_tag == "automatic-speech-recognition" and architecture == "whisper":
         decoder_limit = (full_config or {}).get("max_target_positions")
         if type(decoder_limit) is not int or not 0 < decoder_limit < 2**32:
+            reason = ("could not read config.json" if full_config is None
+                      else "missing or invalid max_target_positions")
+            if discovered:
+                raise ValueError(reason)
+            print(f"  ⚠ {repo_id}: skipped, {reason}", file=sys.stderr)
             return None
-        pipeline_tag = "automatic-speech-recognition"
 
     # Detect quantization format from config.json
     model_format, default_quant = detect_quant_format(repo_id, full_config)
-    if pipeline_tag == "text-to-speech" or is_whisper:
+    if pipeline_tag == "text-to-speech" or is_openai_whisper:
         model_format, default_quant = ("safetensors", "F16")
     model_format, default_quant = published_quant(repo_id, model_format, default_quant)
     context_length = CONTEXT_LENGTH_OVERRIDES.get(
@@ -1680,6 +1678,7 @@ def _build_model(
     )
 
     language_info = info
+    language_config = full_config or config
     if pipeline_tag == "automatic-speech-recognition":
         if decoder_limit is not None:
             context_length = decoder_limit
@@ -1691,6 +1690,8 @@ def _build_model(
             default_quant = "F16"
         # Repo tags can include framework names such as "tf".
         language_info = info.get("cardData") or {}
+        if is_openai_whisper:
+            language_config = None
 
     total_params = correct_packed_param_count(
         repo_id, total_params, full_config, card_data=info.get("cardData")
@@ -1723,7 +1724,7 @@ def _build_model(
         "context_length": context_length,
         "use_case": use_case_str,
         "capabilities": infer_capabilities(repo_id, pipeline_tag, use_case_str),
-        "languages": infer_languages(language_info, full_config or config),
+        "languages": infer_languages(language_info, language_config),
         "pipeline_tag": pipeline_tag or "unknown",
         "architecture": architecture,
         "hf_downloads": info.get("downloads", 0),
@@ -1739,12 +1740,7 @@ def _build_model(
     if license_name:
         result["license"] = license_name
 
-    if is_whisper:
-        result["provider"] = "OpenAI"
-        result["architecture"] = "whisper"
-        result["context_length"] = decoder_limit
-        # HF tags also include "tf" (TensorFlow), not a supported language.
-        result["languages"] = infer_languages(info.get("cardData"), None)
+    if is_openai_whisper:
         result["_audio_backends"] = ["faster-whisper", "whisper.cpp", "huggingface"]
 
     # Add MoE fields if detected
