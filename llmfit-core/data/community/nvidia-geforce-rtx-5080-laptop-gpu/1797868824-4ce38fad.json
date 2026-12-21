@@ -1,0 +1,42 @@
+{
+  "hardware": {
+    "cpu": "Intel(R) Core(TM) Ultra 9 275HX",
+    "cpuCores": 24,
+    "gpuCount": 1,
+    "hardwareName": "NVIDIA GeForce RTX 5080 Laptop GPU",
+    "hwClass": "DISCRETE_GPU",
+    "memTierGb": 16,
+    "os": "windows",
+    "pcieLinks": [
+      {
+        "generation": 1,
+        "index": 0,
+        "max_generation": 5,
+        "max_width": 16,
+        "width": 16
+      }
+    ],
+    "ramGb": 31.43,
+    "unifiedMemory": false,
+    "vramGb": 15.92
+  },
+  "results": [
+    {
+      "avgOutputTokens": 300.0,
+      "avgTotalMs": 3288.58,
+      "avgTps": 91.27,
+      "avgTtftMs": null,
+      "maxTps": 93.77,
+      "minTps": 88.83,
+      "model": "deepseek-r1-distill-qwen-7b",
+      "numRuns": 3,
+      "provider": "lmstudio"
+    }
+  ],
+  "schemaVersion": 1,
+  "submittedAtUnix": 1797868824,
+  "tool": {
+    "name": "llmfit",
+    "version": "1.1.27"
+  }
+}
