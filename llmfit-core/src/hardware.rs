@@ -169,29 +169,33 @@ impl SystemSpecs {
         }
     }
 
-    fn detect_cpu_and_memory() -> System {
-        let mut sys = System::new();
+    /// `None` where sysinfo does not support the platform. sysinfo 0.40 made
+    /// `System::new` fail there; 0.39 returned an empty `System`, so callers
+    /// read zero memory and no CPUs, as they did before.
+    fn detect_cpu_and_memory() -> Option<System> {
+        let mut sys = System::new().ok()?;
         sys.refresh_memory();
         sys.refresh_cpu_all();
-        sys
+        Some(sys)
     }
 
     pub fn detect() -> Self {
         let sys = Self::detect_cpu_and_memory();
+        let sys = sys.as_ref();
 
-        let total_ram_bytes = sys.total_memory();
-        let available_ram_bytes = sys.available_memory();
+        let total_ram_bytes = sys.map_or(0, System::total_memory);
+        let available_ram_bytes = sys.map_or(0, System::available_memory);
         let total_ram_gb = total_ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         let available_ram_gb = if available_ram_bytes == 0 && total_ram_bytes > 0 {
             // sysinfo may fail to report available memory on some platforms
             // (e.g. macOS Tahoe / newer macOS versions). Try fallbacks.
-            Self::available_ram_fallback(&sys, total_ram_bytes, total_ram_gb)
+            Self::available_ram_fallback(sys, total_ram_bytes, total_ram_gb)
         } else {
             available_ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
         };
 
-        let total_cpu_cores = sys.cpus().len();
-        let cpu_name = Self::detect_cpu_name(&sys);
+        let total_cpu_cores = sys.map_or(0, |sys| sys.cpus().len());
+        let cpu_name = Self::detect_cpu_name(sys);
 
         // A BIOS GPU UMA carveout hides the carved-out portion from the OS
         // view of RAM: a 32 GB Hawk Point machine with an 8 GB frame buffer
@@ -2770,9 +2774,9 @@ impl SystemSpecs {
 
     /// Fallback for available RAM when sysinfo returns 0.
     /// Tries total - used first, then macOS vm_stat parsing.
-    fn available_ram_fallback(sys: &System, total_bytes: u64, total_gb: f64) -> f64 {
+    fn available_ram_fallback(sys: Option<&System>, total_bytes: u64, total_gb: f64) -> f64 {
         // Try total - used from sysinfo (may also use vm_statistics64 internally)
-        let used = sys.used_memory();
+        let used = sys.map_or(0, System::used_memory);
         if used > 0 && used < total_bytes {
             return (total_bytes - used) as f64 / (1024.0 * 1024.0 * 1024.0);
         }
@@ -2844,9 +2848,9 @@ impl SystemSpecs {
             .ok()
     }
 
-    fn detect_cpu_name(sys: &System) -> String {
+    fn detect_cpu_name(sys: Option<&System>) -> String {
         if let Some(cpu_name) = sys
-            .cpus()
+            .map_or(&[][..], System::cpus)
             .iter()
             .map(|cpu| cpu.brand().trim())
             .find(|brand| !brand.is_empty() && !brand.eq_ignore_ascii_case("unknown"))
@@ -4532,10 +4536,8 @@ mod tests {
 
     #[test]
     fn cpu_and_memory_detection_does_not_collect_processes() {
-        let sys = SystemSpecs::detect_cpu_and_memory();
-
-        assert!(sys.processes().is_empty());
-        if sysinfo::IS_SUPPORTED_SYSTEM {
+        if let Some(sys) = SystemSpecs::detect_cpu_and_memory() {
+            assert!(sys.processes().is_empty());
             assert!(!sys.cpus().is_empty());
             assert!(sys.total_memory() > 0);
             assert!(sys.available_memory() <= sys.total_memory());

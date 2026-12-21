@@ -3399,10 +3399,12 @@ fn lmstudio_gguf_resolve_url(repo_id: &str, filename: &str) -> String {
     )
 }
 
-fn lmstudio_memory_info() -> sysinfo::System {
-    let mut sys = sysinfo::System::new();
+/// `None` where sysinfo does not support the platform (sysinfo 0.40 made
+/// `System::new` fail there), which leaves the RAM budget at zero as before.
+fn lmstudio_memory_info() -> Option<sysinfo::System> {
+    let mut sys = sysinfo::System::new().ok()?;
     sys.refresh_memory();
-    sys
+    Some(sys)
 }
 
 /// Try to find a direct GGUF file URL for an HF model name.
@@ -3416,8 +3418,8 @@ fn lmstudio_memory_info() -> sysinfo::System {
 ///
 /// Returns `None` if no GGUF files are found or the network is unavailable.
 fn lmstudio_find_gguf_url(hf_name: &str) -> Option<String> {
-    let sys = lmstudio_memory_info();
-    let system_ram_gb = sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0);
+    let total_memory = lmstudio_memory_info().map_or(0, |sys| sys.total_memory());
+    let system_ram_gb = total_memory as f64 / (1024.0 * 1024.0 * 1024.0);
     // Leave headroom for OS and overhead
     let budget_gb = system_ram_gb * 0.85;
 
@@ -5303,11 +5305,9 @@ mod tests {
 
     #[test]
     fn lmstudio_memory_detection_does_not_collect_processes() {
-        let sys = lmstudio_memory_info();
-
-        assert!(sys.processes().is_empty());
-        assert!(sys.cpus().is_empty());
-        if sysinfo::IS_SUPPORTED_SYSTEM {
+        if let Some(sys) = lmstudio_memory_info() {
+            assert!(sys.processes().is_empty());
+            assert!(sys.cpus().is_empty());
             assert!(sys.total_memory() > 0);
         }
     }
