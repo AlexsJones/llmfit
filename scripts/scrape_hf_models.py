@@ -2122,7 +2122,7 @@ class _GgufProbe(NamedTuple):
 
 
 _GGUF_WEIGHT_SUFFIX = re.compile(
-    r"(?:^|[._-])(?P<quant>BF16|F16|F32|MXFP4|[IT]?Q[1-8](?:_[A-Z0-9]+)+)"
+    r"(?:^|[._-])(?P<quant>BF16|F16|F32|MXFP4|(?:UD-)?[IT]?Q[1-8](?:_[A-Z0-9]+)+)"
     r"(?:-(?P<part>\d{5})-of-(?P<count>\d{5}))?\.gguf$",
     re.IGNORECASE,
 )

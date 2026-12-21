@@ -320,6 +320,8 @@ def test_gguf_projector_availability_from_existing_probe():
     projector = {"rfilename": "vision/model-MMProj-F16.gguf"}
     for metadata, expected in [
         ({"siblings": [projector, weights]}, {"has_mmproj": True, "quantizations": ["Q4_K_M"]}),
+        ({"siblings": [{"rfilename": "model-UD-Q4_K_XL.gguf"}]},
+         {"has_mmproj": False, "quantizations": ["UD-Q4_K_XL"]}),
         ({"siblings": [weights, {"rfilename": "mmproj.json"}]},
          {"has_mmproj": False, "quantizations": ["Q4_K_M"]}),
         ({}, {}),
@@ -347,10 +349,12 @@ def test_gguf_weight_quantizations_per_source():
         "mmproj-SmolVLM-256M-Instruct-Q8_0.gguf", "vision/mmproj-Q4_K_M.gguf",
     ) == ["F16", "Q8_0"]
     assert classify(
-        "model.IQ4_XS.gguf", "model.iq4_xs.GGUF", "model-UD-Q4_K_XL.gguf",
+        "model.IQ4_XS.gguf", "model.iq4_xs.GGUF",
+        "model-Q4_K_XL.gguf", "model-ud-q4_k_xl.gguf",
         "q4/model.Q4_K_M-00002-of-00002.gguf", "q4/model.Q4_K_M-00001-of-00002.gguf",
+        "ud/model.UD-Q6_K-00002-of-00002.gguf", "ud/model.UD-Q6_K-00001-of-00002.gguf",
         "a/model-Q6_K-00001-of-00002.gguf", "b/model-Q6_K-00002-of-00002.gguf",
-    ) == ["IQ4_XS", "Q4_K_M", "Q4_K_XL"]
+    ) == ["IQ4_XS", "Q4_K_M", "Q4_K_XL", "UD-Q4_K_XL", "UD-Q6_K"]
     assert classify("model-Q8_0.gguf", "unlabelled.gguf") is None
 
 
