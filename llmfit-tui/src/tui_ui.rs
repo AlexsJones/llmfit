@@ -2997,7 +2997,7 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
     let quants: &[&str] = if fit.best_quant.starts_with("mlx") {
         &["mlx-8bit", "mlx-4bit"]
     } else {
-        &["Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "Q3_K_M", "Q2_K"]
+        llmfit_core::models::QUANT_HIERARCHY
     };
     let mut disk_spans: Vec<Span> = vec![Span::styled(
         "  Disk/quant:  ",

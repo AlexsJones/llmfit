@@ -4,7 +4,7 @@ use crate::fit::{
 use crate::hardware::{GpuBackend, SystemSpecs};
 use crate::models::{
     KvQuant, LlmModel, canonical_quant_label, is_gguf_quant_label, quant_bpp,
-    quant_speed_multiplier, weights_gib,
+    quant_speed_multiplier, quant_speed_multiplier_cpu, weights_gib,
 };
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -236,7 +236,7 @@ fn estimate_tps_with_gpu(
         } else {
             70.0
         };
-        base = (cpu_k / params) * quant_speed_multiplier(quant);
+        base = (cpu_k / params) * quant_speed_multiplier_cpu(quant);
         if cpu_cores >= 8 {
             base *= 1.1;
         }
@@ -2551,11 +2551,53 @@ mod tests {
         let ud_q4 = gpu_path_memory_gb(&untied, "UD-Q4_K_M", 20.0, &specs);
         assert_eq!(ud_q4, q4);
         assert!(q4 < 20.0, "the input embedding should leave VRAM: {q4}");
-        for tq in ["TQ1_0", "TQ2_0"] {
-            let gb = gpu_path_memory_gb(&untied, tq, 20.0, &specs);
+        for label in ["IQ4_XS", "IQ3_M", "TQ1_0", "TQ2_0"] {
+            let gb = gpu_path_memory_gb(&untied, label, 20.0, &specs);
             assert!(
                 gb < 20.0,
-                "{tq} should leave the input embedding off VRAM: {gb}"
+                "{label} should leave the input embedding off VRAM: {gb}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_plan_cpu_only_iquant_speed_matches_fit_and_is_slower() {
+        let model = test_model();
+        let mut specs = test_specs();
+        specs.has_gpu = false;
+        specs.gpu_name = None;
+        specs.gpu_vram_gb = None;
+        specs.total_gpu_vram_gb = None;
+        specs.backend = GpuBackend::CpuX86;
+        let config = CalcConfig::default();
+
+        let plan_tps = |q: &str| {
+            estimate_tps(
+                &model,
+                q,
+                specs.backend,
+                PlanRunPath::CpuOnly,
+                specs.total_cpu_cores,
+                &config,
+            )
+        };
+        assert!(plan_tps("IQ4_XS") < plan_tps("Q4_K_M"));
+        assert!(plan_tps("IQ3_M") < plan_tps("Q3_K_M"));
+        assert!(plan_tps("IQ3_M") < plan_tps("Q2_K"));
+
+        for q in ["Q4_K_M", "IQ4_XS", "Q3_K_M", "IQ3_M", "Q2_K"] {
+            let fit_tps = crate::fit::estimate_tps(
+                &model,
+                q,
+                &specs,
+                RunMode::CpuOnly,
+                crate::fit::InferenceRuntime::LlamaCpp,
+                &config,
+            );
+            assert!(
+                (plan_tps(q) - fit_tps).abs() < 1e-9,
+                "{q}: plan={:.4} vs fit={fit_tps:.4}",
+                plan_tps(q)
             );
         }
     }

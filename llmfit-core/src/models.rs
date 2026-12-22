@@ -4,7 +4,9 @@ use std::sync::OnceLock;
 
 /// Quantization levels ordered from best quality to most compressed.
 /// Used for dynamic quantization selection: try the best that fits.
-pub const QUANT_HIERARCHY: &[&str] = &["Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "Q3_K_M", "Q2_K"];
+pub const QUANT_HIERARCHY: &[&str] = &[
+    "Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "IQ4_XS", "Q3_K_M", "IQ3_M", "Q2_K",
+];
 
 /// MLX-native quantization hierarchy (best quality to most compressed).
 pub const MLX_QUANT_HIERARCHY: &[&str] = &["mlx-8bit", "mlx-4bit"];
@@ -31,7 +33,12 @@ pub fn quant_bpp(quant: &str) -> f64 {
         "Q6_K" => 0.80,
         "Q5_K_M" => 0.68,
         "Q4_K_M" | "Q4_0" => 0.58,
+        // Importance-matrix quants, calibrated from released GGUFs
+        // (e.g. Qwen3-Coder-30B-A3B: IQ4_XS ~0.54 B/param, IQ3_M ~0.46;
+        // Qwen3-14B: IQ4_XS ~0.55, IQ3_M ~0.47; Qwen3-8B: IQ4_XS ~0.56, IQ3_M ~0.48).
+        "IQ4_XS" => 0.54,
         "Q3_K_M" => 0.48,
+        "IQ3_M" => 0.45,
         "Q2_K" => 0.37,
         // Native ternary (1.58-bit): i2_s / ggml TQ1_0/TQ2_0. Whole-model
         // bytes/param derived from released GGUFs (BitNet-2B-4T ~1.2 GB,
@@ -82,18 +89,30 @@ pub fn weights_gib(params_b: f64, bpp: f64) -> f64 {
     params_b * bpp * 1e9 / BYTES_PER_GIB
 }
 
-/// True for GGUF-style quant labels (`Q8_0`, `Q4_K_M`, `UD-Q4_K_M`, `TQ2_0`,
-/// ...), as opposed to native formats (`mlx-4bit`, `AWQ-4bit`, `nvfp4`, ...).
-/// Used to catch a `best_quant` that leaked llama.cpp's naming onto a model
-/// that isn't GGUF (issue #969, problem 3).
+/// True for importance-matrix GGUF quantization labels (`IQ4_XS`, `IQ3_M`,
+/// `UD-IQ4_XS`, ...). Their codebook/grid dequantization runs slower than
+/// K-quants on CPU-only inference.
+pub fn is_iquant(quant: &str) -> bool {
+    let upper = quant.to_uppercase();
+    let base = upper.strip_prefix("UD-").unwrap_or(&upper);
+    base.starts_with("IQ") && base.chars().nth(2).is_some_and(|c| c.is_ascii_digit())
+}
+
+/// True for GGUF-style quant labels (`Q8_0`, `Q4_K_M`, `IQ4_XS`, `UD-Q4_K_M`,
+/// `TQ2_0`, ...), as opposed to native formats (`mlx-4bit`, `AWQ-4bit`,
+/// `nvfp4`, ...). Used to catch a `best_quant` that leaked llama.cpp's naming
+/// onto a model that isn't GGUF (issue #969, problem 3).
 pub fn is_gguf_quant_label(quant: &str) -> bool {
     let upper = quant.to_uppercase();
     let base = upper.strip_prefix("UD-").unwrap_or(&upper);
     let q_quant = base.starts_with('Q') && base.chars().nth(1).is_some_and(|c| c.is_ascii_digit());
-    q_quant || matches!(base, "TQ1_0" | "TQ2_0")
+    q_quant || is_iquant(base) || matches!(base, "TQ1_0" | "TQ2_0")
 }
 
 /// Speed multiplier for quantization (lower quant = faster inference).
+///
+/// For CPU-only inference, use [`quant_speed_multiplier_cpu`], which accounts
+/// for i-quants' slower lookup-table dequantization on CPU.
 pub fn quant_speed_multiplier(quant: &str) -> f64 {
     match quant {
         // Twice F16's bytes per token, so half its speed.
@@ -103,7 +122,9 @@ pub fn quant_speed_multiplier(quant: &str) -> f64 {
         "Q6_K" => 0.95,
         "Q5_K_M" => 1.0,
         "Q4_K_M" | "Q4_0" => 1.15,
+        "IQ4_XS" => 1.18,
         "Q3_K_M" => 1.25,
+        "IQ3_M" => 1.28,
         "Q2_K" => 1.35,
         "I2_S" | "TQ2_0" | "TQ1_0" => 1.3,
         "MXFP4" => 1.15,
@@ -124,6 +145,19 @@ pub fn quant_speed_multiplier(quant: &str) -> f64 {
     }
 }
 
+/// Speed multiplier for CPU-only inference.
+///
+/// Importance-matrix quants (`IQ4_XS`, `IQ3_M`) rely on codebook/grid lookup
+/// dequantization instead of the integer dot-product kernels used by K-quants,
+/// so they run slower than the adjacent K-quants on CPU despite fewer bytes.
+pub fn quant_speed_multiplier_cpu(quant: &str) -> f64 {
+    match quant {
+        "IQ4_XS" => 0.95,
+        "IQ3_M" => 0.85,
+        other => quant_speed_multiplier(other),
+    }
+}
+
 /// Bytes per parameter for a given quantization format.
 /// Used by the bandwidth-based tok/s estimator to compute model size in GB.
 pub fn quant_bytes_per_param(quant: &str) -> f64 {
@@ -134,7 +168,9 @@ pub fn quant_bytes_per_param(quant: &str) -> f64 {
         "Q6_K" => 0.75,
         "Q5_K_M" => 0.625,
         "Q4_K_M" | "Q4_0" => 0.5,
+        "IQ4_XS" => 0.45,
         "Q3_K_M" => 0.375,
+        "IQ3_M" => 0.35,
         "Q2_K" => 0.25,
         "I2_S" | "TQ2_0" | "TQ1_0" => 0.40,
         // 4.25 bits/weight: 4-bit values plus one shared 8-bit scale per 32.
@@ -175,7 +211,9 @@ pub(crate) const QUANT_LABELS: &[&str] = &[
     "Q5_K_M",
     "Q4_K_M",
     "Q4_0",
+    "IQ4_XS",
     "Q3_K_M",
+    "IQ3_M",
     "Q2_K",
     "I2_S",
     "TQ2_0",
@@ -252,7 +290,9 @@ pub fn quant_quality_penalty(quant: &str) -> f64 {
         "Q6_K" => -1.0,
         "Q5_K_M" => -2.0,
         "Q4_K_M" | "Q4_0" => -5.0,
+        "IQ4_XS" => -6.0,
         "Q3_K_M" => -8.0,
+        "IQ3_M" => -9.0,
         "Q2_K" => -12.0,
         // Native-trained ternary retains far more quality than naive 2-bit PTQ.
         "I2_S" | "TQ2_0" | "TQ1_0" => -6.0,
@@ -2905,6 +2945,10 @@ mod tests {
         // Accepted: labels quant_bpp sizes without the fallback.
         assert!(quant_is_recognized("Q8_0"));
         assert!(quant_is_recognized("Q4_K_M"));
+        assert!(quant_is_recognized("IQ4_XS"));
+        assert!(quant_is_recognized("IQ3_M"));
+        assert!(!quant_is_recognized("iq4_xs"));
+        assert!(!quant_is_recognized("iq3_m"));
         assert!(quant_is_recognized("F32"));
         assert!(quant_is_recognized("mlx-4bit"));
         assert!(quant_is_recognized("AWQ-8bit"));
@@ -3369,12 +3413,27 @@ mod tests {
     fn is_gguf_quant_label_distinguishes_gguf_from_native_formats() {
         assert!(is_gguf_quant_label("Q8_0"));
         assert!(is_gguf_quant_label("Q4_K_M"));
+        assert!(is_gguf_quant_label("IQ4_XS"));
+        assert!(is_gguf_quant_label("IQ3_M"));
         assert!(is_gguf_quant_label("UD-Q4_K_M"));
+        assert!(is_gguf_quant_label("UD-IQ4_XS"));
         assert!(is_gguf_quant_label("TQ1_0"));
         assert!(is_gguf_quant_label("TQ2_0"));
         assert!(!is_gguf_quant_label("mlx-4bit"));
         assert!(!is_gguf_quant_label("AWQ-4bit"));
         assert!(!is_gguf_quant_label("nvfp4"));
+    }
+
+    #[test]
+    fn is_iquant_matches_only_importance_matrix_labels() {
+        assert!(is_iquant("IQ4_XS"));
+        assert!(is_iquant("IQ3_M"));
+        assert!(is_iquant("iq4_xs"));
+        assert!(is_iquant("UD-IQ3_M"));
+        assert!(!is_iquant("Q4_K_M"));
+        assert!(!is_iquant("I2_S"));
+        assert!(!is_iquant("mlx-4bit"));
+        assert!(!is_iquant("AWQ-4bit"));
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -3512,6 +3571,46 @@ mod tests {
         assert_eq!(quant_quality_penalty("Q2_K"), -12.0);
         // Lower quant = higher quality penalty
         assert!(quant_quality_penalty("Q2_K") < quant_quality_penalty("Q8_0"));
+    }
+
+    #[test]
+    fn test_iquant_rungs_and_cpu_speed() {
+        let pos = |q: &str| QUANT_HIERARCHY.iter().position(|&item| item == q).unwrap();
+        assert!(pos("Q4_K_M") < pos("IQ4_XS"));
+        assert!(pos("IQ4_XS") < pos("Q3_K_M"));
+        assert!(pos("Q3_K_M") < pos("IQ3_M"));
+        assert!(pos("IQ3_M") < pos("Q2_K"));
+
+        assert!(quant_bpp("Q4_K_M") > quant_bpp("IQ4_XS"));
+        assert!(quant_bpp("IQ4_XS") > quant_bpp("Q3_K_M"));
+        assert!(quant_bpp("Q3_K_M") > quant_bpp("IQ3_M"));
+        assert!(quant_bpp("IQ3_M") > quant_bpp("Q2_K"));
+
+        assert!(quant_bytes_per_param("Q4_K_M") > quant_bytes_per_param("IQ4_XS"));
+        assert!(quant_bytes_per_param("IQ4_XS") > quant_bytes_per_param("Q3_K_M"));
+        assert!(quant_bytes_per_param("Q3_K_M") > quant_bytes_per_param("IQ3_M"));
+        assert!(quant_bytes_per_param("IQ3_M") > quant_bytes_per_param("Q2_K"));
+
+        assert!(quant_quality_penalty("Q4_K_M") > quant_quality_penalty("IQ4_XS"));
+        assert!(quant_quality_penalty("IQ4_XS") > quant_quality_penalty("Q3_K_M"));
+        assert!(quant_quality_penalty("Q3_K_M") > quant_quality_penalty("IQ3_M"));
+        assert!(quant_quality_penalty("IQ3_M") > quant_quality_penalty("Q2_K"));
+
+        assert!(quant_speed_multiplier("IQ4_XS") > quant_speed_multiplier("Q4_K_M"));
+        assert!(quant_speed_multiplier("IQ3_M") > quant_speed_multiplier("Q3_K_M"));
+
+        assert!(quant_speed_multiplier_cpu("IQ4_XS") < quant_speed_multiplier_cpu("Q4_K_M"));
+        assert!(quant_speed_multiplier_cpu("IQ3_M") < quant_speed_multiplier_cpu("Q3_K_M"));
+        assert!(quant_speed_multiplier_cpu("IQ3_M") < quant_speed_multiplier_cpu("IQ4_XS"));
+        assert!(quant_speed_multiplier_cpu("IQ3_M") < quant_speed_multiplier_cpu("Q2_K"));
+        assert_eq!(
+            quant_speed_multiplier_cpu("Q4_K_M"),
+            quant_speed_multiplier("Q4_K_M")
+        );
+        assert_eq!(
+            quant_speed_multiplier_cpu("Q3_K_M"),
+            quant_speed_multiplier("Q3_K_M")
+        );
     }
 
     // ────────────────────────────────────────────────────────────────────
