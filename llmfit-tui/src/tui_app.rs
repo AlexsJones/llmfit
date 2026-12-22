@@ -6732,10 +6732,16 @@ impl App {
     }
 
     /// Forget the selected model; false when nothing changed (no model, a
-    /// model that is served, or a run in progress).
+    /// model that is served, a run in progress, or the providers still
+    /// being checked).
     fn forget_selected_bench_model(&mut self) -> bool {
         if self.bench_running {
             self.bench_progress = "Stop the run to forget a model".to_string();
+            return false;
+        }
+        // Which models are served is not known until discovery ends; the
+        // progress line already says it is looking.
+        if self.bench_discovering() {
             return false;
         }
         let Some(name) = self
@@ -9344,6 +9350,24 @@ mod tests {
         assert!(!app.forget_selected_bench_model());
         assert_eq!(app.bench_results.len(), 1);
         assert!(app.bench_progress.starts_with("Stop the run"));
+    }
+
+    #[test]
+    fn nothing_is_forgotten_while_the_providers_are_being_checked() {
+        // The model was loaded again since the view last looked, so the
+        // list of served models that `x` would go by is out of date.
+        let mut app = app_with_a_model_that_is_not_running();
+        let (release, wait) = mpsc::channel::<()>();
+        app.start_bench_discovery(BenchAction::Open, move || {
+            let _ = wait.recv();
+            vec![lmstudio_target("first")]
+        });
+        assert!(app.bench_discovering());
+
+        assert!(!app.forget_selected_bench_model());
+        assert_eq!(result_models(&app), vec!["first (lmstudio)"]);
+        assert!(app.bench_progress.starts_with("Looking for models"));
+        drop(release);
     }
 
     #[test]
