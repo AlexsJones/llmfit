@@ -157,69 +157,80 @@ fn list_items(doc: &serde_json::Value) -> Vec<&serde_json::Value> {
     }
 }
 
+/// One pod's effective request for an extended resource: the larger of the
+/// sum over its app containers (plus sidecar init containers, which keep
+/// running) and the largest ordinary init container, as the scheduler
+/// counts it.
+fn pod_gpu_request(pod: &serde_json::Value, resource: &str) -> u32 {
+    let request = |c: &serde_json::Value| {
+        let res = c.get("resources");
+        device_count(
+            res.and_then(|r| r.get("requests"))
+                .and_then(|r| r.get(resource))
+                .or_else(|| {
+                    res.and_then(|r| r.get("limits"))
+                        .and_then(|r| r.get(resource))
+                }),
+        )
+    };
+    let containers = |key: &str| {
+        pod.pointer(&format!("/spec/{key}"))
+            .and_then(|c| c.as_array())
+            .map(|c| c.iter().collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    let is_sidecar =
+        |c: &serde_json::Value| c.get("restartPolicy").and_then(|p| p.as_str()) == Some("Always");
+    // Init containers start in order. A sidecar (restartable init
+    // container) keeps running once started, so an ordinary init
+    // container runs beside every sidecar listed before it.
+    let mut sidecars: u32 = 0;
+    let mut init_peak: u32 = 0;
+    for c in containers("initContainers") {
+        if is_sidecar(c) {
+            sidecars += request(c);
+        } else {
+            init_peak = init_peak.max(sidecars + request(c));
+        }
+    }
+    let running: u32 = containers("containers")
+        .iter()
+        .map(|c| request(c))
+        .sum::<u32>()
+        + sidecars;
+    running.max(init_peak)
+}
+
+/// Whether a pod has finished and so holds and asks for nothing.
+fn pod_has_finished(pod: &serde_json::Value) -> bool {
+    matches!(
+        pod.pointer("/status/phase").and_then(|p| p.as_str()),
+        Some("Succeeded" | "Failed")
+    )
+}
+
+/// The node a pod is bound to, if the scheduler has placed it.
+fn pod_node(pod: &serde_json::Value) -> Option<&str> {
+    pod.pointer("/spec/nodeName")
+        .and_then(|n| n.as_str())
+        .filter(|n| !n.is_empty())
+}
+
 /// GPUs each node's pods hold, per extended resource name.
 ///
-/// A pod's effective request is the larger of the sum over its app
-/// containers (plus sidecar init containers, which keep running) and the
-/// largest ordinary init container, as the scheduler counts it. Pods that
-/// have finished (`Succeeded`, `Failed`) and pods not yet bound to a node
-/// hold nothing.
+/// Pods that have finished (`Succeeded`, `Failed`) and pods not yet bound
+/// to a node hold nothing; see [`unbound_gpu_demand`] for the latter.
 fn gpu_requests_by_node(pods: &serde_json::Value) -> HashMap<String, HashMap<&'static str, u32>> {
     let mut held: HashMap<String, HashMap<&'static str, u32>> = HashMap::new();
     for pod in list_items(pods) {
-        let phase = pod
-            .pointer("/status/phase")
-            .and_then(|p| p.as_str())
-            .unwrap_or("");
-        if phase == "Succeeded" || phase == "Failed" {
+        if pod_has_finished(pod) {
             continue;
         }
-        let Some(node) = pod
-            .pointer("/spec/nodeName")
-            .and_then(|n| n.as_str())
-            .filter(|n| !n.is_empty())
-        else {
+        let Some(node) = pod_node(pod) else {
             continue;
         };
         for vendor in GPU_VENDORS {
-            let request = |c: &serde_json::Value| {
-                let res = c.get("resources");
-                device_count(
-                    res.and_then(|r| r.get("requests"))
-                        .and_then(|r| r.get(vendor.resource))
-                        .or_else(|| {
-                            res.and_then(|r| r.get("limits"))
-                                .and_then(|r| r.get(vendor.resource))
-                        }),
-                )
-            };
-            let containers = |key: &str| {
-                pod.pointer(&format!("/spec/{key}"))
-                    .and_then(|c| c.as_array())
-                    .map(|c| c.iter().collect::<Vec<_>>())
-                    .unwrap_or_default()
-            };
-            let is_sidecar = |c: &serde_json::Value| {
-                c.get("restartPolicy").and_then(|p| p.as_str()) == Some("Always")
-            };
-            // Init containers start in order. A sidecar (restartable init
-            // container) keeps running once started, so an ordinary init
-            // container runs beside every sidecar listed before it.
-            let mut sidecars: u32 = 0;
-            let mut init_peak: u32 = 0;
-            for c in containers("initContainers") {
-                if is_sidecar(c) {
-                    sidecars += request(c);
-                } else {
-                    init_peak = init_peak.max(sidecars + request(c));
-                }
-            }
-            let running: u32 = containers("containers")
-                .iter()
-                .map(|c| request(c))
-                .sum::<u32>()
-                + sidecars;
-            let gpus = running.max(init_peak);
+            let gpus = pod_gpu_request(pod, vendor.resource);
             if gpus > 0 {
                 *held
                     .entry(node.to_string())
@@ -230,6 +241,49 @@ fn gpu_requests_by_node(pods: &serde_json::Value) -> HashMap<String, HashMap<&'s
         }
     }
     held
+}
+
+/// GPU pods the scheduler has not placed: how many, and the GPUs they ask
+/// for. They hold nothing yet, so they are not taken off any node's free
+/// count, but the scheduler will give them the next GPUs that come free.
+fn unbound_gpu_demand(pods: &serde_json::Value) -> (usize, u32) {
+    let mut waiting = 0usize;
+    let mut gpus = 0u32;
+    for pod in list_items(pods) {
+        if pod_has_finished(pod) || pod_node(pod).is_some() {
+            continue;
+        }
+        let asked: u32 = GPU_VENDORS
+            .iter()
+            .map(|v| pod_gpu_request(pod, v.resource))
+            .sum();
+        if asked > 0 {
+            waiting += 1;
+            gpus += asked;
+        }
+    }
+    (waiting, gpus)
+}
+
+/// The keys of a node's taints that keep ordinary pods off it
+/// (`NoSchedule` or `NoExecute`), in the order the node lists them.
+fn blocking_taints(node: &serde_json::Value) -> Vec<String> {
+    node.pointer("/spec/taints")
+        .and_then(|t| t.as_array())
+        .map(|taints| {
+            taints
+                .iter()
+                .filter(|t| {
+                    matches!(
+                        t.get("effect").and_then(|e| e.as_str()),
+                        Some("NoSchedule" | "NoExecute")
+                    )
+                })
+                .filter_map(|t| t.get("key").and_then(|k| k.as_str()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Whether a node can take new pods: not cordoned, and reporting `Ready`.
@@ -444,6 +498,10 @@ fn cluster_from_kube_rerun(
     let mut mig_sliced: Vec<String> = Vec::new();
     let mut shared: Vec<String> = Vec::new();
     let mut mig_ignored: Vec<String> = Vec::new();
+    // Nodes GPU Feature Discovery labels as holding GPUs that offer none as
+    // an extended resource, and nodes kept that carry a blocking taint.
+    let mut unadvertised: Vec<String> = Vec::new();
+    let mut tainted: Vec<String> = Vec::new();
 
     for node in items {
         let name = node
@@ -479,6 +537,12 @@ fn cluster_from_kube_rerun(
                 } else {
                     unschedulable.push(name);
                 }
+            } else if GPU_VENDORS.iter().any(|v| {
+                node.pointer("/metadata/labels")
+                    .and_then(|l| l.get(v.product_label))
+                    .is_some()
+            }) {
+                unadvertised.push(name);
             }
             continue;
         };
@@ -520,6 +584,11 @@ fn cluster_from_kube_rerun(
         if free == 0 {
             busy.push(name);
             continue;
+        }
+
+        let taints = blocking_taints(node);
+        if !taints.is_empty() {
+            tainted.push(format!("{name} ({})", taints.join(", ")));
         }
 
         let label = |key: &str| {
@@ -575,8 +644,16 @@ fn cluster_from_kube_rerun(
         ));
     }
     if found.is_empty() {
+        let waiting = match pods.map(unbound_gpu_demand) {
+            Some((waiting, gpus)) if waiting > 0 => format!(
+                ", and {waiting} pending {} already waiting for {gpus} {}",
+                if waiting == 1 { "pod is" } else { "pods are" },
+                if gpus == 1 { "GPU" } else { "GPUs" },
+            ),
+            _ => String::new(),
+        };
         return Err(format!(
-            "no GPU node has a GPU to give: {} fully allocated, {} cordoned or not Ready{}{}",
+            "no GPU node has a GPU to give: {} fully allocated, {} cordoned or not Ready{waiting}{}{}",
             busy.len(),
             unschedulable.len(),
             if not_whole > 0 {
@@ -645,6 +722,30 @@ fn cluster_from_kube_rerun(
             "Ignored the MIG devices on {}; only its whole GPUs are planned: {}",
             crate::cluster::nodes_label(mig_ignored.len()),
             mig_ignored.join(", ")
+        ));
+    }
+    if !unadvertised.is_empty() {
+        notes.push(format!(
+            "Left out {} with a GPU model label but no GPU offered as an extended resource; the GPUs may be handed out through DRA claims, which llmfit does not read, or the device plugin is not running: {}",
+            crate::cluster::nodes_label(unadvertised.len()),
+            unadvertised.join(", ")
+        ));
+    }
+    if !tainted.is_empty() {
+        notes.push(format!(
+            "Kept {} with a NoSchedule or NoExecute taint; only pods that tolerate the taint can use their GPUs: {}",
+            crate::cluster::nodes_label(tainted.len()),
+            tainted.join(", ")
+        ));
+    }
+    if let Some((waiting, gpus)) = pods.map(unbound_gpu_demand)
+        && waiting > 0
+    {
+        notes.push(format!(
+            "{waiting} pending {} not yet placed on a node {} for {gpus} {}; the scheduler will give them GPUs counted as free here, or the next that come free",
+            if waiting == 1 { "pod" } else { "pods" },
+            if waiting == 1 { "asks" } else { "ask" },
+            if gpus == 1 { "GPU" } else { "GPUs" },
         ));
     }
     let counts: Vec<u32> = found.iter().map(|n| n.gpu_count).collect();
@@ -1250,6 +1351,93 @@ mod tests {
         let found = cluster_from_kube(&nodes, Some(&pods), "ctx").unwrap();
         // max(1 app + 1 sidecar, 4 init) = 4 held, so 4 free.
         assert_eq!(found.cluster.nodes[0].gpu_count, 4);
+    }
+
+    #[test]
+    fn pending_gpu_pods_tainted_nodes_and_unadvertised_gpus_are_noted() {
+        let mut tainted = b200_node("b200-2", "10.0.0.2");
+        tainted["spec"]["taints"] = json!([
+            {"key": "dedicated", "value": "ea", "effect": "NoSchedule"},
+            {"key": "soft", "effect": "PreferNoSchedule"}
+        ]);
+        // Labelled by GPU Feature Discovery, but no `nvidia.com/gpu` resource:
+        // a DRA driver hands the GPUs out, or the device plugin is down.
+        let mut dra = b200_node("b200-3", "10.0.0.3");
+        for section in ["capacity", "allocatable"] {
+            dra["status"][section]
+                .as_object_mut()
+                .expect("status section")
+                .remove("nvidia.com/gpu");
+        }
+        let nodes = list(vec![
+            b200_node("b200-1", "10.0.0.1"),
+            tainted,
+            dra,
+            cpu_node("cpu-1"),
+        ]);
+        let mut pending = gpu_pod("", "Pending", 8);
+        pending["spec"]
+            .as_object_mut()
+            .expect("pod spec")
+            .remove("nodeName");
+        let pods = list(vec![gpu_pod("b200-1", "Running", 2), pending]);
+
+        let found = cluster_from_kube(&nodes, Some(&pods), "ctx").unwrap();
+        let hosts: Vec<&str> = found
+            .cluster
+            .nodes
+            .iter()
+            .map(|n| n.hostname.as_str())
+            .collect();
+        // The tainted node stays in the plan, with a note; the pending pod
+        // holds nothing.
+        assert_eq!(hosts, ["b200-1", "b200-2"]);
+        assert_eq!(found.cluster.nodes[0].gpu_count, 6);
+        let note = |needle: &str| {
+            found
+                .notes
+                .iter()
+                .find(|n| n.contains(needle))
+                .unwrap_or_else(|| panic!("no note with {needle:?} in {:?}", found.notes))
+        };
+        assert!(note("no GPU offered as an extended resource").ends_with(": b200-3"));
+        assert!(note("NoSchedule or NoExecute taint").ends_with(": b200-2 (dedicated)"));
+        assert!(
+            note("not yet placed")
+                .starts_with("1 pending pod not yet placed on a node asks for 8 GPUs")
+        );
+
+        // None of the three notes on a plain cluster; a CPU-only node is
+        // never reported as a GPU node without GPUs.
+        let plain = cluster_from_kube(
+            &list(vec![b200_node("b200-1", "10.0.0.1"), cpu_node("cpu-1")]),
+            Some(&list(vec![gpu_pod("b200-1", "Running", 2)])),
+            "ctx",
+        )
+        .unwrap();
+        assert_eq!(plain.notes.len(), 1, "{:?}", plain.notes);
+
+        // A full cluster with a pod already queued says so in its error.
+        let mut queued = gpu_pod("", "Pending", 8);
+        queued["spec"]
+            .as_object_mut()
+            .expect("pod spec")
+            .remove("nodeName");
+        let full = cluster_from_kube(
+            &list(vec![b200_node("b200-1", "10.0.0.1")]),
+            Some(&list(vec![gpu_pod("b200-1", "Running", 8), queued])),
+            "ctx",
+        )
+        .unwrap_err();
+        assert!(
+            full.contains("1 fully allocated, 0 cordoned or not Ready, and 1 pending pod is already waiting for 8 GPUs; pass --total-capacity"),
+            "{full}"
+        );
+
+        // --total-capacity reads no pods, so it cannot see pending ones.
+        let total =
+            cluster_from_kube(&list(vec![b200_node("b200-1", "10.0.0.1")]), None, "ctx").unwrap();
+        assert!(total.notes.is_empty(), "{:?}", total.notes);
     }
 
     /// A writer the test can read back after the kubectl call.

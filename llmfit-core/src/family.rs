@@ -1100,12 +1100,20 @@ pub fn plan_family_layout(
                                 Some(InferenceRuntime::Vllm),
                             );
                             (fit.memory_required_gb > 0.0).then(|| {
-                                format!(
-                                    "TP={} needs {:.0} GB per GPU; each GPU has {:.0} GB",
-                                    tp,
-                                    fit.memory_required_gb / f64::from(tp),
-                                    per_gpu
-                                )
+                                let needed = fit.memory_required_gb / f64::from(tp);
+                                // A split refused only by the fit ceiling
+                                // needs less than the card's size, so say
+                                // what the card may hold.
+                                let usable = crate::fit::quant_budget(per_gpu);
+                                if needed <= per_gpu {
+                                    format!(
+                                        "TP={tp} needs {needed:.1} GB per GPU; a {per_gpu:.0} GB GPU may be filled to {usable:.1} GB"
+                                    )
+                                } else {
+                                    format!(
+                                        "TP={tp} needs {needed:.0} GB per GPU; each GPU has {per_gpu:.0} GB"
+                                    )
+                                }
                             })
                         })
                 })

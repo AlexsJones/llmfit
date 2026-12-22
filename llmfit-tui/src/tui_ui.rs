@@ -8636,7 +8636,8 @@ mod cluster_plan_grid_tests {
             hostname: host.to_string(),
             ip: "10.0.0.1".to_string(),
             gpu_name: "NVIDIA B200".to_string(),
-            gpu_vram_gb: 180.0,
+            // What GPU Feature Discovery reports for a B200: 183359 MiB.
+            gpu_vram_gb: 183_359.0 / 1024.0,
             total_ram_gb: 1024.0,
             cpu_cores: 224,
             gpu_count,
