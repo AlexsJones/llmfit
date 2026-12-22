@@ -1393,6 +1393,13 @@ fn open_bench_pr_in(prs: &Value, login: &str) -> Option<(String, String)> {
     })
 }
 
+/// Free text as one Markdown table cell: a pipe or a line break would
+/// otherwise end the cell or the row.
+fn markdown_cell(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    line.replace('\\', r"\\").replace('|', r"\|")
+}
+
 fn benchmark_pr_body(stored: &[StoredBenchmark]) -> String {
     let mut body = String::from(
         "Automated benchmark contribution from `llmfit bench --share`.\n\n\
@@ -1409,7 +1416,7 @@ fn benchmark_pr_body(stored: &[StoredBenchmark]) -> String {
             body.push_str(&format!(
                 "| {} | {} | {:.1} | {} |\n",
                 r["model"].as_str().unwrap_or("?"),
-                crate::bench::result_label(r),
+                markdown_cell(&crate::bench::result_label(r)),
                 r["avgTps"].as_f64().unwrap_or(0.0),
                 timing
             ));
@@ -1724,6 +1731,24 @@ mod tests {
         assert!(body.contains("| native | ollama | 40.0 | 17.0 |"));
         assert!(body.contains("| historical | llamacpp | 30.0 | 20.0 |"));
         assert!(body.contains("| missing | mlx | 50.0 | — |"));
+    }
+
+    #[test]
+    fn benchmark_pr_body_keeps_declared_engine_in_one_cell() {
+        let stored = StoredBenchmark {
+            path: PathBuf::new(),
+            payload: json!({
+                "results": [
+                    {"model": "plain", "provider": "openai_compat", "avgTps": 40, "avgTtftMs": 17,
+                     "engine": {"name": "capy-flash", "version": "0.19.1"}},
+                    {"model": "odd", "provider": "openai_compat", "avgTps": 30, "avgTtftMs": 20,
+                     "engine": {"name": "my|engine", "version": "1.0\r\nbeta\\|2"}}
+                ]
+            }),
+        };
+        let body = benchmark_pr_body(&[stored]);
+        assert!(body.contains("\n| plain | capy-flash 0.19.1 | 40.0 | 17.0 |\n"));
+        assert!(body.contains(r"| odd | my\|engine 1.0 beta\\\|2 | 30.0 | 20.0 |"));
     }
 
     #[test]
