@@ -1000,6 +1000,26 @@ def test_gguf_header_count_beats_a_smaller_config_estimate():
             _gguf_listing("org/no-config-GGUF", 8_000_000_000),
             "text-generation", set(), set(), 10_000, True, _listing_stats()) is None
 
+    # Multi-subfolder / Host-PLE Engram GGUF repos where HF sums multiple files
+    # (37.8B reported on a 16B Compact-MoE with text_config) keep the pruned
+    # architecture estimate instead of inflating 2.3x.
+    compact_moe_cfg = (
+        b'{"model_type": "qwen4_moe", "text_config": {"hidden_size": 2048,'
+        b' "num_hidden_layers": 40, "vocab_size": 248320, "num_attention_heads": 16,'
+        b' "num_key_value_heads": 2, "head_dim": 256, "num_experts": 112,'
+        b' "num_experts_per_tok": 8, "moe_intermediate_size": 512,'
+        b' "shared_expert_intermediate_size": 512}}'
+    )
+    with _FakeHF([_FakeResponse(compact_moe_cfg, None)]):
+        accepted = shm._process_listing(
+            _gguf_listing(
+                "tenet-lab/Tenet-Qwen4-16B-A3B-Compact-Terse-Unslop-v4-GGUF",
+                37_792_221_056,
+            ),
+            "image-text-to-text", set(), set(), 1_000, True, _listing_stats())
+    assert accepted is not None
+    assert 15_000_000_000 < accepted["_total_params"] < 19_000_000_000, accepted["_total_params"]
+
 
 def test_discovery_listing_expands_gguf():
     url = shm._build_first_page_url("text-generation", "downloads", 1000)

@@ -555,6 +555,12 @@ TARGET_MODELS = [
     "Amazon-FMR/Ergo",
     "Amazon-FMR/Ergo-mxfp8",
     "Amazon-FMR/Ergo-bf16",
+    # Tenet Compact MoE (Apache-2.0 REAP-pruned MoEs for 8-12 GB hardware)
+    "tenet-lab/Tenet-Qwen4-16B-A3B-Compact-Terse-Unslop-v4-GGUF",
+    "tenet-lab/Tenet-Qwen4-12B-A3B-UltraCompact-Terse-Unslop-v4-GGUF",
+    "tenet-lab/Tenet-Qwen3.6-16B-A3B-Compact-Terse-Unslop-v4-GGUF",
+    "tenet-lab/Tenet-Gemma-4-14B-A4B-Compact-Terse-Unslop-v4-GGUF",
+    "tenet-lab/Tenet-Inkling-2-Mini-14B-A3B-Compact-Terse-Unslop-v4-GGUF",
 ]
 
 # Bytes-per-parameter for different quantization levels
@@ -1618,18 +1624,21 @@ def scrape_model(repo_id: str) -> dict | None:
     if not info:
         return None
 
-    # Extract parameter count from safetensors metadata
+    # Extract parameter count from safetensors metadata, falling back to
+    # config.json + GGUF header metadata for GGUF-native repositories.
     total_params = safetensors_param_count(info.get("safetensors"))
+    full_config = fetch_config_json(repo_id)
+    if not total_params and full_config:
+        total_params = _reconcile_gguf_param_count(
+            repo_id, estimate_params_from_arch(full_config), info.get("gguf")
+        )
 
     if not total_params:
         print(f"  ⚠ No parameter count found for {repo_id}", file=sys.stderr)
         return None
 
-    config = info.get("config", {})
+    config = info.get("config") or {}
     pipeline_tag = info.get("pipeline_tag")
-
-    # Fetch full config.json for accurate context length
-    full_config = fetch_config_json(repo_id)
 
     is_whisper = repo_id.startswith("openai/whisper-")
     if is_whisper:
@@ -1656,7 +1665,7 @@ def scrape_model(repo_id: str) -> dict | None:
     min_ram, rec_ram = estimate_ram(total_params, default_quant)
     min_vram = estimate_vram(total_params, default_quant)
 
-    architecture = config.get("model_type", "unknown")
+    architecture = config.get("model_type") or (full_config or {}).get("model_type", "unknown")
 
     # Detect MoE architecture
     moe_info = detect_moe(repo_id, full_config, architecture, total_params)
@@ -2692,7 +2701,32 @@ def _estimate_params_from_config(config: dict) -> int | None:
         if params > 1_000_000:  # sanity check: at least 1M params
             return params
 
+    # Multimodal wrappers (Qwen3.5/3.6/4, Gemma 4, Llama 4) nest dimensions
+    # under text_config and carry MoE expert counts there.
+    if isinstance(config.get("text_config"), dict):
+        return estimate_params_from_arch(config)
+
     return None
+
+
+def _reconcile_gguf_param_count(
+    repo_id: str, config_params: int | None, gguf: dict | None
+) -> int | None:
+    """Reconcile a config-based parameter estimate with HF's gguf.total header.
+
+    HF sums gguf.total across subfolders/multi-quant layouts and CPU Host-PLE
+    n-gram tables (e.g. 37.8B on a 16B multi-quant/Engram repo, 2779.9B on
+    multi-quant Kimi-K3). Guard against >1.5x inflation above a declared size.
+    """
+    if not config_params:
+        return None
+    gguf_total = gguf.get("total") if isinstance(gguf, dict) else None
+    if isinstance(gguf_total, int) and gguf_total > config_params:
+        declared = name_declared_params(repo_id)
+        if declared and gguf_total > declared * 1.5:
+            return config_params
+        return gguf_total
+    return config_params
 
 
 def _process_listing(
@@ -2754,15 +2788,10 @@ def _process_listing(
     if not total_params and config_attempts < 500:
         full_cfg = fetch_config_json(repo_id)
         if full_cfg:
-            total_params = _estimate_params_from_config(full_cfg)
+            total_params = _reconcile_gguf_param_count(
+                repo_id, _estimate_params_from_config(full_cfg), m.get("gguf")
+            )
         param_source = "config"
-        # The estimate leaves out MoE experts and part of a SwiGLU MLP, so a
-        # GGUF repo's header count is the better one when it is larger. A
-        # smaller one can come from an mmproj or draft file HF happened to read.
-        gguf = m.get("gguf")
-        gguf_total = gguf.get("total") if isinstance(gguf, dict) else None
-        if total_params and isinstance(gguf_total, int) and gguf_total > total_params:
-            total_params = gguf_total
 
     if not total_params:
         stats["skip_no_params"] += 1
@@ -2993,7 +3022,7 @@ def _build_discovered_model(listing: dict) -> dict | None:
     min_ram, rec_ram = estimate_ram(total_params, default_quant)
     min_vram = estimate_vram(total_params, default_quant)
 
-    architecture = config.get("model_type", "unknown")
+    architecture = config.get("model_type") or (full_config or {}).get("model_type", "unknown")
     moe_info = detect_moe(repo_id, full_config, architecture, total_params)
     use_case_str = infer_use_case(repo_id, pipeline_tag, config)
 
