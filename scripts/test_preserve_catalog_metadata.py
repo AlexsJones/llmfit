@@ -1044,6 +1044,26 @@ def test_gguf_header_count_beats_a_smaller_config_estimate():
         hybrid = shm.scrape_model("nvidia/Nemotron-H-30B-GGUF")
     assert hybrid is not None and hybrid["parameters_raw"] == 31_600_000_000
 
+    # Hybrid SSM configs with explicit parameter fields (num_parameters /
+    # n_params / total_params) keep that explicit count even without a size in
+    # the repo name or a usable GGUF header.
+    mamba_explicit_cfg = (
+        b'{"model_type": "mamba", "num_parameters": 2770000000,'
+        b' "hidden_size": 2560, "num_hidden_layers": 64, "vocab_size": 50280}'
+    )
+    with _FakeHF([_FakeResponse(mamba_explicit_cfg, None)]):
+        accepted = shm._process_listing(
+            {"id": "org/mamba-chat", "downloads": 500_000, "tags": []},
+            "text-generation", set(), set(), 10_000, True, _listing_stats())
+    assert accepted is not None and accepted["_total_params"] == 2_770_000_000
+
+    with _FakeHF([
+        _FakeResponse(b'{"id": "org/mamba-chat"}', None),
+        _FakeResponse(mamba_explicit_cfg, None),
+    ]):
+        scraped_mamba = shm.scrape_model("org/mamba-chat")
+    assert scraped_mamba is not None and scraped_mamba["parameters_raw"] == 2_770_000_000
+
 
 def test_discovery_listing_expands_gguf():
     url = shm._build_first_page_url("text-generation", "downloads", 1000)

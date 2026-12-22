@@ -2678,17 +2678,37 @@ def _build_first_page_url(pipeline: str, sort: str, page_size: int) -> str:
     )
 
 
-def _estimate_params_from_config(config: dict) -> int | None:
+def _explicit_config_params(config: dict | None) -> int | None:
+    """Return an explicit parameter count declared directly in config.json."""
+    if not isinstance(config, dict):
+        return None
+    for src in (config, config.get("text_config")):
+        if not isinstance(src, dict):
+            continue
+        for key in ("num_parameters", "n_params", "total_params"):
+            val = src.get(key)
+            if (
+                val
+                and not isinstance(val, bool)
+                and isinstance(val, (int, float))
+                and val > 1000
+            ):
+                return int(val)
+    return None
+
+
+def _estimate_params_from_config(config: dict, repo_id: str = "") -> int | None:
     """Try to estimate parameter count from model config fields.
 
     This is a fallback for models that don't expose safetensors metadata
     in the listing API. Uses common config.json fields to estimate.
     """
-    # Some configs directly state the param count
-    for key in ("num_parameters", "n_params", "total_params"):
-        val = config.get(key)
-        if val and isinstance(val, (int, float)) and val > 1000:
-            return int(val)
+    explicit = _explicit_config_params(config)
+    if explicit is not None:
+        return explicit
+
+    if _is_hybrid_ssm(config):
+        return name_declared_params(repo_id) if repo_id else None
 
     # Estimate from architecture dimensions (rough but useful)
     hidden = config.get("hidden_size") or config.get("d_model")
@@ -2716,6 +2736,9 @@ def _safe_arch_param_estimate(repo_id: str, config: dict | None) -> int | None:
     """Architecture parameter estimate guarded against malformed configs and hybrid SSMs."""
     if not isinstance(config, dict):
         return None
+    explicit = _explicit_config_params(config)
+    if explicit is not None:
+        return explicit
     if _is_hybrid_ssm(config):
         return name_declared_params(repo_id) if repo_id else None
     try:
@@ -2817,11 +2840,7 @@ def _process_listing(
         full_cfg = fetch_config_json(repo_id)
         if full_cfg:
             is_hybrid = _is_hybrid_ssm(full_cfg)
-            est = (
-                name_declared_params(repo_id)
-                if is_hybrid
-                else _estimate_params_from_config(full_cfg)
-            )
+            est = _estimate_params_from_config(full_cfg, repo_id=repo_id)
             total_params = _reconcile_gguf_param_count(
                 repo_id, est, m.get("gguf"), is_hybrid=is_hybrid
             )
