@@ -633,15 +633,37 @@ fn cluster_from_kube_rerun(
     }
 
     let not_whole = mig_sliced.len() + shared.len();
+    // Said in both errors below as well as in the notes: a cluster whose
+    // GPUs are all handed out through DRA has nothing else to report.
+    let unadvertised_detail = if unadvertised.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{} {} a GPU model label but no GPU offered as an extended resource ({}); the GPUs may be handed out through DRA claims, which llmfit does not read, or the device plugin is not running",
+            crate::cluster::nodes_label(unadvertised.len()),
+            if unadvertised.len() == 1 {
+                "has"
+            } else {
+                "have"
+            },
+            unadvertised.join(", ")
+        )
+    };
     if gpu_node_count == 0 {
-        return Err(format!(
-            "no node advertises GPUs ({}); check that the GPU operator's device plugin is running, or widen --selector",
-            GPU_VENDORS
-                .iter()
-                .map(|v| v.resource)
-                .collect::<Vec<_>>()
-                .join(" or ")
-        ));
+        let resources = GPU_VENDORS
+            .iter()
+            .map(|v| v.resource)
+            .collect::<Vec<_>>()
+            .join(" or ");
+        return Err(if unadvertised.is_empty() {
+            format!(
+                "no node advertises GPUs ({resources}); check that the GPU operator's device plugin is running, or widen --selector"
+            )
+        } else {
+            format!(
+                "no node advertises GPUs ({resources}): {unadvertised_detail}; a hand-written cluster.toml can describe these nodes"
+            )
+        });
     }
     if found.is_empty() {
         let waiting = match pods.map(unbound_gpu_demand) {
@@ -653,9 +675,14 @@ fn cluster_from_kube_rerun(
             _ => String::new(),
         };
         return Err(format!(
-            "no GPU node has a GPU to give: {} fully allocated, {} cordoned or not Ready{waiting}{}{}",
+            "no GPU node has a GPU to give: {} fully allocated, {} cordoned or not Ready{waiting}{}{}{}",
             busy.len(),
             unschedulable.len(),
+            if unadvertised.is_empty() {
+                String::new()
+            } else {
+                format!("; {unadvertised_detail}")
+            },
             if not_whole > 0 {
                 format!(
                     ", {not_whole} with GPUs split by MIG, time-slicing or MPS (llmfit plans whole GPUs only: {})",
@@ -1433,6 +1460,47 @@ mod tests {
             full.contains("1 fully allocated, 0 cordoned or not Ready, and 1 pending pod is already waiting for 8 GPUs; pass --total-capacity"),
             "{full}"
         );
+
+        // The same detail is in both errors, where there are no notes to
+        // carry it: a DRA-only cluster, and DRA nodes beside full ones.
+        let dra_node = |name: &str| {
+            let mut node = b200_node(name, "10.0.0.9");
+            for section in ["capacity", "allocatable"] {
+                node["status"][section]
+                    .as_object_mut()
+                    .expect("status section")
+                    .remove("nvidia.com/gpu");
+            }
+            node
+        };
+        let dra_only = cluster_from_kube(
+            &list(vec![
+                dra_node("dra-1"),
+                dra_node("dra-2"),
+                cpu_node("cpu-1"),
+            ]),
+            Some(&list(vec![])),
+            "ctx",
+        )
+        .unwrap_err();
+        assert!(
+            dra_only.starts_with("no node advertises GPUs (nvidia.com/gpu or amd.com/gpu): 2 nodes have a GPU model label but no GPU offered as an extended resource (dra-1, dra-2); the GPUs may be handed out through DRA claims"),
+            "{dra_only}"
+        );
+        assert!(!dra_only.contains("widen --selector"), "{dra_only}");
+        let dra_and_full = cluster_from_kube(
+            &list(vec![b200_node("b200-1", "10.0.0.1"), dra_node("dra-1")]),
+            Some(&list(vec![gpu_pod("b200-1", "Running", 8)])),
+            "ctx",
+        )
+        .unwrap_err();
+        assert!(
+            dra_and_full.contains("1 fully allocated, 0 cordoned or not Ready; 1 node has a GPU model label but no GPU offered as an extended resource (dra-1); the GPUs may be handed out through DRA claims, which llmfit does not read, or the device plugin is not running; pass --total-capacity"),
+            "{dra_and_full}"
+        );
+        // No GPU label and no GPU resource is still the plain error.
+        let cpu_only = cluster_from_kube(&list(vec![cpu_node("cpu-1")]), None, "ctx").unwrap_err();
+        assert!(cpu_only.ends_with("or widen --selector"), "{cpu_only}");
 
         // --total-capacity reads no pods, so it cannot see pending ones.
         let total =
