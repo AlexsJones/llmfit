@@ -170,11 +170,11 @@ GLOBAL FLAGS:
                      Always exits 0 on success, 1 on error. doctor, download,
                      hf-search, run, serve and update print text only and
                      refuse it.
-  --codes            With --json on fit, recommend, info or concurrency: print
-                     machine codes (good, gpu, mlx) for fit_level, run_mode,
-                     runtime and capabilities. The display strings are
-                     deprecated; codes become the default in the next major
-                     release.
+  --codes            With --json on fit, recommend, info, concurrency, plan or
+                     storage: print machine codes (good, gpu, mlx) for
+                     fit_level, run_mode, runtime and capabilities. The display
+                     strings and Rust variant names are deprecated; codes
+                     become the default in the next major release.
   --memory <SIZE>    Override GPU VRAM (e.g. \"32G\", \"32000M\", \"1.5T\").
   --memory-percent <PERCENT>
                      Use this percentage of detected GPU VRAM (e.g. 90, 87.5).
@@ -236,16 +236,17 @@ struct Cli {
 
     /// Output results as JSON (for tool integration). doctor, download,
     /// hf-search, run, serve and update refuse it. On fit, recommend,
-    /// info and concurrency, the display strings in fit_level, run_mode,
-    /// runtime and capabilities are deprecated: see --codes.
+    /// info, concurrency, plan and storage, the display strings and Rust
+    /// variant names in fit_level, run_mode, runtime and capabilities are
+    /// deprecated: see --codes.
     #[arg(long, global = true)]
     json: bool,
 
-    /// With JSON output from fit, recommend, info or concurrency, print
-    /// machine codes for fit_level, run_mode, runtime and capabilities, as the
-    /// REST API and MCP do. The display text stays under fit_label,
-    /// run_mode_label and runtime_label. Codes become the default in the next
-    /// major release.
+    /// With JSON output from fit, recommend, info, concurrency, plan or
+    /// storage, print machine codes for fit_level, run_mode, runtime and
+    /// capabilities, as the REST API and MCP do. The display text stays under
+    /// fit_label, run_mode_label, target_fit_label and runtime_label. Codes
+    /// become the default in the next major release.
     #[arg(long, global = true)]
     codes: bool,
 
@@ -778,7 +779,13 @@ AGENT USAGE:
   quantization, disk_size_gb, kv_quant, target_tps, minimum, recommended,
   run_paths, current, upgrade_deltas, kv_alternatives, estimate_notice.
   disk_size_gb estimates weight storage at the planned quant; it excludes
-  KV cache, runtime buffers, and download scratch.")]
+  KV cache, runtime buffers, and download scratch.
+
+  current.fit_level, current.run_mode, run_paths[].fit_level and
+  upgrade_deltas[].target_fit carry Rust variant names (TooTight, CpuOffload),
+  which are deprecated. Add --codes for the machine codes (too_tight,
+  cpu_offload), with the display text under fit_label, run_mode_label and
+  target_fit_label; the next major release makes them the default.")]
     Plan {
         /// Model selector (name or unique partial name)
         model: String,
@@ -831,7 +838,12 @@ AGENT USAGE:
   selected_count, eligible_count, library_gb, os_reserve_gb,
   download_scratch_gb, scratch_policy, headroom_percent, need_gb,
   target_capacity_gb, minimum_ssd_gb, suggested_ssd_gb, warnings, ... } }
-  SSD recommendations are null if no models match or no tier is large enough.")]
+  SSD recommendations are null if no models match or no tier is large enough.
+
+  storage.models[].fit_level and runtime carry Rust variant names (Good,
+  LlamaCpp), which are deprecated. Add --codes for the machine codes (good,
+  llamacpp), with the display text under fit_label and runtime_label; the next
+  major release makes them the default.")]
     Storage(StorageArgs),
 
     /// Recommend top models for your hardware (JSON-friendly)
@@ -3594,6 +3606,7 @@ fn run_model(model: &str, server: bool, port: u16, ngl: i32, ctx_size: u32) {
 fn run_storage(
     args: StorageArgs,
     json: bool,
+    codes: bool,
     csv: bool,
     overrides: &HardwareOverrides,
     context_limit: Option<u32>,
@@ -3645,13 +3658,14 @@ fn run_storage(
     }
     let estimate = estimate_storage(fits, &request)?;
     if json {
-        display::display_json_storage(&specs, &estimate)?;
+        display::display_json_storage(&specs, &estimate, codes)?;
     } else {
         display::display_storage(&estimate);
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_plan(
     model_selector: &str,
     context: u32,
@@ -3659,6 +3673,7 @@ fn run_plan(
     kv_quant: Option<String>,
     target_tps: Option<f64>,
     json: bool,
+    codes: bool,
     overrides: &HardwareOverrides,
 ) -> Result<(), String> {
     let db = ModelDatabase::new();
@@ -3701,7 +3716,7 @@ fn run_plan(
     )?;
 
     if json {
-        display::display_json_plan(&plan);
+        display::display_json_plan(&plan, codes);
     } else {
         specs.display();
         display::display_model_plan(&plan);
@@ -5060,9 +5075,9 @@ fn agent_flag_error(cli: &Cli, bare_bench: bool) -> Option<String> {
     None
 }
 
-/// `--codes` only changes the JSON that `fit`, `recommend`, `info` and
-/// `concurrency` print. Anywhere else it would do nothing, so it is an error
-/// there.
+/// `--codes` only changes the JSON that `fit`, `recommend`, `info`,
+/// `concurrency`, `plan` and `storage` print. Anywhere else it would do
+/// nothing, so it is an error there.
 fn codes_misuse(cli: &Cli) -> Option<&'static str> {
     if !cli.codes {
         return None;
@@ -5075,9 +5090,15 @@ fn codes_misuse(cli: &Cli) -> Option<&'static str> {
         None
         | Some(Commands::Fit { .. })
         | Some(Commands::Info { .. })
-        | Some(Commands::Concurrency { .. }) => cli.json,
+        | Some(Commands::Concurrency { .. })
+        | Some(Commands::Plan { .. })
+        | Some(Commands::Storage(..)) => cli.json,
         Some(Commands::Recommend { json, .. }) => *json,
-        Some(_) => return Some("--codes applies only to fit, recommend, info and concurrency"),
+        Some(_) => {
+            return Some(
+                "--codes applies only to fit, recommend, info, concurrency, plan and storage",
+            );
+        }
     };
     if cli.csv {
         return Some("--codes cannot be used with --csv");
@@ -5481,7 +5502,7 @@ fn main() {
                 target_tps,
             } => {
                 if let Err(err) = run_plan(
-                    &model, context, quant, kv_quant, target_tps, cli.json, &overrides,
+                    &model, context, quant, kv_quant, target_tps, cli.json, cli.codes, &overrides,
                 ) {
                     if cli.json {
                         display::display_json_error(command_error_kind("plan", &err), &err);
@@ -5493,7 +5514,14 @@ fn main() {
             }
 
             Commands::Storage(args) => {
-                if let Err(err) = run_storage(args, cli.json, cli.csv, &overrides, context_limit) {
+                if let Err(err) = run_storage(
+                    args,
+                    cli.json,
+                    cli.codes,
+                    cli.csv,
+                    &overrides,
+                    context_limit,
+                ) {
                     if cli.json {
                         display::display_json_error("storage", &err);
                     } else {

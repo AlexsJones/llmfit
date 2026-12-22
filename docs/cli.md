@@ -435,8 +435,10 @@ the selected `models`, `selection`, `keep_requested`, `selected_count`,
 `suggested_ssd_gb`, `perfect`, `estimate_notice`, and `warnings`.
 `scratch_policy` is `{"mode":"auto"}` or `{"mode":"fixed","size_gb":200.0}`.
 Each model includes `name`, `best_quant`, `fit_level`, `runtime`, `score`,
-`disk_size_gb`, and `effective_context_length`. Runtime values use the core
-enum names (`Mlx`, `LlamaCpp`, `Vllm`).
+`disk_size_gb`, and `effective_context_length`. By default, `fit_level` and
+`runtime` use the core enum names (`Good`, `Mlx`, `LlamaCpp`, `Vllm`); pass
+`--codes` with `--json` to get machine codes with `fit_label` and
+`runtime_label` instead.
 
 When fewer than N models qualify, the report includes the available models
 and a warning. When none qualify, weights and scratch are zero, `need_gb`
@@ -479,9 +481,11 @@ release prints the codes by default. See
 llmfit --json fit -n 10 --codes
 ```
 
-`concurrency --json` prints `fit_level` and `run_mode` as Rust variant names
-(`TooTight`, `Gpu`), a third vocabulary. These are deprecated too. Add
-`--codes` to get the same codes and `*_label` keys as `fit`.
+`concurrency --json`, `plan --json`, and `storage --json` print `fit_level`,
+`run_mode`, `target_fit`, and `runtime` as Rust variant names (`TooTight`,
+`Gpu`, `LlamaCpp`), a third vocabulary. These are deprecated too. Add `--codes`
+to get the same machine codes and companion `*_label` keys as `fit` (see
+[JSON output contract](json-output.md#cli-display-strings)).
 
 `plan` JSON includes stable fields for:
 - request (`context`, `quantization`, `target_tps`)
