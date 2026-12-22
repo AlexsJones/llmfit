@@ -167,6 +167,12 @@ pub enum SortColumn {
     ReleaseDate,
     UseCase,
     Provider,
+    /// Ranking preset: weighted geometric mean leaning on quality.
+    QualityFirst,
+    /// Ranking preset: weighted geometric mean leaning on speed.
+    SpeedFirst,
+    /// Ranking preset: weighted geometric mean leaning on memory headroom.
+    Headroom,
 }
 
 impl SortColumn {
@@ -180,13 +186,29 @@ impl SortColumn {
             SortColumn::ReleaseDate => "Date",
             SortColumn::UseCase => "Use",
             SortColumn::Provider => "Provider",
+            SortColumn::QualityFirst => "Qual+",
+            SortColumn::SpeedFirst => "Speed+",
+            SortColumn::Headroom => "Room+",
+        }
+    }
+
+    /// The ranking preset this sort applies, if it is one.
+    pub fn rank_preset(&self) -> Option<RankPreset> {
+        match self {
+            SortColumn::QualityFirst => Some(RankPreset::QualityFirst),
+            SortColumn::SpeedFirst => Some(RankPreset::SpeedFirst),
+            SortColumn::Headroom => Some(RankPreset::Headroom),
+            _ => None,
         }
     }
 
     pub fn next(&self) -> Self {
         match self {
             SortColumn::Params => SortColumn::Score,
-            SortColumn::Score => SortColumn::Tps,
+            SortColumn::Score => SortColumn::QualityFirst,
+            SortColumn::QualityFirst => SortColumn::SpeedFirst,
+            SortColumn::SpeedFirst => SortColumn::Headroom,
+            SortColumn::Headroom => SortColumn::Tps,
             SortColumn::Tps => SortColumn::MemPct,
             SortColumn::MemPct => SortColumn::Ctx,
             SortColumn::Ctx => SortColumn::ReleaseDate,
@@ -211,12 +233,14 @@ pub enum TpSplitError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequiredLayout {
-    /// Layers split across GPUs/nodes; not modelled by llmfit yet.
-    PipelineParallel,
+    /// A layout llmfit does not model: TP groups that span nodes inside a
+    /// pipeline, more pipeline stages than nodes, or an uneven layer split.
+    Unmodelled,
 }
 
 /// A machine-readable reason a cluster layout was refused even though the
-/// memory would fit: the only split big enough is one vLLM will not start.
+/// memory would fit: the only split big enough is one vLLM will not start,
+/// and no tensor-parallel / pipeline-parallel layout llmfit models fits.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct LayoutRefusal {
     /// Which head-count rule the refused split breaks.
@@ -272,6 +296,61 @@ pub(crate) fn tensor_parallel_layout(model: &LlmModel, tp: u32) -> TpLayout {
     TpLayout::Valid
 }
 
+/// Largest context whose KV cache fits in `leftover_gb`.
+///
+/// A linear cache keeps the historical per-token floor from a 4,096-token
+/// window (issue #621). A cache that stops growing for some layers, such as
+/// Ergo's 512-token sliding window, is solved from `kv_cache_gb` itself:
+/// extending the 4,096-token average would keep charging those layers after
+/// their window is full and understate the context that fits.
+pub(crate) fn max_context_for_kv(
+    model: &LlmModel,
+    leftover_gb: f64,
+    kv_copies: f64,
+    kv_fraction: f64,
+) -> u32 {
+    let max_ctx = model.context_length;
+    if leftover_gb <= 0.0 {
+        return 0;
+    }
+    let scale = kv_copies * kv_fraction;
+    if scale <= 0.0 {
+        return max_ctx;
+    }
+    let kv_cost = |ctx: u32| model.kv_cache_gb(ctx, KvQuant::Fp16) * scale;
+    if kv_cost(max_ctx) <= leftover_gb {
+        return max_ctx;
+    }
+
+    const REF_CTX: u32 = 4096;
+    let kv_at = |ctx: u32| model.kv_cache_gb(ctx, KvQuant::Fp16);
+    let slope_low = (kv_at(REF_CTX) - kv_at(0)).max(0.0) / f64::from(REF_CTX);
+    let high = REF_CTX.saturating_mul(2);
+    let slope_high = (kv_at(high) - kv_at(REF_CTX)).max(0.0) / f64::from(REF_CTX);
+    let linear = (slope_high - slope_low).abs() <= slope_low * 1e-9 + 1e-15;
+    if linear {
+        let per_token = slope_low * scale;
+        if per_token <= 0.0 {
+            return max_ctx;
+        }
+        return ((leftover_gb / per_token) as u32).min(max_ctx);
+    }
+
+    let mut lo = 0u32;
+    let mut hi = max_ctx;
+    while lo < hi {
+        // `hi - lo + 1` overflows when a custom entry uses `u32::MAX`, which
+        // the catalog schema allows. `div_ceil` is the same upper midpoint.
+        let mid = lo + (hi - lo).div_ceil(2);
+        if kv_cost(mid) <= leftover_gb {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
 /// Extra KV cache (GB) the cluster holds when a TP split replicates KV heads.
 ///
 /// vLLM gives each rank `max(kv_heads / tp, 1)` KV heads. With at least as
@@ -299,6 +378,212 @@ pub(crate) fn kv_replication_copies(model: &LlmModel, tp: u32) -> f64 {
         return 1.0;
     }
     tp as f64 / kv as f64
+}
+
+/// Placeholder cost (ms) of one pipeline-parallel hop between nodes, paid
+/// once per decoded token at every stage boundary. Not calibrated: issue
+/// #1227 replaces it with measured interconnect overhead.
+pub(crate) const PP_HOP_PLACEHOLDER_MS: f64 = 1.0;
+
+/// How many hidden layers each pipeline stage holds under vLLM's default
+/// partition (`get_pp_indices`): an even split, with any remainder given one
+/// layer each to the stages before the last, from the second-last backwards.
+pub(crate) fn pipeline_stage_layers(layers: u32, pp: u32) -> Vec<u32> {
+    let pp = pp.max(1);
+    let mut stages = vec![layers / pp; pp as usize];
+    let remainder = (layers % pp) as usize;
+    for i in 2..remainder + 2 {
+        stages[pp as usize - i] += 1;
+    }
+    stages
+}
+
+/// The busiest stage of a pipeline-parallel layout, as llmfit sizes it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PipelineStage {
+    /// Index of the busiest stage (0 = first).
+    pub index: usize,
+    /// Hidden layers on each stage. Empty when the layer count is unknown
+    /// and the split is assumed even.
+    pub layers: Vec<u32>,
+    /// Memory (GB) the busiest stage needs across its TP group: its share of
+    /// the layer weights and KV cache (with any KV-head replication inside
+    /// the group), the embedding or LM head on an edge stage, and the
+    /// runtime overhead.
+    pub gb: f64,
+    /// The same stage without its KV cache.
+    pub fixed_gb: f64,
+    /// Fraction of the model's layers (and so of its KV cache) the stage
+    /// holds.
+    pub layer_fraction: f64,
+    /// Embedding / LM-head size (GB) placed on each edge stage; 0 when the
+    /// model's vocab or hidden size is unknown.
+    pub edge_gb: f64,
+    /// Every stage's `(fixed_gb, layer_fraction)`, first to last. The stage
+    /// busiest at the estimation context is not always the first to run out
+    /// of room as context grows: an edge stage carries the embedding but a
+    /// middle stage with more layers gains KV faster.
+    pub stage_costs: Vec<(f64, f64)>,
+}
+
+/// Size the stages of a `pp`-stage pipeline whose stages are each a
+/// `tp`-way tensor-parallel group, and return the busiest one: it has to fit
+/// the stage's GPUs. Without a layer count the split is assumed even.
+pub(crate) fn pipeline_busiest_stage(
+    model: &LlmModel,
+    quant: &str,
+    ctx: u32,
+    kv_quant: KvQuant,
+    tp: u32,
+    pp: u32,
+) -> PipelineStage {
+    // Matches the fixed runtime overhead in `estimate_memory_gb_with_kv`,
+    // paid once per stage.
+    const STAGE_OVERHEAD_GB: f64 = 0.5;
+    let pp = pp.max(1);
+    let bpp = models::quant_bpp(quant);
+    let weights = models::weights_gib(model.params_b(), bpp);
+    // One vocab x hidden table on each edge stage: the embedding on the
+    // first, the LM head on the last. The parameter count is taken to
+    // include one such table, so a tied model is sized with the extra copy
+    // the last stage needs, and an untied one slightly over.
+    let edge_gb = match (model.vocab_size, model.hidden_size) {
+        (Some(v), Some(h)) if v > 0 && h > 0 => {
+            models::weights_gib(f64::from(v) * f64::from(h) / 1e9, bpp).min(weights / 2.0)
+        }
+        _ => 0.0,
+    };
+    let layer_weights = (weights - edge_gb).max(0.0);
+    let kv = model.kv_cache_gb(ctx, kv_quant) * kv_replication_copies(model, tp);
+    let total_layers = model.num_hidden_layers.filter(|&l| l > 0);
+    let layers = total_layers
+        .map(|l| pipeline_stage_layers(l, pp))
+        .unwrap_or_default();
+    let fraction = |i: usize| match total_layers {
+        Some(l) => f64::from(layers[i]) / f64::from(l),
+        None => 1.0 / f64::from(pp),
+    };
+    let edge = |i: usize| {
+        let first = if i == 0 { edge_gb } else { 0.0 };
+        let last = if i + 1 == pp as usize { edge_gb } else { 0.0 };
+        first + last
+    };
+    let fixed = |i: usize| layer_weights * fraction(i) + edge(i) + STAGE_OVERHEAD_GB;
+    let stage_gb = |i: usize| fixed(i) + kv * fraction(i);
+    let index = (0..pp as usize)
+        .max_by(|&a, &b| stage_gb(a).total_cmp(&stage_gb(b)))
+        .unwrap_or(0);
+    let stage_costs = (0..pp as usize).map(|i| (fixed(i), fraction(i))).collect();
+    PipelineStage {
+        index,
+        gb: stage_gb(index),
+        fixed_gb: fixed(index),
+        layer_fraction: fraction(index),
+        layers,
+        edge_gb,
+        stage_costs,
+    }
+}
+
+/// Decode tok/s through a `pp`-stage pipeline. A single stream passes
+/// through every stage in turn, so more stages add no speed; each of the
+/// `pp - 1` node boundaries adds the flat per-token hop placeholder.
+pub(crate) fn pipeline_decode_tps(single_stage_tps: f64, pp: u32) -> f64 {
+    if single_stage_tps <= 0.0 || pp <= 1 {
+        return single_stage_tps;
+    }
+    let hops_s = f64::from(pp - 1) * PP_HOP_PLACEHOLDER_MS / 1000.0;
+    1.0 / (1.0 / single_stage_tps + hops_s)
+}
+
+/// A pipeline-parallel layout whose busiest stage fits.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PipelineChoice {
+    pub tp: u32,
+    pub pp: u32,
+    pub stage: PipelineStage,
+    /// VRAM (GB) of one stage's GPUs: `tp` of the smallest card.
+    pub stage_pool: f64,
+}
+
+/// Find a pipeline-parallel layout (PP >= 2) for a cluster: one stage per
+/// GPU node, each stage a `tp`-way TP group that stays inside its node.
+///
+/// `tp` must divide the fewest GPUs on any node and pass
+/// [`tensor_parallel_layout`]; `pp` runs up to the GPU-node count and never
+/// past the layer count. Fewer stages win (each one adds a cross-node hop to
+/// every token), then the widest TP group. Sized at the model's own
+/// quantization, which vLLM serves as published.
+pub(crate) fn pipeline_layout(
+    model: &LlmModel,
+    system: &SystemSpecs,
+    ctx: u32,
+    per_gpu: f64,
+) -> Option<PipelineChoice> {
+    let per_node = system.cluster_min_gpus_per_node()?;
+    let gpu_nodes = system.cluster_node_gpu_counts.len() as u32;
+    let max_pp = match model.num_hidden_layers.filter(|&l| l > 0) {
+        Some(layers) => gpu_nodes.min(layers),
+        None => gpu_nodes,
+    };
+    (2..=max_pp).find_map(|pp| {
+        (1..=per_node)
+            .rev()
+            .filter(|tp| per_node % tp == 0)
+            .find_map(|tp| pipeline_choice(model, ctx, per_gpu, tp, pp))
+    })
+}
+
+/// The pipeline layout `tp` x `pp`, if vLLM accepts a `tp`-way split of this
+/// model and the busiest stage fits its GPUs.
+fn pipeline_choice(
+    model: &LlmModel,
+    ctx: u32,
+    per_gpu: f64,
+    tp: u32,
+    pp: u32,
+) -> Option<PipelineChoice> {
+    if tensor_parallel_layout(model, tp) != TpLayout::Valid {
+        return None;
+    }
+    let stage = pipeline_busiest_stage(
+        model,
+        model.quantization.as_str(),
+        ctx,
+        KvQuant::Fp16,
+        tp,
+        pp,
+    );
+    let stage_pool = per_gpu * f64::from(tp);
+    (stage.gb <= quant_budget(stage_pool)).then_some(PipelineChoice {
+        tp,
+        pp,
+        stage,
+        stage_pool,
+    })
+}
+
+/// [`pipeline_layout`] for one stated layout instead of a search: `pp`
+/// stages (at least 2, no more than the GPU nodes or the layers), each `tp`
+/// GPUs that one node can supply.
+pub(crate) fn pinned_pipeline_layout(
+    model: &LlmModel,
+    system: &SystemSpecs,
+    ctx: u32,
+    per_gpu: f64,
+    tp: u32,
+    pp: u32,
+) -> Option<PipelineChoice> {
+    let per_node = system.cluster_min_gpus_per_node()?;
+    let gpu_nodes = system.cluster_node_gpu_counts.len() as u32;
+    let layers_ok = model
+        .num_hidden_layers
+        .filter(|&l| l > 0)
+        .is_none_or(|layers| pp <= layers);
+    if pp < 2 || pp > gpu_nodes || tp == 0 || tp > per_node || !layers_ok {
+        return None;
+    }
+    pipeline_choice(model, ctx, per_gpu, tp, pp)
 }
 
 /// Memory fit -- does the model fit in the available memory pool?
@@ -496,6 +781,10 @@ pub struct ModelFit {
     /// is sharded across, one shard each). `None` outside cluster mode or
     /// when no layout fits.
     pub tp_size: Option<u32>,
+    /// Cluster mode: the pipeline-parallel size the fit uses (stages, one per
+    /// node, each a `tp_size`-wide TP group). `Some(1)` for a single-stage
+    /// layout; `None` outside cluster mode or when no layout fits.
+    pub pp_size: Option<u32>,
     /// Cluster mode: set when the model would fit in memory but the only
     /// split large enough is one vLLM refuses. The fit is `TooTight`.
     pub layout_refusal: Option<LayoutRefusal>,
@@ -527,6 +816,26 @@ pub struct ModelFit {
 }
 
 impl ModelFit {
+    /// Estimate memory at the requested context and weight quant with an fp16
+    /// KV cache. For a local llama.cpp GGUF fit on the GPU path, use the
+    /// VRAM footprint. Other paths use the full model estimate.
+    pub fn estimate_memory_gb_at_context(
+        &self,
+        system: &SystemSpecs,
+        quant: &str,
+        context: u32,
+    ) -> f64 {
+        let full_gb = self.model.estimate_memory_gb(quant, context);
+        if self.run_mode == RunMode::Gpu
+            && !system.cluster_mode
+            && uses_llama_cpp_gguf(&self.model, self.runtime)
+        {
+            crate::plan::gpu_path_memory_gb(&self.model, quant, full_gb, system)
+        } else {
+            full_gb
+        }
+    }
+
     pub fn analyze(model: &LlmModel, system: &SystemSpecs) -> Self {
         Self::analyze_with_context_limit(model, system, None)
     }
@@ -536,7 +845,7 @@ impl ModelFit {
         system: &SystemSpecs,
         context_limit: Option<u32>,
     ) -> Self {
-        Self::analyze_inner(model, system, context_limit, None, None)
+        Self::analyze_inner(model, system, context_limit, None, None, None)
     }
 
     /// Analyze with an optional runtime override. When `force_runtime` is
@@ -550,7 +859,7 @@ impl ModelFit {
         context_limit: Option<u32>,
         force_runtime: Option<InferenceRuntime>,
     ) -> Self {
-        Self::analyze_inner(model, system, context_limit, force_runtime, None)
+        Self::analyze_inner(model, system, context_limit, force_runtime, None, None)
     }
 
     /// Analyze with a custom calculation configuration.
@@ -560,7 +869,30 @@ impl ModelFit {
     pub fn analyze_with_config(model: &LlmModel, system: &SystemSpecs, config: CalcConfig) -> Self {
         // Merge config context_cap with a default if not set
         let context_limit = config.context_cap;
-        Self::analyze_inner(model, system, context_limit, None, Some(config))
+        Self::analyze_inner(model, system, context_limit, None, Some(config), None)
+    }
+
+    /// Analyze for vLLM on a cluster, sized only as the pipeline-parallel
+    /// layout `tp` x `pp`: `pp` stages, one per node, each a `tp`-way
+    /// tensor-parallel group. The automatic choice prefers a single-stage
+    /// split whenever one fits, so a caller that wants the figures for a
+    /// pipeline it has decided on asks here. The result has
+    /// `pp_size == Some(pp)` only when that layout is valid and fits.
+    pub fn analyze_for_pipeline(
+        model: &LlmModel,
+        system: &SystemSpecs,
+        context_limit: Option<u32>,
+        tp: u32,
+        pp: u32,
+    ) -> Self {
+        Self::analyze_inner(
+            model,
+            system,
+            context_limit,
+            Some(InferenceRuntime::Vllm),
+            None,
+            Some((tp, pp)),
+        )
     }
 
     fn analyze_inner(
@@ -569,6 +901,8 @@ impl ModelFit {
         context_limit: Option<u32>,
         force_runtime: Option<InferenceRuntime>,
         config: Option<CalcConfig>,
+        // Cluster mode: size this pipeline layout (TP, PP) and nothing else.
+        pipeline_pin: Option<(u32, u32)>,
     ) -> Self {
         let config = config.unwrap_or_default();
         let mut notes = Vec::new();
@@ -581,6 +915,17 @@ impl ModelFit {
             Some(limit) => limit.min(model.context_length),
             None => model.context_length.min(DEFAULT_ESTIMATION_CTX),
         };
+
+        // A limit above the model's window is sized at the window; say so, or
+        // the result reads as if the model held the context that was asked for.
+        if let Some(limit) = context_limit
+            && limit > model.context_length
+        {
+            notes.push(format!(
+                "Context limit {limit} exceeds this model's window of {} tokens: sized at the window, the model cannot hold a context that long",
+                model.context_length
+            ));
+        }
 
         // Also respect the user-configured context cap if set.
         let estimation_ctx = match config.context_cap {
@@ -634,6 +979,7 @@ impl ModelFit {
                 },
                 measured_tps: None,
                 tp_size: None,
+                pp_size: None,
                 layout_refusal: None,
                 tp_layout_invalid: false,
                 estimate_confidence: EstimateConfidence::Unsupported,
@@ -684,6 +1030,20 @@ impl ModelFit {
                     ));
                     None
                 }
+                // llama.cpp and vLLM cannot load MLX weights. Pre-quantized
+                // MLX repos already default to vLLM, so forcing it changes
+                // nothing there.
+                Some(rt)
+                    if rt != InferenceRuntime::Mlx
+                        && model.is_mlx_model()
+                        && !(rt == InferenceRuntime::Vllm && model.is_prequantized()) =>
+                {
+                    notes.push(format!(
+                        "Ignoring force_runtime={}: it cannot load MLX weights",
+                        rt.label()
+                    ));
+                    None
+                }
                 other => other,
             };
             if let Some(rt) = forced {
@@ -701,6 +1061,29 @@ impl ModelFit {
         let choose_quant = |pool: f64| {
             best_quant_for_runtime_budget(model, runtime, quant_budget(pool), estimation_ctx)
         };
+        // On a discrete GPU, llama.cpp keeps an untied model's input embedding
+        // in system RAM, so it does not count against VRAM. `plan` sizes its
+        // GPU path the same way.
+        let llama_cpp_gguf = uses_llama_cpp_gguf(model, runtime);
+        let llama_gpu_mem = |quant: &str, ctx: u32| {
+            let mem = model.estimate_memory_gb(quant, ctx);
+            crate::plan::gpu_path_memory_gb(model, quant, mem, system)
+        };
+        let llama_gpu_quant = |pool: f64| {
+            LlmModel::best_quant_for_budget_sized(
+                quant_budget(pool),
+                estimation_ctx,
+                quant_hierarchy_for(model, runtime),
+                llama_gpu_mem,
+            )
+        };
+        let choose_vram_quant = |pool: f64| {
+            if llama_cpp_gguf {
+                llama_gpu_quant(pool).map(|(quant, required)| (quant.to_string(), required))
+            } else {
+                choose_quant(pool)
+            }
+        };
 
         // The quant and offloaded RAM the MoE offload path settled on, if it ran.
         let mut moe_offload_choice: Option<(&str, f64)> = None;
@@ -711,6 +1094,10 @@ impl ModelFit {
         // Cluster mode: the chosen TP size, and why a fitting model was
         // refused, for machine-readable output.
         let mut tp_size: Option<u32> = None;
+        let mut pp_size: Option<u32> = None;
+        // Cluster mode, pipeline-parallel layouts only: the busiest stage,
+        // which the memory figures describe.
+        let mut pipeline_stage: Option<PipelineStage> = None;
         let mut layout_refusal: Option<LayoutRefusal> = None;
         // Cluster mode: total KV-cache copies the split holds (see
         // `kv_replication_copies`); 1 everywhere else.
@@ -766,7 +1153,7 @@ impl ModelFit {
                 .map(|(q, mem)| (q, mem + full_extra))
             };
             let chosen = (1..=gpus.max(1)).rev().find_map(|tp| {
-                if tensor_parallel_layout(model, tp) != TpLayout::Valid {
+                if pipeline_pin.is_some() || tensor_parallel_layout(model, tp) != TpLayout::Valid {
                     return None;
                 }
                 let tp_pool = per_gpu * tp as f64;
@@ -781,9 +1168,23 @@ impl ModelFit {
                 )
                 .map(|(_, mem)| (tp, mem + extra_kv, tp_pool, extra_kv))
             });
-            match (chosen, full_layout) {
-                (Some((tp, best_mem, tp_pool, extra_kv)), layout) => {
+            // No single-stage split fits: try pipeline parallelism, one
+            // stage per node, each stage a TP group inside its node. Not
+            // tried when the unchecked full split already fits, so that
+            // result is unchanged.
+            let pipelined = if let Some((tp, pp)) = pipeline_pin {
+                pinned_pipeline_layout(model, system, estimation_ctx, per_gpu, tp, pp)
+            } else if chosen.is_none()
+                && !(full_layout == TpLayout::Unverified && choose_full().is_some())
+            {
+                pipeline_layout(model, system, estimation_ctx, per_gpu)
+            } else {
+                None
+            };
+            match (chosen, pipelined, full_layout) {
+                (Some((tp, best_mem, tp_pool, extra_kv)), _, layout) => {
                     tp_size = Some(tp);
+                    pp_size = Some(1);
                     kv_copies = kv_replication_copies(model, tp);
                     let why_fewer = match layout {
                         _ if tp == gpus => String::new(),
@@ -833,9 +1234,91 @@ impl ModelFit {
                         (RunMode::TensorParallel, best_mem, tp_pool)
                     }
                 }
+                // Pipeline parallel: TP inside each node, one stage per
+                // node. Memory figures are for the busiest stage and its
+                // GPUs, since that stage has to fit the smallest card.
+                (None, Some(pipe), layout) => {
+                    let PipelineChoice {
+                        tp,
+                        pp,
+                        stage,
+                        stage_pool,
+                    } = pipe;
+                    tp_size = Some(tp);
+                    pp_size = Some(pp);
+                    kv_copies = kv_replication_copies(model, tp);
+                    let why = match layout {
+                        TpLayout::Invalid(_, reason) => {
+                            format!("; TP={} invalid for this model ({})", gpus, reason)
+                        }
+                        TpLayout::Unverified => format!(
+                            "; TP={} unverified: attention-head counts unknown for this model",
+                            gpus
+                        ),
+                        TpLayout::Valid => String::new(),
+                    };
+                    let used = tp * pp;
+                    notes.push(format!(
+                        "Cluster: pipeline-parallel via vLLM (TP={}, PP={}), one stage per node, {} GPU{} on {} nodes{}",
+                        tp,
+                        pp,
+                        used,
+                        plural(used),
+                        pp,
+                        why
+                    ));
+                    match model.num_hidden_layers.filter(|&l| l > 0) {
+                        Some(total) => {
+                            let split = stage
+                                .layers
+                                .iter()
+                                .map(u32::to_string)
+                                .collect::<Vec<_>>()
+                                .join("/");
+                            notes.push(format!(
+                                "Pipeline stages hold {} of {} layers; the busiest (stage {}) needs {:.1} GB of its {:.1} GB, so memory figures are per stage",
+                                split,
+                                total,
+                                stage.index + 1,
+                                stage.gb,
+                                stage_pool
+                            ));
+                        }
+                        None => notes.push(format!(
+                            "PP={} layout unverified: layer count unknown for this model, so the stages are assumed to split evenly",
+                            pp
+                        )),
+                    }
+                    if stage.edge_gb == 0.0 {
+                        notes.push(
+                            "Embedding size unknown for this model: the first and last stages are sized without it"
+                                .to_string(),
+                        );
+                    }
+                    if kv_copies > 1.0 {
+                        let extra = model.kv_cache_gb(estimation_ctx, KvQuant::Fp16)
+                            * (kv_copies - 1.0)
+                            * stage.layer_fraction;
+                        notes.push(format!(
+                            "KV cache replicated: {} KV heads across TP={} ranks adds {:.1} GB to the busiest stage",
+                            model.num_key_value_heads.unwrap_or(0),
+                            tp,
+                            extra
+                        ));
+                    }
+                    notes.push(format!(
+                        "PP speed: one stream passes through every stage in turn, so it does not scale with node count; includes an uncalibrated {} ms placeholder for each of {} node hop{} (see #1227)",
+                        PP_HOP_PLACEHOLDER_MS,
+                        pp - 1,
+                        plural(pp - 1)
+                    ));
+                    let gb = stage.gb;
+                    pipeline_stage = Some(stage);
+                    (RunMode::TensorParallel, gb, stage_pool)
+                }
                 // No head counts and too big for one GPU: the full split is
                 // the only option, and it cannot be checked.
-                (None, TpLayout::Unverified) => {
+                (None, None, TpLayout::Unverified) => {
                     notes.push(format!(
                         "TP={} layout unverified: attention-head counts unknown for this model, so vLLM may refuse this split",
                         gpus
@@ -850,6 +1333,7 @@ impl ModelFit {
                             plural(nodes)
                         ));
                         tp_size = Some(gpus);
+                        pp_size = Some(1);
                         kv_copies = full_copies;
                         (RunMode::TensorParallel, best_mem, pool)
                     } else {
@@ -870,19 +1354,20 @@ impl ModelFit {
                         )
                     }
                 }
-                // Every valid split is too small, and the one that would
-                // be big enough is refused by vLLM.
-                (None, TpLayout::Invalid(code, reason)) if choose_full().is_some() => {
+                // Every valid split is too small, no pipeline layout fits,
+                // and the one split that would be big enough is refused by
+                // vLLM.
+                (None, None, TpLayout::Invalid(code, reason)) if choose_full().is_some() => {
                     tp_layout_invalid = true;
                     let message = format!(
-                        "TP={} invalid for this model ({}) and no smaller valid split fits; pipeline-parallel layout needed (not yet modelled)",
+                        "TP={} invalid for this model ({}) and no smaller valid split or one-stage-per-node pipeline fits; needs a layout llmfit does not model",
                         gpus, reason
                     );
                     notes.push(message.clone());
                     layout_refusal = Some(LayoutRefusal {
                         reason: code,
                         tp_size: gpus,
-                        requires: RequiredLayout::PipelineParallel,
+                        requires: RequiredLayout::Unmodelled,
                         message,
                     });
                     kv_copies = full_copies;
@@ -895,7 +1380,7 @@ impl ModelFit {
                 // Too big even for the whole cluster. If the full split is
                 // also one vLLM refuses, keep it flagged so a KV-compression
                 // (TurboQuant) fit is not offered for it either.
-                (None, layout) => {
+                (None, None, layout) => {
                     if matches!(layout, TpLayout::Invalid(..)) {
                         tp_layout_invalid = true;
                     }
@@ -918,22 +1403,37 @@ impl ModelFit {
             }
         } else if system.has_gpu {
             if system.unified_memory {
-                // Unified memory (Apple Silicon or NVIDIA Tegra/Grace Blackwell):
-                // GPU and CPU share the same memory pool.
+                // Unified memory (Apple Silicon, NVIDIA Tegra/Grace Blackwell,
+                // AMD APUs or a Windows integrated GPU): GPU and CPU share
+                // the same memory pool.
                 // No CpuOffload -- there's no separate pool to spill to.
                 if let Some(pool) = system.gpu_vram_gb {
-                    notes.push("Unified memory: GPU and CPU share the same pool".to_string());
-                    if model.is_moe {
+                    let pool_choice = choose_quant(pool);
+                    // A Windows integrated GPU may use only part of RAM
+                    // (issue #1304), so a model too large for the pool can
+                    // still fit system RAM and run on the CPU. Where the
+                    // pool is all of RAM, available RAM is never larger and
+                    // this cannot happen.
+                    if pool_choice.is_none() && choose_quant(system.available_ram_gb).is_some() {
                         notes.push(format!(
-                            "MoE: {}/{} experts active (all share unified memory pool)",
-                            model.active_experts.unwrap_or(0),
-                            model.num_experts.unwrap_or(0)
+                            "Model exceeds the {:.1} GB memory pool shared with the GPU",
+                            pool
                         ));
-                    }
-                    if let Some((_, best_mem)) = choose_quant(pool) {
-                        (RunMode::Gpu, best_mem, pool)
+                        cpu_path(model, system, runtime, estimation_ctx, &mut notes)
                     } else {
-                        (RunMode::Gpu, default_mem_required, pool)
+                        notes.push("Unified memory: GPU and CPU share the same pool".to_string());
+                        if model.is_moe {
+                            notes.push(format!(
+                                "MoE: {}/{} experts active (all share unified memory pool)",
+                                model.active_experts.unwrap_or(0),
+                                model.num_experts.unwrap_or(0)
+                            ));
+                        }
+                        if let Some((_, best_mem)) = pool_choice {
+                            (RunMode::Gpu, best_mem, pool)
+                        } else {
+                            (RunMode::Gpu, default_mem_required, pool)
+                        }
                     }
                 } else {
                     cpu_path(model, system, runtime, estimation_ctx, &mut notes)
@@ -945,7 +1445,7 @@ impl ModelFit {
                     // Load every expert at the best quant that fits, else offload experts.
                     // Many runtimes (llama.cpp, Ollama) load ALL experts into VRAM when
                     // the quantized model file fits, avoiding DDR bandwidth bottleneck.
-                    if let Some((best_q, best_mem)) = choose_quant(system_vram) {
+                    if let Some((best_q, best_mem)) = choose_vram_quant(system_vram) {
                         notes.push("GPU: all MoE experts loaded into VRAM".to_string());
                         notes.push(format!(
                             "MoE: all {} experts in VRAM at {} ({:.1} GB)",
@@ -967,7 +1467,7 @@ impl ModelFit {
                         moe_offload_choice = choice;
                         (mode, required, available)
                     }
-                } else if let Some((_, best_mem)) = choose_quant(system_vram) {
+                } else if let Some((_, best_mem)) = choose_vram_quant(system_vram) {
                     notes.push("GPU: model loaded into VRAM".to_string());
                     (RunMode::Gpu, best_mem, system_vram)
                 } else if let Some((_, best_mem)) = choose_quant(system.available_ram_gb) {
@@ -1049,11 +1549,23 @@ impl ModelFit {
             // Re-picking against the whole pool would show a different quant,
             // and a speed and usable context for it, than the memory figure.
             (model.quantization.as_str(), mem_required)
+        } else if runtime == InferenceRuntime::Vllm {
+            // vLLM serves the weights as published, and the memory above was
+            // sized at the model's own quantization for that reason (see
+            // `best_quant_for_runtime_budget`). Picking a GGUF quantization
+            // here would report a quant, speed and usable context for
+            // weights the memory figure does not describe.
+            (model.quantization.as_str(), mem_required)
         } else {
             let budget = quant_budget(mem_available);
             let hierarchy = quant_hierarchy_for(model, runtime);
-            model
-                .best_quant_for_budget_with(budget, estimation_ctx, hierarchy)
+            let picked = if run_mode == RunMode::Gpu && llama_cpp_gguf {
+                // Sized as the GPU path above picked it.
+                llama_gpu_quant(mem_available)
+            } else {
+                model.best_quant_for_budget_with(budget, estimation_ctx, hierarchy)
+            };
+            picked
                 .or_else(|| {
                     // Fall back to GGUF hierarchy if MLX quants don't fit
                     if runtime == InferenceRuntime::Mlx {
@@ -1078,6 +1590,21 @@ impl ModelFit {
         // A layout vLLM refuses to start has no speed to estimate.
         let estimated_tps = if tp_layout_invalid {
             0.0
+        } else if let (Some(tp), Some(pp)) = (tp_size, pp_size)
+            && pp > 1
+        {
+            // Pipeline parallel: the single-stage estimate for the whole
+            // model at this TP size (a plain GPU run for TP=1), less the
+            // per-hop cost at each node boundary.
+            let stage_mode = if tp > 1 {
+                RunMode::TensorParallel
+            } else {
+                RunMode::Gpu
+            };
+            pipeline_decode_tps(
+                estimate_tps(model, &best_quant_str, system, stage_mode, runtime, &config),
+                pp,
+            )
         } else {
             estimate_tps(model, &best_quant_str, system, run_mode, runtime, &config)
         };
@@ -1088,10 +1615,11 @@ impl ModelFit {
         // CpuOffload with a known GPU bandwidth is the GPU+DDR split
         // (`gpu_ddr_offload_roofline`, issue #1085). MoE offload stays on the
         // GPU roofline and still records DDR. Both read the bandwidth through
-        // resolve_gpu_bandwidth so the reported basis can't drift from the
-        // number the estimate actually used.
+        // speed_bandwidth so the reported basis can't drift from the number
+        // the estimate actually used.
         let estimate_basis = {
-            let gpu_bw = resolve_gpu_bandwidth(system, &config);
+            let gpu_bw =
+                speed_bandwidth(model, &best_quant_str, system, run_mode, runtime, &config);
             let dense_ddr_offload =
                 run_mode == RunMode::CpuOffload && !model.is_moe && gpu_bw.is_some();
             let method = if run_mode == RunMode::CpuOnly {
@@ -1176,33 +1704,35 @@ impl ModelFit {
 
         // Usable context: how many tokens of KV cache the pool can actually
         // hold once weights and runtime overhead are resident, within the
-        // budget the verdict accepts (see `quant_budget`). The KV formula
-        // is linear in ctx, so derive a per-token cost from a fixed reference
-        // window. Suggested by @MrMarble in issue #621.
+        // budget the verdict accepts (see `quant_budget`). Suggested by
+        // @MrMarble in issue #621.
+        //
+        // Under MoE offload the pool is VRAM and holds only the active
+        // experts; the inactive ones are in system RAM. Under pipeline
+        // parallelism the pool is the busiest stage's GPUs and each stage
+        // limits the context separately; the smallest limit wins.
         let usable_context = {
-            const REF_CTX: u32 = 4096;
-            // Under MoE offload the pool is VRAM and holds only the active
-            // experts; the inactive ones are in system RAM.
-            let fixed_mem = match run_mode {
-                RunMode::MoeOffload => model
-                    .moe_active_vram_gb_at(&best_quant_str)
-                    .unwrap_or_else(|| model.estimate_memory_gb(&best_quant_str, 0)),
-                _ => model.estimate_memory_gb(&best_quant_str, 0),
+            let stages: Vec<(f64, f64)> = match (&pipeline_stage, run_mode) {
+                (Some(stage), _) => stage.stage_costs.clone(),
+                (None, RunMode::MoeOffload) => vec![(
+                    model
+                        .moe_active_vram_gb_at(&best_quant_str)
+                        .unwrap_or_else(|| model.estimate_memory_gb(&best_quant_str, 0)),
+                    1.0,
+                )],
+                (None, RunMode::Gpu) if llama_cpp_gguf => {
+                    vec![(llama_gpu_mem(&best_quant_str, 0), 1.0)]
+                }
+                _ => vec![(model.estimate_memory_gb(&best_quant_str, 0), 1.0)],
             };
-            let leftover = (quant_budget(mem_available) - fixed_mem).max(0.0);
-            // Use the cache slope rather than amortising any future fixed-size
-            // recurrent-state component across the reference window.
-            let kv_at_zero = model.kv_cache_gb(0, KvQuant::Fp16);
-            // A cluster split that replicates KV heads stores every token
-            // `kv_copies` times.
-            let per_token_gb = (model.kv_cache_gb(REF_CTX, KvQuant::Fp16) - kv_at_zero).max(0.0)
-                / f64::from(REF_CTX)
-                * kv_copies;
-            if per_token_gb > 0.0 {
-                ((leftover / per_token_gb) as u32).min(model.context_length)
-            } else {
-                model.context_length
-            }
+            stages
+                .iter()
+                .map(|&(fixed_mem, kv_fraction)| {
+                    let leftover = (quant_budget(mem_available) - fixed_mem).max(0.0);
+                    max_context_for_kv(model, leftover, kv_copies, kv_fraction)
+                })
+                .min()
+                .unwrap_or(model.context_length)
         };
 
         // Check if a TooTight model would fit with TurboQuant KV compression.
@@ -1258,6 +1788,7 @@ impl ModelFit {
             estimate_basis,
             measured_tps: None, // set later, like `installed`
             tp_size,
+            pp_size,
             layout_refusal,
             tp_layout_invalid,
             estimate_confidence,
@@ -1280,6 +1811,15 @@ impl ModelFit {
     /// does not: displays show `-` rather than its `estimated_tps` of 0.
     pub fn reports_speed(&self) -> bool {
         !self.tp_layout_invalid && self.layout_refusal.is_none()
+    }
+
+    /// The cluster layout this fit plans, for matching measured results
+    /// taken at the same layout. `None` when no layout was chosen.
+    pub fn serving_layout(&self) -> Option<crate::benchmarks::ServingLayout> {
+        Some(crate::benchmarks::ServingLayout {
+            tp_size: self.tp_size?,
+            pp_size: self.pp_size?,
+        })
     }
 
     /// Attach a measured throughput, unless this is a cluster layout vLLM
@@ -1345,9 +1885,19 @@ impl ModelFit {
         self.runtime.label()
     }
 
+    /// Short run-mode label. A cluster pipeline (`pp_size` > 1) shows as
+    /// `PP`, or `TP+PP` when each stage is also tensor-parallel; `run_mode`
+    /// stays `TensorParallel` for both.
     pub fn run_mode_text(&self) -> &str {
         match self.run_mode {
             RunMode::Gpu => "GPU",
+            RunMode::TensorParallel if self.pp_size.is_some_and(|pp| pp > 1) => {
+                if self.tp_size.is_some_and(|tp| tp > 1) {
+                    "TP+PP"
+                } else {
+                    "PP"
+                }
+            }
             RunMode::TensorParallel => "TP",
             RunMode::MoeOffload => "MoE",
             RunMode::CpuOffload => "CPU+GPU",
@@ -1377,7 +1927,7 @@ const FIT_MARGINAL_MAX_RATIO: f64 = 0.98;
 /// The memory a quant may use in a pool of `pool` GB: the most the verdict
 /// still accepts, so the best quant is never one rated Too Tight when a
 /// smaller one would fit.
-fn quant_budget(pool: f64) -> f64 {
+pub(crate) fn quant_budget(pool: f64) -> f64 {
     pool * FIT_MARGINAL_MAX_RATIO
 }
 
@@ -1433,8 +1983,14 @@ fn cpu_path(
 ) -> (RunMode, f64, f64) {
     notes.push("CPU-only: model loaded into system RAM".to_string());
     if model.is_moe {
-        notes.push("MoE architecture, but expert offloading requires a GPU".to_string());
-        return (RunMode::CpuOnly, model.min_ram_gb, system.available_ram_gb);
+        // All experts stay in RAM; size them at the selected quant.
+        notes.push(if system.has_gpu {
+            // The GPU is there but this run does not use it, such as for a
+            // model too large for a unified pool below RAM.
+            "MoE: all experts stay in system RAM, expert offloading is not used".to_string()
+        } else {
+            "MoE architecture, but expert offloading requires a GPU".to_string()
+        });
     }
 
     if let Some((_, best_mem)) = best_quant_for_runtime_budget(
@@ -1563,11 +2119,21 @@ fn moe_memory_for_quant(model: &LlmModel, quant: &str) -> Option<(f64, f64)> {
     Some((active_vram, offloaded_ram))
 }
 
+/// Whether llama.cpp sizing applies to the model's GGUF weights.
+pub(crate) fn uses_llama_cpp_gguf(model: &LlmModel, runtime: InferenceRuntime) -> bool {
+    runtime == InferenceRuntime::LlamaCpp
+        && model.format == models::ModelFormat::Gguf
+        && !model.is_prequantized()
+}
+
 /// The quantization ladder to search for a model on a runtime.
 ///
 /// One place for the rule so dynamic selection, the run-mode walk and the
 /// runtime budget search cannot disagree about which quants a model has.
-fn quant_hierarchy_for(model: &LlmModel, runtime: InferenceRuntime) -> &'static [&'static str] {
+pub(crate) fn quant_hierarchy_for(
+    model: &LlmModel,
+    runtime: InferenceRuntime,
+) -> &'static [&'static str] {
     if model.format == models::ModelFormat::Onnx {
         models::ONNX_QUANT_HIERARCHY
     } else if runtime == InferenceRuntime::Mlx {
@@ -1777,6 +2343,13 @@ pub fn rank_models_by_fit_opts_col_dir(
                 } else {
                     dir(cmp)
                 }
+            }
+            SortColumn::QualityFirst | SortColumn::SpeedFirst | SortColumn::Headroom => {
+                let preset = sort_column
+                    .rank_preset()
+                    .expect("preset sort columns map to a preset");
+                dir(rank_preset_score(b, preset).total_cmp(&rank_preset_score(a, preset)))
+                    .then_with(|| dir(b.score.total_cmp(&a.score)))
             }
             SortColumn::Provider => {
                 let cmp = a
@@ -2190,6 +2763,65 @@ pub(crate) fn estimate_tps(
     runtime: InferenceRuntime,
     config: &CalcConfig,
 ) -> f64 {
+    let bandwidth = speed_bandwidth(model, quant, system, run_mode, runtime, config);
+    estimate_tps_with_bandwidth(model, quant, system, run_mode, runtime, config, bandwidth)
+}
+
+/// GPU bandwidth `estimate_tps` uses for this model, or `None` when it falls
+/// back to the per-backend constant.
+///
+/// This is [`resolve_gpu_bandwidth`], except for an Apple Silicon GPU driven
+/// through Vulkan, i.e. Mesa's driver on Asahi Linux (#1267). The Apple
+/// entries in the bandwidth table describe llama.cpp on Metal. Its Vulkan
+/// backend on Asahi is close to that on the base M1 but far below it on the
+/// larger chips (llama 7B Q4_0 decode, Metal in Discussion #4167 against
+/// Asahi runs in Discussion #10879: M1 14.2 vs 12.4 tok/s, M2 Pro 37.9 vs
+/// 21.0, M2 Ultra 88.6-94.3 vs 34.3). So the GPU gets the Vulkan constant,
+/// like any GPU without a calibrated figure, unless the chip's bandwidth
+/// roofline is lower. A bandwidth set in the config is used as given.
+fn speed_bandwidth(
+    model: &LlmModel,
+    quant: &str,
+    system: &SystemSpecs,
+    run_mode: RunMode,
+    runtime: InferenceRuntime,
+    config: &CalcConfig,
+) -> Option<f64> {
+    let bandwidth = resolve_gpu_bandwidth(system, config)?;
+    let from_table = config
+        .gpu_bandwidth_gbps_override
+        .filter(|b| *b > 0.0)
+        .is_none();
+    if from_table && system.is_apple_gpu_on_vulkan() {
+        let roofline = estimate_tps_with_bandwidth(
+            model,
+            quant,
+            system,
+            run_mode,
+            runtime,
+            config,
+            Some(bandwidth),
+        );
+        let constant =
+            estimate_tps_with_bandwidth(model, quant, system, run_mode, runtime, config, None);
+        if constant < roofline {
+            return None;
+        }
+    }
+    Some(bandwidth)
+}
+
+/// [`estimate_tps`] with the GPU bandwidth already resolved by
+/// [`speed_bandwidth`].
+fn estimate_tps_with_bandwidth(
+    model: &LlmModel,
+    quant: &str,
+    system: &SystemSpecs,
+    run_mode: RunMode,
+    runtime: InferenceRuntime,
+    config: &CalcConfig,
+    bandwidth: Option<f64>,
+) -> f64 {
     // MoE models execute only active experts per token, so speed estimates should
     // use active parameters when known; fit/memory paths still use full model size.
     let params = model
@@ -2221,8 +2853,6 @@ pub(crate) fn estimate_tps(
     //  - RTX 4090 (1008 GB/s): Qwen3.5-27B Q4 → ~40 tok/s measured
     //  - T4 (320 GB/s): 7B F16 → ~16 tok/s (ggerganov benchmark)
     //  - Apple M1 Max (400 GB/s): 7B Q4_0 → ~61 tok/s (ggerganov benchmark)
-    let bandwidth = resolve_gpu_bandwidth(system, config);
-
     if run_mode != RunMode::CpuOnly
         && let Some(bw) = bandwidth
     {
@@ -2736,6 +3366,134 @@ fn context_score(model: &LlmModel, use_case: UseCase) -> f64 {
     }
 }
 
+/// A named mix of what matters when ranking models that already fit.
+///
+/// Unlike the default `score` (a weighted *sum*), a preset combines its
+/// factors as a weighted *geometric mean*, so a model has to be decent on
+/// every factor: a brilliant model at 1 tok/s cannot win on quality alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RankPreset {
+    QualityFirst,
+    SpeedFirst,
+    Headroom,
+}
+
+impl RankPreset {
+    /// Full name for the detail view; the sort label is kept short so the
+    /// filter bar still fits an 80-100 column terminal.
+    pub fn name(self) -> &'static str {
+        match self {
+            RankPreset::QualityFirst => "quality first",
+            RankPreset::SpeedFirst => "speed first",
+            RankPreset::Headroom => "leave headroom",
+        }
+    }
+
+    /// Weights for (quality, speed, headroom).
+    fn weights(self) -> (f64, f64, f64) {
+        match self {
+            RankPreset::QualityFirst => (3.0, 1.0, 0.5),
+            RankPreset::SpeedFirst => (1.0, 3.0, 0.5),
+            RankPreset::Headroom => (1.0, 1.0, 3.0),
+        }
+    }
+}
+
+/// Speed factor in 0..=1, log-scaled so going from 2 to 20 tok/s counts as
+/// much as 20 to 200: doubling a slow model matters more than a fast one.
+fn speed_factor(tps: f64) -> f64 {
+    const CEILING_TPS: f64 = 200.0;
+    ((1.0 + tps.max(0.0)).ln() / (1.0 + CEILING_TPS).ln()).clamp(0.0, 1.0)
+}
+
+/// A model's score under a ranking preset, 0-100. TooTight fits score 0.
+pub fn rank_preset_score(fit: &ModelFit, preset: RankPreset) -> f64 {
+    if fit.fit_level == FitLevel::TooTight {
+        return 0.0;
+    }
+    // Floor each factor so one zero does not erase the whole product.
+    const FLOOR: f64 = 0.01;
+    let quality = (fit.score_components.quality / 100.0).clamp(FLOOR, 1.0);
+    let speed = speed_factor(fit.estimated_tps).max(FLOOR);
+    let headroom = (1.0 - fit.utilization_pct / 100.0).clamp(FLOOR, 1.0);
+    let (wq, ws, wh) = preset.weights();
+    let log_mean = (wq * quality.ln() + ws * speed.ln() + wh * headroom.ln()) / (wq + ws + wh);
+    log_mean.exp() * 100.0
+}
+
+/// Where a model stands on the quality / speed / memory trade-off.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tradeoff {
+    /// Not considered: the model does not run on this hardware.
+    NotRunnable,
+    /// No other considered model has higher-or-equal quality and speed and
+    /// lower-or-equal memory with at least one strictly better.
+    Front,
+    /// Beaten on all three axes by the model at this index of the input.
+    BeatenBy(usize),
+}
+
+fn tradeoff_axes(fit: &ModelFit) -> (f64, f64, f64) {
+    (
+        fit.score_components.quality,
+        fit.estimated_tps,
+        fit.memory_required_gb,
+    )
+}
+
+/// True when `a` beats `b`: at least as good on quality, speed and memory,
+/// and strictly better on one of them.
+fn dominates(a: (f64, f64, f64), b: (f64, f64, f64)) -> bool {
+    let ge = a.0 >= b.0 && a.1 >= b.1 && a.2 <= b.2;
+    let gt = a.0 > b.0 || a.1 > b.1 || a.2 < b.2;
+    ge && gt
+}
+
+/// The Pareto front over quality, estimated speed and required memory.
+///
+/// Returns one entry per input fit. TooTight fits are left out of the
+/// comparison. A model off the front names the front model that beats it
+/// with the highest `score`, which is the most useful one to suggest.
+///
+/// Runs in O(n log n + n·f) for a front of size f by visiting models in
+/// lexicographic order: a model can only be beaten by one visited earlier.
+pub fn tradeoff_front(fits: &[&ModelFit]) -> Vec<Tradeoff> {
+    let mut out = vec![Tradeoff::NotRunnable; fits.len()];
+    let mut order: Vec<usize> = (0..fits.len())
+        .filter(|&i| fits[i].fit_level != FitLevel::TooTight)
+        .collect();
+    let axes: Vec<(f64, f64, f64)> = fits.iter().map(|f| tradeoff_axes(f)).collect();
+    order.sort_by(|&i, &j| {
+        let (a, b) = (axes[i], axes[j]);
+        b.0.total_cmp(&a.0)
+            .then(b.1.total_cmp(&a.1))
+            .then(a.2.total_cmp(&b.2))
+    });
+    let mut front: Vec<usize> = Vec::new();
+    for &i in &order {
+        if !front.iter().any(|&f| dominates(axes[f], axes[i])) {
+            front.push(i);
+        }
+    }
+    for &i in &front {
+        out[i] = Tradeoff::Front;
+    }
+    for &i in &order {
+        if out[i] == Tradeoff::Front {
+            continue;
+        }
+        let best = front
+            .iter()
+            .copied()
+            .filter(|&f| dominates(axes[f], axes[i]))
+            .max_by(|&x, &y| fits[x].score.total_cmp(&fits[y].score));
+        if let Some(f) = best {
+            out[i] = Tradeoff::BeatenBy(f);
+        }
+    }
+    out
+}
+
 /// Weighted composite score based on use-case category.
 /// Weights: [Quality, Speed, Fit, Context]
 fn weighted_score(sc: ScoreComponents, use_case: UseCase, config: &CalcConfig) -> f64 {
@@ -2809,6 +3567,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -2839,6 +3598,7 @@ mod tests {
             gpus: vec![],
             cluster_mode: false,
             cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
         }
     }
 
@@ -2850,6 +3610,7 @@ mod tests {
         s.gpu_count = gpus;
         s.cluster_mode = true;
         s.cluster_node_count = nodes;
+        s.cluster_node_gpu_counts = vec![gpus / nodes.max(1); nodes as usize];
         s
     }
 
@@ -2883,6 +3644,27 @@ mod tests {
             assert!(
                 fit.notes.iter().any(|n| n.starts_with("Ignoring force_runtime=")
                     && n.contains("cluster mode")),
+                "notes: {:?}",
+                fit.notes
+            );
+        }
+    }
+
+    #[test]
+    fn forced_runtime_that_cannot_load_mlx_weights_is_ignored() {
+        let mut model = test_model("7B", 8.0, Some(8.0));
+        model.name = "mlx-community/test-model-4bit".to_string();
+        let mut system = test_system(32.0, true, Some(32.0));
+        system.backend = GpuBackend::Metal;
+        system.unified_memory = true;
+
+        for rt in [InferenceRuntime::LlamaCpp, InferenceRuntime::Vllm] {
+            let fit = ModelFit::analyze_with_forced_runtime(&model, &system, None, Some(rt));
+            assert_eq!(fit.runtime, InferenceRuntime::Mlx);
+            assert!(
+                fit.notes
+                    .iter()
+                    .any(|n| n.starts_with("Ignoring force_runtime=") && n.contains("MLX weights")),
                 "notes: {:?}",
                 fit.notes
             );
@@ -2927,16 +3709,17 @@ mod tests {
         assert_eq!(two.tp_size, Some(2));
         assert_eq!(two.layout_refusal, None);
 
-        // When the model only fits once spread over all 3 GPUs, vLLM's
-        // refusal of TP=3 means it does not fit.
+        // When the model only fits once spread over all 3 GPUs of one node,
+        // vLLM's refusal of TP=3 means it does not fit: with a single node
+        // there is no pipeline to fall back to.
         let v = vram_needing_three_gpus("70B");
         let model = headed("70B", Some(32), Some(8));
-        let three = ModelFit::analyze(&model, &cluster_system(3, 3, v));
+        let three = ModelFit::analyze(&model, &cluster_system(1, 3, v));
         assert_eq!(three.fit_level, FitLevel::TooTight);
         assert!(!three.fits_with_turboquant);
         assert!(
             three.notes.iter().any(|n| n
-                == "TP=3 invalid for this model (32 attention heads not divisible by 3) and no smaller valid split fits; pipeline-parallel layout needed (not yet modelled)"),
+                == "TP=3 invalid for this model (32 attention heads not divisible by 3) and no smaller valid split or one-stage-per-node pipeline fits; needs a layout llmfit does not model"),
             "notes: {:?}",
             three.notes
         );
@@ -2948,25 +3731,25 @@ mod tests {
                 .any(|n| n.starts_with("Cluster: tensor-parallel"))
         );
         // ...and the refusal is machine-readable, not just note text.
-        assert_eq!(three.tp_size, None);
+        assert_eq!((three.tp_size, three.pp_size), (None, None));
         let refusal = three.layout_refusal.as_ref().expect("refusal reason");
         assert_eq!(refusal.reason, TpSplitError::AttentionHeadsNotDivisible);
         assert_eq!(refusal.tp_size, 3);
-        assert_eq!(refusal.requires, RequiredLayout::PipelineParallel);
+        assert_eq!(refusal.requires, RequiredLayout::Unmodelled);
         assert_eq!(
             serde_json::to_value(refusal).unwrap(),
             serde_json::json!({
                 "reason": "attention_heads_not_divisible",
                 "tp_size": 3,
-                "requires": "pipeline_parallel",
-                "message": "TP=3 invalid for this model (32 attention heads not divisible by 3) and no smaller valid split fits; pipeline-parallel layout needed (not yet modelled)",
+                "requires": "unmodelled",
+                "message": "TP=3 invalid for this model (32 attention heads not divisible by 3) and no smaller valid split or one-stage-per-node pipeline fits; needs a layout llmfit does not model",
             })
         );
 
         // The KV-head rule is reported under its own code.
         let v = vram_needing_three_gpus("70B");
         let kv_bad = headed("70B", Some(24), Some(4));
-        let fit = ModelFit::analyze(&kv_bad, &cluster_system(3, 3, v));
+        let fit = ModelFit::analyze(&kv_bad, &cluster_system(1, 3, v));
         assert_eq!(
             fit.layout_refusal.map(|r| r.reason),
             Some(TpSplitError::KvHeadsNotDivisible)
@@ -3126,6 +3909,273 @@ mod tests {
         ));
     }
 
+    /// A model with full layer metadata for pipeline-parallel tests.
+    fn pp_model(params: &str, attn: u32, kv: u32, layers: Option<u32>) -> LlmModel {
+        let mut m = headed(params, Some(attn), Some(kv));
+        m.num_hidden_layers = layers;
+        m.head_dim = Some(128);
+        m.hidden_size = Some(8192);
+        m.vocab_size = Some(128_000);
+        m
+    }
+
+    #[test]
+    fn pipeline_stage_layers_match_vllm_default_partition() {
+        // Even split, remainder to the stages before the last, from the
+        // second-last backwards (vLLM `get_pp_indices`).
+        assert_eq!(pipeline_stage_layers(60, 3), vec![20, 20, 20]);
+        assert_eq!(pipeline_stage_layers(61, 3), vec![20, 21, 20]);
+        assert_eq!(pipeline_stage_layers(62, 3), vec![21, 21, 20]);
+        assert_eq!(pipeline_stage_layers(80, 1), vec![80]);
+        assert_eq!(pipeline_stage_layers(3, 3), vec![1, 1, 1]);
+    }
+
+    #[test]
+    fn spark_cluster_refused_64_head_model_fits_at_tp1_pp3() {
+        // 3 x 1 GPU (DGX Spark shape): 64 heads do not split 3 ways and the
+        // model is too big for 2 GPUs, so before pipeline parallelism it was
+        // refused. TP=1 has no head constraint, so PP=3 runs it.
+        let model = pp_model("235B", 64, 8, Some(80));
+        let system = cluster_system(3, 3, 64.0);
+        let fit = ModelFit::analyze(&model, &system);
+        assert_ne!(fit.fit_level, FitLevel::TooTight, "notes: {:?}", fit.notes);
+        assert_eq!((fit.tp_size, fit.pp_size), (Some(1), Some(3)));
+        assert_eq!(fit.layout_refusal, None);
+        assert_eq!(fit.run_mode, RunMode::TensorParallel);
+        assert_eq!(fit.run_mode_text(), "PP");
+        assert!(
+            fit.notes.iter().any(|n| n
+                == "Cluster: pipeline-parallel via vLLM (TP=1, PP=3), one stage per node, 3 GPUs on 3 nodes; TP=3 invalid for this model (64 attention heads not divisible by 3)"),
+            "notes: {:?}",
+            fit.notes
+        );
+        // Memory figures describe the busiest stage on its one GPU.
+        assert_eq!(fit.memory_available_gb, 64.0);
+        let stage = pipeline_busiest_stage(
+            &model,
+            &model.quantization,
+            fit.effective_context_length,
+            KvQuant::Fp16,
+            1,
+            3,
+        );
+        assert!((fit.memory_required_gb - stage.gb).abs() < 1e-9);
+        assert!(fit.memory_required_gb < model.estimate_memory_gb(&model.quantization, 4096));
+
+        // Speed: the whole model's single-GPU estimate less two hops, not
+        // three times faster.
+        let single = estimate_tps(
+            &model,
+            &fit.best_quant,
+            &system,
+            RunMode::Gpu,
+            InferenceRuntime::Vllm,
+            &CalcConfig::default(),
+        );
+        assert!(fit.estimated_tps > 0.0 && fit.estimated_tps < single);
+        assert!((fit.estimated_tps - pipeline_decode_tps(single, 3)).abs() < 1e-9);
+        assert!(
+            fit.notes
+                .iter()
+                .any(|n| n.starts_with("PP speed:") && n.contains("uncalibrated")),
+            "notes: {:?}",
+            fit.notes
+        );
+
+        // A single node with the same 3 GPUs has no pipeline to use, so the
+        // refusal stands there.
+        let one_node = ModelFit::analyze(&model, &cluster_system(1, 3, 64.0));
+        assert_eq!(one_node.fit_level, FitLevel::TooTight);
+        assert!(one_node.layout_refusal.is_some());
+        assert_eq!((one_node.tp_size, one_node.pp_size), (None, None));
+    }
+
+    #[test]
+    fn two_by_four_fit_at_tp8_stays_single_stage() {
+        // 2 x 4 GPUs: a model too big for one node that splits 8 ways keeps
+        // its TP=8 layout. PP=2 would also fit, but PP=1 is preferred, so
+        // results that fit before pipeline parallelism are unchanged.
+        let model = pp_model("70B", 32, 8, Some(80));
+        let system = cluster_system(2, 8, 8.0);
+        let fit = ModelFit::analyze(&model, &system);
+        assert_ne!(fit.fit_level, FitLevel::TooTight, "notes: {:?}", fit.notes);
+        assert_eq!((fit.tp_size, fit.pp_size), (Some(8), Some(1)));
+        assert_eq!(fit.run_mode_text(), "TP");
+        assert_eq!(fit.memory_available_gb, 64.0);
+        assert!(!fit.notes.iter().any(|n| n.contains("pipeline")));
+        // The pipeline alternative exists; it is just not preferred.
+        assert!(pipeline_layout(&model, &system, 4096, 8.0).is_some());
+    }
+
+    #[test]
+    fn two_by_four_too_big_for_one_node_uses_tp4_pp2() {
+        // 20 attention heads / 4 KV heads: TP=8 (and 5, 6, 7) is refused,
+        // TP=4 fits one node's heads but not its memory. TP=4 inside each
+        // node with PP=2 across the two nodes fits.
+        let model = pp_model("70B", 20, 4, Some(80));
+        let system = cluster_system(2, 8, 8.0);
+        let fit = ModelFit::analyze(&model, &system);
+        assert_ne!(fit.fit_level, FitLevel::TooTight, "notes: {:?}", fit.notes);
+        assert_eq!((fit.tp_size, fit.pp_size), (Some(4), Some(2)));
+        assert_eq!(fit.run_mode_text(), "TP+PP");
+        assert_eq!(fit.memory_available_gb, 32.0);
+        assert!(
+            fit.notes.iter().any(|n| n.starts_with(
+                "Cluster: pipeline-parallel via vLLM (TP=4, PP=2), one stage per node, 8 GPUs on 2 nodes; TP=8 invalid"
+            )),
+            "notes: {:?}",
+            fit.notes
+        );
+        assert!(
+            fit.notes
+                .iter()
+                .any(|n| n.starts_with("Pipeline stages hold 40/40 of 80 layers")),
+            "notes: {:?}",
+            fit.notes
+        );
+        // Speed starts from the TP=4 estimate, less one hop.
+        let tp4 = estimate_tps(
+            &model,
+            &fit.best_quant,
+            &system,
+            RunMode::TensorParallel,
+            InferenceRuntime::Vllm,
+            &CalcConfig::default(),
+        );
+        assert!((fit.estimated_tps - pipeline_decode_tps(tp4, 2)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn uneven_layers_busiest_stage_decides_the_fit() {
+        // 61 layers over 3 stages split 20/21/20. With no embedding size,
+        // the middle stage is the busiest. Pick a card that holds an
+        // average stage (61/3 layers) but not the 21-layer one.
+        let mut model = pp_model("235B", 64, 8, Some(61));
+        model.hidden_size = None;
+        model.vocab_size = None;
+        let ctx = 4096;
+        let body = model.estimate_memory_gb(&model.quantization, ctx) - 0.5;
+        let stage_at = |layers: f64| body * layers / 61.0 + 0.5;
+        let between = (stage_at(61.0 / 3.0) + stage_at(21.0)) / 2.0 / FIT_MARGINAL_MAX_RATIO;
+
+        let tight = ModelFit::analyze(&model, &cluster_system(3, 3, between));
+        assert_eq!(
+            tight.fit_level,
+            FitLevel::TooTight,
+            "notes: {:?}",
+            tight.notes
+        );
+        assert_eq!(tight.pp_size, None);
+
+        let enough = stage_at(21.0) / FIT_MARGINAL_MAX_RATIO + 0.01;
+        let fit = ModelFit::analyze(&model, &cluster_system(3, 3, enough));
+        assert_ne!(fit.fit_level, FitLevel::TooTight, "notes: {:?}", fit.notes);
+        assert_eq!((fit.tp_size, fit.pp_size), (Some(1), Some(3)));
+        assert!((fit.memory_required_gb - stage_at(21.0)).abs() < 1e-9);
+        assert!(
+            fit.notes.iter().any(|n| n
+                .starts_with("Pipeline stages hold 20/21/20 of 61 layers; the busiest (stage 2)")),
+            "notes: {:?}",
+            fit.notes
+        );
+        assert!(
+            fit.notes
+                .iter()
+                .any(|n| n.starts_with("Embedding size unknown")),
+            "notes: {:?}",
+            fit.notes
+        );
+    }
+
+    #[test]
+    fn pipeline_without_layer_metadata_is_unverified() {
+        // Head counts but no layer count: the stage split cannot be
+        // checked, so PP=3 is reported as unverified, the way an unchecked
+        // TP split is, and sized as an even split.
+        let model = pp_model("235B", 64, 8, None);
+        let fit = ModelFit::analyze(&model, &cluster_system(3, 3, 64.0));
+        assert_ne!(fit.fit_level, FitLevel::TooTight, "notes: {:?}", fit.notes);
+        assert_eq!((fit.tp_size, fit.pp_size), (Some(1), Some(3)));
+        assert_eq!(fit.layout_refusal, None);
+        assert!(
+            fit.notes.iter().any(|n| n
+                == "PP=3 layout unverified: layer count unknown for this model, so the stages are assumed to split evenly"),
+            "notes: {:?}",
+            fit.notes
+        );
+        assert!(
+            !fit.notes
+                .iter()
+                .any(|n| n.starts_with("Pipeline stages hold"))
+        );
+    }
+
+    #[test]
+    fn pipeline_decode_speed_pays_a_hop_per_boundary() {
+        assert_eq!(pipeline_decode_tps(20.0, 1), 20.0);
+        let two = pipeline_decode_tps(20.0, 2);
+        let three = pipeline_decode_tps(20.0, 3);
+        assert!(three < two && two < 20.0);
+        // 1 / (1/20 + 0.001) per hop.
+        assert!((two - 1.0 / (0.05 + PP_HOP_PLACEHOLDER_MS / 1000.0)).abs() < 1e-9);
+        assert_eq!(pipeline_decode_tps(0.0, 3), 0.0);
+    }
+
+    #[test]
+    fn pipeline_usable_context_fits_every_stage() {
+        // Greptile on #1241: on 3 x 9 GB, Qwen3-32B-AWQ runs at TP=1, PP=3
+        // and an edge stage is busiest at the estimation context, but the
+        // middle stage has more layers, so its KV grows faster and it runs
+        // out of room first. Usable context must fit every stage.
+        let db = models::ModelDatabase::embedded();
+        let model = db
+            .get_all_models()
+            .iter()
+            .find(|m| m.name == "Qwen/Qwen3-32B-AWQ")
+            .expect("catalog model")
+            .clone();
+        let fit = ModelFit::analyze(&model, &cluster_system(3, 3, 9.0));
+        assert_eq!(
+            (fit.tp_size, fit.pp_size),
+            (Some(1), Some(3)),
+            "notes: {:?}",
+            fit.notes
+        );
+
+        let stage = pipeline_busiest_stage(
+            &model,
+            &model.quantization,
+            fit.effective_context_length,
+            KvQuant::Fp16,
+            1,
+            3,
+        );
+        let per_token =
+            (model.kv_cache_gb(4096, KvQuant::Fp16) - model.kv_cache_gb(0, KvQuant::Fp16)) / 4096.0
+                * kv_replication_copies(&model, 1);
+        let budget = quant_budget(fit.memory_available_gb);
+        let limit = |fixed: f64, fraction: f64| ((budget - fixed) / (per_token * fraction)) as u32;
+        for &(fixed, fraction) in &stage.stage_costs {
+            assert!(
+                fixed + per_token * fraction * f64::from(fit.usable_context) <= budget + 1e-9,
+                "stage ({fixed}, {fraction}) overflows at {} tokens",
+                fit.usable_context
+            );
+        }
+        // The busiest stage alone would have allowed more: this is the case
+        // the per-stage minimum exists for.
+        assert!(fit.usable_context < limit(stage.fixed_gb, stage.layer_fraction));
+    }
+
+    #[test]
+    fn pp_size_is_null_outside_cluster_mode() {
+        let model = pp_model("7B", 32, 8, Some(32));
+        let fit = ModelFit::analyze(&model, &test_system(64.0, true, Some(24.0)));
+        assert_eq!((fit.tp_size, fit.pp_size), (None, None));
+        let json = serde_json::to_value(&fit).expect("ModelFit serializes");
+        assert!(json["pp_size"].is_null());
+    }
+
     #[test]
     fn tp_guard_handles_missing_head_metadata() {
         let small = headed("7B", None, None);
@@ -3274,31 +4324,33 @@ mod tests {
 
     #[test]
     fn best_quant_is_one_the_verdict_accepts() {
-        // On 24 GB, Q3_K_M of gemma-4-31B needs 23.7 GB (98.7%), above the
-        // Marginal ceiling. Picking it made a 24 GB card Too Tight while a
-        // 23 GB card got Q2_K / Marginal; 24 GB should get Q2_K too.
+        // With the original 32.7B input, Q3_K_M needs 22.61 GiB (98.3%) on a
+        // 23 GB card, above the Marginal ceiling. Both cards must pick Q2_K.
         let db = models::ModelDatabase::embedded();
-        let model = db
+        let mut model = db
             .get_all_models()
             .iter()
             .find(|m| m.name == "google/gemma-4-31B-it")
             .expect("catalog is missing google/gemma-4-31B-it")
             .clone();
-
-        let fit_24 = ModelFit::analyze(
-            &model,
-            &test_system_with_gpu(64.0, 24.0, "NVIDIA GeForce RTX 4090"),
-        );
-        assert_eq!(fit_24.run_mode, RunMode::Gpu);
-        assert_eq!(fit_24.best_quant, "Q2_K");
-        assert_eq!(fit_24.fit_level, FitLevel::Good);
+        // Pin the parameter count that reproduces this threshold regression.
+        model.parameters_raw = Some(32_682_372_656);
+        model.parameter_count = "32.7B".into();
 
         let fit_23 = ModelFit::analyze(
             &model,
             &test_system_with_gpu(64.0, 23.0, "NVIDIA GeForce RTX 4090"),
         );
+        assert_eq!(fit_23.run_mode, RunMode::Gpu);
         assert_eq!(fit_23.best_quant, "Q2_K");
-        assert_eq!(fit_23.fit_level, FitLevel::Marginal);
+        assert_eq!(fit_23.fit_level, FitLevel::Good);
+
+        let fit_22 = ModelFit::analyze(
+            &model,
+            &test_system_with_gpu(64.0, 22.0, "NVIDIA GeForce RTX 4090"),
+        );
+        assert_eq!(fit_22.best_quant, "Q2_K");
+        assert_eq!(fit_22.fit_level, FitLevel::Marginal);
     }
 
     #[test]
@@ -3366,12 +4418,14 @@ mod tests {
         // charged that figure whatever quant it picked: Q5_K_M on 24 GB and
         // Q6_K on 28 GB were rated at 15.6 GB, and 15.6 GB itself was 100%.
         let db = models::ModelDatabase::embedded();
-        let model = db
+        let mut model = db
             .get_all_models()
             .iter()
             .find(|m| m.name == "Qwen/Qwen3-30B-A3B")
             .expect("catalog is missing Qwen/Qwen3-30B-A3B")
             .clone();
+
+        model.tie_word_embeddings = None;
 
         for vram in [12.6, 15.6, 24.0, 28.0] {
             let fit = ModelFit::analyze(
@@ -3391,6 +4445,22 @@ mod tests {
             );
             assert_ne!(fit.fit_level, FitLevel::TooTight, "{vram} GB");
         }
+
+        // llama.cpp keeps an untied model's input embedding in system RAM, so
+        // on 24.35 GB every expert loads at Q6_K, sized without that table. A
+        // model whose tying is unknown stays at Q5_K_M there.
+        let untied = LlmModel {
+            tie_word_embeddings: Some(false),
+            ..model.clone()
+        };
+        let system = test_system_with_gpu(64.0, 24.35, "NVIDIA GeForce RTX 4090");
+        assert_eq!(ModelFit::analyze(&model, &system).best_quant, "Q5_K_M");
+        let fit = ModelFit::analyze(&untied, &system);
+        assert_eq!(fit.run_mode, RunMode::Gpu);
+        assert_eq!(fit.best_quant, "Q6_K");
+        let need = untied.estimate_memory_gb("Q6_K", fit.effective_context_length);
+        let gpu_need = crate::plan::gpu_path_memory_gb(&untied, "Q6_K", need, &system);
+        assert_eq!(fit.memory_required_gb, gpu_need);
 
         // Unified memory: Qwen3.5-122B-A10B (min_vram 64.1 GB) fits a 64 GB
         // pool at a lower quant instead of being Too Tight at the catalog figure.
@@ -3472,17 +4542,94 @@ mod tests {
     // ModelFit::analyze tests
     // ────────────────────────────────────────────────────────────────────
 
+    /// A runnable fit with the three trade-off axes set by hand.
+    fn tradeoff_fit(name: &str, quality: f64, tps: f64, mem_gb: f64) -> ModelFit {
+        let model = test_model("7B", 4.0, Some(4.0));
+        let system = test_system(16.0, true, Some(10.0));
+        let mut fit = ModelFit::analyze(&model, &system);
+        fit.model.name = name.to_string();
+        fit.fit_level = FitLevel::Good;
+        fit.score_components.quality = quality;
+        fit.estimated_tps = tps;
+        fit.memory_required_gb = mem_gb;
+        fit.utilization_pct = mem_gb * 10.0;
+        fit
+    }
+
+    #[test]
+    fn tradeoff_front_keeps_only_unbeaten_models() {
+        let fits = [
+            tradeoff_fit("big-smart", 90.0, 10.0, 8.0),
+            tradeoff_fit("small-fast", 60.0, 80.0, 2.0),
+            tradeoff_fit("middle", 75.0, 30.0, 4.0),
+            // Worse than "middle" on every axis.
+            tradeoff_fit("beaten", 70.0, 25.0, 5.0),
+        ];
+        let refs: Vec<&ModelFit> = fits.iter().collect();
+        let t = tradeoff_front(&refs);
+        assert_eq!(t[0], Tradeoff::Front);
+        assert_eq!(t[1], Tradeoff::Front);
+        assert_eq!(t[2], Tradeoff::Front);
+        assert_eq!(t[3], Tradeoff::BeatenBy(2));
+    }
+
+    #[test]
+    fn tradeoff_front_skips_too_tight_and_keeps_exact_ties() {
+        let mut huge = tradeoff_fit("huge", 99.0, 99.0, 1.0);
+        huge.fit_level = FitLevel::TooTight;
+        let fits = [
+            huge,
+            tradeoff_fit("twin-a", 70.0, 20.0, 4.0),
+            tradeoff_fit("twin-b", 70.0, 20.0, 4.0),
+        ];
+        let refs: Vec<&ModelFit> = fits.iter().collect();
+        let t = tradeoff_front(&refs);
+        assert_eq!(t[0], Tradeoff::NotRunnable);
+        assert_eq!(t[1], Tradeoff::Front);
+        assert_eq!(t[2], Tradeoff::Front);
+    }
+
+    #[test]
+    fn rank_presets_reorder_by_their_emphasis() {
+        let smart = tradeoff_fit("smart", 90.0, 8.0, 7.0);
+        let fast = tradeoff_fit("fast", 60.0, 120.0, 3.0);
+        assert!(
+            rank_preset_score(&smart, RankPreset::QualityFirst)
+                > rank_preset_score(&fast, RankPreset::QualityFirst)
+        );
+        assert!(
+            rank_preset_score(&fast, RankPreset::SpeedFirst)
+                > rank_preset_score(&smart, RankPreset::SpeedFirst)
+        );
+        assert!(
+            rank_preset_score(&fast, RankPreset::Headroom)
+                > rank_preset_score(&smart, RankPreset::Headroom)
+        );
+    }
+
+    #[test]
+    fn rank_preset_geometric_mean_punishes_one_bad_factor() {
+        // Excellent quality at a crawl loses to a balanced model even when
+        // quality is weighted 3:1.
+        let crawler = tradeoff_fit("crawler", 100.0, 0.5, 5.0);
+        let balanced = tradeoff_fit("balanced", 70.0, 30.0, 5.0);
+        assert!(
+            rank_preset_score(&balanced, RankPreset::QualityFirst)
+                > rank_preset_score(&crawler, RankPreset::QualityFirst)
+        );
+    }
+
     #[test]
     fn test_model_fit_gpu_path() {
         let model = test_model("7B", 4.0, Some(4.0));
-        let system = test_system(16.0, true, Some(8.0));
+        let system = test_system(16.0, true, Some(10.0));
 
         let fit = ModelFit::analyze(&model, &system);
 
         // Should use GPU path
         assert_eq!(fit.run_mode, RunMode::Gpu);
         assert!(matches!(fit.fit_level, FitLevel::Good | FitLevel::Perfect));
-        assert_eq!(fit.memory_available_gb, 8.0);
+        assert_eq!(fit.memory_available_gb, 10.0);
     }
 
     #[test]
@@ -3527,6 +4674,139 @@ mod tests {
         // Should use GPU path on unified memory
         assert_eq!(fit.run_mode, RunMode::Gpu);
         assert!(fit.notes.iter().any(|n| n.contains("Unified memory")));
+    }
+
+    /// A unified-memory system whose GPU pool is `pool` GB of `ram` GB. A
+    /// Windows integrated GPU reports a pool below RAM (issue #1304).
+    /// `test_system` leaves 80% of RAM available.
+    fn unified_system_with_pool(ram: f64, pool: f64) -> SystemSpecs {
+        let mut system = test_system(ram, true, Some(pool));
+        system.unified_memory = true;
+        system.backend = GpuBackend::Sycl;
+        system
+    }
+
+    /// The memory `model` needs at the smallest quant llmfit can pick for it.
+    fn smallest_quant_mem_gb(model: &LlmModel) -> f64 {
+        let smallest = models::QUANT_HIERARCHY
+            .last()
+            .expect("the quant ladder is not empty");
+        model.estimate_memory_gb(smallest, model.context_length)
+    }
+
+    #[test]
+    fn test_model_fit_unified_pool_below_ram_falls_back_to_cpu() {
+        // 32 GB of RAM with a 16 GB shared pool and 25.6 GB available. A
+        // model larger than the pool and smaller than RAM still runs on the
+        // CPU in system RAM, so it is not Too Tight.
+        let model = test_model("50B", 30.0, Some(30.0));
+        let system = unified_system_with_pool(32.0, 16.0);
+        let need = smallest_quant_mem_gb(&model);
+        assert!(
+            need > quant_budget(16.0),
+            "{need:.1} GB must not fit the pool"
+        );
+        assert!(
+            need <= quant_budget(system.available_ram_gb),
+            "{need:.1} GB must fit system RAM"
+        );
+
+        let fit = ModelFit::analyze(&model, &system);
+
+        assert_eq!(fit.run_mode, RunMode::CpuOnly, "notes: {:?}", fit.notes);
+        assert_ne!(fit.fit_level, FitLevel::TooTight, "notes: {:?}", fit.notes);
+        assert_eq!(fit.memory_available_gb, system.available_ram_gb);
+        assert!(fit.memory_required_gb <= quant_budget(system.available_ram_gb));
+        assert!(
+            !fit.notes.iter().any(|n| n.contains("share the same pool")),
+            "a CPU run does not use the shared pool; notes: {:?}",
+            fit.notes
+        );
+    }
+
+    #[test]
+    fn test_moe_cpu_note_only_asks_for_a_gpu_when_there_is_none() {
+        // The MoE model is larger than the 16 GB pool and fits the 25.6 GB of
+        // available RAM, so it runs on the CPU with and without the GPU. Only
+        // the machine without one may be told that offloading requires a GPU.
+        let requires_gpu = |fit: &ModelFit| {
+            fit.notes
+                .iter()
+                .any(|n| n.contains("expert offloading requires a GPU"))
+        };
+        let mut model = test_model("50B", 30.0, Some(30.0));
+        model.is_moe = true;
+        model.num_experts = Some(64);
+        model.active_experts = Some(8);
+        model.active_parameters = Some(5_000_000_000);
+
+        let with_gpu = ModelFit::analyze(&model, &unified_system_with_pool(32.0, 16.0));
+        assert_eq!(with_gpu.run_mode, RunMode::CpuOnly);
+        assert!(!requires_gpu(&with_gpu), "notes: {:?}", with_gpu.notes);
+        assert!(
+            with_gpu
+                .notes
+                .iter()
+                .any(|n| n.contains("all experts stay in system RAM")),
+            "notes: {:?}",
+            with_gpu.notes
+        );
+
+        let without_gpu = ModelFit::analyze(&model, &test_system(32.0, false, None));
+        assert_eq!(without_gpu.run_mode, RunMode::CpuOnly);
+        assert!(requires_gpu(&without_gpu), "notes: {:?}", without_gpu.notes);
+    }
+
+    #[test]
+    fn test_model_fit_unified_pool_below_ram_still_prefers_the_pool() {
+        // The same machine keeps a model that fits the pool on the GPU.
+        let model = test_model("7B", 4.0, Some(4.0));
+        let system = unified_system_with_pool(32.0, 16.0);
+
+        let fit = ModelFit::analyze(&model, &system);
+
+        assert_eq!(fit.run_mode, RunMode::Gpu);
+        assert_eq!(fit.memory_available_gb, 16.0);
+        assert!(fit.notes.iter().any(|n| n.contains("Unified memory")));
+    }
+
+    #[test]
+    fn test_model_fit_unified_too_large_for_pool_and_ram_stays_too_tight() {
+        // Nothing fits the pool or system RAM: the verdict is still reported
+        // against the pool, as before.
+        let model = test_model("120B", 70.0, Some(70.0));
+        let system = unified_system_with_pool(32.0, 16.0);
+        assert!(smallest_quant_mem_gb(&model) > quant_budget(system.available_ram_gb));
+
+        let fit = ModelFit::analyze(&model, &system);
+
+        assert_eq!(fit.fit_level, FitLevel::TooTight);
+        assert_eq!(fit.run_mode, RunMode::Gpu);
+        assert_eq!(fit.memory_available_gb, 16.0);
+    }
+
+    #[test]
+    fn test_model_fit_unified_pool_of_all_ram_never_takes_the_cpu_path() {
+        // Apple Silicon and Ryzen AI MAX report all of RAM as the pool.
+        // Available RAM is never larger than that, so a model too big for
+        // the pool is too big for the CPU path as well.
+        for backend in [GpuBackend::Metal, GpuBackend::Vulkan] {
+            let mut system = unified_system_with_pool(32.0, 32.0);
+            system.backend = backend;
+            for params in ["50B", "70B", "90B", "120B"] {
+                let model = test_model(params, 30.0, Some(30.0));
+
+                let fit = ModelFit::analyze(&model, &system);
+
+                assert_eq!(fit.run_mode, RunMode::Gpu, "{backend:?} {params}");
+                assert_eq!(fit.memory_available_gb, 32.0, "{backend:?} {params}");
+                assert_eq!(
+                    fit.fit_level == FitLevel::TooTight,
+                    smallest_quant_mem_gb(&model) > quant_budget(32.0),
+                    "{backend:?} {params}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3606,9 +4886,10 @@ mod tests {
     fn test_autoround_fixed_quant_respects_memory_budget() {
         let mut model = test_model("8B", 4.5, Some(4.5));
         model.format = models::ModelFormat::Autoround;
-        for (quant, required_gb) in [("AutoRound-4bit", 4.5), ("AutoRound-8bit", 8.5)] {
+        for (quant, weights_gb) in [("AutoRound-4bit", 4.0), ("AutoRound-8bit", 8.0)] {
             model.quantization = quant.to_string();
-            // Full weights plus 0.5 GB overhead, without context-scaled KV cache.
+            // Full weights in GiB plus 0.5 overhead, without context-scaled KV cache.
+            let required_gb = weights_gb * 1e9 / 1_073_741_824.0 + 0.5;
             let fitting =
                 best_quant_for_runtime_budget(&model, InferenceRuntime::Vllm, required_gb, 0)
                     .expect("fixed quant fits at its required capacity");
@@ -3677,6 +4958,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         };
@@ -3722,6 +5004,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         };
@@ -4212,6 +5495,41 @@ mod tests {
         assert!(capped.notes.iter().any(|n| n.contains("Context capped at")));
     }
 
+    #[test]
+    fn test_context_limit_above_the_model_window_says_the_model_cannot_hold_it() {
+        let mut model = test_model("7B", 4.0, Some(4.0));
+        model.context_length = 8192;
+        let system = test_system(32.0, true, Some(16.0));
+
+        let fit = ModelFit::analyze_with_context_limit(&model, &system, Some(28_672));
+
+        // Still sized at what the model can hold, but the shortfall is named.
+        assert_eq!(fit.effective_context_length, 8192);
+        assert!(
+            fit.notes
+                .iter()
+                .any(|n| n.contains("28672") && n.contains("8192") && n.contains("cannot hold")),
+            "{:?}",
+            fit.notes
+        );
+    }
+
+    #[test]
+    fn test_context_limit_within_the_model_window_adds_no_window_note() {
+        let mut model = test_model("7B", 4.0, Some(4.0));
+        model.context_length = 32_768;
+        let system = test_system(32.0, true, Some(16.0));
+
+        for limit in [None, Some(4096), Some(32_768)] {
+            let fit = ModelFit::analyze_with_context_limit(&model, &system, limit);
+            assert!(
+                !fit.notes.iter().any(|n| n.contains("cannot hold")),
+                "limit {limit:?}: {:?}",
+                fit.notes
+            );
+        }
+    }
+
     // ── Estimate calibration against measured community benchmarks ──────
 
     /// Build simulated SystemSpecs for a leaderboard hardware preset label
@@ -4271,6 +5589,7 @@ mod tests {
             }],
             cluster_mode: false,
             cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
         })
     }
 
@@ -4457,6 +5776,53 @@ mod tests {
     }
 
     #[test]
+    fn usable_context_does_not_amortize_ergos_sliding_window() {
+        // 16 global layers at 1M tokens are 64 GiB. Charging the 4,096-token
+        // average as if the 48 sliding layers kept growing stops ~37% early.
+        let mut model = test_model("1105.6B", 679.6, Some(622.9));
+        model.name = "Amazon-FMR/Ergo".to_string();
+        model.architecture = Some("ergo".to_string());
+        model.num_hidden_layers = Some(64);
+        model.num_attention_heads = Some(64);
+        model.num_key_value_heads = Some(8);
+        model.head_dim = Some(128);
+        model.context_length = 1_048_576;
+
+        let leftover = 64.0;
+        let got = max_context_for_kv(&model, leftover, 1.0, 1.0);
+        assert!(model.kv_cache_gb(got, KvQuant::Fp16) <= leftover + 1e-6);
+        assert!(model.kv_cache_gb(got + 1, KvQuant::Fp16) > leftover);
+
+        const REF: u32 = 4096;
+        let slope = model.kv_cache_gb(REF, KvQuant::Fp16) / f64::from(REF);
+        let linear = (leftover / slope) as u32;
+        assert!(
+            got > linear + linear / 5,
+            "sliding-window context {got} should beat the linear extrapolation {linear}"
+        );
+    }
+
+    #[test]
+    fn usable_context_search_handles_max_context_length() {
+        // Schema allows `u32::MAX`. The first midpoint used to compute
+        // `u32::MAX + 1`, which panics in debug and stalls in release.
+        let mut model = test_model("1105.6B", 679.6, Some(622.9));
+        model.name = "Amazon-FMR/Ergo".to_string();
+        model.architecture = Some("ergo".to_string());
+        model.num_hidden_layers = Some(64);
+        model.num_attention_heads = Some(64);
+        model.num_key_value_heads = Some(8);
+        model.head_dim = Some(128);
+        model.context_length = u32::MAX;
+
+        let leftover = 1.0;
+        let got = max_context_for_kv(&model, leftover, 1.0, 1.0);
+        assert!(got < u32::MAX);
+        assert!(model.kv_cache_gb(got, KvQuant::Fp16) <= leftover + 1e-6);
+        assert!(model.kv_cache_gb(got + 1, KvQuant::Fp16) > leftover);
+    }
+
+    #[test]
     fn test_usable_context_uncapped_when_pool_is_ample() {
         // Small window + huge pool: the full native window fits.
         let mut model = test_model("7B", 4.0, Some(4.0));
@@ -4495,13 +5861,13 @@ mod tests {
         assert_eq!(fit.usable_context, 50_385);
 
         // The same model in a pool that holds every weight keeps charging the
-        // whole model: Q5_K_M is 30 * 0.68 = 20.4 GB of weights + 0.5 of
-        // overhead, so (23.52 - 20.9) / 9.1553e-5 = 28,617.
+        // whole model: Q5_K_M is 30 * 0.68 = 20.4 GB of weights, 19.00 GiB,
+        // + 0.5 of overhead, so (23.52 - 19.4990) / 9.1553e-5 = 43,920.
         let system = test_system_with_gpu(64.0, 24.0, "NVIDIA GeForce RTX 4090");
         let fit = ModelFit::analyze(&model, &system);
         assert_eq!(fit.run_mode, RunMode::Gpu);
         assert_eq!(fit.best_quant, "Q5_K_M");
-        assert_eq!(fit.usable_context, 28_617);
+        assert_eq!(fit.usable_context, 43_920);
     }
 
     #[test]
@@ -4517,7 +5883,8 @@ mod tests {
             full: 10,
             linear: 30,
         });
-        let system = test_system(32.0, true, Some(8.0));
+        // Both pick Q6_K here, so the difference is the attention fraction alone.
+        let system = test_system(32.0, true, Some(7.5));
 
         let dense_fit = ModelFit::analyze(&dense, &system);
         let hybrid_fit = ModelFit::analyze(&hybrid, &system);
@@ -4957,6 +6324,7 @@ mod tests {
             gpus: vec![],
             cluster_mode: false,
             cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
         }
     }
 
@@ -5371,6 +6739,7 @@ mod tests {
         sourced.gguf_sources = vec![models::GgufSource {
             repo: "example/Qwen3-8B-GGUF".to_string(),
             provider: "example".to_string(),
+            has_mmproj: None,
         }];
         assert!(!sourced.is_prequantized());
 
@@ -5520,6 +6889,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -5808,6 +7178,7 @@ mod tests {
             hidden_size: None,
             moe_intermediate_size: None,
             vocab_size: None,
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -5831,6 +7202,7 @@ mod tests {
             gpus: vec![],
             cluster_mode: false,
             cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
         }
     }
 
@@ -6093,6 +7465,7 @@ mod tests {
             hidden_size: Some(hidden_size),
             moe_intermediate_size: Some(moe_intermediate_size),
             vocab_size: Some(vocab_size),
+            tie_word_embeddings: None,
             shared_expert_intermediate_size: if shared_expert_intermediate_size > 0 {
                 Some(shared_expert_intermediate_size)
             } else {
@@ -7245,5 +8618,32 @@ mod tests {
             "expected an ignored-force note, got: {:?}",
             fit.notes
         );
+    }
+
+    #[test]
+    fn cpu_only_moe_fit_is_sized_at_the_quant_it_reports() {
+        // Catalog memory overestimates the 16 GB case and underestimates the 32 GB case.
+        let db = models::ModelDatabase::embedded();
+        let model = db
+            .get_all_models()
+            .iter()
+            .find(|m| m.name == "Qwen/Qwen3-30B-A3B")
+            .expect("catalog is missing Qwen/Qwen3-30B-A3B")
+            .clone();
+
+        for ram in [16.0, 32.0] {
+            let mut system = test_system(ram, false, None);
+            system.available_ram_gb = ram * 0.9; // as `--ram` sets it
+            let fit = ModelFit::analyze(&model, &system);
+            assert_eq!(fit.run_mode, RunMode::CpuOnly, "{ram} GB");
+            let need = model.estimate_memory_gb(&fit.best_quant, fit.effective_context_length);
+            assert!(
+                (fit.memory_required_gb - need).abs() < 0.01,
+                "{ram} GB: {} rated at {:.2} GB, it needs {need:.2} GB",
+                fit.best_quant,
+                fit.memory_required_gb
+            );
+            assert_eq!(fit.fit_level, FitLevel::Good, "{ram} GB");
+        }
     }
 }

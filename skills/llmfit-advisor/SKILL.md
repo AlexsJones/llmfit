@@ -119,8 +119,8 @@ Each model in the `models` array includes:
 | `params_b` | Parameter count in billions |
 | `score` | Composite score 0–100 (higher is better) |
 | `score_components` | Breakdown: `quality`, `speed`, `fit`, `context` (each 0–100) |
-| `fit_level` | `Perfect`, `Good`, `Marginal`, or `TooTight` |
-| `run_mode` | `GPU`, `CPU+GPU Offload`, or `CPU` |
+| `fit_level` | `Perfect`, `Good`, `Marginal`, or `Too Tight` |
+| `run_mode` | `GPU`, `TP`, `MoE`, `CPU+GPU`, or `CPU` |
 | `category` | Model category (e.g. `Reasoning`, `Coding`, `Chat`, `Embedding`) |
 | `is_moe` | Whether the model uses Mixture of Experts architecture |
 | `parameter_count` | Human-readable param count string (e.g. `"7.6B"`) |
@@ -138,12 +138,14 @@ Each model in the `models` array includes:
 - **Perfect**: Model fits comfortably with room to spare. Ideal choice.
 - **Good**: Model fits but uses most available memory. Will work well.
 - **Marginal**: Model barely fits. May work but expect slower performance or reduced context.
-- **TooTight**: Model does not fit. Do not recommend.
+- **Too Tight**: Model does not fit. Do not recommend.
 
 ### Run modes explained
 
 - **GPU**: Full GPU inference. Fastest. Model weights loaded entirely into VRAM.
-- **CPU+GPU Offload**: Some layers on GPU, rest in system RAM. Slower than pure GPU.
+- **TP**: Tensor parallel. Weights split across several GPUs of a cluster, not always all of them.
+- **MoE**: Mixture of Experts. Active experts in VRAM, inactive experts in system RAM.
+- **CPU+GPU**: Some layers on GPU, rest in system RAM. Slower than pure GPU.
 - **CPU**: All inference on CPU using system RAM. Slowest but works without GPU.
 
 ## Configuring OpenClaw with results
@@ -221,4 +223,4 @@ When a user asks for a specific use case like "recommend a coding model":
 - Multi-GPU setups aggregate VRAM across cards automatically.
 - The `best_quant` field tells you the optimal quantization — higher quant (Q6_K, Q8_0) means better quality if VRAM allows.
 - Speed estimates (`estimated_tps`) are approximate and vary by hardware and quantization.
-- Models with `fit_level: "TooTight"` should never be recommended to users.
+- Models with `fit_level: "Too Tight"` should never be recommended to users.

@@ -12,15 +12,17 @@ llmfit
 
 Launches the interactive terminal UI. Your system specs (CPU, RAM, GPU name, VRAM, backend) are shown at the top. Models are listed in a scrollable table sorted by composite score. Each row shows the model's score, estimated tok/s, best quantization for your hardware, run mode, memory usage, and use-case category.
 
+The search and filter bar uses compact labels in narrow terminals. When only search fits, filter shortcuts remain available in Normal mode. Widen the terminal to restore the filter boxes.
+
 | Key                        | Action                                                                |
 |----------------------------|-----------------------------------------------------------------------|
 | `Up` / `Down` or `j` / `k` | Navigate models                                                       |
 | `/`                        | Enter search mode (partial match on name, provider, params, use case) |
 | `Esc` or `Enter`           | Exit search mode                                                      |
 | `Ctrl-U`                   | Clear search                                                          |
-| `f`                        | Cycle fit filter: All, Runnable, Perfect, Good, Marginal              |
+| `f`                        | Cycle fit filter: All, Runnable, Trade-off, Perfect, Good, Marginal   |
 | `a`                        | Cycle availability filter: All, GGUF Avail, Installed                 |
-| `s`                        | Cycle sort column: Score, Params, Mem%, Ctx, Date, Use Case           |
+| `s`                        | Cycle sort: Score, Qual+, Speed+, Room+, tok/s, Mem%, Ctx, Date, …    |
 | `v`                        | Enter Visual mode (select multiple models)                            |
 | `V`                        | Enter Select mode (column-based filtering)                            |
 | `t`                        | Cycle color theme (saved automatically)                               |
@@ -110,6 +112,31 @@ Plan mode shows estimates for:
 - feasible run paths (GPU, CPU offload, CPU-only)
 - upgrade deltas to reach better fit targets
 
+### Best trade-offs (`◆`)
+
+A model marked `◆` in the Score column is a best trade-off: no other model in the list has higher or equal quality, higher or equal speed and lower or equal memory, while beating it on at least one of the three. Every other runnable model is beaten on all three by at least one `◆` model.
+
+- Press `f` until the fit filter reads **Trade-off** to list only these models. On a typical machine this leaves a few dozen out of thousands.
+- The front is computed over the models your other filters leave (provider, use case, capability, runtime and so on), so "best trade-offs among coding models" works. Search does not change it, and it is recalculated when you simulate other hardware with `S`.
+- Models that do not run on this hardware are left out.
+- The detail view (`Enter`) shows a **Trade-off** line: either that the model is a best trade-off, or which model beats it and by how much, for example `beaten by Qwen3-8B: quality +4, 2.1× faster, 1.4 GB less memory`.
+
+The three axes are the quality score component (shown in the detail view's Score Breakdown), the estimated tok/s, and the memory the model needs. Context length is not one of them.
+
+### Ranking presets (`s`)
+
+Besides the columns, the `s` cycle includes three ranking presets for choosing among models that already fit:
+
+| Preset   | Leans on                                   | Weights (quality : speed : headroom) |
+|----------|--------------------------------------------|--------------------------------------|
+| `Qual+`  | The smartest model that still runs well    | 3 : 1 : 0.5                          |
+| `Speed+` | The fastest model that is still good       | 1 : 3 : 0.5                          |
+| `Room+`  | Leaving memory free for other models/apps  | 1 : 1 : 3                            |
+
+While a preset is active, the Score column is renamed **Mix** and shows the preset's score (0-100), and the detail view adds a **Mix** line.
+
+A preset combines its factors as a weighted geometric mean rather than the weighted sum behind the default Score, so a model has to be decent on every factor: an excellent model at 1 tok/s cannot win on quality alone. Speed is log-scaled, so going from 2 to 20 tok/s counts as much as 20 to 200. Headroom is the share of the memory pool the model leaves free. The default Score and its per-use-case weights (tunable in Advanced Configuration, `A`) are unchanged.
+
 ### Hardware Simulation (`S`)
 
 Press `S` to open the hardware simulation popup. Override RAM, VRAM, and CPU core count to see which models would fit on different target hardware. All model scores, fit levels, and speed estimates are recalculated instantly against the simulated specs.
@@ -178,7 +205,7 @@ For failed downloads (e.g. 404 errors), `x` removes the entry from history. For 
 
 ### Community Leaderboard (`b`)
 
-Press `b` to open the Community Leaderboard view. Instead of relying solely on llmfit's theoretical speed estimates, this view shows **real-world performance data** from other users with the same hardware — actual measured tok/s, time-to-first-token, and peak VRAM usage.
+Press `b` to open the Community Leaderboard view. Instead of relying solely on llmfit's theoretical speed estimates, this view shows **real-world performance data** from other users with the same hardware — measured tok/s, available timing, and peak VRAM usage.
 
 ![Community Leaderboard](../assets/benchmark.jpeg)
 
@@ -193,7 +220,7 @@ Where numbers disagree, llmfit trusts: your own runs > llmfit community on ident
 | **Quant**    | Quantization format (Q4_K_M, Q8_0, etc.)                |
 | **tok/s**    | Measured output token generation speed                   |
 | **Total t/s**| Total throughput (prompt + generation)                   |
-| **TTFT**     | Time to first token (latency)                            |
+| **TTFT / prompt eval**   | Milliseconds. Current standard Ollama runs report server prompt eval. External sources may report client-observed TTFT. Historical measurement methods may be unknown. |
 | **VRAM**     | Peak memory usage during inference                       |
 | **Ctx**      | Context length used in the benchmark                     |
 | **User**     | Submitter (verified users marked with `*`)               |
@@ -209,7 +236,7 @@ Press `H` to open the hardware picker — a scrollable list of 27 popular GPUs a
 
 #### Benchmark this model
 
-If the selected model is installed and its runtime provider is live when you press `b`, llmfit first offers to benchmark it — measuring real tok/s and TTFT with three live inference runs, with an optional share-as-PR step. See the [step-by-step benchmarking guide](benchmarking.md) for the full journey with screenshots.
+If the selected model is installed and its runtime provider is live when you press `b`, llmfit first offers to benchmark it — measuring tok/s and, for Ollama, prompt eval with three live inference runs, with an optional share-as-PR step. See the [step-by-step benchmarking guide](benchmarking.md) for the full journey with screenshots.
 
 | Key | Action |
 |-----|--------|
@@ -237,7 +264,7 @@ llmfit --api-key "bhk_your_key_here"
 
 ### Inference Bench (`I`)
 
-Press `I` (uppercase) to open the Inference Bench view. This runs **live inference benchmarks against your locally running providers** — Ollama, vLLM, and MLX — measuring time-to-first-token (TTFT), tokens per second (TPS), and total latency with real inference requests.
+Press `I` (uppercase) to open the Inference Bench view. This runs **live inference benchmarks against your locally running providers** — Ollama, vLLM, Ferrum, LM Studio, MLX, and llama-server — measuring time-to-first-token (TTFT), tokens per second (TPS), and total latency with real inference requests.
 
 Unlike the Community Leaderboard (which shows crowd-sourced data from other users), Inference Bench measures your actual hardware with your actual models.
 
@@ -246,13 +273,18 @@ Unlike the Community Leaderboard (which shows crowd-sourced data from other user
 | Key | Action |
 |-----|--------|
 | `I` | Open inference bench (auto-detects provider and runs benchmarks) |
-| `I` (again) | Rerun benchmarks from within the bench view |
+| `I` (again) | Rerun the included models from within the bench view (skipped models keep their results) |
+| `c` | Run only the included models that have no result yet |
+| `Space` | Skip the selected model in runs, or include it again |
+| `o` | When a search or filter narrows the main list, include only the installed models it shows and skip the others (the line above the key bar shows how many) |
 | `j` / `k` or arrows | Navigate model results |
-| `Enter` | Open detail view for selected model |
+| `Enter` | Open detail view for selected model (during a run, the model in progress fills in test by test) |
 | `r` | Switch to routing matrix view |
-| `q` / `Esc` | Close bench view |
+| `q` / `Esc` | Close bench view (during a run, `q` again stops it; finished models are kept) |
 
-Results are cached to `~/.config/llmfit/bench-cache.json` and loaded instantly on subsequent opens.
+Results are cached to `~/.config/llmfit/bench-cache.json` after each model and loaded instantly on subsequent opens. Installing or removing models keeps the results of the models still installed. `I` and `c` look again at which models are served before they run. When some models have no result yet (a run was stopped, llmfit quit before it finished, or models were installed since), reopening the view shows the results so far and `c` runs the rest. A model re-pulled under the same name keeps its old numbers until `I` re-runs it. Ollama's cloud-hosted models are left out, since they don't run on your hardware. Models from providers other than Ollama show their provider, as in `qwen3 (lmstudio)`, so the same model served by two providers gets two rows. Those providers only report what they serve right now (for LM Studio, the loaded models), so a model you unload keeps its row and its result, marked `not running`, and still counts in the routing matrix: load your LM Studio models one at a time and press `c` after each to compare them. Delete the cache file to forget such results. The models you skip are saved in the same cache; a skipped model keeps the result it has, and one that is uninstalled leaves the list.
+
+The detail view shows what the model answered to each test. Tests run since llmfit started show the whole response; the cache only keeps the first 150 characters of each one, so results loaded from it after a restart show a `Preview:` that ends with `…` until `I` re-runs the model.
 
 #### CLI usage
 
@@ -293,6 +325,7 @@ llmfit bench --quality --routing
 | Variable | Default | Description |
 |---|---|---|
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama API base URL |
+| `VLLM_HOST` | unset | vLLM API base URL; takes precedence over `VLLM_PORT` |
 | `VLLM_PORT` | `8000` | vLLM server port (used as `http://localhost:$VLLM_PORT`) |
 | `FERRUM_HOST` | `http://localhost:8000` | Ferrum API base URL |
 | `LMSTUDIO_HOST` | `http://127.0.0.1:1234` | LM Studio API base URL |

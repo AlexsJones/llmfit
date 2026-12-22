@@ -432,12 +432,31 @@ pub struct MeasuredTps {
     pub match_grade: Option<HardwareMatch>,
 }
 
+pub fn gpu_matches_hardware_name(gpu_name: &str, hardware_name: &str) -> bool {
+    let haystack = gpu_name.to_lowercase();
+    let needle = hardware_name.to_lowercase();
+    contains_token(&haystack, &needle)
+}
+
+fn contains_token(haystack: &str, needle: &str) -> bool {
+    haystack.match_indices(needle).any(|(i, m)| {
+        let before = haystack[..i].chars().next_back();
+        let after = haystack[i + m.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
+}
+
 /// Find the embedded-cache hardware preset matching the detected GPU.
 pub fn cached_preset_for_specs(specs: &SystemSpecs) -> Option<&'static HardwarePreset> {
-    let gpu = specs.gpu_name.as_deref()?.to_lowercase();
+    // The Apple presets were measured on macOS (Metal). Under Asahi Linux,
+    // Mesa names the GPU after the same chip, but runs it through Vulkan.
+    if specs.is_apple_gpu_on_vulkan() {
+        return None;
+    }
+    let gpu = specs.gpu_name.as_deref()?;
     HardwarePreset::all().iter().find(|p| {
         p.hardware_name
-            .is_some_and(|hw| gpu.contains(&hw.to_lowercase()))
+            .is_some_and(|hw| gpu_matches_hardware_name(gpu, hw))
     })
 }
 
@@ -454,7 +473,14 @@ impl MeasuredTpsIndex {
     /// detected GPU. Only rows comparable to `estimated_tps` are indexed:
     /// single-request generation (batch <= 1), no speculative decoding /
     /// MTP. Returns None when the GPU has no preset or no rows qualify.
+    ///
+    /// The presets are single-machine measurements, so a cluster never gets
+    /// one. Without this, a cluster's GPU label such as `RTX 4090 (×2)`
+    /// would match the single-GPU preset by substring.
     pub fn for_specs(specs: &SystemSpecs) -> Option<Self> {
+        if specs.cluster_mode {
+            return None;
+        }
         let preset = cached_preset_for_specs(specs)?;
         let resp = cached_leaderboard_for_preset(preset.label)?;
         Self::from_rows(&resp.rows, preset.label)
@@ -621,7 +647,7 @@ pub fn hardware_payload_match_grade(
         (None, None) => true,
         _ => false,
     };
-    if !cpu_ok || !gpu_ok {
+    if !cpu_ok || !gpu_ok || !cluster_shape_matches(hw, specs) {
         return None;
     }
     if let Some(recorded) = hw.get("gpuCount") {
@@ -648,6 +674,84 @@ pub fn hardware_payload_match_grade(
     }
 }
 
+/// How a cluster served a benchmarked model: the tensor-parallel width of
+/// each stage and the number of pipeline stages. A measured tok/s only
+/// describes the layout it was taken at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServingLayout {
+    pub tp_size: u32,
+    pub pp_size: u32,
+}
+
+impl ServingLayout {
+    /// `TP=16`, or `TP=8 PP=2` for a pipeline.
+    pub fn label(&self) -> String {
+        if self.pp_size > 1 {
+            format!("TP={} PP={}", self.tp_size, self.pp_size)
+        } else {
+            format!("TP={}", self.tp_size)
+        }
+    }
+}
+
+/// The layout a stored result records in its `serving` object, if any.
+pub fn result_serving_layout(result: &serde_json::Value) -> Option<ServingLayout> {
+    let size = |key: &str| {
+        result["serving"][key]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+    };
+    Some(ServingLayout {
+        tp_size: size("tpSize")?,
+        pp_size: size("ppSize")?,
+    })
+}
+
+/// The layout of a stored result, for matching it to a plan. The outer
+/// `None` means the result carries a `serving` object that cannot be read
+/// (a size that is zero, missing or not an integer): callers skip such a
+/// result instead of treating it as a single-machine run with no layout.
+pub fn recorded_serving_layout(result: &serde_json::Value) -> Option<Option<ServingLayout>> {
+    match result.get("serving") {
+        None | Some(serde_json::Value::Null) => Some(None),
+        Some(_) => result_serving_layout(result).map(Some),
+    }
+}
+
+/// Whether a result recorded at `recorded` describes a fit planned at
+/// `planned`. A result with no layout is a single-machine run and is not
+/// layout-bound; a cluster result applies only to the layout it ran at.
+pub fn layout_applies(recorded: Option<ServingLayout>, planned: Option<ServingLayout>) -> bool {
+    recorded.is_none_or(|r| Some(r) == planned)
+}
+
+/// A cluster result matches only a cluster with the same GPUs per node, and
+/// a single-machine result only a single machine. A result recorded under
+/// `--cluster` before the `cluster` object existed matches nothing: it does
+/// not say how the model was laid out.
+fn cluster_shape_matches(hw: &serde_json::Value, specs: &SystemSpecs) -> bool {
+    let recorded = hw.get("cluster").filter(|c| !c.is_null());
+    match (specs.cluster_mode, recorded) {
+        (false, None) => true,
+        (true, Some(cluster)) => {
+            let Some(mut then) = cluster["gpusPerNode"].as_array().and_then(|counts| {
+                counts
+                    .iter()
+                    .map(|c| c.as_u64().and_then(|c| u32::try_from(c).ok()))
+                    .collect::<Option<Vec<u32>>>()
+            }) else {
+                return false;
+            };
+            let mut now = specs.cluster_node_gpu_counts.clone();
+            then.sort_unstable();
+            now.sort_unstable();
+            then == now
+        }
+        _ => false,
+    }
+}
+
 /// Keep the boolean matcher for callers that only need eligibility.
 pub fn hardware_payload_matches(hw: &serde_json::Value, specs: &SystemSpecs) -> bool {
     hardware_payload_match_grade(hw, specs).is_some()
@@ -664,6 +768,9 @@ pub struct CommunityResult {
     pub avg_tps: f64,
     pub ttft_ms: Option<f64>,
     pub match_grade: HardwareMatch,
+    /// The cluster layout the result was served at. `None` for a
+    /// single-machine run.
+    pub layout: Option<ServingLayout>,
 }
 
 /// Community results recorded on hardware matching `specs`, newest
@@ -688,6 +795,10 @@ pub fn community_results_for_specs(specs: &SystemSpecs) -> Vec<CommunityResult> 
             else {
                 continue;
             };
+            // A layout that cannot be read is skipped, not guessed.
+            let Some(layout) = recorded_serving_layout(r) else {
+                continue;
+            };
             out.push(CommunityResult {
                 model: r["model"].as_str().unwrap_or("?").to_string(),
                 provider: r["provider"].as_str().unwrap_or("").to_string(),
@@ -695,6 +806,7 @@ pub fn community_results_for_specs(specs: &SystemSpecs) -> Vec<CommunityResult> 
                 avg_tps: tps,
                 ttft_ms: r["avgTtftMs"].as_f64(),
                 match_grade,
+                layout,
             });
         }
     }
@@ -712,7 +824,11 @@ pub struct CommunityBenchIndex {
 
 impl CommunityBenchIndex {
     pub fn for_specs(specs: &SystemSpecs) -> Option<Self> {
-        Self::from_results(community_results_for_specs(specs))
+        let mut entries = community_results_for_specs(specs);
+        // A cluster result that does not say how it was laid out cannot be
+        // attributed to any plan.
+        entries.retain(|r| !specs.cluster_mode || r.layout.is_some());
+        Self::from_results(entries)
     }
 
     fn from_results(results: Vec<CommunityResult>) -> Option<Self> {
@@ -724,11 +840,17 @@ impl CommunityBenchIndex {
     }
 
     /// Median community tok/s for a catalog model.
-    /// Use exact PCIe runs when they exist for that model.
-    pub fn lookup(&self, model_hf_name: &str) -> Option<MeasuredTps> {
+    /// Use exact PCIe runs when they exist for that model. On a cluster,
+    /// only runs served at `layout` count.
+    pub fn lookup(
+        &self,
+        model_hf_name: &str,
+        layout: Option<ServingLayout>,
+    ) -> Option<MeasuredTps> {
         let matching: Vec<&CommunityResult> = self
             .entries
             .iter()
+            .filter(|r| layout_applies(r.layout, layout))
             .filter(|r| crate::providers::tag_matches_model(&r.model, model_hf_name))
             .collect();
         let match_grade = matching
@@ -751,7 +873,12 @@ impl CommunityBenchIndex {
         Some(MeasuredTps {
             tok_s: median,
             sample_count: n as u32,
-            hardware_label: "matching CPU/GPU".to_string(),
+            hardware_label: match layout {
+                Some(l) if self.entries.iter().any(|r| r.layout.is_some()) => {
+                    format!("matching cluster, {}", l.label())
+                }
+                _ => "matching CPU/GPU".to_string(),
+            },
             source: MeasuredSource::CommunityLlmfit,
             match_grade: Some(match_grade),
         })
@@ -1095,6 +1222,7 @@ mod tests {
             gpus: vec![],
             cluster_mode: false,
             cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
         }
     }
 
@@ -1305,6 +1433,7 @@ mod tests {
             avg_tps,
             ttft_ms: None,
             match_grade,
+            layout: None,
         };
         let index = CommunityBenchIndex {
             entries: vec![
@@ -1313,7 +1442,7 @@ mod tests {
                 entry(60.0, HardwareMatch::ExactPcie),
             ],
         };
-        let exact = index.lookup("test/llama-3.1-8b").expect("exact runs");
+        let exact = index.lookup("test/llama-3.1-8b", None).expect("exact runs");
         assert_eq!(exact.tok_s, 50.0);
         assert_eq!(exact.sample_count, 2);
         assert_eq!(exact.match_grade, Some(HardwareMatch::ExactPcie));
@@ -1322,7 +1451,7 @@ mod tests {
         let legacy = CommunityBenchIndex {
             entries: vec![entry(100.0, HardwareMatch::Legacy)],
         }
-        .lookup("test/llama-3.1-8b")
+        .lookup("test/llama-3.1-8b", None)
         .expect("legacy run");
         assert_eq!(legacy.match_grade, Some(HardwareMatch::Legacy));
         assert_eq!(legacy.hardware_label, "matching CPU/GPU");
@@ -1337,6 +1466,7 @@ mod tests {
             avg_tps,
             ttft_ms: None,
             match_grade: HardwareMatch::ExactPcie,
+            layout: None,
         };
         let declared = || result("openai_compat", "capy-flash 0.16.0", 500.0);
 
@@ -1347,7 +1477,7 @@ mod tests {
             declared(),
         ])
         .expect("the ollama run qualifies");
-        let measured = index.lookup("test/llama-3.1-8b").expect("ollama run");
+        let measured = index.lookup("test/llama-3.1-8b", None).expect("ollama run");
         assert_eq!(measured.tok_s, 100.0);
         assert_eq!(measured.sample_count, 1);
 
@@ -1480,5 +1610,111 @@ mod tests {
             r#"{"id":"1","tokSOut":900.0,"batchSize":16,"model":{"hfId":"a/b"},"engine":{"engineName":"vllm","quantization":"FP8"}}"#,
         )];
         assert!(MeasuredTpsIndex::from_rows(&rows, "A100 (80 GB)").is_none());
+    }
+
+    fn preset_label(gpu: &str) -> Option<&'static str> {
+        cached_preset_for_specs(&specs("x", Some(gpu))).map(|p| p.label)
+    }
+
+    #[test]
+    fn preset_match_is_not_a_bare_substring() {
+        assert_eq!(preset_label("NVIDIA RTX A1000 6GB Laptop GPU"), None);
+        assert_eq!(preset_label("NVIDIA T400 4GB"), None);
+        assert_eq!(preset_label("NVIDIA T4G"), None);
+        assert_eq!(preset_label("NVIDIA GA100"), None);
+        assert_eq!(preset_label("Tesla T4"), Some("T4 (16 GB)"));
+    }
+
+    #[test]
+    fn preset_match_accepts_token_boundaries() {
+        assert_eq!(preset_label("A100"), Some("A100 (80 GB)"));
+        assert_eq!(preset_label("NVIDIA A100"), Some("A100 (80 GB)"));
+        assert_eq!(preset_label("A100 80GB PCIe"), Some("A100 (80 GB)"));
+        assert_eq!(preset_label("NVIDIA A100-SXM4-80GB"), Some("A100 (80 GB)"));
+        assert_eq!(preset_label("Tesla T4-16GB"), Some("T4 (16 GB)"));
+        assert_eq!(preset_label("t4"), Some("T4 (16 GB)"));
+        assert_eq!(
+            preset_label("NVIDIA-GeForce RTX 4090"),
+            Some("RTX 4090 (24 GB)")
+        );
+        assert_eq!(preset_label("Tesla/T4"), Some("T4 (16 GB)"));
+        assert_eq!(
+            preset_label("NVIDIA GeForce RTX 4090 (x2)"),
+            Some("RTX 4090 (24 GB)")
+        );
+    }
+
+    #[test]
+    fn preset_match_is_case_insensitive() {
+        assert_eq!(preset_label("nvidia a100-sxm4-80gb"), Some("A100 (80 GB)"));
+        assert_eq!(preset_label("TESLA t4"), Some("T4 (16 GB)"));
+        assert_eq!(
+            preset_label("nvidia geforce rtx 4090"),
+            Some("RTX 4090 (24 GB)")
+        );
+    }
+
+    #[test]
+    fn preset_match_keeps_regular_gpu_names() {
+        assert_eq!(
+            preset_label("NVIDIA GeForce RTX 4090"),
+            Some("RTX 4090 (24 GB)")
+        );
+        assert_eq!(
+            preset_label("NVIDIA GeForce RTX 3090"),
+            Some("RTX 3090 (24 GB)")
+        );
+    }
+
+    // Ported from #1240 (Michael J. Jabbour).
+    #[test]
+    fn measured_preset_index_never_serves_a_cluster() {
+        // The single-GPU preset matches by substring, so a cluster's
+        // `RTX 4090 (×2)` label would hit it without the cluster guard.
+        let single = specs("Test CPU", Some("NVIDIA GeForce RTX 4090"));
+        assert!(MeasuredTpsIndex::for_specs(&single).is_some());
+        let mut cluster = specs("Cluster (×2)", Some("NVIDIA GeForce RTX 4090 (×2)"));
+        assert!(cached_preset_for_specs(&cluster).is_some());
+        cluster.cluster_mode = true;
+        cluster.cluster_node_count = 2;
+        cluster.cluster_node_gpu_counts = vec![1, 1];
+        assert!(MeasuredTpsIndex::for_specs(&cluster).is_none());
+    }
+
+    // Ported from #1240 (Michael J. Jabbour).
+    #[test]
+    fn a_serving_layout_that_cannot_be_read_is_not_a_missing_one() {
+        use serde_json::json;
+        // No `serving` object: a single-machine result.
+        assert_eq!(
+            recorded_serving_layout(&json!({ "model": "a" })),
+            Some(None)
+        );
+        assert_eq!(
+            recorded_serving_layout(&json!({ "serving": null })),
+            Some(None)
+        );
+        // A readable one.
+        assert_eq!(
+            recorded_serving_layout(&json!({ "serving": { "tpSize": 4, "ppSize": 2 } })),
+            Some(Some(ServingLayout {
+                tp_size: 4,
+                pp_size: 2
+            }))
+        );
+        // Present but unreadable: skipped by the readers.
+        for serving in [
+            json!({ "tpSize": 0, "ppSize": 1 }),
+            json!({ "tpSize": 4 }),
+            json!({ "tpSize": "4", "ppSize": 1 }),
+            json!({ "tpSize": 4, "ppSize": -1 }),
+            json!("TP=4"),
+        ] {
+            assert_eq!(
+                recorded_serving_layout(&json!({ "serving": serving })),
+                None,
+                "{serving}"
+            );
+        }
     }
 }

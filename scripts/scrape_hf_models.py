@@ -24,6 +24,7 @@ import time
 import urllib.request
 import urllib.error
 from datetime import date, datetime, timedelta, timezone
+from typing import NamedTuple
 
 HF_API = "https://huggingface.co/api/models"
 
@@ -529,6 +530,13 @@ TARGET_MODELS = [
     # Ornith 1.5
     "ornith-ai/Ornith-1.5-9B",
     "ornith-ai/Ornith-1.5-35B-A3B",
+    # OpenAI Whisper (ASR is outside automatic discovery)
+    "openai/whisper-tiny",
+    "openai/whisper-tiny.en",
+    "openai/whisper-base",
+    "openai/whisper-base.en",
+    "openai/whisper-small",
+    "openai/whisper-small.en",
     # OpenBMB MiniCPM5
     "openbmb/MiniCPM5-2B",
     # Microsoft Fara 1.5 (computer-use agents)
@@ -542,6 +550,11 @@ TARGET_MODELS = [
     "XiaomiMiMo/MiMo-V2.5",
     "tencent/Hy4-preview",
     "IFM/K2-Horizon-7B",
+    # Amazon Ergo (MoE, Dec 2026). Three checkpoints of one model: the primary
+    # repo is MXFP4, not a Q4 GGUF you quantize yourself.
+    "Amazon-FMR/Ergo",
+    "Amazon-FMR/Ergo-mxfp8",
+    "Amazon-FMR/Ergo-bf16",
 ]
 
 # Bytes-per-parameter for different quantization levels
@@ -556,6 +569,12 @@ QUANT_BPP = {
     "Q4_0":   0.5,
     "Q3_K_M": 0.4375,
     "Q2_K":   0.3125,
+    # Match llmfit-core quant_bpp: MXFP4 is ~4.25 bits on the experts plus
+    # higher-precision attention; MXFP8 is 8-bit weights plus one scale byte
+    # per 32, and Ergo's unquantized tensors pull the whole-checkpoint
+    # average to 1.06.
+    "MXFP4":  0.55,
+    "MXFP8":  1.06,
     "AWQ-4bit": 0.5,
     "AWQ-8bit": 1.0,
     "GPTQ-Int4": 0.5,
@@ -580,6 +599,8 @@ MOE_CONFIGS = {
     "nemotron3_nano": {"num_experts": 128, "active_experts": 6},
     "qwen3_5_moe": {"num_experts": 256, "active_experts": 8},
     "qwen3_vl_moe": {"num_experts": 256, "active_experts": 8},
+    # Amazon Ergo: 256 routed experts, 8 active. The shared expert is separate.
+    "ergo": {"num_experts": 256, "active_experts": 8},
 }
 
 # Published active parameter counts for well-known MoE models
@@ -653,6 +674,22 @@ MOE_ACTIVE_PARAMS = {
     "stepfun-ai/Step-3.7-Flash": 11_000_000_000,
     "XiaomiMiMo/MiMo-V2.5": 15_000_000_000,  # 310B total
     "tencent/Hy4-preview": 49_000_000_000,  # 770B total
+    # Model card: 1.1T total, 55B active per token. The config-based estimate
+    # treats every layer as a full expert pool and lands near 88B.
+    "Amazon-FMR/Ergo": 55_000_000_000,
+    "Amazon-FMR/Ergo-mxfp8": 55_000_000_000,
+    "Amazon-FMR/Ergo-bf16": 55_000_000_000,
+}
+
+# Checkpoints vLLM/SGLang load as published. The default Q4_K_M label is the
+# GGUF a master would be quantized to; these repos are the weights themselves,
+# and their sizes differ by about 2x (MXFP4 626 GB, MXFP8 1.17 TB, BF16 2.22 TB).
+# Kept to these ids so other MXFP8 siblings (MiniMax-M3-MXFP8) stay on the
+# Q4 estimate the catalog already ships.
+PUBLISHED_QUANT = {
+    "Amazon-FMR/Ergo": ("gguf", "MXFP4"),
+    "Amazon-FMR/Ergo-mxfp8": ("gguf", "MXFP8"),
+    "Amazon-FMR/Ergo-bf16": ("gguf", "BF16"),
 }
 
 # Model card lists 32k context; config.json exposes max_position_embeddings=131072.
@@ -661,6 +698,14 @@ CONTEXT_LENGTH_OVERRIDES = {
     # Model card: "natively supports a context length of 1 million tokens";
     # config.json declares max_position_embeddings=10240000.
     "MiniMaxAI/MiniMax-M1-80k": 1_000_000,
+}
+
+# HF createdAt is when the repo was uploaded, which for Ergo is before the
+# December 1, 2026 announcement on the model card.
+RELEASE_DATE_OVERRIDES = {
+    "Amazon-FMR/Ergo": "2026-12-01",
+    "Amazon-FMR/Ergo-mxfp8": "2026-12-01",
+    "Amazon-FMR/Ergo-bf16": "2026-12-01",
 }
 
 # Architecture fields for gated repos whose config.json needs an HF token
@@ -798,6 +843,50 @@ def estimate_vram(total_params: int, quant: str) -> float:
     return round(max(vram_gb, 0.5), 1)
 
 
+def published_quant(repo_id: str, model_format: str, default_quant: str) -> tuple[str, str]:
+    """Precision a checkpoint is served at, when it is not a Q4 GGUF estimate."""
+    return PUBLISHED_QUANT.get(repo_id, (model_format, default_quant))
+
+
+def safetensors_param_count(safetensors: dict | None) -> int | None:
+    """Logical parameter count from HuggingFace safetensors metadata.
+
+    ``total`` counts stored elements. An MXFP8 checkpoint stores one U8 block
+    scale per 32 FP8 weights; those scales are not parameters, and counting
+    them inflates the model (Ergo-mxfp8: 1,139.4B reported, 1,105.6B real).
+    """
+    st = safetensors or {}
+    params = st.get("parameters") if isinstance(st.get("parameters"), dict) else {}
+    counts = [
+        v for v in params.values()
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0
+    ]
+    # One U8 block scale per 32 FP8 weights. Those elements are not parameters.
+    scale_elems = 0
+    for weight_key in ("F8_E4M3", "F8_E5M2"):
+        weights = params.get(weight_key)
+        scales = params.get("U8")
+        if (
+            isinstance(weights, int) and not isinstance(weights, bool)
+            and isinstance(scales, int) and not isinstance(scales, bool)
+            and scales > 0
+            and weights == scales * 32
+        ):
+            scale_elems = scales
+            break
+    reported = st.get("total")
+    has_total = isinstance(reported, int) and not isinstance(reported, bool) and reported > 0
+    if has_total:
+        return reported - scale_elems if reported >= scale_elems else reported
+    if not counts:
+        return None
+    # No aggregate total. Sum the dtype counts, then drop scales once. The
+    # largest dtype alone is only the FP8 weights and would miss BF16 and FP32.
+    if scale_elems:
+        return sum(counts) - scale_elems
+    return max(counts)
+
+
 
 # Architecture fields filled from config.json. A failed fetch returns all-null
 # and used to overwrite good catalog values on the weekly merge. Keep the old
@@ -811,6 +900,7 @@ ARCH_METADATA_KEYS = (
     "vocab_size",
     "moe_intermediate_size",
     "shared_expert_intermediate_size",
+    "tie_word_embeddings",
 )
 
 # A missed config.json fetch falls back to 4096. Restoring prior context is
@@ -912,7 +1002,10 @@ def extract_arch_metadata(config: dict | None) -> dict:
                 v = v[0] if v else None
             moe_intermediate_size = v
         if shared_expert_intermediate_size is None:
+            # Ergo names the shared expert `shared_intermediate_size`.
             v = src.get("shared_expert_intermediate_size")
+            if v is None:
+                v = src.get("shared_intermediate_size")
             if isinstance(v, list):
                 v = v[0] if v else None
             shared_expert_intermediate_size = v
@@ -945,6 +1038,11 @@ def extract_arch_metadata(config: dict | None) -> dict:
     if not arch["head_dim"] and arch["num_attention_heads"] and arch["hidden_size"]:
         # A quotient below one is as unusable as the 0 it replaces.
         arch["head_dim"] = arch["hidden_size"] // arch["num_attention_heads"] or None
+    # Whether the output layer reuses the input embedding. A True at either
+    # level counts as tied, the side that keeps the table in the GPU estimate.
+    ties = [src.get("tie_word_embeddings") for src in sources]
+    ties = [t for t in ties if isinstance(t, bool)]
+    arch["tie_word_embeddings"] = (True in ties) if ties else None
     return arch
 
 
@@ -1069,7 +1167,10 @@ def estimate_params_from_arch(config: dict | None) -> int | None:
 
     num_experts = _config_num_experts(src)
     moe_inter = _scalar(src.get("moe_intermediate_size"))
-    shared_inter = _scalar(src.get("shared_expert_intermediate_size"), 0)
+    shared_inter = src.get("shared_expert_intermediate_size")
+    if shared_inter is None:
+        shared_inter = src.get("shared_intermediate_size")
+    shared_inter = _scalar(shared_inter, 0)
     intermediate = _scalar(src.get("intermediate_size"))
 
     if num_experts and moe_inter:
@@ -1095,6 +1196,8 @@ def estimate_params_from_arch(config: dict | None) -> int | None:
 def infer_use_case(repo_id: str, pipeline_tag: str | None, config: dict | None) -> str:
     """Infer a brief use-case description from model metadata."""
     rid = repo_id.lower()
+    if pipeline_tag == "automatic-speech-recognition":
+        return "Audio transcription"
     if pipeline_tag == "text-to-speech":
         return "Text-to-speech"
     if "embed" in rid or "bge" in rid:
@@ -1105,6 +1208,8 @@ def infer_use_case(repo_id: str, pipeline_tag: str | None, config: dict | None) 
         return "Advanced reasoning, chain-of-thought"
     if pipeline_tag in ("image-text-to-text", "any-to-any") or "-vl-" in rid:
         return "Multimodal, vision and text"
+    if "amazon-fmr/ergo" in rid:
+        return "Software engineering and agentic coding"
     if "instruct" in rid or "chat" in rid:
         return "Instruction following, chat"
     if "tiny" in rid or "small" in rid or "mini" in rid:
@@ -1219,11 +1324,12 @@ def extract_provider(repo_id: str) -> str:
         "liquidai": "Liquid AI",
         "nc-ai-consortium-vaetki": "NCAI",
         "nc-ai-consortium": "NCAI",
+        "amazon-fmr": "Amazon",
     }
     return mapping.get(org, org)
 
 
-# Keep in sync with entry_to_model() in llmfit-core/src/models.rs.
+# Keep in sync with catalog_model_from_entry() in llmfit-core/src/models.rs.
 _NON_CHAT_PIPELINES = {
     "feature-extraction",
     "sentence-similarity",
@@ -1256,6 +1362,8 @@ def infer_capabilities(repo_id: str, pipeline_tag: str | None, use_case: str) ->
 
     if pipeline_tag == "text-to-speech":
         caps.extend(["audio", "tts"])
+    elif pipeline_tag == "automatic-speech-recognition":
+        caps.append("audio")
 
     # Vision
     if (
@@ -1286,6 +1394,7 @@ def infer_capabilities(repo_id: str, pipeline_tag: str | None, use_case: str) ->
         or "hermes" in rid
         or ("gemma-3" in rid and rid.endswith("-it"))
         or ("gemma-4" in rid and rid.endswith("-it"))
+        or "amazon-fmr/ergo" in rid
     ):
         caps.append("tool_use")
 
@@ -1331,6 +1440,11 @@ def infer_languages(info: dict | None, config: dict | None) -> list[str]:
             elif val is not None:
                 values.append((val, True))
     values.extend((tag, False) for tag in (info or {}).get("tags", []))
+    card = (info or {}).get("cardData")
+    if isinstance(card, dict):
+        language = card.get("language")
+        for item in language if isinstance(language, list) else [language]:
+            values.append((item, True))
 
     # Meta MMS per-language models (facebook/mms-tts-eng, facebook/mms-tts-deu,
     # ...) declare no language metadata via the API; the target language is
@@ -1428,13 +1542,13 @@ def native_fp4_label(repo_id: str, quant_config: dict | None) -> str | None:
     method = str(qc.get("quant_method", "")).lower()
     algo = str(qc.get("quant_algo", "")).lower()
     lowered = repo_id.lower()
-    # OpenAI's gpt-oss MXFP4 checkpoint format (quant_method "mxfp4", and
-    # gpt-oss fine-tunes that keep it): llama.cpp converts it natively and
-    # llmfit-core's `is_mxfp4_native` sizes it, so keep the Q4_K_M
-    # placeholder. An explicit NVFP4 config is never that format.
+    # OpenAI's gpt-oss MXFP4 checkpoint (quant_method "mxfp4", and fine-tunes
+    # that keep it): llama.cpp converts it natively and llmfit-core's
+    # `is_mxfp4_native` sizes it, so the Q4_K_M placeholder stays. Every other
+    # quant_method=mxfp4 repo is a vLLM safetensors checkpoint (Amazon Ergo)
+    # and is labelled MXFP4 once the method is recognised below. An explicit
+    # NVFP4 config is never the gpt-oss format.
     gpt_oss = any(tag in lowered for tag in ("gpt-oss", "gpt_oss", "gptoss"))
-    if method == "mxfp4":
-        return None
     explicit = None
     for text in (method, algo):
         if "nvfp4" in text:
@@ -1505,12 +1619,7 @@ def scrape_model(repo_id: str) -> dict | None:
         return None
 
     # Extract parameter count from safetensors metadata
-    safetensors = info.get("safetensors", {})
-    total_params = safetensors.get("total")
-    if not total_params:
-        params_by_dtype = safetensors.get("parameters", {})
-        if params_by_dtype:
-            total_params = max(params_by_dtype.values())
+    total_params = safetensors_param_count(info.get("safetensors"))
 
     if not total_params:
         print(f"  ⚠ No parameter count found for {repo_id}", file=sys.stderr)
@@ -1522,16 +1631,27 @@ def scrape_model(repo_id: str) -> dict | None:
     # Fetch full config.json for accurate context length
     full_config = fetch_config_json(repo_id)
 
+    is_whisper = repo_id.startswith("openai/whisper-")
+    if is_whisper:
+        # Keep the retained entry if the decoder limit cannot be refreshed.
+        decoder_limit = (full_config or {}).get("max_target_positions")
+        if type(decoder_limit) is not int or not 0 < decoder_limit < 2**32:
+            return None
+        pipeline_tag = "automatic-speech-recognition"
+
     # Detect quantization format from config.json
     model_format, default_quant = detect_quant_format(repo_id, full_config)
-    if pipeline_tag == "text-to-speech":
+    if pipeline_tag == "text-to-speech" or is_whisper:
         model_format, default_quant = ("safetensors", "F16")
+    model_format, default_quant = published_quant(repo_id, model_format, default_quant)
     context_length = CONTEXT_LENGTH_OVERRIDES.get(
         repo_id,
         infer_context_length(full_config) if full_config else infer_context_length(config),
     )
 
-    total_params = correct_packed_param_count(repo_id, total_params, full_config)
+    total_params = correct_packed_param_count(
+        repo_id, total_params, full_config, card_data=info.get("cardData")
+    )
 
     min_ram, rec_ram = estimate_ram(total_params, default_quant)
     min_vram = estimate_vram(total_params, default_quant)
@@ -1567,12 +1687,22 @@ def scrape_model(repo_id: str) -> dict | None:
         "architecture": architecture,
         "hf_downloads": info.get("downloads", 0),
         "hf_likes": info.get("likes", 0),
-        "release_date": release_date_from_created_at(info.get("createdAt")),
+        "release_date": RELEASE_DATE_OVERRIDES.get(
+            repo_id, release_date_from_created_at(info.get("createdAt"))
+        ),
         **arch_meta,
     }
 
     if license_name:
         result["license"] = license_name
+
+    if is_whisper:
+        result["provider"] = "OpenAI"
+        result["architecture"] = "whisper"
+        result["context_length"] = decoder_limit
+        # HF tags also include "tf" (TensorFlow), not a supported language.
+        result["languages"] = infer_languages(info.get("cardData"), None)
+        result["_audio_backends"] = ["faster-whisper", "whisper.cpp", "huggingface"]
 
     # Add MoE fields if detected
     if moe_info["is_moe"]:
@@ -1677,7 +1807,8 @@ def _is_hybrid_ssm(config: dict | None) -> bool:
 
 
 def correct_packed_param_count(repo_id: str, total_params: int,
-                               config: dict | None) -> int:
+                               config: dict | None, *,
+                               card_data: dict | None = None) -> int:
     """Replace an understated safetensors count with a better figure.
 
     safetensors.total counts tensor elements, so int4 weights packed into
@@ -1685,11 +1816,14 @@ def correct_packed_param_count(repo_id: str, total_params: int,
     a placeholder (ornith-ai/Ornith-1.0-35B reports ~0). The architecture
     estimate rescues both when it is more than twice the reported count.
 
-    Two guards, because the estimate is not always right:
+    Guards, because the estimate is not always right:
     - hybrid SSM architectures are never estimated (see
       _HYBRID_SSM_MODEL_TYPE); an understated count falls back to the size
       the name declares instead.
     - any replacement more than 1.5x the name-declared size is capped to it.
+    - a known count for a single declared base model caps the replacement,
+      unless the estimate is more than twice that count too: such a base
+      is packed or understated itself.
     A draft head keeps its own count: its name describes another model.
     """
     base = repo_id.split("/")[-1]
@@ -1718,7 +1852,11 @@ def correct_packed_param_count(repo_id: str, total_params: int,
     if not arch_params or arch_params <= total_params * 2:
         return total_params
     if declared and arch_params > declared * 1.5:
-        return declared
+        arch_params = declared
+    base_params = _base_model_param_count(repo_id, card_data)
+    # A base count the estimate would rescue is packed too, not a bound.
+    if base_params and base_params < arch_params <= base_params * 2:
+        return base_params
     return arch_params
 
 
@@ -1915,7 +2053,7 @@ _MIRROR_PARAMS_TOLERANCE = 0.30
 _NO_REPO_HTTP_CODES = frozenset({401, 403, 404})
 
 
-def _repo_total_params(repo_id: str) -> int | None:
+def _repo_total_params(repo_id: str, *, kind: str = "gguf_probe") -> int | None:
     """Total parameter count of a repo from its safetensors metadata.
 
     Cached for the rest of the run only when HuggingFace answered: a repo
@@ -1929,7 +2067,7 @@ def _repo_total_params(repo_id: str) -> int | None:
         return _REPO_PARAMS_CACHE[repo_id]
     url = f"{HF_API}/{repo_id}"
     try:
-        with _hf_urlopen(url, timeout=10, kind="gguf_probe") as resp:
+        with _hf_urlopen(url, timeout=10, kind=kind) as resp:
             info = json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         if e.code not in _NO_REPO_HTTP_CODES:
@@ -1947,11 +2085,68 @@ def _repo_total_params(repo_id: str) -> int | None:
     return total
 
 
+def _base_model_param_count(repo_id: str, card_data: dict | None) -> int | None:
+    """Read the count of a single base checkpoint declared in the model card."""
+    if not isinstance(card_data, dict):
+        return None
+    base = card_data.get("base_model")
+    if isinstance(base, list) and len(base) == 1:
+        base = base[0]
+    if (
+        not isinstance(base, str)
+        or base.lower() == repo_id.lower()
+        or not re.fullmatch(r"[\w-][\w.-]*/[\w-][\w.-]*", base, flags=re.ASCII)
+    ):
+        return None
+    try:
+        count = _repo_total_params(base, kind="base_model_params")
+    except (OSError, ValueError, OverflowError, http.client.HTTPException):
+        # The lookup only refines an estimate. Transient failures are retried
+        # for the next checkpoint that declares this base.
+        return None
+    return count if count and count > 0 else None
+
+
 def check_gguf_repo_exists(
     repo_id: str,
     source_repo_id: str | None = None,
     source_params: int | None = None,
 ) -> bool | None:
+    return _probe_gguf_repo(repo_id, source_repo_id, source_params).accepted
+
+
+class _GgufProbe(NamedTuple):
+    accepted: bool | None
+    has_mmproj: bool | None = None
+
+
+def _classify_gguf_files(siblings) -> _GgufProbe:
+    if not isinstance(siblings, list):
+        return _GgufProbe(accepted=True)
+    weights = projector = False
+    complete = True
+    for sibling in siblings:
+        path = sibling.get("rfilename") if isinstance(sibling, dict) else None
+        if not isinstance(path, str) or not path.strip():
+            complete = False
+            continue
+        name = path.rsplit("/", 1)[-1].lower()
+        if name.endswith(".gguf"):
+            if "mmproj" in name:
+                projector = True
+            else:
+                weights = True
+    if not weights:
+        if complete:
+            return _GgufProbe(accepted=False)
+        if projector:
+            return _GgufProbe(accepted=None)
+    return _GgufProbe(accepted=True, has_mmproj=projector if complete or projector else None)
+
+
+def _probe_gguf_repo(
+    repo_id: str, source_repo_id: str | None, source_params: int | None,
+) -> _GgufProbe:
     """Check that a HuggingFace repo exists, has GGUF files, and — when the
     repo declares `base_model` tags — was actually quantized from
     `source_repo_id`.
@@ -1966,7 +2161,7 @@ def check_gguf_repo_exists(
     the canonical upstream). Repos without base_model tags are accepted as
     before (unverifiable).
 
-    Returns None when HuggingFace did not answer, for the candidate or for a
+    Acceptance is None when HuggingFace did not answer, for the candidate or for a
     base_model lookup: rate limited after the retries, a 5xx, or a transport
     failure. The answer is unknown, and enrich_gguf_sources must not cache
     it as a miss.
@@ -1977,30 +2172,34 @@ def check_gguf_repo_exists(
             info = json.loads(resp.read().decode())
             tags = info.get("tags", [])
             if "gguf" not in tags:
-                return False
+                return _GgufProbe(accepted=False)
+            probe = _classify_gguf_files(info.get("siblings"))
+            if not probe.accepted:
+                return probe
             if source_repo_id:
                 bases = _base_models_from_tags(tags)
                 if bases and source_repo_id.lower() not in bases:
                     if not source_params:
-                        return False
+                        return _GgufProbe(accepted=False)
                     base_params = next(
                         (p for p in (_repo_total_params(b) for b in bases) if p),
                         None,
                     )
                     if not base_params:
-                        return False
+                        return _GgufProbe(accepted=False)
                     ratio = base_params / source_params
-                    return abs(ratio - 1.0) <= _MIRROR_PARAMS_TOLERANCE
-            return True
+                    if abs(ratio - 1.0) > _MIRROR_PARAMS_TOLERANCE:
+                        return _GgufProbe(accepted=False)
+            return probe
     except urllib.error.HTTPError as e:
         if e.code == 429 or e.code >= 500:
-            return None
-        return False
+            return _GgufProbe(accepted=None)
+        return _GgufProbe(accepted=False)
     except (OSError, ValueError, http.client.HTTPException):
         # HF did not answer: unknown, never cached as a miss
-        return None
+        return _GgufProbe(accepted=None)
     except Exception:
-        return False
+        return _GgufProbe(accepted=False)
 
 
 def _resolve_gguf_sources(
@@ -2014,12 +2213,15 @@ def _resolve_gguf_sources(
     sources: list[dict] = []
     checks: list[tuple[str, bool | None]] = []
     for provider, candidate_repo in _model_gguf_repo_candidates(repo_id):
-        exists = check_gguf_repo_exists(
+        probe = _probe_gguf_repo(
             candidate_repo, source_repo_id=repo_id, source_params=source_params
         )
-        checks.append((candidate_repo, exists))
-        if exists:
-            sources.append({"repo": candidate_repo, "provider": provider})
+        checks.append((candidate_repo, probe.accepted))
+        if probe.accepted:
+            source = {"repo": candidate_repo, "provider": provider}
+            if probe.has_mmproj is not None:
+                source["has_mmproj"] = probe.has_mmproj
+            sources.append(source)
         time.sleep(0.15)  # Be polite to the API
     return sources, checks
 
@@ -2073,6 +2275,14 @@ def enrich_gguf_sources(models: list[dict], threads: int = 1,
 
         # Skip non-GGUF models (AWQ/GPTQ don't use GGUF sources)
         if model.get("format", "gguf") != "gguf":
+            continue
+
+        # Published checkpoints (PUBLISHED_QUANT) are the weights themselves,
+        # not GGUF masters. A GGUF repack published elsewhere (e.g.
+        # ggml-org/Ergo-GGUF) must not attach as a "source" here: that would
+        # flip the entry from a fixed MXFP4/MXFP8/BF16 checkpoint to a
+        # llama.cpp GGUF fit and break the prequantized-routing tests.
+        if repo_id in PUBLISHED_QUANT:
             continue
 
         # Check cache first
@@ -2534,12 +2744,7 @@ def _process_listing(
         return None
 
     # Try safetensors metadata first
-    safetensors = m.get("safetensors", {})
-    total_params = safetensors.get("total")
-    if not total_params:
-        params_by_dtype = safetensors.get("parameters", {})
-        if params_by_dtype:
-            total_params = max(params_by_dtype.values())
+    total_params = safetensors_param_count(m.get("safetensors"))
 
     param_source = "safetensors"
 
@@ -2775,12 +2980,15 @@ def _build_discovered_model(listing: dict) -> dict | None:
     model_format, default_quant = detect_quant_format(repo_id, full_config)
     if pipeline_tag == "text-to-speech":
         model_format, default_quant = ("safetensors", "F16")
+    model_format, default_quant = published_quant(repo_id, model_format, default_quant)
     context_length = CONTEXT_LENGTH_OVERRIDES.get(
         repo_id,
         infer_context_length(full_config) if full_config else infer_context_length(config),
     )
 
-    total_params = correct_packed_param_count(repo_id, total_params, full_config)
+    total_params = correct_packed_param_count(
+        repo_id, total_params, full_config, card_data=listing.get("cardData")
+    )
 
     min_ram, rec_ram = estimate_ram(total_params, default_quant)
     min_vram = estimate_vram(total_params, default_quant)
@@ -2812,7 +3020,9 @@ def _build_discovered_model(listing: dict) -> dict | None:
         "architecture": architecture,
         "hf_downloads": listing.get("downloads", 0),
         "hf_likes": listing.get("likes", 0),
-        "release_date": release_date_from_created_at(listing.get("createdAt")),
+        "release_date": RELEASE_DATE_OVERRIDES.get(
+            repo_id, release_date_from_created_at(listing.get("createdAt"))
+        ),
         **arch_meta,
         "_discovered": True,
     }
@@ -2857,6 +3067,11 @@ def drop_secret_bearing_models(models: list[dict]) -> tuple[list[dict], list[str
         else:
             kept.append(model)
     return kept, dropped
+
+
+def missing_curated_models(models: list[dict], curated_models: list[str]) -> list[str]:
+    present = {model.get("name") for model in models}
+    return [name for name in curated_models if name not in present]
 
 
 def main():
@@ -4233,6 +4448,16 @@ def main():
         model.setdefault("capabilities", [])
         if not model.get("languages"):
             model.pop("languages", None)
+
+    missing = missing_curated_models(results, TARGET_MODELS)
+    if missing:
+        print(
+            "ERROR: curated model refresh omitted "
+            f"{len(missing)} target(s): {', '.join(missing[:10])}",
+            file=sys.stderr,
+        )
+        print(f" {rate_limit_summary()}", file=sys.stderr)
+        sys.exit(1)
 
     # Sort by parameter count
     results.sort(key=lambda m: m["parameters_raw"])

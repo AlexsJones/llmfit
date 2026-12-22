@@ -1,7 +1,7 @@
 //! LLM inference benchmarking against Ollama and OpenAI-compatible endpoints.
 //!
-//! Measures time-to-first-token (TTFT), tokens per second (TPS),
-//! and total latency using real inference requests.
+//! Measures tokens per second (TPS), total latency, and Ollama prompt eval
+//! duration using real inference requests.
 
 use std::time::{Duration, Instant};
 
@@ -13,10 +13,8 @@ use crate::providers::{
 /// Results from a single benchmark run.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct BenchRun {
-    /// Time to first token in milliseconds, if measurable.
-    /// - Ollama: measured from `eval_duration` (accurate).
-    /// - vLLM/MLX: `None` — would require streaming to measure; only wall-clock
-    ///   total is available.
+    /// Legacy JSON field for Ollama prompt eval duration in milliseconds.
+    /// OpenAI-compatible providers return `None`.
     pub ttft_ms: Option<f64>,
     /// Output tokens per second.
     pub tps: f64,
@@ -44,6 +42,7 @@ pub struct BenchResult {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct BenchSummary {
     pub num_runs: usize,
+    /// Mean prompt eval duration. The legacy JSON key is retained for compatibility.
     pub avg_ttft_ms: Option<f64>,
     pub avg_tps: f64,
     pub min_tps: f64,
@@ -189,12 +188,12 @@ pub fn feeds_fit_estimates(provider: &str) -> bool {
 }
 
 fn format_run_row(index: usize, run: &BenchRun) -> String {
-    let ttft = run
+    let prompt_eval = run
         .ttft_ms
         .map(|value| format!("{value:.0} ms"))
         .unwrap_or_else(|| "n/a".to_string());
     format!(
-        "  {index:>3}  {tps:>6.1}   {ttft:>5}  {latency:>5.0} ms  {tokens:>5}",
+        "  {index:>3}  {tps:>6.1}   {prompt_eval:>11}  {latency:>5.0} ms  {tokens:>5}",
         tps = run.tps,
         latency = run.total_ms,
         tokens = run.output_tokens,
@@ -215,7 +214,7 @@ impl BenchSummary {
                 avg_output_tokens: 0.0,
             };
         }
-        // Only compute avg TTFT if any run has a measured value
+        // Average only runs that reported prompt eval duration.
         let ttft_values: Vec<f64> = runs.iter().filter_map(|r| r.ttft_ms).collect();
         let avg_ttft_ms = if ttft_values.is_empty() {
             None
@@ -413,6 +412,8 @@ pub(crate) struct ChatCompletionResponse {
 #[allow(dead_code)]
 pub(crate) struct ChatChoice {
     #[serde(default)]
+    pub(crate) finish_reason: Option<String>,
+    #[serde(default)]
     pub(crate) message: Option<ChatMessage>,
 }
 
@@ -485,8 +486,6 @@ fn openai_chat(
 
     let start = Instant::now();
 
-    // TTFT is estimated from wall clock: prompt_tokens / total_tokens * total_time.
-    // This is a rough heuristic — actual TTFT requires streaming (not implemented).
     let mut req = ureq::post(url)
         .config()
         .timeout_global(Some(Duration::from_secs(300)))
@@ -515,7 +514,7 @@ fn openai_chat(
     let output_tokens = usage.completion_tokens;
     let prompt_tokens = usage.prompt_tokens;
 
-    // TTFT cannot be measured without streaming — set to None.
+    // This path does not provide a prompt eval duration.
     let total_ms = total_wall.as_secs_f64() * 1000.0;
 
     let tps = if output_tokens > 0 && total_wall.as_secs_f64() > 0.0 {
@@ -568,6 +567,34 @@ pub enum BenchTarget {
         model: String,
         engine: DeclaredEngine,
     },
+}
+
+impl BenchTarget {
+    /// Provider label, as stored in benchmark results.
+    pub fn provider(&self) -> &'static str {
+        match self {
+            BenchTarget::Ollama { .. } => "ollama",
+            BenchTarget::VLlm { .. } => "vllm",
+            BenchTarget::Ferrum { .. } => "ferrum",
+            BenchTarget::Mlx { .. } => "mlx",
+            BenchTarget::LlamaCpp { .. } => "llamacpp",
+            BenchTarget::LmStudio { .. } => "lmstudio",
+            BenchTarget::OpenAiCompat { .. } => OPENAI_COMPAT_PROVIDER,
+        }
+    }
+
+    /// Model id, as the provider reports it.
+    pub fn model(&self) -> &str {
+        match self {
+            BenchTarget::Ollama { model, .. }
+            | BenchTarget::VLlm { model, .. }
+            | BenchTarget::Ferrum { model, .. }
+            | BenchTarget::Mlx { model, .. }
+            | BenchTarget::LlamaCpp { model, .. }
+            | BenchTarget::LmStudio { model, .. }
+            | BenchTarget::OpenAiCompat { model, .. } => model,
+        }
+    }
 }
 
 /// Benchmark a discovered target while preserving its provider attribution.
@@ -648,11 +675,6 @@ pub fn probe_llamacpp(base_url: &str) -> bool {
         .is_ok()
 }
 
-fn vllm_url() -> String {
-    let port = std::env::var("VLLM_PORT").unwrap_or_else(|_| "8000".to_string());
-    format!("http://localhost:{}", port)
-}
-
 #[derive(Debug, PartialEq, Eq)]
 struct EndpointKey {
     scheme: String,
@@ -725,7 +747,7 @@ fn push_unique_endpoint_url(urls: &mut Vec<String>, candidate: String) {
 }
 
 fn openai_bench_urls() -> Vec<String> {
-    let mut urls = vec![vllm_url()];
+    let mut urls = vec![crate::providers::vllm_url()];
     push_unique_endpoint_url(&mut urls, ferrum_url());
     urls
 }
@@ -904,16 +926,28 @@ pub fn auto_detect_target(model_hint: Option<&str>) -> Result<BenchTarget, Strin
 
 /// Discover all available models across all providers.
 pub fn discover_all_targets() -> Vec<BenchTarget> {
+    discover_targets(true)
+}
+
+/// Discover the models that run on this machine: `discover_all_targets`
+/// without Ollama's cloud-hosted models, which say nothing about the local
+/// hardware.
+pub fn discover_local_targets() -> Vec<BenchTarget> {
+    discover_targets(false)
+}
+
+fn discover_targets(ollama_cloud: bool) -> Vec<BenchTarget> {
     let ollama_url = crate::providers::ollama_bench_url();
     let llama_url = llamacpp_url();
     let mlx_url =
         std::env::var("MLX_LM_HOST").unwrap_or_else(|_| "http://localhost:8080".to_string());
-    discover_all_targets_at(
+    discover_targets_at(
         &openai_bench_urls(),
         &ollama_url,
         &lmstudio_url(),
         &llama_url,
         &mlx_url,
+        ollama_cloud,
     )
 }
 
@@ -926,17 +960,18 @@ fn identified_openai_claims_url(targets: &[BenchTarget], candidate_url: &str) ->
     })
 }
 
-fn discover_all_targets_at(
+fn discover_targets_at(
     openai_urls: &[String],
     ollama_url: &str,
     lmstudio_url: &str,
     llama_url: &str,
     mlx_url: &str,
+    ollama_cloud: bool,
 ) -> Vec<BenchTarget> {
     let mut targets = discover_openai_targets(openai_urls);
 
     // Check Ollama
-    if let Ok(models) = list_ollama_models(ollama_url) {
+    if let Ok(models) = list_ollama_models(ollama_url, ollama_cloud) {
         for model in models {
             targets.push(BenchTarget::Ollama {
                 url: ollama_url.to_string(),
@@ -1031,7 +1066,8 @@ fn list_lmstudio_models(base_url: &str) -> Option<Vec<String>> {
     .map(lmstudio_loaded_models)
 }
 
-fn list_ollama_models(base_url: &str) -> Result<Vec<String>, String> {
+/// Tags Ollama lists; `include_cloud` keeps its cloud-hosted models.
+fn list_ollama_models(base_url: &str, include_cloud: bool) -> Result<Vec<String>, String> {
     let url = format!("{}/api/tags", base_url);
     let resp = ureq::get(&url)
         .config()
@@ -1047,10 +1083,17 @@ fn list_ollama_models(base_url: &str) -> Result<Vec<String>, String> {
     #[derive(serde::Deserialize)]
     struct M {
         name: String,
+        #[serde(default)]
+        size: u64,
     }
 
     let tags: Tags = resp.into_body().read_json().map_err(|e| format!("{}", e))?;
-    Ok(tags.models.into_iter().map(|m| m.name).collect())
+    Ok(tags
+        .models
+        .into_iter()
+        .filter(|m| include_cloud || !crate::providers::is_ollama_cloud_model(&m.name, m.size))
+        .map(|m| m.name)
+        .collect())
 }
 
 /// Detect model from a given base URL (OpenAI-compatible /v1/models).
@@ -1216,10 +1259,10 @@ impl BenchResult {
             "  TPS:      {:.1} avg  ({:.1} min / {:.1} max)",
             self.summary.avg_tps, self.summary.min_tps, self.summary.max_tps
         );
-        if let Some(ttft) = self.summary.avg_ttft_ms {
-            println!("  TTFT:     {:.0} ms avg", ttft);
+        if let Some(prompt_eval) = self.summary.avg_ttft_ms {
+            println!("  prompt eval: {:.0} ms avg", prompt_eval);
         } else {
-            println!("  TTFT:     n/a (streaming required)");
+            println!("  prompt eval: n/a");
         }
         println!("  Latency:  {:.0} ms avg", self.summary.avg_total_ms);
         println!(
@@ -1229,8 +1272,8 @@ impl BenchResult {
         println!();
 
         // Per-run breakdown
-        println!("  Run  TPS      TTFT     Latency  Tokens");
-        println!("  ───  ───────  ───────  ───────  ──────");
+        println!("  Run  TPS      prompt eval  Latency  Tokens");
+        println!("  ───  ───────  ───────────  ───────  ──────");
         for (i, run) in self.runs.iter().enumerate() {
             println!("{}", format_run_row(i + 1, run));
         }
@@ -1593,24 +1636,57 @@ mod tests {
         }];
 
         assert_eq!(
-            discover_all_targets_at(
+            discover_targets_at(
                 &openai_urls,
                 &ferrum_url,
                 &ferrum_url,
                 &localhost_url,
-                &ipv6_url
+                &ipv6_url,
+                true
             ),
             expected
         );
         assert_eq!(
-            discover_all_targets_at(
+            discover_targets_at(
                 &openai_urls,
                 &ferrum_url,
                 &ferrum_url,
                 &ipv6_url,
-                &localhost_url
+                &localhost_url,
+                true
             ),
             expected
+        );
+    }
+
+    #[test]
+    fn local_discovery_leaves_out_ollama_cloud_models() {
+        // A cloud model has a `-cloud` tag or no size on disk.
+        let url = serve_fixture(
+            r#"{"models":[
+                {"name":"llama3.1:8b","size":4700000000},
+                {"name":"qwen3-coder:480b-cloud","size":0},
+                {"name":"mystery:latest","size":0}
+            ]}"#,
+        );
+        let none = "http://127.0.0.1:1";
+        let ollama = |model: &str| BenchTarget::Ollama {
+            url: url.clone(),
+            model: model.to_string(),
+        };
+
+        assert_eq!(
+            discover_targets_at(&[], &url, none, none, none, false),
+            vec![ollama("llama3.1:8b")]
+        );
+        // `llmfit bench --all` still lists them.
+        assert_eq!(
+            discover_targets_at(&[], &url, none, none, none, true),
+            vec![
+                ollama("llama3.1:8b"),
+                ollama("qwen3-coder:480b-cloud"),
+                ollama("mystery:latest")
+            ]
         );
     }
 
@@ -1619,7 +1695,7 @@ mod tests {
         let url = serve_fixture(LM_STUDIO_MODELS_FIXTURE);
 
         assert_eq!(
-            discover_all_targets_at(&[], &url, &url, &url, &url),
+            discover_targets_at(&[], &url, &url, &url, &url, true),
             vec![BenchTarget::LmStudio {
                 url: url.clone(),
                 model: "qwen3-1.7b-mlx".to_string(),
@@ -1745,17 +1821,116 @@ mod tests {
 
         assert_eq!(
             format_run_row(1, &missing),
-            "    1     1.3     n/a  222367 ms    300"
+            "    1     1.3           n/a  222367 ms    300"
         );
         assert_eq!(
             format_run_row(2, &present),
-            "    2     1.5   41 ms  206647 ms    300"
+            "    2     1.5         41 ms  206647 ms    300"
         );
     }
 
     // ──────────────────────────────────────────────────────────────────
     // BenchSummary::from_runs
     // ──────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn ollama_prompt_eval_keeps_legacy_json_fields() {
+        let response = r#"{
+            "response":"synthetic output", "done":true,
+            "load_duration":700000000, "prompt_eval_count":8,
+            "prompt_eval_duration":17000000, "eval_count":10,
+            "eval_duration":250000000, "total_duration":1300000000
+        }"#;
+        let (base, requests) = serve_recording_fixture(response);
+        let run = ollama_generate(&format!("{base}/api/generate"), "fixture", "test", 30)
+            .expect("synthetic Ollama response");
+        let request = requests.recv_timeout(Duration::from_secs(1)).unwrap();
+        let request = std::str::from_utf8(&request).unwrap();
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["stream"], false);
+        assert_eq!(run.tps, 40.0);
+        assert_eq!(run.total_ms, 1300.0);
+        assert_eq!(serde_json::to_value(&run).unwrap()["ttft_ms"], 17.0);
+
+        let no_duration = BenchRun {
+            ttft_ms: None,
+            ..run.clone()
+        };
+        let zero_duration = BenchRun {
+            ttft_ms: Some(0.0),
+            ..run.clone()
+        };
+        let summary = BenchSummary::from_runs(&[no_duration, zero_duration, run]);
+        assert_eq!(serde_json::to_value(summary).unwrap()["avg_ttft_ms"], 8.5);
+    }
+
+    #[test]
+    fn quality_generate_uses_the_api_of_the_target() {
+        let request_line = |target: &dyn Fn(String) -> BenchTarget, response| {
+            let (base, requests) = serve_recording_fixture(response);
+            let answer = crate::quality::quality_generate(&target(base), "hi", 8, 0.0)
+                .expect("synthetic response");
+            let request = requests.recv_timeout(Duration::from_secs(1)).unwrap();
+            let request = String::from_utf8(request).unwrap();
+            (request.lines().next().unwrap().to_string(), answer.text)
+        };
+
+        let (line, _) = request_line(
+            &|url| BenchTarget::LmStudio {
+                url,
+                model: "fixture".to_string(),
+            },
+            CHAT_COMPLETION_FIXTURE,
+        );
+        assert_eq!(line, "POST /v1/chat/completions HTTP/1.1");
+
+        let (line, text) = request_line(
+            &|url| BenchTarget::Ollama {
+                url,
+                model: "fixture".to_string(),
+            },
+            r#"{"response":"hello","done":true,"eval_count":1,"eval_duration":1000000}"#,
+        );
+        assert_eq!(line, "POST /api/generate HTTP/1.1");
+        assert_eq!(text, "hello");
+    }
+
+    #[test]
+    fn quality_generate_asks_only_llamacpp_for_non_thinking_answers() {
+        let request_body = |target: &dyn Fn(String) -> BenchTarget| {
+            let (base, requests) = serve_recording_fixture(CHAT_COMPLETION_FIXTURE);
+            crate::quality::quality_generate(&target(base), "hi", 8, 0.0)
+                .expect("synthetic response");
+            let request = requests.recv_timeout(Duration::from_secs(1)).unwrap();
+            let request = String::from_utf8(request).unwrap();
+            let (_, body) = request.split_once("\r\n\r\n").unwrap();
+            serde_json::from_str::<serde_json::Value>(body).unwrap()
+        };
+
+        let body = request_body(&|url| BenchTarget::LlamaCpp {
+            url,
+            model: "fixture".to_string(),
+        });
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+
+        let body = request_body(&|url| BenchTarget::LmStudio {
+            url,
+            model: "fixture".to_string(),
+        });
+        assert!(body.get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn openai_compatible_prompt_eval_is_still_null() {
+        let base = serve_fixture(CHAT_COMPLETION_FIXTURE);
+        let run = openai_chat(&base, None, "fixture", "test", 30).expect("synthetic chat response");
+        let json = serde_json::to_value(&run).unwrap();
+        assert_eq!(json.get("ttft_ms"), Some(&serde_json::Value::Null));
+        let summary = BenchSummary::from_runs(&[run]);
+        let json = serde_json::to_value(summary).unwrap();
+        assert_eq!(json.get("avg_ttft_ms"), Some(&serde_json::Value::Null));
+    }
 
     #[test]
     fn ollama_tps_ignores_degenerate_native_timing() {

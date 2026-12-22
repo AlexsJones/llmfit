@@ -2,7 +2,7 @@ use llmfit_core::fit::{
     CalcConfig, FitLevel, InferenceRuntime, ModelFit, SortColumn, rank_models_by_fit_opts_col,
 };
 use llmfit_core::hardware::{GpuBackend, SystemSpecs};
-use llmfit_core::models::{LlmModel, ModelDatabase, UseCase};
+use llmfit_core::models::{KvQuant, LlmModel, ModelDatabase, UseCase};
 use llmfit_core::plan::{PlanRequest, estimate_model_plan_with_config};
 use llmfit_core::providers::{
     DockerModelRunnerProvider, LlamaCppProvider, LmStudioProvider, MlxProvider, ModelProvider,
@@ -51,6 +51,46 @@ pub struct PlanHardwareParams {
     pub quant: Option<String>,
     /// Target tokens per second
     pub target_tps: Option<f64>,
+    /// KV cache quantization: fp16, fp8, q8_0, q4_0, tq (default: fp16)
+    pub kv_quant: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct EstimateConcurrencyParams {
+    /// Model name to estimate for
+    pub model: String,
+    /// Quantization level (default: the best quant that fits)
+    pub quant: Option<String>,
+    /// KV cache quantization: fp16, fp8, q8_0, q4_0, tq (default: fp16)
+    pub kv_quant: Option<String>,
+    /// Context length per session (default: a ladder of common lengths)
+    pub context: Option<u32>,
+    /// Number of concurrent users to find the largest context for
+    pub users: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct EstimateStorageParams {
+    /// Number of distinct runnable models to keep (default: 3)
+    pub keep: Option<usize>,
+    /// Which models to keep: score (highest-ranked, default) or largest
+    pub selection: Option<String>,
+    /// Space for OS, apps and other files, e.g. 100G or 1TiB (default: 100G)
+    pub os_reserve: Option<String>,
+    /// Extra download space: auto (the largest selected model, default) or a size; 0 disables it
+    pub scratch: Option<String>,
+    /// Percentage of the suggested SSD capacity to keep free, 0-99 (default: 15)
+    pub headroom: Option<u8>,
+    /// Select only Perfect fits (default: Perfect, Good and Marginal)
+    pub perfect: Option<bool>,
+    /// Only models whose name, provider or parameter size match every word
+    pub search: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct GetModelInfoParams {
+    /// Model name, or a part of it that matches only one model
+    pub model: String,
 }
 
 // --- Tool output types ---
@@ -121,13 +161,17 @@ impl LlmfitMcpServer {
         name = "recommend_models",
         description = "Recommend LLM models that fit this system's hardware, with optional filtering by use case, fit level, runtime, and license"
     )]
-    async fn recommend_models(&self, params: Parameters<RecommendModelsParams>) -> String {
+    async fn recommend_models(
+        &self,
+        params: Parameters<RecommendModelsParams>,
+    ) -> Result<String, String> {
         let params = params.0;
+        let error = |message: String| serde_json::json!({ "error": message }).to_string();
         let limit = params.limit.unwrap_or(10);
-        let sort_column = parse_sort(params.sort.as_deref());
-        let min_fit = parse_min_fit(params.min_fit.as_deref());
-        let runtime_filter = parse_runtime(params.runtime.as_deref());
-        let use_case_filter = parse_use_case(params.use_case.as_deref());
+        let sort_column = parse_sort(params.sort.as_deref()).map_err(error)?;
+        let min_fit = parse_min_fit(params.min_fit.as_deref()).map_err(error)?;
+        let runtime_filter = parse_runtime(params.runtime.as_deref()).map_err(error)?;
+        let use_case_filter = parse_use_case(params.use_case.as_deref()).map_err(error)?;
 
         let mut fits = self.analyze_all();
 
@@ -158,7 +202,7 @@ impl LlmfitMcpServer {
             "returned_models": ranked.len(),
             "models": ranked.iter().map(serve_shared::fit_to_json).collect::<Vec<_>>(),
         });
-        serde_json::to_string_pretty(&result).unwrap_or_default()
+        Ok(serde_json::to_string_pretty(&result).unwrap_or_default())
     }
 
     /// Search for models by name, provider, or use case
@@ -226,11 +270,21 @@ impl LlmfitMcpServer {
             .to_string());
         };
 
+        let kv_quant = match params.kv_quant.as_deref() {
+            Some(s) => Some(KvQuant::parse(s).ok_or_else(|| {
+                serde_json::json!({
+                    "error": format!("Unsupported kv_quant '{s}'. Valid: fp16, fp8, q8_0, q4_0, tq")
+                })
+                .to_string()
+            })?),
+            None => None,
+        };
+
         let request = PlanRequest {
             context: params.context.unwrap_or(8192),
             quant: params.quant,
             target_tps: params.target_tps,
-            kv_quant: None,
+            kv_quant,
         };
 
         let config = self.calc_config.clone().unwrap_or_default();
@@ -240,6 +294,130 @@ impl LlmfitMcpServer {
             }
             Err(e) => Err(serde_json::json!({ "error": e }).to_string()),
         }
+    }
+
+    /// Estimate how many concurrent sessions a model can serve on this hardware
+    #[tool(
+        name = "estimate_concurrency",
+        description = "Estimate how many concurrent sessions of a model fit on this hardware at each context length, or the largest context for a number of users"
+    )]
+    async fn estimate_concurrency(
+        &self,
+        params: Parameters<EstimateConcurrencyParams>,
+    ) -> Result<String, String> {
+        let params = params.0;
+        let error = |message: String| serde_json::json!({ "error": message }).to_string();
+        if let Some(q) = params.quant.as_deref()
+            && !llmfit_core::models::quant_is_recognized(q)
+        {
+            return Err(error(format!(
+                "unrecognized quant '{q}': expected a known label such as Q4_K_M, Q6_K, Q8_0, or mlx-4bit"
+            )));
+        }
+        if params.context == Some(0) || params.users == Some(0) {
+            return Err(error(
+                "context and users must be positive integers".to_string(),
+            ));
+        }
+        let kv = match params.kv_quant.as_deref() {
+            Some(s) => KvQuant::parse(s).ok_or_else(|| {
+                error(format!(
+                    "Unsupported kv_quant '{s}'. Valid: fp16, fp8, q8_0, q4_0, tq"
+                ))
+            })?,
+            None => KvQuant::Fp16,
+        };
+        let Some(model) = self
+            .models
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(&params.model))
+        else {
+            return Err(error(format!("model '{}' not found", params.model)));
+        };
+
+        let fit = llmfit_core::analysis::analyze_with_optional_config(
+            model,
+            &self.specs,
+            self.context_limit,
+            self.calc_config.as_ref(),
+        );
+        let quant = params.quant.unwrap_or_else(|| fit.best_quant.clone());
+        let contexts: Vec<u32> = match params.context {
+            Some(c) => vec![c],
+            None => llmfit_core::concurrency::DEFAULT_CONTEXT_LADDER.to_vec(),
+        };
+        let estimate = llmfit_core::concurrency::estimate_fit_concurrency(
+            &fit,
+            &self.specs,
+            &quant,
+            kv,
+            &contexts,
+            self.context_limit,
+        );
+
+        let result = serde_json::json!({
+            "model": fit.model.name,
+            "run_mode": serve_shared::run_mode_code(fit.run_mode),
+            "fit_level": serve_shared::fit_level_code(fit.fit_level),
+            "target_users": params.users,
+            "max_context_for_target": params.users.and_then(|u| estimate.max_context_for(u)),
+            "estimate": estimate,
+        });
+        Ok(serde_json::to_string_pretty(&result).unwrap_or_default())
+    }
+
+    /// Estimate the disk needed to keep a library of runnable models
+    #[tool(
+        name = "estimate_storage",
+        description = "Estimate the SSD size needed to keep a library of models that run on this hardware, at their selected quants"
+    )]
+    async fn estimate_storage(
+        &self,
+        params: Parameters<EstimateStorageParams>,
+    ) -> Result<String, String> {
+        let params = params.0;
+        let error = |message: String| serde_json::json!({ "error": message }).to_string();
+        let request = serve_shared::storage_request(
+            params.keep,
+            params.selection.as_deref(),
+            params.os_reserve.as_deref(),
+            params.scratch.as_deref(),
+            params.headroom,
+            params.perfect,
+        )
+        .map_err(error)?;
+        let mut fits = self.analyze_all();
+        match params.search.as_deref().map(str::trim) {
+            Some("") => return Err(error("search must not be empty".to_string())),
+            Some(search) => serve_shared::retain_catalog_search(&mut fits, search),
+            None => {}
+        }
+        let estimate = llmfit_core::storage::estimate_storage(fits, &request).map_err(error)?;
+
+        let result = serde_json::json!({
+            "system": serve_shared::system_json(&self.specs),
+            "storage": estimate,
+        });
+        Ok(serde_json::to_string_pretty(&result).unwrap_or_default())
+    }
+
+    /// Get one model's details and how it fits this hardware
+    #[tool(
+        name = "get_model_info",
+        description = "Get one model's details and how it fits this hardware (memory, best quant, run mode, speed, score), by name or a part of it that matches only one model"
+    )]
+    async fn get_model_info(
+        &self,
+        params: Parameters<GetModelInfoParams>,
+    ) -> Result<String, String> {
+        let mut fits = self.analyze_all();
+        let idx = crate::find_fit_index_by_selector(&fits, &params.0.model)
+            .map_err(|e| serde_json::json!({ "error": e }).to_string())?;
+        let result = serde_json::json!({
+            "system": serve_shared::system_json(&self.specs),
+            "models": [serve_shared::fit_to_json(&fits.swap_remove(idx))],
+        });
+        Ok(serde_json::to_string_pretty(&result).unwrap_or_default())
     }
 
     /// Check which inference runtimes are installed and available
@@ -420,47 +598,68 @@ pub fn run_mcp_server(
 
 // --- Helper parsers ---
 
-fn parse_sort(raw: Option<&str>) -> SortColumn {
-    match raw.unwrap_or("score").trim().to_lowercase().as_str() {
-        "tps" | "tokens" | "throughput" => SortColumn::Tps,
-        "params" | "parameters" => SortColumn::Params,
-        "mem" | "memory" | "mem_pct" => SortColumn::MemPct,
-        "ctx" | "context" => SortColumn::Ctx,
-        "date" | "release" => SortColumn::ReleaseDate,
-        "use" | "use_case" => SortColumn::UseCase,
-        _ => SortColumn::Score,
+fn parse_sort(raw: Option<&str>) -> Result<SortColumn, String> {
+    let Some(raw) = raw else {
+        return Ok(SortColumn::Score);
+    };
+    match raw.trim().to_lowercase().as_str() {
+        "score" => Ok(SortColumn::Score),
+        "tps" | "tokens" | "throughput" => Ok(SortColumn::Tps),
+        "params" | "parameters" => Ok(SortColumn::Params),
+        "mem" | "memory" | "mem_pct" => Ok(SortColumn::MemPct),
+        "ctx" | "context" => Ok(SortColumn::Ctx),
+        "date" | "release" => Ok(SortColumn::ReleaseDate),
+        "use" | "use_case" => Ok(SortColumn::UseCase),
+        _ => Err(format!(
+            "invalid sort '{raw}': use score, tps, params, mem, ctx, date or use_case"
+        )),
     }
 }
 
-fn parse_min_fit(raw: Option<&str>) -> Option<FitLevel> {
-    raw.map(|s| match s.trim().to_lowercase().as_str() {
-        "perfect" => FitLevel::Perfect,
-        "good" => FitLevel::Good,
-        "marginal" => FitLevel::Marginal,
-        _ => FitLevel::Marginal,
-    })
+fn parse_min_fit(raw: Option<&str>) -> Result<Option<FitLevel>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match raw.trim().to_lowercase().as_str() {
+        "perfect" => Ok(Some(FitLevel::Perfect)),
+        "good" => Ok(Some(FitLevel::Good)),
+        "marginal" => Ok(Some(FitLevel::Marginal)),
+        _ => Err(format!(
+            "invalid min_fit '{raw}': use perfect, good or marginal"
+        )),
+    }
 }
 
-fn parse_runtime(raw: Option<&str>) -> Option<InferenceRuntime> {
-    raw.and_then(|s| match s.trim().to_lowercase().as_str() {
-        "mlx" => Some(InferenceRuntime::Mlx),
-        "llamacpp" | "llama.cpp" | "llama_cpp" => Some(InferenceRuntime::LlamaCpp),
-        "vllm" => Some(InferenceRuntime::Vllm),
-        "bitnetcpp" | "bitnet.cpp" | "bitnet" => Some(InferenceRuntime::BitNet),
-        _ => None,
-    })
+fn parse_runtime(raw: Option<&str>) -> Result<Option<InferenceRuntime>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match raw.trim().to_lowercase().as_str() {
+        "mlx" => Ok(Some(InferenceRuntime::Mlx)),
+        "llamacpp" | "llama.cpp" | "llama_cpp" => Ok(Some(InferenceRuntime::LlamaCpp)),
+        "vllm" => Ok(Some(InferenceRuntime::Vllm)),
+        "bitnetcpp" | "bitnet.cpp" | "bitnet" => Ok(Some(InferenceRuntime::BitNet)),
+        _ => Err(format!(
+            "invalid runtime '{raw}': use mlx, llamacpp, vllm or bitnetcpp"
+        )),
+    }
 }
 
-fn parse_use_case(raw: Option<&str>) -> Option<UseCase> {
-    raw.and_then(|s| match s.trim().to_lowercase().as_str() {
-        "coding" | "code" => Some(UseCase::Coding),
-        "reasoning" | "reason" => Some(UseCase::Reasoning),
-        "chat" => Some(UseCase::Chat),
-        "multimodal" | "vision" => Some(UseCase::Multimodal),
-        "embedding" | "embed" => Some(UseCase::Embedding),
-        "general" => Some(UseCase::General),
-        _ => None,
-    })
+fn parse_use_case(raw: Option<&str>) -> Result<Option<UseCase>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match raw.trim().to_lowercase().as_str() {
+        "coding" | "code" => Ok(Some(UseCase::Coding)),
+        "reasoning" | "reason" => Ok(Some(UseCase::Reasoning)),
+        "chat" => Ok(Some(UseCase::Chat)),
+        "multimodal" | "vision" => Ok(Some(UseCase::Multimodal)),
+        "embedding" | "embed" => Ok(Some(UseCase::Embedding)),
+        "general" => Ok(Some(UseCase::General)),
+        _ => Err(format!(
+            "invalid use_case '{raw}': use general, coding, reasoning, chat, multimodal or embedding"
+        )),
+    }
 }
 
 fn fit_at_least(actual: FitLevel, minimum: FitLevel) -> bool {
@@ -502,6 +701,7 @@ mod tests {
             context: Some(8192),
             quant: Some("q8_0".to_string()),
             target_tps: None,
+            kv_quant: None,
         })));
         let json: Value = serde_json::from_str(&output.expect("plan")).expect("plan JSON");
         assert_eq!(json["quantization"], "Q8_0");
@@ -529,6 +729,7 @@ mod tests {
                 context,
                 quant: quant.map(str::to_string),
                 target_tps: None,
+                kv_quant: None,
             })))
         };
         for result in [
@@ -539,6 +740,149 @@ mod tests {
             let err = result.clone().expect_err("plan should fail");
             let json: Value = serde_json::from_str(&err).expect("error JSON");
             assert!(json["error"].is_string(), "{json}");
+            let call = result.into_call_tool_result().expect("tool result");
+            assert!(matches!(call, CallToolResponse::Complete(r) if r.is_error == Some(true)));
+        }
+    }
+
+    #[test]
+    fn plan_hardware_accepts_kv_quant_and_reports_tool_errors() {
+        let server = server_with(unified_specs(), None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let plan = |kv_quant: Option<&str>| {
+            runtime.block_on(server.plan_hardware(Parameters(PlanHardwareParams {
+                model: "openai/gpt-oss-120b".to_string(),
+                context: Some(8192),
+                quant: Some("q8_0".to_string()),
+                target_tps: None,
+                kv_quant: kv_quant.map(str::to_string),
+            })))
+        };
+
+        let default_json: Value =
+            serde_json::from_str(&plan(None).expect("default plan")).expect("plan JSON");
+        let q8_json: Value =
+            serde_json::from_str(&plan(Some("q8_0")).expect("q8_0 plan")).expect("plan JSON");
+        assert_eq!(q8_json["kv_quant"], "q8_0");
+        let default_ram = default_json["minimum"]["ram_gb"]
+            .as_f64()
+            .expect("numeric default ram");
+        let q8_ram = q8_json["minimum"]["ram_gb"]
+            .as_f64()
+            .expect("numeric q8_0 ram");
+        assert!(
+            q8_ram < default_ram,
+            "q8_0 ram {q8_ram} should be smaller than fp16 ram {default_ram}"
+        );
+
+        let result = plan(Some("bogus"));
+        let err = result.clone().expect_err("bogus kv_quant should fail");
+        let json: Value = serde_json::from_str(&err).expect("error JSON");
+        assert!(
+            json["error"].as_str().is_some_and(|e| e.contains("bogus")),
+            "{json}"
+        );
+        let call = result.into_call_tool_result().expect("tool result");
+        assert!(matches!(call, CallToolResponse::Complete(r) if r.is_error == Some(true)));
+    }
+
+    #[test]
+    fn recommend_rejects_unknown_filters_as_tool_errors() {
+        let server = server_with(unified_specs(), None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let recommend = |field: &str, value: &str| {
+            let mut params = RecommendModelsParams {
+                limit: None,
+                use_case: None,
+                min_fit: None,
+                runtime: None,
+                license: None,
+                sort: None,
+            };
+            let slot = match field {
+                "use_case" => &mut params.use_case,
+                "min_fit" => &mut params.min_fit,
+                "runtime" => &mut params.runtime,
+                _ => &mut params.sort,
+            };
+            *slot = Some(value.to_string());
+            runtime.block_on(server.recommend_models(Parameters(params)))
+        };
+        for (field, value) in [
+            ("use_case", "cooking"),
+            ("min_fit", "excellent"),
+            ("runtime", "ollama"),
+            ("sort", "name"),
+        ] {
+            let result = recommend(field, value);
+            let err = result.clone().expect_err(field);
+            let json: Value = serde_json::from_str(&err).expect("error JSON");
+            assert!(
+                json["error"].as_str().is_some_and(|e| e.contains(value)),
+                "{json}"
+            );
+            let call = result.into_call_tool_result().expect("tool result");
+            assert!(matches!(call, CallToolResponse::Complete(r) if r.is_error == Some(true)));
+        }
+        for (field, value) in [
+            ("use_case", "Coding"),
+            ("min_fit", "good"),
+            ("runtime", "llama.cpp"),
+            ("sort", "tps"),
+        ] {
+            recommend(field, value).expect(field);
+        }
+    }
+
+    #[test]
+    fn estimate_storage_matches_the_storage_estimate_and_reports_tool_errors() {
+        let server = server_with(unified_specs(), None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let estimate = |keep: Option<usize>,
+                        selection: Option<&str>,
+                        os_reserve: Option<&str>,
+                        search: Option<&str>| {
+            runtime.block_on(server.estimate_storage(Parameters(EstimateStorageParams {
+                keep,
+                selection: selection.map(str::to_string),
+                os_reserve: os_reserve.map(str::to_string),
+                scratch: Some("0".to_string()),
+                headroom: Some(10),
+                perfect: None,
+                search: search.map(str::to_string),
+            })))
+        };
+
+        let output = estimate(Some(2), None, Some("50G"), None).expect("estimate");
+        let json: Value = serde_json::from_str(&output).expect("estimate JSON");
+        let request =
+            serve_shared::storage_request(Some(2), None, Some("50G"), Some("0"), Some(10), None)
+                .expect("request");
+        let expected =
+            llmfit_core::storage::estimate_storage(server.analyze_all(), &request).expect("core");
+        // Parse both sides so floats take the same JSON round trip.
+        let expected_json = serde_json::to_string(&expected).expect("core JSON");
+        let expected: Value = serde_json::from_str(&expected_json).expect("core JSON");
+        assert_eq!(json["storage"], expected);
+        assert_eq!(json["storage"]["keep_requested"], 2);
+        assert_eq!(json["storage"]["os_reserve_gb"], 50.0);
+        assert!(json["system"].is_object());
+
+        for result in [
+            estimate(Some(0), None, None, None),
+            estimate(None, Some("smallest"), None, None),
+            estimate(None, None, Some("lots"), None),
+            estimate(None, None, None, Some("  ")),
+        ] {
             let call = result.into_call_tool_result().expect("tool result");
             assert!(matches!(call, CallToolResponse::Complete(r) if r.is_error == Some(true)));
         }
@@ -573,6 +917,7 @@ mod tests {
             gpus: vec![],
             cluster_mode: false,
             cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
         }
     }
 
@@ -677,6 +1022,86 @@ mod tests {
         assert_eq!(models[0].name, "model-x");
     }
 
+    #[tokio::test]
+    async fn cluster_concurrency_includes_kv_copies_in_the_user_limit() {
+        let specs = SystemSpecs {
+            cluster_mode: true,
+            cluster_node_count: 1,
+            cluster_node_gpu_counts: vec![4],
+            gpu_count: 4,
+            gpu_vram_gb: Some(24.0),
+            total_gpu_vram_gb: Some(96.0),
+            unified_memory: false,
+            ..unified_specs()
+        };
+        let output = server_with(specs, None)
+            .estimate_concurrency(Parameters(EstimateConcurrencyParams {
+                model: "Qwen/Qwen3.5-35B-A3B-GPTQ-Int4".to_string(),
+                quant: None,
+                kv_quant: None,
+                context: None,
+                users: Some(40),
+            }))
+            .await
+            .expect("estimate");
+        let json: Value = serde_json::from_str(&output).unwrap();
+        // Two KV heads on four ranks cost 2.5 GiB per session, not 1.25.
+        let ladder = json["estimate"]["ladder"].as_array().unwrap();
+        let slot = ladder
+            .iter()
+            .find(|s| s["requested_context"] == 65536)
+            .unwrap();
+        assert_eq!(slot["per_session_kv_gb"], 2.5);
+        assert_eq!(json["max_context_for_target"], 32768);
+    }
+
+    #[test]
+    fn estimate_concurrency_reports_the_ladder_and_tool_errors() {
+        let server = server_with(unified_specs(), None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let estimate = |model: &str, kv_quant: Option<&str>, context: Option<u32>| {
+            runtime.block_on(
+                server.estimate_concurrency(Parameters(EstimateConcurrencyParams {
+                    model: model.to_string(),
+                    quant: None,
+                    kv_quant: kv_quant.map(str::to_string),
+                    context,
+                    users: Some(4),
+                })),
+            )
+        };
+
+        let output = estimate("openai/gpt-oss-120b", None, None).expect("estimate");
+        let json: Value = serde_json::from_str(&output).expect("estimate JSON");
+        assert_eq!(json["model"], "openai/gpt-oss-120b");
+        assert_eq!(json["target_users"], 4);
+        assert!(json["run_mode"].is_string());
+        let ladder = json["estimate"]["ladder"].as_array().expect("ladder");
+        assert_eq!(
+            ladder.len(),
+            llmfit_core::concurrency::DEFAULT_CONTEXT_LADDER.len()
+        );
+        let best_for_four = ladder
+            .iter()
+            .filter(|s| s["max_sessions"].as_u64().unwrap() >= 4)
+            .filter_map(|s| s["effective_context"].as_u64())
+            .max()
+            .expect("a context that fits 4 users");
+        assert_eq!(json["max_context_for_target"], best_for_four);
+
+        for result in [
+            estimate("no/such-model", None, None),
+            estimate("openai/gpt-oss-120b", Some("int3"), None),
+            estimate("openai/gpt-oss-120b", None, Some(0)),
+        ] {
+            let call = result.into_call_tool_result().expect("tool result");
+            assert!(matches!(call, CallToolResponse::Complete(r) if r.is_error == Some(true)));
+        }
+    }
+
     #[test]
     fn search_models_matches_every_word() {
         let server = server_with(unified_specs(), None);
@@ -695,6 +1120,38 @@ mod tests {
             let fields =
                 format!("{} {} {}", m["name"], m["provider"], m["parameter_count"]).to_lowercase();
             assert!(fields.contains("qwen") && fields.contains("7b"), "{fields}");
+        }
+    }
+
+    #[test]
+    fn get_model_info_returns_the_ranked_fit_and_reports_tool_errors() {
+        let server = server_with(unified_specs(), None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let info = |model: &str| {
+            runtime.block_on(server.get_model_info(Parameters(GetModelInfoParams {
+                model: model.to_string(),
+            })))
+        };
+
+        let expected = server
+            .analyze_all()
+            .into_iter()
+            .find(|f| f.model.name == "openai/gpt-oss-120b")
+            .expect("fixture model");
+        let json: Value =
+            serde_json::from_str(&info("OpenAI/GPT-OSS-120B").expect("info")).expect("info JSON");
+        assert_eq!(
+            json["models"],
+            serde_json::json!([serve_shared::fit_to_json(&expected)])
+        );
+        assert_eq!(json["system"], serve_shared::system_json(&server.specs));
+
+        for result in [info("no/such-model"), info("qwen"), info(" ")] {
+            let call = result.into_call_tool_result().expect("tool result");
+            assert!(matches!(call, CallToolResponse::Complete(r) if r.is_error == Some(true)));
         }
     }
 }

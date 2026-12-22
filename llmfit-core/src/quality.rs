@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 // HTTP response types are defined once in bench.rs and shared here to prevent
 // the two modules from silently diverging if fields are added or changed.
-use crate::bench::{ChatCompletionResponse, ChatUsage, OllamaGenResponse};
+use crate::bench::{BenchTarget, ChatCompletionResponse, OllamaGenResponse};
 
 // ── Types ──────────────────────────────────────────────────────────
 
@@ -248,21 +248,37 @@ pub fn quality_ollama_generate(
     })
 }
 
-fn quality_openai_chat(
-    url: &str,
-    api_key: Option<&str>,
+fn openai_request_body(
+    provider: &str,
     model: &str,
     prompt: &str,
     max_tokens: u32,
     temperature: f64,
-) -> Result<InferenceResponse, String> {
-    let body = serde_json::json!({
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": temperature,
         "stream": false,
     });
+    // Ask llama.cpp to reserve the token budget for the answer, like Ollama.
+    if matches!(provider, "llama.cpp" | "llamacpp" | "llama-server") {
+        body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
+    }
+    body
+}
+
+fn quality_openai_chat(
+    url: &str,
+    api_key: Option<&str>,
+    provider: &str,
+    model: &str,
+    prompt: &str,
+    max_tokens: u32,
+    temperature: f64,
+) -> Result<InferenceResponse, String> {
+    let body = openai_request_body(provider, model, prompt, max_tokens, temperature);
 
     let start = Instant::now();
     let mut req = ureq::post(url)
@@ -283,19 +299,31 @@ fn quality_openai_chat(
         .read_json()
         .map_err(|e| format!("JSON parse error: {}", e))?;
 
-    let usage = completion.usage.unwrap_or(ChatUsage {
-        prompt_tokens: 0,
-        completion_tokens: 0,
-    });
+    openai_quality_response(completion, wall_time, max_tokens)
+}
 
-    let text = completion
-        .choices
-        .first()
+fn openai_quality_response(
+    completion: ChatCompletionResponse,
+    wall_time: Duration,
+    max_tokens: u32,
+) -> Result<InferenceResponse, String> {
+    let tokens = completion.usage.map(|usage| usage.completion_tokens);
+    let choice = completion.choices.first();
+    let text = choice
         .and_then(|c| c.message.as_ref())
         .and_then(|m| m.content.clone())
         .unwrap_or_default();
 
-    let eval_count = usage.completion_tokens as u64;
+    let finish_reason = choice.and_then(|c| c.finish_reason.as_deref());
+    if text.trim().is_empty()
+        && (finish_reason == Some("length") || tokens.is_some_and(|n| n >= max_tokens && n > 0))
+    {
+        return Err(format!(
+            "Empty response at token limit (max_tokens={max_tokens})"
+        ));
+    }
+
+    let eval_count = u64::from(tokens.unwrap_or_default());
     let tok_per_sec = if eval_count > 0 && wall_time.as_secs_f64() > 0.0 {
         eval_count as f64 / wall_time.as_secs_f64()
     } else {
@@ -312,6 +340,38 @@ fn quality_openai_chat(
 }
 
 // ── Public benchmark entry points ──────────────────────────────────
+
+/// Run one prompt against a discovered target, through the API its provider
+/// serves.
+pub fn quality_generate(
+    target: &BenchTarget,
+    prompt: &str,
+    max_tokens: u32,
+    temperature: f64,
+) -> Result<InferenceResponse, String> {
+    let (base_url, model, api_key) = match target {
+        BenchTarget::Ollama { url, model } => {
+            let url = format!("{}/api/generate", url.trim_end_matches('/'));
+            return quality_ollama_generate(&url, model, prompt, max_tokens, temperature);
+        }
+        BenchTarget::VLlm { url, model }
+        | BenchTarget::Ferrum { url, model }
+        | BenchTarget::Mlx { url, model }
+        | BenchTarget::LlamaCpp { url, model }
+        | BenchTarget::OpenAiCompat { url, model, .. } => (url, model, None),
+        BenchTarget::LmStudio { url, model } => (url, model, crate::providers::lmstudio_api_key()),
+    };
+    let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
+    quality_openai_chat(
+        &url,
+        api_key.as_deref(),
+        target.provider(),
+        model,
+        prompt,
+        max_tokens,
+        temperature,
+    )
+}
 
 /// Run quality benchmarks against an Ollama endpoint.
 ///
@@ -337,7 +397,8 @@ pub fn bench_quality_ollama(
     )
 }
 
-/// Run quality benchmarks against an OpenAI-compatible endpoint (vLLM, MLX).
+/// Run quality benchmarks against an OpenAI-compatible endpoint.
+/// For `llama.cpp`, ask templates that support `enable_thinking` to disable it.
 pub fn bench_quality_openai_compat(
     base_url: &str,
     api_key: Option<&str>,
@@ -348,16 +409,21 @@ pub fn bench_quality_openai_compat(
 ) -> Result<ModelQualityResult, String> {
     let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
 
-    // Warmup
-    let _ = quality_openai_chat(&url, api_key, model, "Say hello.", 64, 0.3);
+    let chat = |prompt: &str, max_tokens, temperature| {
+        quality_openai_chat(
+            &url,
+            api_key,
+            provider,
+            model,
+            prompt,
+            max_tokens,
+            temperature,
+        )
+    };
 
-    run_all_tests(
-        model,
-        provider,
-        config,
-        role_filter,
-        |prompt, max_tok, temp| quality_openai_chat(&url, api_key, model, prompt, max_tok, temp),
-    )
+    // Warmup
+    let _ = chat("Say hello.", 64, 0.3);
+    run_all_tests(model, provider, config, role_filter, chat)
 }
 
 /// Shared test runner used by both Ollama and OpenAI-compat paths.
@@ -377,7 +443,9 @@ where
     for (role_name, role_def) in &config.roles {
         // Skip roles not in the filter (if a filter is set)
         if let Some(filter) = role_filter
-            && !filter.iter().any(|f| f == role_name)
+            && !filter
+                .iter()
+                .any(|f| f.to_lowercase() == role_name.to_lowercase())
         {
             continue;
         }
@@ -735,6 +803,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_chat_at_token_limit_is_a_failed_quality_test() {
+        let config = load_quality_config(
+            r#"
+roles:
+  general:
+    description: Arithmetic
+    tests:
+      - {name: empty, prompt: "1+1", max_tokens: 256}
+      - name: wrong
+        prompt: "2+2"
+        max_tokens: 256
+        rules: [{pattern: "4", weight: 10}]
+"#,
+        )
+        .expect("quality config");
+        let result = run_all_tests("model", "llama.cpp", &config, None, |prompt, limit, _| {
+            let content = if prompt == "1+1" { "" } else { "5" };
+            let completion = serde_json::from_value(serde_json::json!({
+                "choices": [{"message": {"content": content}, "finish_reason": "length"}],
+                "usage": {"completion_tokens": 256}
+            }))
+            .expect("chat completion");
+            openai_quality_response(completion, Duration::from_secs(8), limit)
+        })
+        .expect("benchmark results");
+
+        let tests = serde_json::to_value(&result.test_results).expect("JSON test results");
+        assert_eq!(
+            tests[0]["error"],
+            "Empty response at token limit (max_tokens=256)"
+        );
+        assert_eq!(tests[0]["composite"], 0.0);
+        assert!(tests[1]["error"].is_null());
+        assert_eq!(tests[1]["quality"], 0.0);
+        assert_eq!(tests[1]["response_preview"], "5");
+        assert_eq!(result.roles[0].test_count, 2);
+        assert_eq!(result.overall_speed, 16.0);
+        assert_eq!(result.overall_composite, 1.7);
+    }
+
+    #[test]
+    fn empty_chat_can_signal_the_limit_by_usage_or_finish_reason() {
+        for response in [
+            serde_json::json!({"choices": [{"message": {"content": " "}}], "usage": {"completion_tokens": 256}}),
+            serde_json::json!({"choices": [{"message": {"content": null}, "finish_reason": "length"}]}),
+        ] {
+            let completion = serde_json::from_value(response).expect("chat completion");
+            assert!(openai_quality_response(completion, Duration::ZERO, 256).is_err());
+        }
+    }
+
+    #[test]
     fn test_evaluate_response_basic_match() {
         let rules = vec![
             ScoringRule {
@@ -809,6 +929,19 @@ mod tests {
     }
 
     #[test]
+    fn only_llama_cpp_quality_requests_disable_template_thinking() {
+        let request = |provider| openai_request_body(provider, "demo", "Return JSON", 128, 0.3);
+        for provider in ["llama.cpp", "llamacpp", "llama-server"] {
+            let body = request(provider);
+            assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        }
+
+        for provider in ["vLLM", "MLX", "Ferrum", "LM Studio"] {
+            assert!(request(provider).get("chat_template_kwargs").is_none());
+        }
+    }
+
+    #[test]
     fn empty_quality_response_does_not_match_scoring_rules() {
         let rules = vec![ScoringRule {
             pattern: "expected answer".to_string(),
@@ -863,6 +996,26 @@ roles:
             "default config should have 'general' role"
         );
         assert_eq!(config.rubric_version, 2);
+    }
+
+    #[test]
+    fn quality_role_filter_does_not_skip_differently_cased_roles() {
+        for (role, filter) in [("general", "GENERAL"), ("General", "general")] {
+            let mut config = default_quality_config();
+            let general = config.roles.remove("general").expect("general role");
+            let tests = general.tests.len();
+            config.roles.insert(role.to_string(), general);
+            let filter = vec![filter.to_string()];
+
+            // An invalid URL fails before I/O; selected tests must still be reported.
+            let result = bench_quality_ollama("://invalid", "test-model", &config, Some(&filter))
+                .expect("quality results");
+            assert_eq!(
+                result.test_results.len(),
+                tests,
+                "role {role}, filter {filter:?}"
+            );
+        }
     }
 
     #[test]

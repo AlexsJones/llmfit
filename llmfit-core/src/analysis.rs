@@ -65,7 +65,8 @@ impl InstalledIndex {
         std::thread::scope(|s| {
             let ollama = s.spawn(|| {
                 let p = OllamaProvider::new();
-                p.installed_models_counted()
+                let snapshot = p.installed_snapshot();
+                (snapshot.matching_names, snapshot.count)
             });
             let mlx = s.spawn(|| MlxProvider::new().installed_models());
             let llamacpp = s.spawn(|| {
@@ -325,10 +326,15 @@ pub fn annotate_measured(fits: &mut [ModelFit], specs: &SystemSpecs) {
     for fit in fits.iter_mut() {
         let name = fit.model.name.as_str();
         // `set_measured_tps` drops it for a refused cluster layout.
+        let layout = fit.serving_layout();
         let measured = local_index
             .as_ref()
-            .and_then(|idx| idx.lookup(name))
-            .or_else(|| community_index.as_ref().and_then(|idx| idx.lookup(name)))
+            .and_then(|idx| idx.lookup(name, layout))
+            .or_else(|| {
+                community_index
+                    .as_ref()
+                    .and_then(|idx| idx.lookup(name, layout))
+            })
             .or_else(|| {
                 measured_index
                     .as_ref()
@@ -338,6 +344,25 @@ pub fn annotate_measured(fits: &mut [ModelFit], specs: &SystemSpecs) {
         fit.refresh_estimate_confidence();
     }
     apply_local_calibration(fits);
+}
+
+/// The measured throughput for one fit, from the same sources in the same
+/// order as [`annotate_measured`]. For surfaces that analyze a single model
+/// (`llmfit info`); it loads the indexes on every call and calibrates
+/// nothing, so use [`annotate_measured`] for a sweep.
+pub fn measured_for_fit(
+    fit: &ModelFit,
+    specs: &SystemSpecs,
+) -> Option<crate::benchmarks::MeasuredTps> {
+    let name = fit.model.name.as_str();
+    let layout = fit.serving_layout();
+    crate::share::LocalBenchIndex::load(specs)
+        .and_then(|idx| idx.lookup(name, layout))
+        .or_else(|| {
+            crate::benchmarks::CommunityBenchIndex::for_specs(specs)
+                .and_then(|idx| idx.lookup(name, layout))
+        })
+        .or_else(|| crate::benchmarks::measured_tps_for(specs, name, &fit.best_quant))
 }
 
 /// Calibrate formula estimates from local and community benchmark runs.
@@ -437,6 +462,7 @@ mod sanitization_gate_tests {
             gpus: vec![],
             cluster_mode: false,
             cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
         }
     }
 

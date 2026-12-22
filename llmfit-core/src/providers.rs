@@ -49,6 +49,7 @@ pub enum PullEvent {
 // Ollama provider
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct OllamaProvider {
     base_url: String,
     /// Fallback URL to try when `base_url` is unreachable.
@@ -85,22 +86,36 @@ fn ollama_url_from(raw: Option<&str>) -> String {
     explicit_ollama_host(raw).unwrap_or_else(|| "http://localhost:11434".to_string())
 }
 
+static OLLAMA_HOST_WARNING: std::sync::Once = std::sync::Once::new();
+static LMSTUDIO_HOST_WARNING: std::sync::Once = std::sync::Once::new();
+
+/// Print a configuration warning the first time only. The TUI resolves these
+/// URLs again each time its bench view looks for models, and a line on stderr
+/// then lands on top of the screen.
+fn warn_once(once: &std::sync::Once, message: &str) {
+    once.call_once(|| eprintln!("{message}"));
+}
+
 /// `OLLAMA_HOST` as a client base URL: the scheme added when missing. `None`
 /// (with a warning) when it cannot be used: an unsupported scheme, or a
 /// wildcard bind address such as `0.0.0.0`.
 fn explicit_ollama_host(raw: Option<&str>) -> Option<String> {
     let raw = raw?;
     let Some(normalized) = normalize_ollama_host(raw) else {
-        eprintln!(
-            "Warning: could not parse OLLAMA_HOST='{}'. Expected host:port or http(s)://host:port",
-            raw
+        warn_once(
+            &OLLAMA_HOST_WARNING,
+            &format!(
+                "Warning: could not parse OLLAMA_HOST='{raw}'. Expected host:port or http(s)://host:port"
+            ),
         );
         return None;
     };
     if is_wildcard_bind_address(&normalized) {
-        eprintln!(
-            "Warning: OLLAMA_HOST='{}' is a wildcard bind address; falling back to localhost.",
-            raw
+        warn_once(
+            &OLLAMA_HOST_WARNING,
+            &format!(
+                "Warning: OLLAMA_HOST='{raw}' is a wildcard bind address; falling back to localhost."
+            ),
         );
         return None;
     }
@@ -166,6 +181,30 @@ impl OllamaProvider {
         format!("{}/api/{}", self.base_url.trim_end_matches('/'), path)
     }
 
+    fn fetch_tags(base_url: &str, timeout: std::time::Duration) -> Option<TagsResponse> {
+        let url = format!("{}/api/tags", base_url.trim_end_matches('/'));
+        let resp = ureq::get(&url)
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
+            .call()
+            .ok()?;
+        let tags: TagsResponse = resp.into_body().read_json().ok()?;
+        tags.models
+            .iter()
+            .all(|model| !model.name.trim().is_empty())
+            .then_some(tags)
+    }
+
+    fn available_base_url(&self, timeout: std::time::Duration) -> Option<&str> {
+        if Self::fetch_tags(&self.base_url, timeout).is_some() {
+            return Some(&self.base_url);
+        }
+        self.fallback_url
+            .as_deref()
+            .filter(|url| Self::fetch_tags(url, timeout).is_some())
+    }
+
     /// Delete a model from Ollama via its API.
     pub fn delete_model(&self, model_tag: &str) -> Result<(), String> {
         // Ollama DELETE /api/delete requires a JSON body.
@@ -193,66 +232,53 @@ impl OllamaProvider {
         }
     }
 
-    /// Single-pass startup probe to avoid duplicate `/api/tags` calls.
-    /// Returns `(available, installed_models)`.
-    /// When the primary URL (`localhost`) fails and a fallback (`127.0.0.1`)
-    /// is configured, the fallback is tried and—if successful—adopted as the
-    /// provider's base URL for all subsequent requests (pull, show, …).
-    pub fn detect_with_installed(&mut self) -> (bool, HashSet<String>, usize) {
-        let set = HashSet::new();
-
-        let primary_ok = ureq::get(&self.api_url("tags"))
-            .config()
-            .timeout_global(Some(std::time::Duration::from_millis(800)))
-            .build()
-            .call();
-
-        let resp = match primary_ok {
-            Ok(r) => r,
-            Err(_) => {
-                // Primary URL failed — try the fallback if one is set.
-                let Some(ref fallback) = self.fallback_url.clone() else {
-                    return (false, set, 0);
-                };
-                let fallback_url = format!("{}/api/tags", fallback.trim_end_matches('/'));
-                let Ok(r) = ureq::get(&fallback_url)
-                    .config()
-                    .timeout_global(Some(std::time::Duration::from_millis(800)))
-                    .build()
-                    .call()
-                else {
-                    return (false, set, 0);
-                };
-                // Fallback worked: adopt it so that pull/show use 127.0.0.1.
-                self.base_url = fallback.clone();
-                self.fallback_url = None;
-                r
-            }
+    /// Probe each `/api/tags` endpoint at most once during startup. Adopt the
+    /// fallback only if it returns a valid list, then build both the runnable
+    /// tags and the catalog-matching names from the same response.
+    pub fn detect_with_installed_snapshot(&mut self) -> (bool, OllamaInstalledSnapshot) {
+        let timeout = std::time::Duration::from_millis(800);
+        let tags = if let Some(tags) = Self::fetch_tags(&self.base_url, timeout) {
+            tags
+        } else {
+            let Some(fallback) = self.fallback_url.as_deref() else {
+                return (false, OllamaInstalledSnapshot::default());
+            };
+            let Some(tags) = Self::fetch_tags(fallback, timeout) else {
+                return (false, OllamaInstalledSnapshot::default());
+            };
+            self.base_url = fallback.to_string();
+            self.fallback_url = None;
+            tags
         };
-
-        let Ok(tags): Result<TagsResponse, _> = resp.into_body().read_json() else {
-            return (true, set, 0);
-        };
-        let (set, count) = build_installed_set(tags.models);
-        (true, set, count)
+        (true, build_installed_snapshot(tags.models))
     }
 
-    /// Like `installed_models`, but also returns the true model count.
-    /// The HashSet may have fewer entries than 2*count due to family-name deduplication,
-    /// so `len() / 2` is unreliable for counting models.
+    /// Compatibility helper for callers that use installed names only for
+    /// catalog matching. Inferred size aliases remain available here.
+    pub fn detect_with_installed(&mut self) -> (bool, HashSet<String>, usize) {
+        let (available, snapshot) = self.detect_with_installed_snapshot();
+        (available, snapshot.matching_names, snapshot.count)
+    }
+
+    /// Read actual Ollama tags and their catalog-matching names from the
+    /// first endpoint that returns a valid model list.
+    pub fn installed_snapshot(&self) -> OllamaInstalledSnapshot {
+        let timeout = std::time::Duration::from_secs(5);
+        let tags = Self::fetch_tags(&self.base_url, timeout).or_else(|| {
+            self.fallback_url
+                .as_deref()
+                .and_then(|url| Self::fetch_tags(url, timeout))
+        });
+        let Some(tags) = tags else {
+            return OllamaInstalledSnapshot::default();
+        };
+        build_installed_snapshot(tags.models)
+    }
+
+    /// Return only real locally installed Ollama tags and their count.
     pub fn installed_models_counted(&self) -> (HashSet<String>, usize) {
-        let Ok(resp) = ureq::get(&self.api_url("tags"))
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(5)))
-            .build()
-            .call()
-        else {
-            return (HashSet::new(), 0);
-        };
-        let Ok(tags): Result<TagsResponse, _> = resp.into_body().read_json() else {
-            return (HashSet::new(), 0);
-        };
-        build_installed_set(tags.models)
+        let snapshot = self.installed_snapshot();
+        (snapshot.tags, snapshot.count)
     }
 
     /// Best-effort check that a tag exists in Ollama's remote registry.
@@ -295,14 +321,33 @@ struct OllamaModelDetails {
     parameter_size: String,
 }
 
+/// Actual Ollama tags plus the broader names used to match catalog entries.
+/// `tags` is safe to send back to Ollama; `matching_names` also contains
+/// inferred aliases and must not be treated as runnable tags.
+#[derive(Debug, Default)]
+pub struct OllamaInstalledSnapshot {
+    pub tags: HashSet<String>,
+    pub matching_names: HashSet<String>,
+    /// Names inferred from each actual tag, keyed by the exact `/api/tags`
+    /// name. This lets callers match a runnable tag to catalog entries without
+    /// mixing aliases from unrelated installed models.
+    pub matching_names_by_tag: HashMap<String, HashSet<String>>,
+    pub count: usize,
+}
+
 impl OllamaModel {
     /// Whether this entry is a cloud-hosted model rather than a local install.
-    /// Ollama surfaces cloud models with a `-cloud` tag suffix (e.g.
-    /// `qwen3-coder:480b-cloud`) and a zero on-disk size.
     fn is_cloud(&self) -> bool {
-        let tag = self.name.rsplit(':').next().unwrap_or("");
-        tag.ends_with("-cloud") || self.size == 0
+        is_ollama_cloud_model(&self.name, self.size)
     }
+}
+
+/// Whether an `/api/tags` entry is a cloud-hosted model. Ollama surfaces
+/// cloud models with a `-cloud` tag suffix (e.g. `qwen3-coder:480b-cloud`)
+/// and a zero on-disk size.
+pub(crate) fn is_ollama_cloud_model(name: &str, size: u64) -> bool {
+    let tag = name.rsplit(':').next().unwrap_or("");
+    tag.ends_with("-cloud") || size == 0
 }
 
 /// The tag Ollama resolves when a model is pulled without one.
@@ -346,8 +391,10 @@ fn size_tokens_from_parameter_size(parameter_size: &str) -> Vec<String> {
 /// Only an untagged / `:latest` install, where the size genuinely is unknown,
 /// contributes a family stem — plus the sized alias its parameter count implies,
 /// so `qwen3:latest` still matches `Qwen/Qwen3-8B` specifically.
-fn build_installed_set(models: Vec<OllamaModel>) -> (HashSet<String>, usize) {
-    let mut set = HashSet::new();
+fn build_installed_snapshot(models: Vec<OllamaModel>) -> OllamaInstalledSnapshot {
+    let mut tags = HashSet::new();
+    let mut matching_names = HashSet::new();
+    let mut matching_names_by_tag = HashMap::new();
     let mut count = 0;
     for m in models {
         if m.is_cloud() {
@@ -355,20 +402,33 @@ fn build_installed_set(models: Vec<OllamaModel>) -> (HashSet<String>, usize) {
         }
         count += 1;
         let lower = m.name.to_lowercase();
-        set.insert(lower.clone());
+        tags.insert(lower.clone());
+        let mut tag_matching_names = HashSet::from([lower.clone()]);
 
         let (family, tag) = lower
             .split_once(':')
             .unwrap_or((lower.as_str(), OLLAMA_DEFAULT_TAG));
-        if tag != OLLAMA_DEFAULT_TAG {
-            continue;
+        if tag == OLLAMA_DEFAULT_TAG {
+            tag_matching_names.insert(family.to_string());
+            for size in size_tokens_from_parameter_size(&m.details.parameter_size) {
+                tag_matching_names.insert(format!("{family}:{size}"));
+            }
         }
-        set.insert(family.to_string());
-        for size in size_tokens_from_parameter_size(&m.details.parameter_size) {
-            set.insert(format!("{family}:{size}"));
-        }
+        matching_names.extend(tag_matching_names.iter().cloned());
+        matching_names_by_tag.insert(lower, tag_matching_names);
     }
-    (set, count)
+    OllamaInstalledSnapshot {
+        tags,
+        matching_names,
+        matching_names_by_tag,
+        count,
+    }
+}
+
+#[cfg(test)]
+fn build_installed_set(models: Vec<OllamaModel>) -> (HashSet<String>, usize) {
+    let snapshot = build_installed_snapshot(models);
+    (snapshot.matching_names, snapshot.count)
 }
 
 #[derive(serde::Deserialize)]
@@ -389,12 +449,8 @@ impl ModelProvider for OllamaProvider {
     }
 
     fn is_available(&self) -> bool {
-        ureq::get(&self.api_url("tags"))
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(2)))
-            .build()
-            .call()
-            .is_ok()
+        let timeout = std::time::Duration::from_secs(2);
+        self.available_base_url(timeout).is_some()
     }
 
     fn installed_models(&self) -> HashSet<String> {
@@ -403,7 +459,7 @@ impl ModelProvider for OllamaProvider {
     }
 
     fn start_pull(&self, model_tag: &str) -> Result<PullHandle, String> {
-        let url = self.api_url("pull");
+        let provider = self.clone();
         let tag = model_tag.to_string();
         let (tx, rx) = std::sync::mpsc::channel();
 
@@ -413,6 +469,14 @@ impl ModelProvider for OllamaProvider {
         });
 
         std::thread::spawn(move || {
+            let Some(base_url) = provider.available_base_url(std::time::Duration::from_secs(2))
+            else {
+                let _ = tx.send(PullEvent::Error(
+                    "No valid Ollama endpoint is available".to_string(),
+                ));
+                return;
+            };
+            let url = format!("{}/api/pull", base_url.trim_end_matches('/'));
             let resp = ureq::post(&url)
                 .config()
                 .timeout_global(Some(std::time::Duration::from_secs(3600)))
@@ -481,7 +545,8 @@ struct OpenAiModel {
     /// Model id, e.g. "meta-llama/Llama-3.1-8B-Instruct".
     id: String,
     /// OpenAI-compatible providers may include an owner string. oMLX uses
-    /// `owned_by: "omlx"`, which lets us disambiguate it from vLLM.
+    /// `owned_by: "omlx"` and Rapid-MLX uses `owned_by: "rapid-mlx"`, which
+    /// lets us disambiguate them from vLLM.
     owned_by: Option<String>,
 }
 
@@ -571,13 +636,24 @@ pub(crate) fn fetch_openai_model_list(
     Some((list, identity))
 }
 
-fn openai_model_list_is_omlx(list: &OpenAiModelList) -> bool {
+fn openai_model_list_owned_by(list: &OpenAiModelList, owner_name: &str) -> bool {
     list.data.iter().any(|model| {
         model
             .owned_by
             .as_deref()
-            .is_some_and(|owner| owner.eq_ignore_ascii_case("omlx"))
+            .is_some_and(|owner| owner.eq_ignore_ascii_case(owner_name))
     })
+}
+
+fn openai_model_list_is_omlx(list: &OpenAiModelList) -> bool {
+    openai_model_list_owned_by(list, "omlx")
+}
+
+/// Rapid-MLX (`rapid-mlx serve <model> --port 8000`) lists every model with
+/// `owned_by: "rapid-mlx"`: the `mlx-community/*` repo id plus any short alias
+/// it was served under. Measured 2026-12-17.
+fn openai_model_list_is_rapid_mlx(list: &OpenAiModelList) -> bool {
+    openai_model_list_owned_by(list, "rapid-mlx")
 }
 
 pub(crate) fn openai_model_ids(list: &OpenAiModelList) -> impl Iterator<Item = &str> {
@@ -778,7 +854,12 @@ impl MlxProvider {
         if identity != OpenAiEndpointIdentity::Unrecognized {
             return None;
         }
-        if candidate.require_omlx_identity && !has_omlx_status && !openai_model_list_is_omlx(&list)
+        // The port-8000 candidate is shared with vLLM and other servers, so
+        // only a known MLX server (oMLX or Rapid-MLX) is accepted there.
+        if candidate.require_omlx_identity
+            && !has_omlx_status
+            && !openai_model_list_is_omlx(&list)
+            && !openai_model_list_is_rapid_mlx(&list)
         {
             return None;
         }
@@ -1440,11 +1521,15 @@ impl LlamaCppProvider {
     /// expands the first shard back into the full set.
     pub fn select_best_gguf(files: &[(String, u64)], budget_gb: f64) -> Option<(String, u64)> {
         // Quant preference order (best quality first)
+        // The `_L`/`_XL` variants keep the embedding and output tensors at a
+        // higher precision, so each one ranks just above the variant it
+        // extends. `Q6_K_L` must come before `Q6_K`, which is a substring of it.
         let quant_order = [
-            "Q8_0", "q8_0", "Q6_K", "q6_k", "Q6_K_L", "q6_k_l", "Q5_K_M", "q5_k_m", "Q5_K_S",
-            "q5_k_s", "Q4_K_M", "q4_k_m", "Q4_K_S", "q4_k_s", "Q4_0", "q4_0", "IQ4_XS", "iq4_xs",
-            "Q3_K_M", "q3_k_m", "IQ3_M", "iq3_m", "Q3_K_S", "q3_k_s", "Q2_K", "q2_k", "IQ2_M",
-            "iq2_m", "IQ1_M", "iq1_m",
+            "Q8_0", "q8_0", "Q6_K_L", "q6_k_l", "Q6_K", "q6_k", "Q5_K_L", "q5_k_l", "Q5_K_M",
+            "q5_k_m", "Q5_K_S", "q5_k_s", "Q4_K_L", "q4_k_l", "Q4_K_M", "q4_k_m", "Q4_K_S",
+            "q4_k_s", "Q4_0", "q4_0", "IQ4_NL", "iq4_nl", "IQ4_XS", "iq4_xs", "Q3_K_XL", "q3_k_xl",
+            "Q3_K_L", "q3_k_l", "Q3_K_M", "q3_k_m", "IQ3_M", "iq3_m", "Q3_K_S", "q3_k_s", "Q2_K",
+            "q2_k", "IQ2_M", "iq2_m", "IQ1_M", "iq1_m",
         ];
         let budget_bytes = (budget_gb * 1024.0 * 1024.0 * 1024.0) as u64;
         let candidates = build_gguf_candidates(files);
@@ -1465,6 +1550,15 @@ impl LlamaCppProvider {
             .collect();
         fitting.sort_by_key(|(_, s)| *s);
         fitting.last().map(|(f, s)| (f.clone(), *s))
+    }
+
+    /// Pick the smallest model for the CLI's over-budget fallback.
+    /// As in `select_best_gguf`, size zero means unknown.
+    pub fn select_smallest_gguf(files: &[(String, u64)]) -> Option<(String, u64)> {
+        build_gguf_candidates(files)
+            .into_iter()
+            .filter(|(_, size)| *size > 0)
+            .min_by_key(|(_, size)| *size)
     }
 
     /// Native-ternary GGUF quant tags (i2_s / TQ1_0 / TQ2_0), in bitnet.cpp
@@ -1838,32 +1932,33 @@ fn parse_shard_info(filename: &str) -> Option<(u32, u32)> {
     Some((index, total))
 }
 
+/// The shard set a shard path belongs to: everything before its index (with
+/// the trailing '-') and its `-of-MMMMM.gguf` tail. Two shards are siblings
+/// only when both parts are equal, so `m-Q8_0-00001-of-00002.gguf` is not in
+/// the `m-…-of-00002.gguf` set. `None` if `path` isn't a shard.
+fn shard_group(path: &str) -> Option<(&str, &str)> {
+    parse_shard_info(path)?;
+    let stem = path.strip_suffix(".gguf")?;
+    let of_pos = stem.rfind("-of-")?;
+    let dash_pos = stem[..of_pos].rfind('-')?;
+    // Positions in `path` and `stem` align: `stem` is `path` minus ".gguf".
+    Some((&path[..=dash_pos], &path[of_pos..]))
+}
+
 /// Given a shard path and a listing of repo files, return all sibling shards
 /// in the same set, sorted by index. Returns `None` if `path` isn't a shard.
 /// The returned vec is empty only if no matching siblings exist (which
 /// shouldn't normally happen since the path itself is a shard).
 pub fn collect_shard_set(files: &[(String, u64)], path: &str) -> Option<Vec<(String, u64)>> {
-    let (_, total) = parse_shard_info(path)?;
-    let stem = path.strip_suffix(".gguf")?;
-    let of_pos = stem.rfind("-of-")?;
-    let before = &stem[..of_pos];
-    let dash_pos = before.rfind('-')?;
-    // `prefix` includes the trailing '-' that separates the shard index.
-    let prefix = &path[..=dash_pos];
-    // `suffix` is the "-of-MMMMM.gguf" tail (positions in `path` and `stem`
-    // align since `stem` is just `path` minus the trailing ".gguf").
-    let suffix = &path[of_pos..];
+    let group = shard_group(path)?;
 
     let mut matches: Vec<(u32, String, u64)> = files
         .iter()
         .filter_map(|(f, s)| {
-            if !f.starts_with(prefix) || !f.ends_with(suffix) {
+            if shard_group(f)? != group {
                 return None;
             }
-            let (idx, t) = parse_shard_info(f)?;
-            if t != total {
-                return None;
-            }
+            let (idx, _) = parse_shard_info(f)?;
             Some((idx, f.clone(), *s))
         })
         .collect();
@@ -1874,28 +1969,28 @@ pub fn collect_shard_set(files: &[(String, u64)], path: &str) -> Option<Vec<(Str
     Some(matches.into_iter().map(|(_, f, s)| (f, s)).collect())
 }
 
+/// True if a GGUF path names a vision projector (`mmproj` anywhere in the
+/// basename, ignoring case), e.g. `mmproj-model-F16.gguf` or
+/// `llava-v1.5-7b-mmproj-Q4_0.gguf`. Projectors are not runnable models.
+fn is_mmproj_gguf(path: &str) -> bool {
+    let basename = path.rsplit('/').next().unwrap_or(path);
+    basename.to_ascii_lowercase().contains("mmproj")
+}
+
 /// Convert a flat repo file listing into selection candidates. Each shard
 /// group is collapsed to a single entry whose path is the first shard and
 /// whose size is the sum of all shards. Non-shard files are passed through
-/// unchanged. Order is preserved relative to the first occurrence.
+/// unchanged. Vision projectors are excluded. Order is preserved relative to
+/// the first occurrence.
 fn build_gguf_candidates(files: &[(String, u64)]) -> Vec<(String, u64)> {
-    let mut seen_groups: HashSet<String> = HashSet::new();
+    let mut seen_groups: HashSet<(&str, &str)> = HashSet::new();
     let mut out: Vec<(String, u64)> = Vec::new();
     for (f, s) in files {
-        if parse_shard_info(f).is_some() {
-            // Build a stable group key from prefix + suffix.
-            let Some(stem) = f.strip_suffix(".gguf") else {
-                continue;
-            };
-            let Some(of_pos) = stem.rfind("-of-") else {
-                continue;
-            };
-            let before = &stem[..of_pos];
-            let Some(dash_pos) = before.rfind('-') else {
-                continue;
-            };
-            let key = format!("{}|{}", &f[..=dash_pos], &f[of_pos..]);
-            if !seen_groups.insert(key) {
+        if is_mmproj_gguf(f) {
+            continue;
+        }
+        if let Some(group) = shard_group(f) {
+            if !seen_groups.insert(group) {
                 continue;
             }
             if let Some(shards) = collect_shard_set(files, f) {
@@ -2216,8 +2311,13 @@ impl ModelProvider for LlamaCppProvider {
             if let Some((filename, _)) = Self::select_best_gguf(&files, 999.0) {
                 return self.download_gguf(model_tag, &filename);
             }
-            // Fallback: just pick the first
-            let (filename, _) = &files[0];
+            // Fallback: the first file that is not a vision projector
+            let Some((filename, _)) = files.iter().find(|(f, _)| !is_mmproj_gguf(f)) else {
+                return Err(format!(
+                    "Repository '{}' only contains vision projector (mmproj) GGUF files",
+                    model_tag
+                ));
+            };
             return self.download_gguf(model_tag, filename);
         }
 
@@ -2238,7 +2338,12 @@ impl ModelProvider for LlamaCppProvider {
         if let Some((filename, _)) = Self::select_best_gguf(&files, 999.0) {
             return self.download_gguf(repo_id, &filename);
         }
-        let (filename, _) = &files[0];
+        let Some((filename, _)) = files.iter().find(|(f, _)| !is_mmproj_gguf(f)) else {
+            return Err(format!(
+                "Repository '{}' only contains vision projector (mmproj) GGUF files",
+                repo_id
+            ));
+        };
         self.download_gguf(repo_id, filename)
     }
 }
@@ -2362,7 +2467,7 @@ impl DockerModelRunnerProvider {
         Self::default()
     }
 
-    #[cfg(all(test, not(target_os = "linux")))]
+    #[cfg(test)]
     fn with_base_url(url: &str) -> Self {
         Self {
             base_url: url.to_string(),
@@ -2376,10 +2481,17 @@ impl DockerModelRunnerProvider {
     /// Single-pass startup probe.
     /// Returns `(available, installed_models, count)`.
     pub fn detect_with_installed(&self) -> (bool, HashSet<String>, usize) {
+        self.detect_with_desktop_check(is_docker_desktop_running)
+    }
+
+    fn detect_with_desktop_check(
+        &self,
+        desktop_running: impl FnOnce() -> bool,
+    ) -> (bool, HashSet<String>, usize) {
         // Docker Model Runner is a Docker Desktop feature. On Linux, Docker Desktop
         // is uncommon. Skip the HTTP probe if Docker Desktop is not running to avoid
         // a ~800ms timeout on every startup.
-        if cfg!(target_os = "linux") && !is_docker_desktop_running() {
+        if cfg!(target_os = "linux") && !desktop_running() {
             return (false, HashSet::new(), 0);
         }
 
@@ -2399,7 +2511,7 @@ impl DockerModelRunnerProvider {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let Ok(list) = resp.into_body().read_json::<OpenAiModelList>() else {
-            return (true, set, 0);
+            return (false, set, 0);
         };
         // Identity gate (#791, #790): import only when the endpoint positively
         // identifies as Docker Model Runner, so a foreign OpenAI server on the
@@ -2723,10 +2835,12 @@ pub fn lmstudio_url() -> String {
         .and_then(|raw| {
             let normalized = normalize_lmstudio_host(&raw);
             if normalized.is_none() {
-                eprintln!(
-                    "Warning: could not parse LMSTUDIO_HOST='{}'. \
-                     Expected host:port or http(s)://host:port",
-                    raw
+                warn_once(
+                    &LMSTUDIO_HOST_WARNING,
+                    &format!(
+                        "Warning: could not parse LMSTUDIO_HOST='{raw}'. \
+                         Expected host:port or http(s)://host:port"
+                    ),
                 );
             }
             normalized
@@ -2791,7 +2905,7 @@ impl LmStudioProvider {
         };
 
         let Ok(list) = resp.into_body().read_json::<OpenAiModelList>() else {
-            return (true, set, 0);
+            return (false, set, 0);
         };
         // Identity gate (#791, #790): LM Studio is identified by its native
         // /api/v0 API, not by the OpenAI-compatible /v1 shape (a generic Express
@@ -3412,7 +3526,8 @@ fn lmstudio_repo_url_from_gguf_url(url: &str) -> String {
 /// vLLM — high-throughput inference server with an OpenAI-compatible API.
 ///
 /// Exposes `GET /v1/models` to list loaded models at
-/// `http://localhost:8000` by default. Override with `VLLM_HOST`.
+/// `http://localhost:8000` by default. Override with `VLLM_HOST`, or the
+/// port alone with `VLLM_PORT`.
 ///
 /// vLLM does not have a pull/download endpoint — models are loaded at
 /// server start via HuggingFace. The `start_pull` implementation
@@ -3439,23 +3554,35 @@ fn normalize_vllm_host(raw: &str) -> Option<String> {
     Some(format!("http://{host}"))
 }
 
+/// Base URL of the vLLM server: `VLLM_HOST`, else `http://localhost:$VLLM_PORT`
+/// (default port 8000). The provider and bench both resolve it here so they
+/// talk to the same server.
+pub fn vllm_url() -> String {
+    vllm_url_from(
+        std::env::var("VLLM_HOST").ok().as_deref(),
+        std::env::var("VLLM_PORT").ok().as_deref(),
+    )
+}
+
+fn vllm_url_from(host: Option<&str>, port: Option<&str>) -> String {
+    if let Some(raw) = host {
+        if let Some(url) = normalize_vllm_host(raw) {
+            return url;
+        }
+        eprintln!(
+            "Warning: could not parse VLLM_HOST='{}'. \
+             Expected host:port or http(s)://host:port",
+            raw
+        );
+    }
+    format!("http://localhost:{}", port.unwrap_or("8000"))
+}
+
 impl Default for VllmProvider {
     fn default() -> Self {
-        let base_url = std::env::var("VLLM_HOST")
-            .ok()
-            .and_then(|raw| {
-                let normalized = normalize_vllm_host(&raw);
-                if normalized.is_none() {
-                    eprintln!(
-                        "Warning: could not parse VLLM_HOST='{}'. \
-                         Expected host:port or http(s)://host:port",
-                        raw
-                    );
-                }
-                normalized
-            })
-            .unwrap_or_else(|| "http://localhost:8000".to_string());
-        Self { base_url }
+        Self {
+            base_url: vllm_url(),
+        }
     }
 }
 
@@ -3494,10 +3621,7 @@ impl VllmProvider {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let Ok(list) = resp.into_body().read_json::<OpenAiModelList>() else {
-            if endpoint_has_omlx_status(&self.base_url, std::time::Duration::from_millis(800)) {
-                return (false, set, 0);
-            }
-            return (true, set, 0);
+            return (false, set, 0);
         };
         if openai_model_list_is_omlx(&list)
             || (list.data.is_empty()
@@ -3706,6 +3830,13 @@ impl RamaLamaProvider {
     /// Model Runner is recognized while "installed but not running").
     /// Returns `(available, installed_models, count)`.
     pub fn detect_with_installed(&self) -> (bool, HashSet<String>, usize) {
+        self.detect_with_installed_using_store(Self::installed_from_store)
+    }
+
+    fn detect_with_installed_using_store(
+        &self,
+        store: impl Fn() -> Option<(HashSet<String>, usize)>,
+    ) -> (bool, HashSet<String>, usize) {
         let Ok(resp) = ureq::get(&self.models_url())
             .config()
             .timeout_global(Some(std::time::Duration::from_millis(800)))
@@ -3713,7 +3844,7 @@ impl RamaLamaProvider {
             .call()
         else {
             // Server not reachable — fall back to the on-disk store.
-            return match Self::installed_from_store() {
+            return match store() {
                 Some((set, count)) => (true, set, count),
                 None => (false, HashSet::new(), 0),
             };
@@ -3725,17 +3856,24 @@ impl RamaLamaProvider {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let Ok(list) = resp.into_body().read_json::<OpenAiModelList>() else {
-            return (true, HashSet::new(), 0);
+            return match store() {
+                Some((set, count)) => (true, set, count),
+                None => (false, HashSet::new(), 0),
+            };
         };
         // Shared identity gate (#791, #790): a llama-swap proxy answering on
         // this port is not RamaLama, so treat it like no server at all and
         // fall back to the on-disk store. A plain llama.cpp identity is not
         // rejected on this path: `ramalama serve` drives llama-server inside
         // its container, so a genuine endpoint may present it.
-        if classify_openai_endpoint(server_header.as_deref(), &list)
-            == OpenAiEndpointIdentity::LlamaSwap
-        {
-            return match Self::installed_from_store() {
+        if matches!(
+            classify_openai_endpoint(server_header.as_deref(), &list),
+            OpenAiEndpointIdentity::LlamaSwap
+                | OpenAiEndpointIdentity::Vllm
+                | OpenAiEndpointIdentity::Ferrum
+                | OpenAiEndpointIdentity::DockerModelRunner
+        ) {
+            return match store() {
                 Some((set, count)) => (true, set, count),
                 None => (false, HashSet::new(), 0),
             };
@@ -5895,6 +6033,36 @@ mod tests {
     }
 
     #[test]
+    fn vllm_url_defaults_to_localhost_8000() {
+        assert_eq!(vllm_url_from(None, None), "http://localhost:8000");
+    }
+
+    #[test]
+    fn vllm_url_uses_vllm_port_without_vllm_host() {
+        assert_eq!(vllm_url_from(None, Some("8001")), "http://localhost:8001");
+    }
+
+    #[test]
+    fn vllm_url_prefers_vllm_host_over_vllm_port() {
+        assert_eq!(
+            vllm_url_from(Some("gpu-box:8000"), Some("8001")),
+            "http://gpu-box:8000"
+        );
+        assert_eq!(
+            vllm_url_from(Some("https://vllm.example.com"), None),
+            "https://vllm.example.com"
+        );
+    }
+
+    #[test]
+    fn vllm_url_ignores_an_unparsable_vllm_host() {
+        assert_eq!(
+            vllm_url_from(Some("ftp://gpu-box"), Some("8001")),
+            "http://localhost:8001"
+        );
+    }
+
+    #[test]
     fn ollama_url_without_ollama_host_is_localhost() {
         assert_eq!(ollama_url_from(None), "http://localhost:11434");
     }
@@ -6198,6 +6366,89 @@ mod tests {
     }
 
     #[test]
+    fn test_select_best_gguf_skips_higher_quant_projector() {
+        let files = vec![
+            ("vision-Q4_K_M.gguf".to_string(), 4 * 1024 * 1024 * 1024),
+            (
+                "vision/mmproj-vision-Q8_0.gguf".to_string(),
+                512 * 1024 * 1024,
+            ),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_best_gguf(&files, 8.0),
+            Some(files[0].clone())
+        );
+    }
+
+    #[test]
+    fn test_select_best_gguf_fallback_skips_larger_projector() {
+        // A small F16 language model can be smaller than its vision projector.
+        let files = vec![
+            (
+                "mmproj-assets/vision-F16.gguf".to_string(),
+                512 * 1024 * 1024,
+            ),
+            ("vision/MMProj-F16.gguf".to_string(), 1024 * 1024 * 1024),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_best_gguf(&files, 8.0),
+            Some(files[0].clone())
+        );
+    }
+
+    #[test]
+    fn test_select_best_gguf_only_projectors() {
+        for filename in [
+            "mmproj-model-Q8_0.gguf",
+            "vision/MMPROJ-F16.gguf",
+            "llava-v1.5-7b-mmproj-Q4_0.gguf",
+        ] {
+            let files = vec![(filename.to_string(), 512 * 1024 * 1024)];
+            assert!(LlamaCppProvider::select_best_gguf(&files, 8.0).is_none());
+        }
+    }
+
+    #[test]
+    fn test_select_best_gguf_skips_model_first_projector_name() {
+        let files = vec![
+            (
+                "llava-v1.5-7b-mmproj-Q8_0.gguf".to_string(),
+                600 * 1024 * 1024,
+            ),
+            (
+                "llava-v1.5-7b-Q4_K_M.gguf".to_string(),
+                4 * 1024 * 1024 * 1024,
+            ),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_best_gguf(&files, 8.0),
+            Some(files[1].clone())
+        );
+    }
+
+    #[test]
+    fn test_is_mmproj_gguf() {
+        assert!(is_mmproj_gguf("mmproj-model-F16.gguf"));
+        assert!(is_mmproj_gguf("vision/MMProj-F16.gguf"));
+        assert!(is_mmproj_gguf("llava-v1.5-7b-mmproj-Q4_0.gguf"));
+        assert!(!is_mmproj_gguf("mmproj-assets/vision-F16.gguf"));
+        assert!(!is_mmproj_gguf("model-Q4_K_M.gguf"));
+    }
+
+    #[test]
+    fn test_select_best_ternary_gguf_skips_projectors() {
+        let files = vec![
+            ("vision/MMProj-i2_s.gguf".to_string(), 512 * 1024 * 1024),
+            ("vision-TQ1_0.gguf".to_string(), 1024 * 1024 * 1024),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_best_ternary_gguf(&files),
+            Some(files[1].clone())
+        );
+        assert!(LlamaCppProvider::select_best_ternary_gguf(&files[..1]).is_none());
+    }
+
+    #[test]
     fn test_select_best_ternary_gguf_prefers_i2s_and_rejects_kquant() {
         // A repo shipping both an ordinary k-quant and a ternary artifact must
         // resolve to the ternary file for the bitnet.cpp runtime.
@@ -6279,10 +6530,90 @@ mod tests {
     }
 
     #[test]
+    fn test_select_best_gguf_prefers_large_variants_that_fit() {
+        let gib = |g: f64| (g * 1024.0 * 1024.0 * 1024.0) as u64;
+        // A Q5_K_L that fits beats the smaller Q5_K_M.
+        let files = vec![
+            ("model-Q4_K_M.gguf".to_string(), gib(4.7)),
+            ("model-Q5_K_M.gguf".to_string(), gib(5.4)),
+            ("model-Q5_K_L.gguf".to_string(), gib(5.7)),
+            ("model-Q6_K.gguf".to_string(), gib(6.3)),
+        ];
+        let (name, _) = LlamaCppProvider::select_best_gguf(&files, 6.0).unwrap();
+        assert_eq!(name, "model-Q5_K_L.gguf");
+
+        // Q3_K_L used to be passed over for Q3_K_M (and IQ4_NL for Q3 quants).
+        let files = vec![
+            ("model-Q2_K.gguf".to_string(), gib(3.0)),
+            ("model-Q3_K_M.gguf".to_string(), gib(3.8)),
+            ("model-Q3_K_L.gguf".to_string(), gib(4.1)),
+            ("model-Q4_K_M.gguf".to_string(), gib(4.7)),
+        ];
+        let (name, _) = LlamaCppProvider::select_best_gguf(&files, 4.2).unwrap();
+        assert_eq!(name, "model-Q3_K_L.gguf");
+        let files = vec![
+            ("model-Q3_K_M.gguf".to_string(), gib(3.8)),
+            ("model-IQ4_NL.gguf".to_string(), gib(4.4)),
+            ("model-Q4_K_M.gguf".to_string(), gib(4.7)),
+        ];
+        let (name, _) = LlamaCppProvider::select_best_gguf(&files, 4.5).unwrap();
+        assert_eq!(name, "model-IQ4_NL.gguf");
+
+        // Q6_K_L wins over Q6_K whatever order the repo lists them in.
+        let files = vec![
+            ("model-Q6_K.gguf".to_string(), gib(6.3)),
+            ("model-Q6_K_L.gguf".to_string(), gib(6.6)),
+        ];
+        let (name, _) = LlamaCppProvider::select_best_gguf(&files, 7.0).unwrap();
+        assert_eq!(name, "model-Q6_K_L.gguf");
+    }
+
+    #[test]
     fn test_select_best_gguf_nothing_fits() {
         let files = vec![("model-Q2_K.gguf".to_string(), 8_000_000_000u64)];
         let result = LlamaCppProvider::select_best_gguf(&files, 1.0);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_select_smallest_gguf_compares_total_sizes() {
+        let files = vec![
+            ("model-Q5_K_M-00001-of-00002.gguf".to_string(), 40),
+            ("model-Q5_K_M-00002-of-00002.gguf".to_string(), 2),
+            ("model-Q4_K_M.gguf".to_string(), 35),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_smallest_gguf(&files),
+            Some(files[2].clone())
+        );
+    }
+
+    #[test]
+    fn test_select_smallest_gguf_returns_first_shard_and_total() {
+        let files = vec![
+            ("model-Q8_0.gguf".to_string(), 60),
+            ("model-Q5_K_M-00002-of-00002.gguf".to_string(), 2),
+            ("model-Q5_K_M-00001-of-00002.gguf".to_string(), 40),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_smallest_gguf(&files),
+            Some((files[2].0.clone(), 42))
+        );
+    }
+
+    #[test]
+    fn test_select_smallest_gguf_skips_projectors_and_unknown_sizes() {
+        let files = vec![
+            ("mmproj-F16.gguf".to_string(), 1),
+            ("model-F16.gguf".to_string(), 0),
+            ("model-Q4_K_M.gguf".to_string(), 35),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_smallest_gguf(&files),
+            Some(files[2].clone())
+        );
+        assert!(LlamaCppProvider::select_smallest_gguf(&files[..2]).is_none());
+        assert!(LlamaCppProvider::select_smallest_gguf(&files[..1]).is_none());
     }
 
     #[test]
@@ -6404,6 +6735,36 @@ mod tests {
         assert_eq!(q4.len(), 2);
         let q5 = collect_shard_set(&files, "Q5_K_M/m-Q5_K_M-00002-of-00003.gguf").unwrap();
         assert_eq!(q5.len(), 3);
+    }
+
+    #[test]
+    fn test_collect_shard_set_skips_groups_that_extend_its_prefix() {
+        // An untagged shard set next to a tagged one with the same part count:
+        // `m-Q8_0-…` starts with `m-` and ends with `-of-00002.gguf`, but it is
+        // a different group and must not be pulled into the `m-` set.
+        let files = vec![
+            ("m-00001-of-00002.gguf".to_string(), 10_000),
+            ("m-00002-of-00002.gguf".to_string(), 10_000),
+            ("m-Q8_0-00001-of-00002.gguf".to_string(), 5_000),
+            ("m-Q8_0-00002-of-00002.gguf".to_string(), 5_000),
+        ];
+        let plain = collect_shard_set(&files, "m-00001-of-00002.gguf").unwrap();
+        let names: Vec<&str> = plain.iter().map(|(f, _)| f.as_str()).collect();
+        assert_eq!(names, ["m-00001-of-00002.gguf", "m-00002-of-00002.gguf"]);
+
+        let q8 = collect_shard_set(&files, "m-Q8_0-00001-of-00002.gguf").unwrap();
+        assert_eq!(q8.len(), 2);
+
+        // Each group is one candidate with its own summed size.
+        let mut candidates = build_gguf_candidates(&files);
+        candidates.sort();
+        assert_eq!(
+            candidates,
+            [
+                ("m-00001-of-00002.gguf".to_string(), 20_000),
+                ("m-Q8_0-00001-of-00002.gguf".to_string(), 10_000),
+            ]
+        );
     }
 
     // ── select_best_gguf shard awareness ─────────────────────────────
@@ -7804,6 +8165,338 @@ mod tests {
         format!("http://{}", addr)
     }
 
+    fn serve_ollama_pull_fixture() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().expect("test listener addr");
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                // Read the whole request, body included. Closing a socket
+                // with unread bytes makes Windows reset the connection, and
+                // the client then sees an error instead of the response.
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let count = stream.read(&mut chunk).expect("read test request");
+                    request.extend_from_slice(&chunk[..count]);
+                    let text = String::from_utf8_lossy(&request);
+                    let Some(head_end) = text.find("\r\n\r\n") else {
+                        if count == 0 {
+                            break;
+                        }
+                        continue;
+                    };
+                    let body_len = text[..head_end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if count == 0 || request.len() >= head_end + 4 + body_len {
+                        break;
+                    }
+                }
+                let body = if request.starts_with(b"GET /api/tags ") {
+                    r#"{"models":[]}"#
+                } else {
+                    assert!(request.starts_with(b"POST /api/pull "));
+                    "{\"status\":\"success\"}\n"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write test response");
+            }
+        });
+        format!("http://{}", addr)
+    }
+
+    fn serve_blocked_ollama_tags_fixture() -> (
+        String,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().expect("test listener addr");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept tags request");
+            let mut request = [0u8; 1024];
+            let count = stream.read(&mut request).expect("read tags request");
+            assert!(request[..count].starts_with(b"GET /api/tags "));
+            entered_tx.send(()).expect("signal tags request");
+            release_rx.recv().expect("release tags response");
+            let body = r#"{"models":[]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write tags response");
+        });
+        (format!("http://{}", addr), entered_rx, release_tx)
+    }
+
+    const OLLAMA_TAGS_FIXTURE: &str = r#"{"models":[{"name":"qwen3:8b","size":123456789}]}"#;
+
+    #[test]
+    fn test_ollama_uses_valid_fallback_after_malformed_primary() {
+        let primary = serve_fixture("<html>not Ollama</html>");
+        let fallback = serve_fixture(OLLAMA_TAGS_FIXTURE);
+        let mut provider = OllamaProvider {
+            base_url: primary,
+            fallback_url: Some(fallback.clone()),
+        };
+
+        assert!(provider.is_available());
+        assert_eq!(provider.installed_models_counted().1, 1);
+        let (available, installed, count) = provider.detect_with_installed();
+        assert!(available);
+        assert_eq!(count, 1);
+        assert!(installed.contains("qwen3:8b"));
+        assert_eq!(provider.base_url, fallback);
+        assert_eq!(provider.fallback_url, None);
+    }
+
+    #[test]
+    fn test_ollama_validated_fallback_keeps_inferred_aliases_out_of_installed_tags() {
+        let primary = serve_fixture(r#"{"models":[{"name":"stale:7b","size":1},{"name":" "}]}"#);
+        let fallback = serve_fixture(
+            r#"{"models":[{"name":"qwen3:latest","size":1,"details":{"parameter_size":"8.2B"}}]}"#,
+        );
+        let mut provider = OllamaProvider {
+            base_url: primary,
+            fallback_url: Some(fallback.clone()),
+        };
+
+        let tags = HashSet::from(["qwen3:latest".to_string()]);
+        assert_eq!(provider.installed_models(), tags);
+        let (available, snapshot) = provider.detect_with_installed_snapshot();
+        assert!(available);
+        assert_eq!(provider.base_url, fallback);
+        assert_eq!(snapshot.count, 1);
+        assert_eq!(snapshot.tags, tags);
+        assert!(snapshot.matching_names.contains("qwen3:8b"));
+        assert_eq!(
+            snapshot.matching_names_by_tag["qwen3:latest"],
+            snapshot.matching_names
+        );
+    }
+
+    #[test]
+    fn test_ollama_pull_uses_available_fallback() {
+        let provider = OllamaProvider {
+            base_url: serve_fixture("<html>not Ollama</html>"),
+            fallback_url: Some(serve_ollama_pull_fixture()),
+        };
+
+        assert!(provider.is_available());
+        let handle = provider.start_pull("qwen3:8b").expect("start pull");
+        let event = handle
+            .receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("receive pull event");
+        assert!(matches!(event, PullEvent::Progress { .. }));
+        let event = handle
+            .receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("receive pull completion");
+        assert!(matches!(event, PullEvent::Done));
+    }
+
+    #[test]
+    fn test_ollama_pull_returns_before_tags_probe_finishes() {
+        let (base_url, entered_rx, release_tx) = serve_blocked_ollama_tags_fixture();
+        let provider = OllamaProvider {
+            base_url,
+            fallback_url: None,
+        };
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            handle_tx
+                .send(provider.start_pull("qwen3:8b"))
+                .expect("send pull handle");
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("receive tags request");
+        let result = handle_rx.recv_timeout(std::time::Duration::from_millis(250));
+        release_tx.send(()).expect("release tags response");
+        let _handle = result
+            .expect("pull returned before tags response")
+            .expect("start pull");
+    }
+
+    #[test]
+    fn test_ollama_pull_reports_invalid_endpoints_as_event() {
+        let provider = OllamaProvider {
+            base_url: serve_fixture("<html>not Ollama</html>"),
+            fallback_url: Some(serve_fixture(r#"{"models":null}"#)),
+        };
+
+        let handle = provider.start_pull("qwen3:8b").expect("start pull");
+        let event = handle
+            .receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("receive pull error");
+        assert!(
+            matches!(event, PullEvent::Error(message) if message == "No valid Ollama endpoint is available")
+        );
+    }
+
+    #[test]
+    fn test_ollama_rejects_malformed_fallback_without_changing_urls() {
+        let primary = "http://127.0.0.1:0".to_string();
+        let fallback = serve_fixture("<html>not Ollama</html>");
+        let mut provider = OllamaProvider {
+            base_url: primary.clone(),
+            fallback_url: Some(fallback.clone()),
+        };
+
+        assert!(!provider.is_available());
+        assert_eq!(provider.installed_models_counted(), (HashSet::new(), 0));
+        assert_eq!(provider.detect_with_installed(), (false, HashSet::new(), 0));
+        assert_eq!(provider.base_url, primary);
+        assert_eq!(provider.fallback_url.as_deref(), Some(fallback.as_str()));
+    }
+
+    #[test]
+    fn test_ollama_rejects_invalid_tag_shapes() {
+        for body in [
+            "<html>not Ollama</html>",
+            "{invalid json",
+            r#"{}"#,
+            r#"{"models":null}"#,
+            r#"{"models":[{}]}"#,
+            r#"{"models":[{"name":""}]}"#,
+            r#"{"models":[{"name":"  "}]}"#,
+        ] {
+            let base_url = serve_fixture(body);
+            let mut provider = OllamaProvider {
+                base_url,
+                fallback_url: None,
+            };
+            assert!(!provider.is_available(), "{body}");
+            assert_eq!(provider.installed_models_counted(), (HashSet::new(), 0));
+            assert_eq!(provider.detect_with_installed(), (false, HashSet::new(), 0));
+        }
+    }
+
+    #[test]
+    fn test_ollama_keeps_valid_primary_url() {
+        let primary = serve_fixture(OLLAMA_TAGS_FIXTURE);
+        let fallback = serve_fixture("<html>not Ollama</html>");
+        let mut provider = OllamaProvider {
+            base_url: primary.clone(),
+            fallback_url: Some(fallback.clone()),
+        };
+
+        assert_eq!(provider.detect_with_installed().2, 1);
+        assert_eq!(provider.base_url, primary);
+        assert_eq!(provider.fallback_url.as_deref(), Some(fallback.as_str()));
+    }
+
+    #[test]
+    fn test_ollama_accepts_empty_model_list() {
+        let primary = serve_fixture(r#"{"models":[]}"#);
+        let mut provider = OllamaProvider {
+            base_url: primary.clone(),
+            fallback_url: None,
+        };
+
+        assert!(provider.is_available());
+        assert_eq!(provider.installed_models_counted(), (HashSet::new(), 0));
+        assert_eq!(provider.detect_with_installed(), (true, HashSet::new(), 0));
+        assert_eq!(provider.base_url, primary);
+    }
+
+    #[test]
+    fn test_model_list_probe_rejects_invalid_responses() {
+        let invalid = [
+            "<html>not a model list</html>",
+            "{invalid json",
+            r#"{"object":"list","data":{"id":"model"}}"#,
+            r#"{}"#,
+            r#"{"data":null}"#,
+            r#"{"data":[{}]}"#,
+        ];
+        for body in invalid {
+            let base = serve_fixture(body);
+            let docker = DockerModelRunnerProvider::with_base_url(&base);
+            let lmstudio = LmStudioProvider::with_base_url(&base);
+            let vllm = VllmProvider::with_base_url(&base);
+            for (name, result) in [
+                ("docker", docker.detect_with_desktop_check(|| true)),
+                ("lmstudio", lmstudio.detect_with_installed()),
+                ("vllm", vllm.detect_with_installed()),
+            ] {
+                assert_eq!(result, (false, HashSet::new(), 0), "{name}: {body}");
+            }
+            let ramalama = RamaLamaProvider::with_base_url(&base);
+            assert_eq!(
+                ramalama.detect_with_installed_using_store(|| None),
+                (false, HashSet::new(), 0),
+                "ramalama: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_model_list_probe_rejects_foreign_provider() {
+        for (body, expected) in [
+            (VLLM_MODELS_FIXTURE, "vllm"),
+            (DOCKER_MR_MODELS_FIXTURE, "docker"),
+            (FERRUM_MODELS_FIXTURE, "ferrum"),
+        ] {
+            let base = serve_fixture(body);
+            let docker = DockerModelRunnerProvider::with_base_url(&base);
+            let lmstudio = LmStudioProvider::with_base_url(&base);
+            let vllm = VllmProvider::with_base_url(&base);
+            if expected != "docker" {
+                assert!(!docker.detect_with_desktop_check(|| true).0);
+            }
+            assert!(!lmstudio.detect_with_installed().0);
+            if expected != "vllm" {
+                assert!(!vllm.detect_with_installed().0);
+            }
+            let ramalama = RamaLamaProvider::with_base_url(&base);
+            assert!(!ramalama.detect_with_installed_using_store(|| None).0);
+        }
+    }
+
+    #[test]
+    fn test_ramalama_uses_local_store_after_invalid_response() {
+        let provider = RamaLamaProvider::with_base_url(&serve_fixture("<html>not a list</html>"));
+        let mut stored = HashSet::new();
+        stored.insert("local-model".to_string());
+        let result = provider.detect_with_installed_using_store(|| Some((stored.clone(), 1)));
+        assert_eq!(result, (true, stored, 1));
+    }
+
+    #[test]
+    fn test_model_list_probe_accepts_identified_providers() {
+        let docker =
+            DockerModelRunnerProvider::with_base_url(&serve_fixture(DOCKER_MR_MODELS_FIXTURE));
+        assert!(docker.detect_with_desktop_check(|| true).0);
+        let lmstudio = LmStudioProvider::with_base_url(&serve_fixture(LM_STUDIO_MODELS_FIXTURE));
+        assert!(lmstudio.detect_with_installed().0);
+        let vllm = VllmProvider::with_base_url(&serve_fixture(VLLM_MODELS_FIXTURE));
+        assert!(vllm.detect_with_installed().0);
+        let ramalama = RamaLamaProvider::with_base_url(&serve_fixture(LLAMA_SERVER_MODELS_FIXTURE));
+        assert!(ramalama.detect_with_installed_using_store(|| None).0);
+    }
+
     // Regression for #791: a llama-swap response on the probed port must not
     // be imported as MLX models. Goes through the real probe, which applies
     // classify_openai_endpoint, the same gate the RamaLama path uses below.
@@ -7954,43 +8647,49 @@ mod tests {
 
     // #790 follow-up, Docker Model Runner. Positive identification: only an
     // endpoint that identifies as Docker Model Runner (owned_by "docker") is
-    // imported. The OS gate short-circuits the network probe on Linux, so
-    // these exercise the identity gate on macOS/Windows only.
-    #[cfg(not(target_os = "linux"))]
+    // imported. Tests pass a successful desktop check to reach the HTTP probe.
     #[test]
     fn test_llama_swap_endpoint_not_imported_as_docker_mr() {
         let provider =
             DockerModelRunnerProvider::with_base_url(&serve_fixture(LLAMA_SWAP_MODELS_FIXTURE));
-        let (available, installed, count) = provider.detect_with_installed();
+        let (available, installed, count) = provider.detect_with_desktop_check(|| true);
         assert!(!available);
         assert_eq!(count, 0);
         assert!(!installed.contains("llama-3.2-1b-instruct"));
     }
 
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn test_llama_cpp_endpoint_not_imported_as_docker_mr() {
         let provider =
             DockerModelRunnerProvider::with_base_url(&serve_fixture(LLAMA_SERVER_MODELS_FIXTURE));
-        let (available, _installed, count) = provider.detect_with_installed();
+        let (available, _installed, count) = provider.detect_with_desktop_check(|| true);
         assert!(!available);
         assert_eq!(count, 0);
     }
 
     // A genuine Docker Model Runner endpoint (owned_by "docker", measured
     // 2026-09-01) IS imported.
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn test_docker_mr_endpoint_imported_as_docker_mr() {
         let provider =
             DockerModelRunnerProvider::with_base_url(&serve_fixture(DOCKER_MR_MODELS_FIXTURE));
-        let (available, installed, count) = provider.detect_with_installed();
+        let (available, installed, count) = provider.detect_with_desktop_check(|| true);
         assert!(available);
         assert_eq!(count, 1);
         assert!(installed.contains("docker.io/ai/smollm2:360m-q4_k_m"));
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_docker_mr_skips_http_when_desktop_is_stopped() {
+        let provider =
+            DockerModelRunnerProvider::with_base_url(&serve_fixture(DOCKER_MR_MODELS_FIXTURE));
+        assert_eq!(
+            provider.detect_with_desktop_check(|| false),
+            (false, HashSet::new(), 0)
+        );
+    }
+
     #[test]
     fn test_docker_mr_not_available_for_foreign_endpoint() {
         let provider =
@@ -7998,7 +8697,6 @@ mod tests {
         assert!(!provider.is_available());
     }
 
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn test_docker_mr_available_for_docker_mr_endpoint() {
         let provider =
@@ -8008,7 +8706,6 @@ mod tests {
 
     /// Serve different bodies per path prefix on an ephemeral loopback port,
     /// so a probe hitting both `/v1/models` and `/` can be exercised.
-    #[cfg(not(target_os = "linux"))]
     fn serve_routes(routes: &'static [(&'static str, &'static str, &'static str)]) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test listener");
@@ -8039,7 +8736,6 @@ mod tests {
     // A running Docker Model Runner with no models yet returns an empty
     // /v1/models list with no owned_by marker; the root banner identifies it,
     // so the provider stays visible (measured root body, 2026-09-01).
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn test_empty_docker_mr_endpoint_still_available() {
         let base = serve_routes(&[
@@ -8052,7 +8748,7 @@ mod tests {
         ]);
         let provider = DockerModelRunnerProvider::with_base_url(&base);
         assert!(provider.is_available());
-        let (available, installed, count) = provider.detect_with_installed();
+        let (available, installed, count) = provider.detect_with_desktop_check(|| true);
         assert!(available);
         assert_eq!(count, 0);
         assert!(installed.is_empty());
@@ -8060,7 +8756,6 @@ mod tests {
 
     // An empty model list on a server whose root does NOT carry the banner
     // stays unidentified: reachability alone is not evidence.
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn test_empty_unmarked_endpoint_not_available_as_docker_mr() {
         let base = serve_routes(&[
@@ -8073,9 +8768,52 @@ mod tests {
         ]);
         let provider = DockerModelRunnerProvider::with_base_url(&base);
         assert!(!provider.is_available());
-        let (available, _installed, count) = provider.detect_with_installed();
+        let (available, _installed, count) = provider.detect_with_desktop_check(|| true);
         assert!(!available);
         assert_eq!(count, 0);
+    }
+
+    /// `/v1/models` body shape served by Rapid-MLX, captured 2026-12-17.
+    const RAPID_MLX_MODELS_FIXTURE: &str = r#"{"object":"list","data":[{"id":"mlx-community/Qwen3.5-4B-MLX-4bit","object":"model","created":1797495847,"owned_by":"rapid-mlx"}]}"#;
+
+    #[test]
+    fn test_openai_model_list_detects_rapid_mlx_owner() {
+        let list: OpenAiModelList =
+            serde_json::from_str(RAPID_MLX_MODELS_FIXTURE).expect("test payload should parse");
+        assert!(openai_model_list_is_rapid_mlx(&list));
+        assert!(!openai_model_list_is_omlx(&list));
+    }
+
+    // The port-8000 MLX candidate imports a Rapid-MLX server's models but
+    // still rejects an unmarked OpenAI-compatible server on the same port.
+    #[test]
+    fn test_mlx_identity_candidate_accepts_rapid_mlx() {
+        let base = serve_routes(&[("/v1/models", "application/json", RAPID_MLX_MODELS_FIXTURE)]);
+        let candidate = MlxServerCandidate {
+            base_url: &base,
+            require_omlx_identity: true,
+        };
+        let list =
+            MlxProvider::fetch_candidate_models(&candidate, std::time::Duration::from_secs(2))
+                .expect("Rapid-MLX endpoint should be accepted");
+        assert_eq!(
+            openai_model_ids(&list).collect::<Vec<_>>(),
+            vec!["mlx-community/Qwen3.5-4B-MLX-4bit"]
+        );
+
+        let unmarked = serve_routes(&[(
+            "/",
+            "application/json",
+            r#"{"object":"list","data":[{"id":"some-model","object":"model"}]}"#,
+        )]);
+        let candidate = MlxServerCandidate {
+            base_url: &unmarked,
+            require_omlx_identity: true,
+        };
+        assert!(
+            MlxProvider::fetch_candidate_models(&candidate, std::time::Duration::from_secs(2))
+                .is_none()
+        );
     }
 
     #[test]
@@ -8375,6 +9113,18 @@ mod tests {
         assert!(installed.contains("qwen3:8b"));
         assert!(is_model_installed("Qwen/Qwen3-8B", &installed));
         assert!(!is_model_installed("Qwen/Qwen3-32B", &installed));
+    }
+
+    #[test]
+    fn latest_install_keeps_inferred_names_linked_to_its_real_tag() {
+        let snapshot = build_installed_snapshot(vec![ollama_entry_sized("qwen3:latest", "8.2B")]);
+        let names = snapshot.matching_names_by_tag.get("qwen3:latest").unwrap();
+
+        assert!(names.contains("qwen3:latest"));
+        assert!(names.contains("qwen3"));
+        assert!(names.contains("qwen3:8b"));
+        assert!(names.contains("qwen3:8.2b"));
+        assert!(!names.contains("qwen3:32b"));
     }
 
     #[test]

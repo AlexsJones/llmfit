@@ -1,0 +1,76 @@
+[
+  {
+    "name": "Official/Example-1.5B-Instruct",
+    "provider": "Official",
+    "parameter_count": "1.5B",
+    "parameters_raw": 1500000000,
+    "min_ram_gb": 1,
+    "recommended_ram_gb": 2,
+    "min_vram_gb": 0.8,
+    "quantization": "Q4_K_M",
+    "format": "gguf",
+    "context_length": 32768,
+    "use_case": "Chat",
+    "hf_downloads": 10000,
+    "release_date": "2024-01-01",
+    "architecture": "example",
+    "num_hidden_layers": 28
+  },
+  {
+    "name": "Converter/Example_1.5B-Instruct",
+    "provider": "Converter",
+    "parameter_count": "1.8B",
+    "parameters_raw": 1800000000,
+    "min_ram_gb": 1.2,
+    "recommended_ram_gb": 2.5,
+    "min_vram_gb": 0.9,
+    "quantization": "Q4_K_M",
+    "format": "gguf",
+    "context_length": 16384,
+    "use_case": "Chat",
+    "hf_downloads": 20,
+    "release_date": "2024-06-01",
+    "architecture": "converter-example",
+    "num_hidden_layers": 32
+  },
+  {
+    "name": "Mirror/EXAMPLE-1.5B-Instruct",
+    "provider": "Mirror",
+    "parameter_count": "1.5B",
+    "parameters_raw": 1500000000,
+    "min_ram_gb": 1,
+    "recommended_ram_gb": 2,
+    "min_vram_gb": 0.8,
+    "quantization": "Q4_K_M",
+    "format": "gguf",
+    "context_length": 32768,
+    "use_case": "Chat",
+    "hf_downloads": 10,
+    "release_date": "2025-01-01",
+    "architecture": "example",
+    "num_hidden_layers": 28
+  },
+  {
+    "name": "Repack/Example-1.5B-Instruct",
+    "provider": "Repack",
+    "parameter_count": "1.5B",
+    "parameters_raw": 1500000000,
+    "min_ram_gb": 1,
+    "recommended_ram_gb": 2,
+    "min_vram_gb": 0.8,
+    "quantization": "Q4_K_M",
+    "format": "gguf",
+    "context_length": 32768,
+    "use_case": "Chat",
+    "hf_downloads": 5,
+    "release_date": "2024-01-01",
+    "architecture": "example",
+    "num_hidden_layers": 28,
+    "gguf_sources": [
+      {
+        "repo": "Repack/Example-Instruct-GGUF",
+        "provider": "Repack"
+      }
+    ]
+  }
+]

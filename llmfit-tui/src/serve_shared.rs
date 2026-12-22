@@ -1,5 +1,9 @@
 use llmfit_core::fit::{FitLevel, InferenceRuntime, ModelFit, RunMode};
 use llmfit_core::hardware::SystemSpecs;
+use llmfit_core::plan::PlanEstimate;
+use llmfit_core::storage::{
+    ScratchPolicy, StorageEstimate, StorageRequest, StorageSelection, parse_storage_size,
+};
 
 pub fn system_json(specs: &SystemSpecs) -> serde_json::Value {
     let gpus_json: Vec<serde_json::Value> = specs
@@ -88,9 +92,10 @@ pub fn fit_to_json(fit: &ModelFit) -> serde_json::Value {
         "verify_command": generate_llamabench_command(fit),
         "measured_tps": fit.measured_tps,
     });
-    // Cluster layout: the chosen TP size and, for a refused layout, a
-    // machine-readable reason (see `LayoutRefusal`).
+    // Cluster layout: the chosen TP and PP sizes and, for a refused layout,
+    // a machine-readable reason (see `LayoutRefusal`).
     value["tp_size"] = serde_json::json!(fit.tp_size);
+    value["pp_size"] = serde_json::json!(fit.pp_size);
     value["layout_refusal"] = serde_json::json!(fit.layout_refusal);
 
     // Inserted separately rather than folded into the json! call above: that
@@ -164,6 +169,15 @@ pub fn fit_level_code(fit_level: FitLevel) -> &'static str {
     }
 }
 
+pub fn fit_level_label(fit_level: FitLevel) -> &'static str {
+    match fit_level {
+        FitLevel::Perfect => "Perfect",
+        FitLevel::Good => "Good",
+        FitLevel::Marginal => "Marginal",
+        FitLevel::TooTight => "Too Tight",
+    }
+}
+
 pub fn run_mode_code(run_mode: RunMode) -> &'static str {
     match run_mode {
         RunMode::Gpu => "gpu",
@@ -171,6 +185,16 @@ pub fn run_mode_code(run_mode: RunMode) -> &'static str {
         RunMode::MoeOffload => "moe_offload",
         RunMode::CpuOffload => "cpu_offload",
         RunMode::CpuOnly => "cpu_only",
+    }
+}
+
+pub fn run_mode_label(run_mode: RunMode) -> &'static str {
+    match run_mode {
+        RunMode::Gpu => "GPU",
+        RunMode::TensorParallel => "TP",
+        RunMode::MoeOffload => "MoE",
+        RunMode::CpuOffload => "CPU+GPU",
+        RunMode::CpuOnly => "CPU",
     }
 }
 
@@ -182,6 +206,103 @@ pub fn runtime_code(runtime: InferenceRuntime) -> &'static str {
         InferenceRuntime::BitNet => "bitnetcpp",
         InferenceRuntime::Unsupported => "unsupported",
     }
+}
+
+/// `PlanEstimate` serialized with `serve_shared` machine codes and companion
+/// `*_label` fields on every recoded object (`current`, `run_paths[]`,
+/// `upgrade_deltas[]`), matching `fit --codes` and `concurrency --codes`
+/// (issue #1444).
+pub fn plan_to_json(plan: &PlanEstimate) -> Result<serde_json::Value, serde_json::Error> {
+    let mut value = serde_json::to_value(plan)?;
+    if let Some(current) = value
+        .get_mut("current")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        current.insert(
+            "fit_level".to_string(),
+            serde_json::json!(fit_level_code(plan.current.fit_level)),
+        );
+        current.insert(
+            "fit_label".to_string(),
+            serde_json::json!(fit_level_label(plan.current.fit_level)),
+        );
+        current.insert(
+            "run_mode".to_string(),
+            serde_json::json!(run_mode_code(plan.current.run_mode)),
+        );
+        current.insert(
+            "run_mode_label".to_string(),
+            serde_json::json!(run_mode_label(plan.current.run_mode)),
+        );
+    }
+    if let Some(paths) = value
+        .get_mut("run_paths")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for (row, path) in paths.iter_mut().zip(&plan.run_paths) {
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert(
+                    "fit_level".to_string(),
+                    serde_json::json!(path.fit_level.map(fit_level_code)),
+                );
+                obj.insert(
+                    "fit_label".to_string(),
+                    serde_json::json!(path.fit_level.map(fit_level_label)),
+                );
+            }
+        }
+    }
+    if let Some(deltas) = value
+        .get_mut("upgrade_deltas")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for (row, delta) in deltas.iter_mut().zip(&plan.upgrade_deltas) {
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert(
+                    "target_fit".to_string(),
+                    serde_json::json!(delta.target_fit.map(fit_level_code)),
+                );
+                obj.insert(
+                    "target_fit_label".to_string(),
+                    serde_json::json!(delta.target_fit.map(fit_level_label)),
+                );
+            }
+        }
+    }
+    Ok(value)
+}
+
+/// `StorageEstimate` serialized with `serve_shared` machine codes and
+/// companion `*_label` fields on every `models[]` row (`fit_level`/`fit_label`,
+/// `runtime`/`runtime_label`), matching `fit --codes` (issue #1444).
+pub fn storage_to_json(storage: &StorageEstimate) -> Result<serde_json::Value, serde_json::Error> {
+    let mut value = serde_json::to_value(storage)?;
+    if let Some(models) = value
+        .get_mut("models")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for (row, model) in models.iter_mut().zip(&storage.models) {
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert(
+                    "fit_level".to_string(),
+                    serde_json::json!(fit_level_code(model.fit_level)),
+                );
+                obj.insert(
+                    "fit_label".to_string(),
+                    serde_json::json!(fit_level_label(model.fit_level)),
+                );
+                obj.insert(
+                    "runtime".to_string(),
+                    serde_json::json!(runtime_code(model.runtime)),
+                );
+                obj.insert(
+                    "runtime_label".to_string(),
+                    serde_json::json!(model.runtime.label()),
+                );
+            }
+        }
+    }
+    Ok(value)
 }
 
 /// llama-bench invocation that measures the same quantity `estimated_tps`
@@ -206,6 +327,62 @@ pub(crate) fn generate_llamabench_command(fit: &ModelFit) -> Option<String> {
         "llama-bench -m <path-to-{}-gguf> -ngl {} -p 512 -n 128",
         fit.best_quant, ngl
     ))
+}
+
+/// The storage request of `GET /api/v1/storage` and the MCP `estimate_storage`
+/// tool: same defaults and validation as `llmfit storage`.
+pub fn storage_request(
+    keep: Option<usize>,
+    selection: Option<&str>,
+    os_reserve: Option<&str>,
+    scratch: Option<&str>,
+    headroom: Option<u8>,
+    perfect: Option<bool>,
+) -> Result<StorageRequest, String> {
+    let defaults = StorageRequest::default();
+    let selection = match selection.map(str::trim) {
+        None | Some("") => defaults.selection,
+        Some(s) if s.eq_ignore_ascii_case("score") => StorageSelection::Score,
+        Some(s) if s.eq_ignore_ascii_case("largest") => StorageSelection::Largest,
+        Some(other) => {
+            return Err(format!(
+                "invalid selection '{other}': expected score or largest"
+            ));
+        }
+    };
+    let os_reserve_gb = match os_reserve {
+        Some(size) => parse_storage_size(size)?,
+        None => defaults.os_reserve_gb,
+    };
+    let scratch = match scratch.map(str::trim) {
+        None => defaults.scratch,
+        Some(s) if s.eq_ignore_ascii_case("auto") => ScratchPolicy::Auto,
+        Some(size) => ScratchPolicy::Fixed(parse_storage_size(size)?),
+    };
+    Ok(StorageRequest {
+        keep: keep.unwrap_or(defaults.keep),
+        selection,
+        os_reserve_gb,
+        scratch,
+        headroom_percent: headroom.unwrap_or(defaults.headroom_percent),
+        perfect: perfect.unwrap_or(defaults.perfect),
+    })
+}
+
+/// The `llmfit storage --search` scope: name, provider or parameter count
+/// (`ModelDatabase::find_model`), without the use-case matching the models
+/// endpoint's search adds, so every surface sizes the same library.
+pub fn retain_catalog_search(fits: &mut Vec<ModelFit>, search: &str) {
+    let search_lower = search.to_lowercase();
+    let terms: Vec<&str> = search_lower.split_whitespace().collect();
+    fits.retain(|f| {
+        let name = f.model.name.to_lowercase();
+        let provider = f.model.provider.to_lowercase();
+        let size = f.model.parameter_count.to_lowercase();
+        terms
+            .iter()
+            .all(|t| name.contains(t) || provider.contains(t) || size.contains(t))
+    });
 }
 
 pub fn round1(v: f64) -> f64 {
@@ -257,6 +434,7 @@ mod tests {
                 hidden_size: None,
                 moe_intermediate_size: None,
                 vocab_size: None,
+                tie_word_embeddings: None,
                 shared_expert_intermediate_size: None,
                 architecture: None,
             },
@@ -285,6 +463,7 @@ mod tests {
             estimate_basis: EstimateBasis::default(),
             measured_tps: None,
             tp_size: None,
+            pp_size: None,
             layout_refusal: None,
             tp_layout_invalid: false,
             estimate_confidence: EstimateConfidence::Estimated,
@@ -319,6 +498,7 @@ mod tests {
             }],
             cluster_mode: false,
             cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
         }
     }
 
@@ -341,24 +521,27 @@ mod tests {
         let fit = mock_fit("test/model-7b", "Q4_K_M");
         let json = fit_to_json(&fit);
         assert!(json["tp_size"].is_null());
+        assert!(json["pp_size"].is_null());
         assert!(json["layout_refusal"].is_null());
 
         let mut fit = mock_fit("test/model-7b", "Q4_K_M");
         fit.tp_size = Some(2);
+        fit.pp_size = Some(3);
         fit.layout_refusal = Some(llmfit_core::fit::LayoutRefusal {
             reason: llmfit_core::fit::TpSplitError::AttentionHeadsNotDivisible,
             tp_size: 3,
-            requires: llmfit_core::fit::RequiredLayout::PipelineParallel,
+            requires: llmfit_core::fit::RequiredLayout::Unmodelled,
             message: "TP=3 invalid".to_string(),
         });
         let json = fit_to_json(&fit);
         assert_eq!(json["tp_size"], 2);
+        assert_eq!(json["pp_size"], 3);
         assert_eq!(
             json["layout_refusal"]["reason"],
             "attention_heads_not_divisible"
         );
         assert_eq!(json["layout_refusal"]["tp_size"], 3);
-        assert_eq!(json["layout_refusal"]["requires"], "pipeline_parallel");
+        assert_eq!(json["layout_refusal"]["requires"], "unmodelled");
     }
 
     #[test]
@@ -591,5 +774,193 @@ mod tests {
         let fit = mock_fit("amd/MiniMax-M2.1-MXFP4", "mlx-4bit");
 
         assert_eq!(sanitized_best_quant(&fit), Some("mlx-4bit"));
+    }
+
+    #[test]
+    fn plan_to_json_recodes_all_variants_and_preserves_nulls() {
+        use llmfit_core::models::KvQuant;
+        use llmfit_core::plan::{
+            HardwareEstimate, PathEstimate, PlanCurrentStatus, PlanRunPath, UpgradeDelta,
+        };
+
+        let hw = HardwareEstimate {
+            vram_gb: Some(16.0),
+            ram_gb: 32.0,
+            cpu_cores: 8,
+        };
+        let plan = PlanEstimate {
+            estimate_notice: "notice".to_string(),
+            model_name: "test/model".to_string(),
+            provider: "test".to_string(),
+            context: 4096,
+            quantization: "Q4_K_M".to_string(),
+            disk_size_gb: 4.5,
+            kv_quant: KvQuant::Fp16,
+            target_tps: None,
+            minimum: hw.clone(),
+            recommended: hw,
+            run_paths: vec![
+                PathEstimate {
+                    path: PlanRunPath::Gpu,
+                    feasible: true,
+                    minimum: None,
+                    recommended: None,
+                    estimated_tps: Some(50.0),
+                    fit_level: Some(FitLevel::TooTight),
+                    notes: vec![],
+                },
+                PathEstimate {
+                    path: PlanRunPath::CpuOffload,
+                    feasible: false,
+                    minimum: None,
+                    recommended: None,
+                    estimated_tps: None,
+                    fit_level: None,
+                    notes: vec![],
+                },
+                PathEstimate {
+                    path: PlanRunPath::CpuOnly,
+                    feasible: true,
+                    minimum: None,
+                    recommended: None,
+                    estimated_tps: Some(5.0),
+                    fit_level: Some(FitLevel::Marginal),
+                    notes: vec![],
+                },
+            ],
+            current: PlanCurrentStatus {
+                fit_level: FitLevel::Good,
+                run_mode: RunMode::TensorParallel,
+                estimated_tps: 40.0,
+            },
+            upgrade_deltas: vec![
+                UpgradeDelta {
+                    resource: "vram_gb".to_string(),
+                    add_gb: Some(8.0),
+                    add_cores: None,
+                    target_fit: Some(FitLevel::Perfect),
+                    path: PlanRunPath::Gpu,
+                    description: "+8.0 GB VRAM -> Perfect".to_string(),
+                },
+                UpgradeDelta {
+                    resource: "cpu_cores".to_string(),
+                    add_gb: None,
+                    add_cores: Some(2),
+                    target_fit: None,
+                    path: PlanRunPath::Gpu,
+                    description: "+2 CPU cores -> Target TPS".to_string(),
+                },
+            ],
+            kv_alternatives: vec![],
+        };
+
+        let json = plan_to_json(&plan).expect("plan_to_json");
+        assert_eq!(json["current"]["fit_level"], "good");
+        assert_eq!(json["current"]["fit_label"], "Good");
+        assert_eq!(json["current"]["run_mode"], "tensor_parallel");
+        assert_eq!(json["current"]["run_mode_label"], "TP");
+
+        assert_eq!(json["run_paths"][0]["fit_level"], "too_tight");
+        assert_eq!(json["run_paths"][0]["fit_label"], "Too Tight");
+        assert!(json["run_paths"][1]["fit_level"].is_null());
+        assert!(json["run_paths"][1]["fit_label"].is_null());
+        assert_eq!(json["run_paths"][2]["fit_level"], "marginal");
+        assert_eq!(json["run_paths"][2]["fit_label"], "Marginal");
+
+        assert_eq!(json["upgrade_deltas"][0]["target_fit"], "perfect");
+        assert_eq!(json["upgrade_deltas"][0]["target_fit_label"], "Perfect");
+        assert!(json["upgrade_deltas"][1]["target_fit"].is_null());
+        assert!(json["upgrade_deltas"][1]["target_fit_label"].is_null());
+    }
+
+    #[test]
+    fn storage_to_json_recodes_all_fit_and_runtime_variants() {
+        use llmfit_core::storage::StorageModelEstimate;
+
+        let models = vec![
+            (
+                FitLevel::Perfect,
+                InferenceRuntime::Mlx,
+                "perfect",
+                "Perfect",
+                "mlx",
+                "MLX",
+            ),
+            (
+                FitLevel::Good,
+                InferenceRuntime::LlamaCpp,
+                "good",
+                "Good",
+                "llamacpp",
+                "llama.cpp",
+            ),
+            (
+                FitLevel::Marginal,
+                InferenceRuntime::Vllm,
+                "marginal",
+                "Marginal",
+                "vllm",
+                "vLLM",
+            ),
+            (
+                FitLevel::TooTight,
+                InferenceRuntime::BitNet,
+                "too_tight",
+                "Too Tight",
+                "bitnetcpp",
+                "bitnet.cpp",
+            ),
+            (
+                FitLevel::Good,
+                InferenceRuntime::Unsupported,
+                "good",
+                "Good",
+                "unsupported",
+                "unsupported",
+            ),
+        ];
+        let storage = StorageEstimate {
+            selection: StorageSelection::Score,
+            keep_requested: models.len(),
+            selected_count: models.len(),
+            eligible_count: models.len(),
+            perfect: false,
+            models: models
+                .iter()
+                .enumerate()
+                .map(
+                    |(idx, &(fit_level, runtime, _, _, _, _))| StorageModelEstimate {
+                        name: format!("test/model-{idx}"),
+                        best_quant: "Q4_K_M".to_string(),
+                        fit_level,
+                        runtime,
+                        score: 80.0,
+                        disk_size_gb: 5.0,
+                        effective_context_length: 8192,
+                    },
+                )
+                .collect(),
+            library_gb: 25.0,
+            os_reserve_gb: 100.0,
+            scratch_policy: ScratchPolicy::Auto,
+            download_scratch_gb: 5.0,
+            headroom_percent: 15,
+            need_gb: 130.0,
+            target_capacity_gb: 152.94,
+            minimum_ssd_gb: Some(256),
+            suggested_ssd_gb: Some(256),
+            estimate_notice: "notice".to_string(),
+            warnings: vec![],
+        };
+
+        let json = storage_to_json(&storage).expect("storage_to_json");
+        let rows = json["models"].as_array().expect("models array");
+        assert_eq!(rows.len(), models.len());
+        for (row, &(_, _, fit_code, fit_label, rt_code, rt_label)) in rows.iter().zip(&models) {
+            assert_eq!(row["fit_level"], fit_code);
+            assert_eq!(row["fit_label"], fit_label);
+            assert_eq!(row["runtime"], rt_code);
+            assert_eq!(row["runtime_label"], rt_label);
+        }
     }
 }

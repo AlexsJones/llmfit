@@ -19,6 +19,7 @@
 | Intel Arc (discrete)   | sysfs (`mem_info_vram_total`) | Exact dedicated VRAM           |
 | Intel Arc (integrated) | `lspci`                       | Shared system memory           |
 | Apple Silicon          | `system_profiler`             | Unified memory (= system RAM)  |
+| Apple Silicon (Asahi)  | DRM driver `asahi` (sysfs)    | Unified memory (= system RAM)  |
 | Ascend                 | `npu-smi`                     | Detected (VRAM may be unknown) |
 
 If autodetection fails or reports incorrect values, use `--memory`, `--ram`, or `--cpu-cores` to override (see [Hardware overrides](cli.md#hardware-overrides)).

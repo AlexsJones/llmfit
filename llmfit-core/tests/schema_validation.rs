@@ -131,3 +131,62 @@ fn hf_models_backfilled_heads_make_cluster_tp_checks_real() {
     assert_eq!(minimax.active_parameters, Some(45_900_000_000));
     assert_eq!(minimax.context_length, 1_000_000);
 }
+
+#[test]
+fn hf_models_include_amazon_ergo() {
+    // Amazon Ergo is one 1.1T / 55B MoE shipped as three checkpoints. The
+    // primary repo's name does not say MXFP4; the label has to come from the
+    // card or cluster planning sizes all three like a Q4 GGUF.
+    let db = llmfit_core::ModelDatabase::embedded();
+    let find = |name: &str| {
+        db.get_all_models()
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+    let expected = [
+        ("Amazon-FMR/Ergo", "MXFP4"),
+        ("Amazon-FMR/Ergo-mxfp8", "MXFP8"),
+        ("Amazon-FMR/Ergo-bf16", "BF16"),
+    ];
+    for (name, quant) in expected {
+        let model = find(name);
+        assert_eq!(model.provider, "Amazon");
+        assert_eq!(model.parameter_count, "1105.6B");
+        assert_eq!(model.parameters_raw, Some(1_105_550_933_760));
+        assert!(model.is_moe);
+        assert_eq!(model.num_experts, Some(256));
+        assert_eq!(model.active_experts, Some(8));
+        assert_eq!(model.active_parameters, Some(55_000_000_000));
+        assert_eq!(model.context_length, 1_048_576);
+        assert_eq!(model.quantization, quant);
+        assert_eq!(model.num_hidden_layers, Some(64));
+        assert_eq!(model.num_attention_heads, Some(64));
+        assert_eq!(model.num_key_value_heads, Some(8));
+        assert_eq!(model.head_dim, Some(128));
+        assert_eq!(model.hidden_size, Some(8192));
+        assert_eq!(model.moe_intermediate_size, Some(4096));
+        assert_eq!(model.shared_expert_intermediate_size, Some(8192));
+        assert_eq!(
+            model.license.as_deref(),
+            Some("amazon-ergo-open-weight-license")
+        );
+        assert!(model.is_prequantized(), "{name} is a published checkpoint");
+        assert!(model.supports_tp(4) && model.supports_tp(8));
+        // Sliding-window layers are attention with a 512-token cache, not
+        // recurrent state. 16 global layers at 1M tokens are 64 GiB; the 48
+        // local layers add 96 MiB.
+        assert!(model.effective_attention_layout().is_none());
+        assert_eq!(model.recurrent_state_estimate_gb(), 0.0);
+        let kv = model.kv_cache_gb(1_048_576, llmfit_core::models::KvQuant::Fp16);
+        assert!(
+            (kv - (64.0 + 96.0 / 1024.0)).abs() < 1e-6,
+            "{name} kv cache {kv}"
+        );
+        assert!(
+            model
+                .capabilities
+                .contains(&llmfit_core::models::Capability::ToolUse)
+        );
+    }
+}

@@ -10,7 +10,7 @@ llmfit supports multiple local runtime providers:
 
 - **Ollama** (daemon/API based pulls)
 - **llama.cpp** (direct GGUF downloads from Hugging Face + local cache detection)
-- **MLX** (Apple Silicon / mlx-community model cache + optional server) — MLX downloads map to `mlx-community/*` repos on HuggingFace, not the original model publisher
+- **MLX** (Apple Silicon / mlx-community model cache + optional server: `mlx_lm.server` on port 8080 or at `MLX_LM_HOST`, or a [Rapid-MLX](https://github.com/raullenchai/Rapid-MLX) server on port 8000) — MLX downloads map to `mlx-community/*` repos on HuggingFace, not the original model publisher
 - **Docker Model Runner** (Docker Desktop's built-in model serving)
 - **LM Studio** (local model server with REST API for model management + downloads)
 

@@ -55,6 +55,9 @@ MAX_RAM_GB = 8192
 MAX_VRAM_GB = 2048
 MAX_CPU_CORES = 1024
 MAX_GPU_COUNT = 64
+# A cluster submission reports the whole pool, so the caps above apply per
+# node, for at most this many nodes.
+MAX_CLUSTER_NODES = 64
 
 # A declared engine (`provider: openai_compat`) cannot take the name of a
 # provider value, nor another spelling `llmfit bench --provider` accepts for
@@ -72,9 +75,7 @@ def reserved_engine_keys(schema: dict) -> set[str]:
     return {engine_name_key(p) for p in (*providers, *PROVIDER_ALIASES)}
 
 
-def check_file(
-    path: Path, validator: jsonschema.Draft7Validator, reserved: set[str]
-) -> list[str]:
+def check_file(path: Path, validator: jsonschema.Draft7Validator) -> list[str]:
     problems: list[str] = []
     rel = path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path
 
@@ -118,14 +119,28 @@ def check_file(
         bad(f"submittedAtUnix {submitted} is in the future")
 
     hw = payload["hardware"]
-    if hw["ramGb"] > MAX_RAM_GB:
-        bad(f"ramGb {hw['ramGb']} exceeds sanity cap {MAX_RAM_GB}")
-    if (hw.get("vramGb") or 0) > MAX_VRAM_GB:
-        bad(f"vramGb {hw['vramGb']} exceeds sanity cap {MAX_VRAM_GB}")
-    if hw["cpuCores"] > MAX_CPU_CORES:
-        bad(f"cpuCores {hw['cpuCores']} exceeds sanity cap {MAX_CPU_CORES}")
-    if hw["gpuCount"] > MAX_GPU_COUNT:
-        bad(f"gpuCount {hw['gpuCount']} exceeds sanity cap {MAX_GPU_COUNT}")
+    cluster = hw.get("cluster")
+    nodes = 1
+    if cluster is not None:
+        nodes = cluster["nodeCount"]
+        per_node = cluster["gpusPerNode"]
+        if nodes > MAX_CLUSTER_NODES:
+            bad(f"cluster nodeCount {nodes} exceeds sanity cap {MAX_CLUSTER_NODES}")
+            nodes = MAX_CLUSTER_NODES
+        if len(per_node) > cluster["nodeCount"]:
+            bad(f"cluster gpusPerNode lists {len(per_node)} nodes but nodeCount is {cluster['nodeCount']}")
+        if max(per_node) > MAX_GPU_COUNT:
+            bad(f"cluster gpusPerNode has a node with {max(per_node)} GPUs (cap {MAX_GPU_COUNT} per node)")
+        if sum(per_node) != hw["gpuCount"]:
+            bad(f"cluster gpusPerNode sums to {sum(per_node)} but gpuCount is {hw['gpuCount']}")
+    if hw["ramGb"] > MAX_RAM_GB * nodes:
+        bad(f"ramGb {hw['ramGb']} exceeds sanity cap {MAX_RAM_GB * nodes}")
+    if (hw.get("vramGb") or 0) > MAX_VRAM_GB * nodes:
+        bad(f"vramGb {hw['vramGb']} exceeds sanity cap {MAX_VRAM_GB * nodes}")
+    if hw["cpuCores"] > MAX_CPU_CORES * nodes:
+        bad(f"cpuCores {hw['cpuCores']} exceeds sanity cap {MAX_CPU_CORES * nodes}")
+    if hw["gpuCount"] > MAX_GPU_COUNT * nodes:
+        bad(f"gpuCount {hw['gpuCount']} exceeds sanity cap {MAX_GPU_COUNT * nodes}")
 
     results = payload["results"]
     if len(results) > MAX_RESULTS_PER_FILE:
@@ -143,10 +158,19 @@ def check_file(
             key = engine_name_key(engine["name"])
             if not key:
                 bad(f"results[{i}] ({r['model']}): engine.name needs a letter or a digit")
-            elif key in reserved:
+            elif key in reserved_engine_keys(validator.schema):
                 bad(
                     f"results[{i}] ({r['model']}): engine.name {engine['name']!r} is a "
                     "known provider; submit it under that provider instead of openai_compat"
+                )
+        serving = r.get("serving")
+        if serving is not None:
+            if cluster is None:
+                bad(f"results[{i}] ({r['model']}): serving layout without hardware.cluster")
+            elif serving["tpSize"] * serving["ppSize"] > hw["gpuCount"]:
+                bad(
+                    f"results[{i}] ({r['model']}): layout TP={serving['tpSize']} x PP={serving['ppSize']} "
+                    f"needs more GPUs than the cluster's {hw['gpuCount']}"
                 )
 
     return problems
@@ -167,14 +191,13 @@ def main() -> int:
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     jsonschema.Draft7Validator.check_schema(schema)
     validator = jsonschema.Draft7Validator(schema)
-    reserved = reserved_engine_keys(schema)
 
     problems: list[str] = []
     for f in files:
         if not f.exists():
             # A PR that deletes/moves a file passes paths of removed entries.
             continue
-        problems.extend(check_file(f, validator, reserved))
+        problems.extend(check_file(f, validator))
 
     if problems:
         print(f"❌ {len(problems)} problem(s) across {len(files)} file(s):")

@@ -8,13 +8,14 @@
 //! kube-scheduler can evaluate fit at claim time. Nothing here runs in the
 //! serving path — the output is plain YAML for kubectl/GitOps.
 
-use crate::models::{LlmModel, quant_bpp, quant_is_recognized};
+use crate::models::{LlmModel, quant_bpp, quant_is_recognized, weights_gib};
 
 /// Attribute/driver domain used by llmfit-dra.
 pub const DRIVER_DOMAIN: &str = "llmfit.ai";
 
-/// KV-cache / runtime headroom multiplier applied when the requested quant
-/// differs from the database entry (whose min_vram_gb already includes it).
+/// Headroom multiplier on the weights when the requested quant differs from
+/// the database entry. The floor never drops below the KV cache + runtime
+/// overhead that `fit` sizes for the same quant (see `fit_bounds`).
 const WEIGHTS_HEADROOM: f64 = 1.2;
 
 #[derive(Debug, Clone)]
@@ -48,7 +49,8 @@ impl Default for ClaimTarget {
 /// The two constants the CEL selector needs.
 #[derive(Debug, PartialEq)]
 pub struct FitBounds {
-    /// Device memory floor, binary gibibytes (weights + headroom).
+    /// Device memory floor, binary gibibytes (weights + KV cache + runtime
+    /// overhead, as `fit` sizes them).
     pub memory_gi: u64,
     /// Bandwidth floor in GB/s such that bw × efficiency / read ≥ min_tps.
     pub min_bandwidth_gbs: u64,
@@ -61,8 +63,8 @@ pub struct FitBounds {
 }
 
 pub fn fit_bounds(model: &LlmModel, target: &ClaimTarget) -> Result<FitBounds, String> {
-    if target.min_tps <= 0.0 {
-        return Err("--min-tps must be > 0".to_string());
+    if !(target.min_tps.is_finite() && target.min_tps > 0.0) {
+        return Err("--min-tps must be a finite number > 0".to_string());
     }
     if target.efficiency_pct == 0 || target.efficiency_pct > 100 {
         return Err("--efficiency must be in 1..=100".to_string());
@@ -85,17 +87,25 @@ pub fn fit_bounds(model: &LlmModel, target: &ClaimTarget) -> Result<FitBounds, S
             model.name
         ));
     }
-    // Memory floor: the database's min_vram_gb is authoritative for the
-    // entry's own quant (it already includes KV/runtime headroom); for a
-    // quant override, fall back to weights × headroom.
+    // Memory floor: at least what `fit` sizes for this quant at its default
+    // estimation context (weights + fp16 KV cache + runtime overhead). The
+    // database's min_vram_gb is the scraper's weights-only figure (params ×
+    // 0.5 B × 1.1), so on its own it admits devices `fit` grades TooTight.
+    // For the entry's own quant it still acts as a lower bound; a quant
+    // override keeps the weights × headroom bound. The floor is in GiB like
+    // `memory_gi`, so it takes the weights in GiB, not the file size.
+    let ctx = model.context_length.min(crate::fit::DEFAULT_ESTIMATION_CTX);
+    let fit_need_gb = model.estimate_memory_gb(&quant, ctx);
+    let resident_gb = weights_gib(model.params_b(), quant_bpp(&quant));
     let memory_gb = if quant == model.quantization {
         model
             .min_vram_gb
             .unwrap_or(model.min_ram_gb)
-            .max(weights_gb)
+            .max(resident_gb)
     } else {
-        weights_gb * WEIGHTS_HEADROOM
-    };
+        resident_gb * WEIGHTS_HEADROOM
+    }
+    .max(fit_need_gb);
     // MoE decode reads only the active experts per token (fit.rs estimate_tps).
     let read_gb = match model.active_parameters.filter(|_| model.is_moe) {
         Some(active) => active as f64 / 1_000_000_000.0 * quant_bpp(&quant),
@@ -307,10 +317,66 @@ mod tests {
             quant: Some("Q8_0".to_string()),
             ..ClaimTarget::default()
         };
-        // Q8_0: 7B × 1.05 bpp = 7.35 GB weights; ×1.2 headroom = 8.82 → 9 Gi.
+        // Q8_0: 7B × 1.05 bpp = 7.35 GB of weights, 6.85 GiB; ×1.2 headroom =
+        // 8.21 → 9 Gi. Bandwidth reads the 7.35 GB.
         let b = fit_bounds(&model("Q4_K_M", Some(6.0)), &t).unwrap();
         assert_eq!(b.memory_gi, 9);
         assert_eq!(b.min_bandwidth_gbs, 268); // 20 × 7.35 / 0.55 = 267.3…
+
+        // F16: 14 GB of weights, 13.04 GiB; ×1.2 = 15.65 → 16 Gi, where the
+        // file size would ask for 17.
+        let t = ClaimTarget {
+            quant: Some("F16".to_string()),
+            ..ClaimTarget::default()
+        };
+        let b = fit_bounds(&model("Q4_K_M", Some(6.0)), &t).unwrap();
+        assert_eq!(b.memory_gi, 16);
+    }
+
+    /// Qwen3-14B-shaped entry: 40 layers, 8 KV heads, head_dim 128, and the
+    /// catalog's weights-only `min_vram_gb` (7.6).
+    fn qwen3_14b_like() -> LlmModel {
+        let mut m = model("Q4_K_M", Some(7.6));
+        m.name = "Qwen3 14B".to_string();
+        m.parameters_raw = Some(14_768_307_200);
+        m.context_length = 40_960;
+        m.num_hidden_layers = Some(40);
+        m.num_key_value_heads = Some(8);
+        m.head_dim = Some(128);
+        m
+    }
+
+    #[test]
+    fn memory_floor_covers_kv_cache_and_runtime_overhead() {
+        // The claim promises "weights + KV/runtime headroom", so a device it
+        // admits must hold what `fit` sizes for the same quant: weights
+        // (8.57 GB, 7.98 GiB) + fp16 KV at the 8192-token estimation context
+        // (1.25) + 0.5 runtime overhead = 9.73 GiB. Bare weights round up to 8 Gi.
+        let m = qwen3_14b_like();
+        let ctx = m.context_length.min(crate::fit::DEFAULT_ESTIMATION_CTX);
+        let need = m.estimate_memory_gb("Q4_K_M", ctx);
+        assert!((need - 9.73).abs() < 0.01, "fit estimate {need:.2}");
+
+        let b = fit_bounds(&m, &ClaimTarget::default()).unwrap();
+        assert!(
+            b.memory_gi as f64 >= need,
+            "default quant: claim floor {} Gi < fit estimate {need:.2} GB",
+            b.memory_gi
+        );
+
+        // Same for a quant override. At Q2_K, weights × 1.2 (6.11 GiB) is
+        // below the 6.84 GiB fit estimate.
+        let t = ClaimTarget {
+            quant: Some("Q2_K".to_string()),
+            ..ClaimTarget::default()
+        };
+        let need = m.estimate_memory_gb("Q2_K", ctx);
+        let b = fit_bounds(&m, &t).unwrap();
+        assert!(
+            b.memory_gi as f64 >= need,
+            "Q2_K override: claim floor {} Gi < fit estimate {need:.2} GB",
+            b.memory_gi
+        );
     }
 
     #[test]
@@ -342,8 +408,10 @@ mod tests {
         moe.is_moe = true;
         moe.active_parameters = Some(3_000_000_000);
         let b = fit_bounds(&moe, &ClaimTarget::default()).unwrap();
-        // 30B × 0.58 bpp = 17.4 GB weights.
-        assert_eq!(b.memory_gi, 18);
+        // 30B × 0.58 bpp = 17.4 GB of weights, 16.21 GiB, + 1.97 KV (no layer
+        // metadata, so the linear fallback at 8192 ctx) + 0.5 overhead =
+        // 18.68 → 19 Gi.
+        assert_eq!(b.memory_gi, 19);
         // bw ≥ 20 × (3B × 0.58) / 0.55 = 63.27… → 64
         assert_eq!(b.min_bandwidth_gbs, 64);
 
@@ -351,6 +419,29 @@ mod tests {
         moe.active_parameters = None;
         let b = fit_bounds(&moe, &ClaimTarget::default()).unwrap();
         assert_eq!(b.min_bandwidth_gbs, 633); // 20 × 17.4 / 0.55 = 632.7…
+    }
+
+    #[test]
+    fn bounds_reject_non_finite_and_non_positive_min_tps() {
+        for raw in ["NaN", "nan", "inf", "-inf", "-1", "0", "-0", "1e400"] {
+            let t = ClaimTarget {
+                min_tps: raw.parse::<f64>().unwrap(),
+                ..ClaimTarget::default()
+            };
+            let err = fit_bounds(&model("Q4_K_M", Some(6.0)), &t).unwrap_err();
+            assert_eq!(err, "--min-tps must be a finite number > 0", "input {raw}");
+            assert!(render_json(&model("Q4_K_M", Some(6.0)), &t, "x").is_err());
+        }
+        for raw in ["20", "0.5", "1e3"] {
+            let t = ClaimTarget {
+                min_tps: raw.parse::<f64>().unwrap(),
+                ..ClaimTarget::default()
+            };
+            assert!(
+                fit_bounds(&model("Q4_K_M", Some(6.0)), &t).is_ok(),
+                "input {raw}"
+            );
+        }
     }
 
     #[test]
