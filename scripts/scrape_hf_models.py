@@ -1630,7 +1630,10 @@ def scrape_model(repo_id: str) -> dict | None:
     full_config = fetch_config_json(repo_id)
     if not total_params and full_config:
         total_params = _reconcile_gguf_param_count(
-            repo_id, estimate_params_from_arch(full_config), info.get("gguf")
+            repo_id,
+            _safe_arch_param_estimate(repo_id, full_config),
+            info.get("gguf"),
+            is_hybrid=_is_hybrid_ssm(full_config),
         )
 
     if not total_params:
@@ -2704,27 +2707,52 @@ def _estimate_params_from_config(config: dict) -> int | None:
     # Multimodal wrappers (Qwen3.5/3.6/4, Gemma 4, Llama 4) nest dimensions
     # under text_config and carry MoE expert counts there.
     if isinstance(config.get("text_config"), dict):
-        return estimate_params_from_arch(config)
+        return _safe_arch_param_estimate("", config)
 
     return None
 
 
+def _safe_arch_param_estimate(repo_id: str, config: dict | None) -> int | None:
+    """Architecture parameter estimate guarded against malformed configs and hybrid SSMs."""
+    if not isinstance(config, dict):
+        return None
+    if _is_hybrid_ssm(config):
+        return name_declared_params(repo_id) if repo_id else None
+    try:
+        return estimate_params_from_arch(config)
+    except (TypeError, ValueError, AttributeError, KeyError, IndexError, ZeroDivisionError):
+        return None
+
+
 def _reconcile_gguf_param_count(
-    repo_id: str, config_params: int | None, gguf: dict | None
+    repo_id: str,
+    config_params: int | None,
+    gguf: dict | None,
+    *,
+    is_hybrid: bool = False,
 ) -> int | None:
     """Reconcile a config-based parameter estimate with HF's gguf.total header.
 
     HF sums gguf.total across subfolders/multi-quant layouts and CPU Host-PLE
     n-gram tables (e.g. 37.8B on a 16B multi-quant/Engram repo, 2779.9B on
-    multi-quant Kimi-K3). Guard against >1.5x inflation above a declared size.
+    multi-quant Kimi-K3). Guard against >1.5x inflation above a declared size,
+    and for hybrid SSM architectures (where dense/MoE estimation is skipped)
+    prefer a non-inflated gguf.total over a coarse name-declared figure.
     """
+    gguf_total = gguf.get("total") if isinstance(gguf, dict) else None
+    declared = name_declared_params(repo_id) if repo_id else None
+    header_ok = (
+        isinstance(gguf_total, int)
+        and gguf_total > 1_000_000
+        and (not declared or gguf_total <= declared * 1.5)
+    )
+    if is_hybrid:
+        if header_ok and (not declared or gguf_total >= declared * 0.5):
+            return gguf_total
+        return config_params
     if not config_params:
         return None
-    gguf_total = gguf.get("total") if isinstance(gguf, dict) else None
-    if isinstance(gguf_total, int) and gguf_total > config_params:
-        declared = name_declared_params(repo_id)
-        if declared and gguf_total > declared * 1.5:
-            return config_params
+    if header_ok and gguf_total > config_params:
         return gguf_total
     return config_params
 
@@ -2788,8 +2816,14 @@ def _process_listing(
     if not total_params and config_attempts < 500:
         full_cfg = fetch_config_json(repo_id)
         if full_cfg:
+            is_hybrid = _is_hybrid_ssm(full_cfg)
+            est = (
+                name_declared_params(repo_id)
+                if is_hybrid
+                else _estimate_params_from_config(full_cfg)
+            )
             total_params = _reconcile_gguf_param_count(
-                repo_id, _estimate_params_from_config(full_cfg), m.get("gguf")
+                repo_id, est, m.get("gguf"), is_hybrid=is_hybrid
             )
         param_source = "config"
 

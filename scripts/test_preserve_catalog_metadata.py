@@ -1020,6 +1020,30 @@ def test_gguf_header_count_beats_a_smaller_config_estimate():
     assert accepted is not None
     assert 15_000_000_000 < accepted["_total_params"] < 19_000_000_000, accepted["_total_params"]
 
+    # Null text_config or malformed dimensions in scrape_model skip cleanly
+    # instead of raising AttributeError/TypeError.
+    with _FakeHF([
+        _FakeResponse(b'{"id": "org/null-tc-GGUF", "gguf": {"total": 8000000000}}', None),
+        _FakeResponse(b'{"model_type": "broken", "text_config": null}', None),
+    ]):
+        assert shm.scrape_model("org/null-tc-GGUF") is None
+
+    # Hybrid SSM GGUF repos (e.g. Nemotron-H 30B) never run the transformer
+    # estimator (~101B) and instead use a trustworthy header count (~31.6B).
+    nemotron_h_cfg = (
+        b'{"model_type": "nemotron_h", "hidden_size": 2688, "num_hidden_layers": 56,'
+        b' "vocab_size": 131072, "intermediate_size": 21504}'
+    )
+    with _FakeHF([
+        _FakeResponse(
+            b'{"id": "nvidia/Nemotron-H-30B-GGUF", "gguf": {"total": 31600000000}}',
+            None,
+        ),
+        _FakeResponse(nemotron_h_cfg, None),
+    ]):
+        hybrid = shm.scrape_model("nvidia/Nemotron-H-30B-GGUF")
+    assert hybrid is not None and hybrid["parameters_raw"] == 31_600_000_000
+
 
 def test_discovery_listing_expands_gguf():
     url = shm._build_first_page_url("text-generation", "downloads", 1000)
