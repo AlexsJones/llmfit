@@ -1963,8 +1963,10 @@ impl SystemSpecs {
     /// True for a discrete Intel Arc product code: the A/B series token of
     /// "Arc A770", "Arc B580" or "Arc Pro B60". Windows inserts "(TM)" between
     /// the family and the code, so the code is matched on its own shape rather
-    /// than its position. No iGPU name carries one, which is what makes the
-    /// absence of a code conclusive rather than merely suggestive.
+    /// than its position. The only iGPU names with this shape are Panther
+    /// Lake's (see `is_xe3_igpu_code`), so those are left out, and for every
+    /// other Intel name the absence of a code is conclusive rather than merely
+    /// suggestive.
     ///
     /// Mobile discrete parts append an `m` to the same shape — "Arc A370M",
     /// "Arc Pro A60M" — so an optional trailing `m` is stripped before the
@@ -1978,7 +1980,16 @@ impl SystemSpecs {
                 matches!(code.as_bytes()[0], b'a' | b'b')
                     && code.as_bytes()[1].is_ascii_digit()
                     && code.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+                    && !Self::is_xe3_igpu_code(tok)
             })
+    }
+
+    /// True for the Xe3 iGPU code of Panther Lake: `b3` and two more digits,
+    /// as in "Intel(R) Arc(TM) B390 GPU", "Arc B370" and their "Arc Pro"
+    /// forms. No discrete Battlemage card uses a 3xx number (B570, B580,
+    /// Pro B50 to B70). Only the bare token counts, not one with an `m`.
+    fn is_xe3_igpu_code(tok: &str) -> bool {
+        tok.len() == 4 && tok.starts_with("b3") && tok[2..].bytes().all(|b| b.is_ascii_digit())
     }
 
     /// True for AMD's mobile-iGPU naming: "Radeon" plus a bare three-digit
@@ -2586,9 +2597,15 @@ impl SystemSpecs {
             }
             // An integrated entry matches a Vulkan Intel device only when the
             // latter has no model identifier at all — a two-digit Arc Pro
-            // model ("B70") is a dGPU, not the platform iGPU.
-            if (e_lower.contains("(integrated)") && c_nums.is_empty() && c_toks.is_empty())
-                || (c_lower.contains("(integrated)") && e_nums.is_empty() && e_toks.is_empty())
+            // model ("B70") is a dGPU, not the platform iGPU. Panther Lake's
+            // "Arc B390 (PTL)" names the iGPU itself, so its Xe3 code counts
+            // as no identifier when lspci only says "Device".
+            let no_model = |nums: &[String], toks: &[String]| {
+                (nums.is_empty() && toks.is_empty())
+                    || (!toks.is_empty() && toks.iter().all(|t| Self::is_xe3_igpu_code(t)))
+            };
+            if (e_lower.contains("(integrated)") && no_model(&c_nums, &c_toks))
+                || (c_lower.contains("(integrated)") && no_model(&e_nums, &e_toks))
             {
                 return true;
             }
@@ -7103,6 +7120,41 @@ deviceName         = Apple M1 Max (G13C C0)
         ));
     }
 
+    // Issue #1449: Panther Lake's Xe3 iGPU is named like a discrete card,
+    // "Arc B390" or "Arc B370", also with "Pro". A `b3` code with two more
+    // digits is that iGPU. Every Battlemage card is still discrete, and so is
+    // an Alchemist card with a 3xx number.
+    #[test]
+    fn test_intel_arc_b3xx_code_is_the_panther_lake_igpu() {
+        // The name WMI gives on a Core Ultra X7 358H, lowercased by the caller.
+        assert!(!SystemSpecs::has_intel_arc_product_code(
+            "intel(r) arc(tm) b390 gpu"
+        ));
+        assert!(SystemSpecs::has_intel_arc_product_code("arc b580"));
+        assert!(SystemSpecs::has_intel_arc_product_code("arc pro b70"));
+        // Only the bare token: with an `m` it is still read as a mobile dGPU.
+        assert!(SystemSpecs::has_intel_arc_product_code("arc b370m"));
+
+        for name in [
+            "Intel(R) Arc(TM) B390 GPU",
+            "Intel(R) Arc(TM) B370 GPU",
+            "Intel(R) Arc(TM) Pro B390 GPU",
+            "Intel(R) Arc(TM) Pro B370 GPU",
+        ] {
+            assert!(SystemSpecs::is_integrated_gpu_name(name), "{name}");
+        }
+        for name in [
+            "Intel(R) Arc(TM) B570 Graphics",
+            "Intel(R) Arc(TM) B580 Graphics",
+            "Intel(R) Arc(TM) Pro B50 Graphics",
+            "Intel(R) Arc(TM) Pro B60 Graphics",
+            "Intel(R) Arc(TM) Pro B70 Graphics",
+            "Intel(R) Arc(TM) A380 Graphics",
+        ] {
+            assert!(!SystemSpecs::is_integrated_gpu_name(name), "{name}");
+        }
+    }
+
     #[test]
     fn test_prefer_discrete_gpus_keeps_intel_arc_mobile_alone() {
         // A laptop with a discrete "Arc A370M" plus an Iris Xe iGPU: the
@@ -8195,6 +8247,38 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
         ));
     }
 
+    // Issue #1449 on Linux: where lspci has no name for the Panther Lake iGPU
+    // it is "Intel Device (integrated)", and Vulkan calls the same chip
+    // "Intel(R) Arc(tm) B390 (PTL)" (Mesa's name). That is one GPU, while a
+    // discrete Battlemage card beside it is not.
+    #[test]
+    fn test_is_same_gpu_name_panther_lake_igpu() {
+        assert!(SystemSpecs::is_same_gpu_name(
+            "Intel Device (integrated)",
+            "Intel(R) Arc(tm) B390 (PTL)"
+        ));
+        assert!(!SystemSpecs::is_same_gpu_name(
+            "Intel Device (integrated)",
+            "Intel(R) Arc(tm) B580 Graphics (BMG G21)"
+        ));
+
+        let lspci = "0000:00:02.0 VGA compatible controller [0300]: \
+                     Intel Corporation Device [8086:b080]";
+        let vulkan = "GPU0:\n\tdeviceName         = Intel(R) Arc(tm) B390 (PTL)\n";
+        let gpus = SystemSpecs::finish_detected_gpus(
+            SystemSpecs::merge_gpu_sources(
+                SystemSpecs::parse_intel_gpus_from_lspci(lspci, 31.5, |_| None, |_| None),
+                SystemSpecs::parse_vulkan_gpus(vulkan),
+            ),
+            &[],
+            31.5,
+            None,
+        );
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        assert!(gpus[0].unified_memory, "{gpus:?}");
+        assert_eq!(gpus[0].vram_gb, Some(31.5));
+    }
+
     #[test]
     fn test_prefer_discrete_gpus_drops_small_generic_radeon_keeps_large() {
         use super::GpuBackend;
@@ -8842,6 +8926,32 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
         assert_eq!(gpus[0].name, "NVIDIA GeForce RTX 5070 Laptop GPU");
         assert!(!gpus[0].unified_memory, "{gpus:?}");
         assert_eq!(gpus[0].vram_gb, Some(7.96));
+    }
+
+    // Issue #1449: the Panther Lake iGPU is "Intel(R) Arc(TM) B390 GPU" in
+    // WMI. Alone it gets the shared pool, like the 140V. Beside a discrete
+    // card it is dropped like any iGPU, and no pool is added.
+    #[test]
+    fn test_windows_panther_lake_igpu_gets_the_shared_pool() {
+        let total_ram_gb = 33_873_780_736.0 / GIB;
+        let igpu = "Intel(R) Arc(TM) B390 GPU|2147479552\n";
+        let registry = format!("{igpu}SystemPartitionCommitLimitPercentage=57\n");
+        let gpus = windows_gpus_from_doctor_text(igpu, &registry, &[], total_ram_gb);
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        assert!(gpus[0].unified_memory, "{gpus:?}");
+        assert_gb(gpus[0].vram_gb, total_ram_gb * 0.57);
+
+        let rtx = "NVIDIA GeForce RTX 5070 Laptop GPU";
+        let gpus = windows_gpus_from_doctor_text(
+            &format!("{rtx}|4293918720\n{igpu}"),
+            &format!("{rtx}|8585740288\n{registry}"),
+            &[],
+            total_ram_gb,
+        );
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        assert_eq!(gpus[0].name, rtx);
+        assert!(!gpus[0].unified_memory, "{gpus:?}");
+        assert_eq!(gpus[0].vram_gb, Some(8585740288.0 / GIB));
     }
 
     // A generic "Radeon Graphics" adapter is integrated by name, but once it
