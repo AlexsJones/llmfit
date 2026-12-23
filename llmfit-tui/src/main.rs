@@ -5459,8 +5459,8 @@ fn main() {
             } => {
                 use llmfit_core::image::{
                     ImageDatabase, ImageFitOptions, ImageResolution, build_image_fits,
-                    detect_installed_image_providers,
                 };
+                use llmfit_core::providers::detect_installed_image_providers;
 
                 let parsed_res = match resolution {
                     Some(raw) => match ImageResolution::parse(&raw) {

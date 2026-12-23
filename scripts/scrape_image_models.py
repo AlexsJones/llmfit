@@ -294,11 +294,26 @@ def fetch_hf_metadata(repo_id: str, token: str | None) -> dict | None:
         return None
 
 
-def build_catalog(offline: bool, token: str | None) -> list[dict]:
+def load_existing_catalog(path: Path) -> dict[str, dict]:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return {entry["name"]: entry for entry in data if isinstance(entry, dict) and "name" in entry}
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def build_catalog(offline: bool, token: str | None, existing: dict[str, dict] | None = None) -> list[dict]:
     entries = []
+    failed_fetches = []
+    existing = existing or {}
     for spec in TARGET_IMAGE_MODELS:
         repo_id = spec["name"]
         provider = repo_id.split("/")[0] if "/" in repo_id else "community"
+        prev = existing.get(repo_id, {})
         downloads = spec["fallback_downloads"]
         release_date = spec["fallback_release_date"]
 
@@ -310,6 +325,12 @@ def build_catalog(offline: bool, token: str | None) -> list[dict]:
                 created_at = meta.get("createdAt")
                 if isinstance(created_at, str) and len(created_at) >= 10:
                     release_date = created_at[:10]
+            else:
+                failed_fetches.append(repo_id)
+                if isinstance(prev.get("downloads"), int):
+                    downloads = prev["downloads"]
+                if isinstance(prev.get("release_date"), str):
+                    release_date = prev["release_date"]
 
         entries.append(
             {
@@ -332,6 +353,12 @@ def build_catalog(offline: bool, token: str | None) -> list[dict]:
                 "release_date": release_date,
             }
         )
+    if failed_fetches:
+        print(
+            f"Warning: failed to refresh {len(failed_fetches)} model(s) from HuggingFace "
+            f"(preserved existing metadata): {', '.join(failed_fetches)}",
+            file=sys.stderr,
+        )
     return entries
 
 
@@ -345,8 +372,9 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    entries = build_catalog(offline=args.offline, token=args.token)
     out_path = Path(args.output)
+    existing = {} if args.offline else load_existing_catalog(out_path)
+    entries = build_catalog(offline=args.offline, token=args.token, existing=existing)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(entries, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {len(entries)} image models to {out_path}")

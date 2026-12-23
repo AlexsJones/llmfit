@@ -4016,6 +4016,24 @@ impl ModelProvider for RamaLamaProvider {
     }
 }
 
+/// Lightweight check for locally configured or installed image generation runtimes.
+pub fn detect_installed_image_providers() -> Vec<&'static str> {
+    let mut found = Vec::new();
+    if which::which("comfy").is_ok()
+        || std::env::var_os("COMFYUI_PATH").is_some()
+        || std::env::var_os("COMFYUI_HOST").is_some()
+    {
+        found.push("ComfyUI");
+    }
+    if std::env::var_os("A1111_PATH").is_some() || std::env::var_os("A1111_HOST").is_some() {
+        found.push("Automatic1111");
+    }
+    if std::env::var_os("FORGE_PATH").is_some() {
+        found.push("Forge");
+    }
+    found
+}
+
 #[cfg(test)]
 mod ramalama_detection_tests {
     use super::{insert_ramalama_name, parse_ramalama_store, resolve_ramalama_detection};

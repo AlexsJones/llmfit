@@ -196,25 +196,42 @@ pub struct ImageModelFit {
     pub notes: Vec<String>,
 }
 
-/// Lightweight check for locally configured or installed image generation runtimes.
-pub fn detect_installed_image_providers() -> Vec<&'static str> {
-    let mut found = Vec::new();
-    if which::which("comfy").is_ok()
-        || std::env::var_os("COMFYUI_PATH").is_some()
-        || std::env::var_os("COMFYUI_HOST").is_some()
-    {
-        found.push("ComfyUI");
+/// Effective single-GPU VRAM budget for image generation.
+///
+/// Image pipelines run on the primary GPU rather than pooling across cards,
+/// and unified-memory systems (Apple Silicon) are capped by Metal's
+/// `recommendedMaxWorkingSetSize` (`gpu_available_gb`) when reported.
+pub fn effective_single_gpu_vram_gb(specs: &SystemSpecs) -> f64 {
+    if !specs.has_gpu {
+        return 0.0;
     }
-    if std::env::var_os("A1111_PATH").is_some() || std::env::var_os("A1111_HOST").is_some() {
-        found.push("Automatic1111");
+    if specs.unified_memory {
+        let base = specs
+            .gpus
+            .first()
+            .and_then(|g| g.vram_gb)
+            .or(specs.gpu_vram_gb)
+            .unwrap_or(specs.total_ram_gb);
+        return match specs.gpu_available_gb {
+            Some(limit) => base.min(limit),
+            None => base,
+        };
     }
-    if std::env::var_os("FORGE_PATH").is_some() {
-        found.push("Forge");
+    if let Some(primary) = specs.gpus.first() {
+        let total = primary.vram_gb.or(specs.gpu_vram_gb).unwrap_or(0.0);
+        return match primary.free_vram_gb {
+            Some(free) => free.min(total),
+            None => total,
+        };
     }
-    found
+    let total = specs.gpu_vram_gb.unwrap_or(0.0);
+    match specs.gpu_available_gb {
+        Some(free) if specs.gpu_count <= 1 => free.min(total),
+        _ => total,
+    }
 }
 
-/// Estimate dense FP16 GPU compute (TFLOP/s) from detected hardware or override.
+/// Estimate dense FP16 GPU compute (TFLOP/s) for the selected primary GPU.
 pub fn estimate_gpu_fp16_tflops(specs: &SystemSpecs, override_tflops: Option<f64>) -> Option<f64> {
     if let Some(t) = override_tflops.filter(|t| *t > 0.0) {
         return Some(t);
@@ -223,9 +240,14 @@ pub fn estimate_gpu_fp16_tflops(specs: &SystemSpecs, override_tflops: Option<f64
         return None;
     }
 
-    let name = specs.gpu_name.as_deref().unwrap_or("").to_lowercase();
+    let name = specs
+        .gpus
+        .first()
+        .map(|g| g.name.as_str())
+        .or(specs.gpu_name.as_deref())
+        .unwrap_or("")
+        .to_lowercase();
 
-    let count = specs.gpu_count.max(1) as f64;
     let per_gpu = if name.contains("5090") {
         209.0
     } else if name.contains("5080") {
@@ -301,8 +323,8 @@ pub fn estimate_gpu_fp16_tflops(specs: &SystemSpecs, override_tflops: Option<f64
     } else if name.contains("m1") {
         5.2
     } else {
-        // Conservative fallback by backend and VRAM
-        let vram = specs.gpu_fit_pool_gb();
+        // Conservative fallback by backend and single-GPU VRAM
+        let vram = effective_single_gpu_vram_gb(specs);
         match specs.backend {
             GpuBackend::Metal => (vram * 0.6).clamp(5.0, 60.0),
             GpuBackend::Cuda | GpuBackend::Rocm => (vram * 3.0).clamp(15.0, 150.0),
@@ -310,7 +332,7 @@ pub fn estimate_gpu_fp16_tflops(specs: &SystemSpecs, override_tflops: Option<f64
         }
     };
 
-    Some(per_gpu * count)
+    Some(per_gpu)
 }
 
 /// Scale model VRAM for a target resolution.
@@ -328,6 +350,15 @@ fn scale_vram_for_resolution(
     weight_part + activation_base * ratio
 }
 
+/// Scale offload/CPU RAM requirement for a target resolution.
+fn scale_ram_offload_for_resolution(model: &ImageModel, target: ImageResolution) -> f64 {
+    let default_res = model.parsed_default_resolution();
+    let ratio = target.scale_relative_to(default_res);
+    let activation_base = (model.ram_offload_gb * 0.15).max(0.5);
+    let weight_part = (model.ram_offload_gb - activation_base).max(0.5);
+    weight_part + activation_base * ratio
+}
+
 /// Analyze a single image generation model against local hardware.
 pub fn analyze_image_model(
     model: &ImageModel,
@@ -337,14 +368,12 @@ pub fn analyze_image_model(
     let resolution = options
         .resolution
         .unwrap_or_else(|| model.parsed_default_resolution());
-    let default_res = model.parsed_default_resolution();
     let compute_res_scale = resolution.scale_relative_to(ImageResolution {
         width: 1024,
         height: 1024,
     });
-    let _ = default_res;
 
-    let vram_pool = specs.gpu_fit_pool_gb();
+    let vram_pool = effective_single_gpu_vram_gb(specs);
     let ram_pool = specs.available_ram_gb;
     let gpu_tflops = estimate_gpu_fp16_tflops(specs, options.gpu_tflops_override);
 
@@ -355,6 +384,10 @@ pub fn analyze_image_model(
     let q4_vram = model
         .vram_q4_gb
         .map(|v| scale_vram_for_resolution(v, model, resolution));
+    let offload_ram = scale_ram_offload_for_resolution(model, resolution);
+    // Sequential CPU offload keeps only the active layer + resolution-scaled activation buffer in VRAM.
+    let offload_vram = 4.0 + fp16_vram * 0.15;
+    let gpu_host_ram = model.ram_offload_gb * 0.5;
 
     let mut notes = Vec::new();
     let (fit_level, precision, run_mode, vram_req, ram_req) =
@@ -365,70 +398,84 @@ pub fn analyze_image_model(
             } else {
                 FitLevel::Good
             };
+            if ram_pool < gpu_host_ram {
+                notes.push(format!(
+                    "Low free system RAM ({:.1} GB < {:.1} GB recommended for host buffers)",
+                    ram_pool, gpu_host_ram
+                ));
+            }
             (
                 level,
                 ImagePrecision::Fp16,
                 ImageRunMode::GpuFp16,
                 fp16_vram,
-                (model.ram_offload_gb * 0.5).min(ram_pool),
+                gpu_host_ram,
             )
         } else if specs.has_gpu && fp8_vram.is_some_and(|v| vram_pool >= v) {
             let req = fp8_vram.unwrap_or(fp16_vram);
             notes.push("Uses FP8 quantization to fit in VRAM".to_string());
+            if ram_pool < gpu_host_ram {
+                notes.push(format!(
+                    "Low free system RAM ({:.1} GB < {:.1} GB recommended for host buffers)",
+                    ram_pool, gpu_host_ram
+                ));
+            }
             (
                 FitLevel::Good,
                 ImagePrecision::Fp8,
                 ImageRunMode::GpuFp8,
                 req,
-                (model.ram_offload_gb * 0.5).min(ram_pool),
+                gpu_host_ram,
             )
         } else if specs.has_gpu && q4_vram.is_some_and(|v| vram_pool >= v) {
             let req = q4_vram.unwrap_or(fp16_vram);
             notes.push("Uses Q4/NF4 quantization to fit in VRAM".to_string());
+            if ram_pool < gpu_host_ram {
+                notes.push(format!(
+                    "Low free system RAM ({:.1} GB < {:.1} GB recommended for host buffers)",
+                    ram_pool, gpu_host_ram
+                ));
+            }
             (
                 FitLevel::Good,
                 ImagePrecision::Q4,
                 ImageRunMode::GpuQuantized,
                 req,
-                (model.ram_offload_gb * 0.5).min(ram_pool),
+                gpu_host_ram,
             )
         } else if specs.has_gpu
             && !specs.unified_memory
-            && vram_pool >= 4.0
-            && ram_pool >= model.ram_offload_gb
+            && vram_pool >= offload_vram
+            && ram_pool >= offload_ram
         {
             notes.push("Offloads text encoders/layers to system RAM (slower)".to_string());
             (
                 FitLevel::Marginal,
                 ImagePrecision::CpuOffload,
                 ImageRunMode::CpuOffload,
-                vram_pool.min(fp16_vram * 0.5),
-                model.ram_offload_gb,
+                offload_vram,
+                offload_ram,
             )
-        } else if ram_pool >= model.ram_offload_gb {
+        } else if ram_pool >= offload_ram {
             notes.push("No sufficient GPU VRAM; CPU-only inference is very slow".to_string());
             (
-                if specs.has_gpu {
-                    FitLevel::TooTight
-                } else {
-                    FitLevel::Marginal
-                },
+                FitLevel::Marginal,
                 ImagePrecision::CpuOnly,
                 ImageRunMode::CpuOnly,
                 0.0,
-                model.ram_offload_gb,
+                offload_ram,
             )
         } else {
             notes.push(format!(
                 "Needs {:.1} GB VRAM (FP16) or {:.1} GB RAM for offload",
-                fp16_vram, model.ram_offload_gb
+                fp16_vram, offload_ram
             ));
             (
                 FitLevel::TooTight,
                 ImagePrecision::Fp16,
                 ImageRunMode::GpuFp16,
                 fp16_vram,
-                model.ram_offload_gb,
+                offload_ram,
             )
         };
 
@@ -723,5 +770,77 @@ mod tests {
             fit_1536.estimated_sec_per_image.expect("time")
                 > fit_1024.estimated_sec_per_image.expect("time")
         );
+    }
+
+    #[test]
+    fn test_multi_gpu_does_not_pool_single_gpu_vram() {
+        let db = ImageDatabase::new();
+        let mut specs = mock_specs(8.0, 32.0, Some("NVIDIA GeForce RTX 4060"), false);
+        specs.total_gpu_vram_gb = Some(16.0);
+        specs.gpu_count = 2;
+        specs.gpus[0].count = 2;
+
+        let flux = db
+            .all()
+            .iter()
+            .find(|m| m.name.contains("FLUX.1-schnell"))
+            .expect("flux present");
+        let fit = analyze_image_model(flux, &specs, &ImageFitOptions::default());
+        assert_ne!(fit.precision, ImagePrecision::Fp8);
+        assert_eq!(fit.precision, ImagePrecision::CpuOffload);
+    }
+
+    #[test]
+    fn test_metal_limit_caps_unified_memory_vram() {
+        let db = ImageDatabase::new();
+        let mut specs = mock_specs(32.0, 32.0, Some("Apple M3 Max"), true);
+        specs.gpu_available_gb = Some(24.0);
+
+        let flux = db
+            .all()
+            .iter()
+            .find(|m| m.name.contains("FLUX.1-dev"))
+            .expect("flux dev present");
+        let fit = analyze_image_model(flux, &specs, &ImageFitOptions::default());
+        assert_eq!(fit.vram_available_gb, 24.0);
+        assert_eq!(fit.precision, ImagePrecision::Fp8);
+    }
+
+    #[test]
+    fn test_large_4096_image_rejected_when_exceeding_memory() {
+        let db = ImageDatabase::new();
+        let specs = mock_specs(24.0, 28.0, Some("NVIDIA GeForce RTX 4090"), false);
+        let flux = db
+            .all()
+            .iter()
+            .find(|m| m.name.contains("FLUX.1-dev"))
+            .expect("flux dev present");
+        let fit = analyze_image_model(
+            flux,
+            &specs,
+            &ImageFitOptions {
+                resolution: Some(ImageResolution::new(4096, 4096).expect("valid")),
+                ..Default::default()
+            },
+        );
+        assert_eq!(fit.fit_level, FitLevel::TooTight);
+    }
+
+    #[test]
+    fn test_unused_small_gpu_does_not_lower_cpu_fit_and_ram_not_clamped() {
+        let db = ImageDatabase::new();
+        let specs_small_gpu = mock_specs(2.0, 32.0, Some("NVIDIA GeForce GT 1030"), false);
+        let flux = db
+            .all()
+            .iter()
+            .find(|m| m.name.contains("FLUX.1-dev"))
+            .expect("flux dev present");
+        let fit = analyze_image_model(flux, &specs_small_gpu, &ImageFitOptions::default());
+        assert_eq!(fit.run_mode, ImageRunMode::CpuOnly);
+        assert_eq!(fit.fit_level, FitLevel::Marginal);
+
+        let specs_low_ram = mock_specs(24.0, 1.0, Some("NVIDIA GeForce RTX 4090"), false);
+        let gpu_fit = analyze_image_model(flux, &specs_low_ram, &ImageFitOptions::default());
+        assert_eq!(gpu_fit.ram_required_gb, flux.ram_offload_gb * 0.5);
     }
 }
