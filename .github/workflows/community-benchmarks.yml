@@ -43,3 +43,41 @@ jobs:
 
       - name: Validate community submissions
         run: python3 scripts/validate_community_benchmarks.py
+
+  # Flags results a reviewer should look at: far from earlier runs on the
+  # same hardware, faster than the hardware's memory bandwidth allows, or
+  # with implausible VRAM. Writes a table to the job summary and annotates
+  # the flagged files; flags never fail the check.
+  review:
+    name: Compare with earlier runs
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The merge commit and its base, to list the submissions this PR adds.
+          fetch-depth: 2
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-community-review-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-community-review-
+
+      - name: Review added and changed submissions
+        run: |
+          mapfile -t files < <(git diff --name-only --diff-filter=AM HEAD^1 HEAD -- 'llmfit-core/data/community/**/*.json' | grep -v '/schema\.json$' || true)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No submissions added or changed."
+            exit 0
+          fi
+          cargo run --quiet --release -p llmfit-core --example review_community_benchmarks -- "${files[@]}"
