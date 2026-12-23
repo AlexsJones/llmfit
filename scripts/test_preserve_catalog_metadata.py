@@ -25,12 +25,14 @@ from scrape_hf_models import (  # noqa: E402
     detect_moe,
     estimate_params_from_arch,
     extract_arch_metadata,
+    extract_latent_attention,
     infer_context_length,
     preserve_existing_metadata,
     revalidation_lost_parameters,
     revalidation_priority,
     select_retained_for_revalidation,
     rate_limit_summary,
+    safetensors_weight_dtypes,
 )
 
 
@@ -72,6 +74,142 @@ def test_preserves_architecture_when_config_fetch_misses():
     assert fresh["context_length"] == 4194304, restored
     assert fresh["license"] == "mit", restored
     assert "num_attention_heads" in restored
+
+
+def test_latent_attention_is_read_from_the_level_that_states_it():
+    # deepseek-ai/DeepSeek-V3.2: top level.
+    assert extract_latent_attention(
+        {"model_type": "deepseek_v32", "kv_lora_rank": 512, "qk_rope_head_dim": 64}
+    ) == {"kv_lora_rank": 512, "qk_rope_head_dim": 64}
+    # moonshotai/Kimi-K3 and baseten/GLM-5.2-Vision-FP8: under text_config.
+    assert extract_latent_attention(
+        {"model_type": "kimi_k3", "text_config": {"kv_lora_rank": 512, "qk_rope_head_dim": 64}}
+    ) == {"kv_lora_rank": 512, "qk_rope_head_dim": 64}
+    # zai-org/GLM-5.3-Flash: a rope width of 0 is a value, not a miss.
+    assert extract_latent_attention(
+        {"text_config": {"kv_lora_rank": 512, "qk_rope_head_dim": 0}}
+    ) == {"kv_lora_rank": 512, "qk_rope_head_dim": 0}
+    assert extract_latent_attention({"kv_lora_rank": 512}) == {
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 0,
+    }
+
+
+def test_a_config_that_is_not_mla_gets_no_latent_fields():
+    # deepseek-ai/DeepSeek-OCR ships the MLA keys nulled beside use_mla false.
+    ocr = {
+        "model_type": "deepseek_vl_v2",
+        "kv_lora_rank": None,
+        "qk_rope_head_dim": 0,
+        "use_mla": False,
+        "language_config": {"kv_lora_rank": None, "qk_rope_head_dim": 0, "use_mla": False},
+    }
+    assert extract_latent_attention(ocr) == {}
+    assert extract_latent_attention({"kv_lora_rank": 512, "use_mla": False}) == {}
+    # zai-org/GLM-4.5: grouped-query attention, no MLA keys at all.
+    assert extract_latent_attention({"num_attention_heads": 96, "num_key_value_heads": 8}) == {}
+    for bad in (0, -1, True, "512", 512.0, [512]):
+        assert extract_latent_attention({"kv_lora_rank": bad}) == {}, bad
+    assert extract_latent_attention(None) == {}
+    # Every other entry stays as it is: no null keys are added.
+    assert "kv_lora_rank" not in extract_arch_metadata({"num_attention_heads": 8})
+
+
+def test_weight_dtypes_record_what_the_repo_stores():
+    # zai-org/GLM-5.3-Flash: named with no precision, stored as FP8.
+    flash = {
+        "parameters": {"BF16": 6926096640, "F8_E4M3": 314396639232, "F32": 295518},
+        "total": 321323031390,
+    }
+    assert safetensors_weight_dtypes(flash) == {
+        "BF16": 6926096640,
+        "F32": 295518,
+        "F8_E4M3": 314396639232,
+    }
+    # Keys come out sorted, so a re-scrape does not reorder the catalog.
+    assert list(safetensors_weight_dtypes(flash)) == ["BF16", "F32", "F8_E4M3"]
+    # Tags the schema does not list, and counts that are not counts, are dropped.
+    assert safetensors_weight_dtypes(
+        {"parameters": {"BF16": 5, "Q4": 9, "F32": 0, "U8": "x", "I8": True, "F16": -3}}
+    ) == {"BF16": 5}
+    for empty in (None, {}, {"total": 5}, {"parameters": {}}, {"parameters": [1, 2]}):
+        assert safetensors_weight_dtypes(empty) is None, empty
+
+
+def test_preserve_keeps_the_new_fields_only_when_their_fetch_dropped():
+    old = {
+        "num_attention_heads": 64,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "weight_dtypes": {"F8_E4M3": 751},
+        "context_length": 202752,
+    }
+    # config.json and the safetensors metadata both went missing this run.
+    fresh = {"num_attention_heads": None, "context_length": 4096}
+    restored = preserve_existing_metadata(old, fresh)
+    assert fresh["kv_lora_rank"] == 512 and fresh["qk_rope_head_dim"] == 64, restored
+    assert fresh["weight_dtypes"] == {"F8_E4M3": 751}, restored
+    assert "kv_lora_rank" in restored and "weight_dtypes" in restored
+
+    # config.json was read and is no longer MLA: the old rank is not revived.
+    reread = {"num_attention_heads": 64, "weight_dtypes": {"BF16": 753}}
+    restored = preserve_existing_metadata(old, reread)
+    assert "kv_lora_rank" not in reread, restored
+    # Fresh dtype counts replace the old ones.
+    assert reread["weight_dtypes"] == {"BF16": 753}, restored
+
+    # A catalog entry that never had the fields does not grow them.
+    plain = {"num_attention_heads": None}
+    preserve_existing_metadata({"num_attention_heads": 8}, plain)
+    assert "kv_lora_rank" not in plain and "weight_dtypes" not in plain
+
+
+def test_both_entry_builders_record_weight_dtypes_and_latent_attention():
+    # zai-org/GLM-5.3-Flash as HuggingFace serves it: the MLA keys sit under
+    # text_config, and the repo name states no precision for FP8 weights.
+    info = {
+        "id": "zai-org/GLM-5.3-Flash", "pipeline_tag": "image-text-to-text",
+        "downloads": 10, "likes": 1, "tags": ["transformers", "safetensors", "fp8"],
+        "config": {"model_type": "glm5_next"},
+        "safetensors": {
+            "parameters": {"BF16": 6926096640, "F8_E4M3": 314396639232, "F32": 295518},
+            "total": 321323031390,
+        },
+    }
+    config = {
+        "model_type": "glm5_next",
+        "text_config": {
+            "model_type": "glm5_next_text", "kv_lora_rank": 512, "qk_rope_head_dim": 0,
+            "num_attention_heads": 64, "num_key_value_heads": 64, "head_dim": 0,
+            "hidden_size": 4096, "num_hidden_layers": 45,
+            "max_position_embeddings": 262144, "vocab_size": 150000,
+        },
+    }
+    expected = {
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 0,
+        "weight_dtypes": {"BF16": 6926096640, "F32": 295518, "F8_E4M3": 314396639232},
+    }
+
+    def response(payload):
+        return _FakeResponse(json.dumps(payload).encode(), None)
+
+    with _FakeHF([response(info), response(config)]) as hf:
+        scraped = shm.scrape_model("zai-org/GLM-5.3-Flash")
+        assert len(hf.requests) == 2, hf.requests  # no request added
+    with _FakeHF([response(config)]) as hf:
+        discovered = shm._build_discovered_model({**info, "_total_params": 321323031390})
+        assert len(hf.requests) == 1, hf.requests
+    for built in (scraped, discovered):
+        assert {key: built.get(key) for key in expected} == expected, built
+
+    # A plain model gets none of the three keys.
+    plain_info = {**info, "id": "org/Plain", "safetensors": {"total": 7_000_000_000}}
+    plain_config = {"model_type": "llama", "num_attention_heads": 32, "hidden_size": 4096,
+                    "num_hidden_layers": 32, "max_position_embeddings": 8192}
+    with _FakeHF([response(plain_info), response(plain_config)]):
+        plain = shm.scrape_model("org/Plain")
+    assert not set(expected) & set(plain), plain
 
 
 def test_does_not_invent_heads_the_catalog_never_had():
@@ -1582,6 +1720,11 @@ if __name__ == "__main__":
         test_preserve_keeps_moe_fields_when_the_config_fetch_drops,
         test_gated_llama_405b_gets_real_head_counts,
         test_retained_whisper_medium_sizing,
+        test_both_entry_builders_record_weight_dtypes_and_latent_attention,
+        test_latent_attention_is_read_from_the_level_that_states_it,
+        test_a_config_that_is_not_mla_gets_no_latent_fields,
+        test_weight_dtypes_record_what_the_repo_stores,
+        test_preserve_keeps_the_new_fields_only_when_their_fetch_dropped,
     ]
     for fn in tests:
         fn()

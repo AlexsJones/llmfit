@@ -745,6 +745,150 @@ impl UseCase {
     }
 }
 
+/// Architectures read as Multi-head Latent Attention, with the KV width
+/// (`kv_lora_rank + qk_rope_head_dim`) their config.json states. Used for
+/// catalog entries that do not carry the two fields themselves.
+///
+/// Each was checked against the config.json of the repo named beside it.
+pub(crate) const LATENT_KV_WIDTH: &[(&str, u32)] = &[
+    ("deepseek_v2", 576),   // deepseek-ai/DeepSeek-V2-Lite
+    ("deepseek_v3", 576),   // deepseek-ai/DeepSeek-V3
+    ("deepseek_v32", 576),  // deepseek-ai/DeepSeek-V3.2
+    ("kimi_k2", 576),       // moonshotai/Kimi-K2-Instruct
+    ("kimi_k25", 576),      // moonshotai/Kimi-K2.5
+    ("kimi_k3", 576),       // moonshotai/Kimi-K3 (text_config)
+    ("kimi_k31", 576),      // moonshotai/Kimi-K3.1-Pro (text_config)
+    ("kimi_linear", 576),   // moonshotai/Kimi-Linear-48B-A3B-Instruct
+    ("kimi_vl", 576),       // moonshotai/Kimi-VL-A3B-Instruct
+    ("glm4_moe_lite", 576), // zai-org/GLM-4.7-Flash
+    ("glm_moe_dsa", 576),   // zai-org/GLM-5.3
+    ("glm5v", 576),         // baseten/GLM-5.2-Vision-FP8 (text_config)
+    ("glm5_next", 512),     // zai-org/GLM-5.3-Flash: qk_rope_head_dim is 0
+];
+
+/// Architectures that share a name stem with the MLA families above and
+/// were checked not to be MLA, so [`unclassified_latent_architectures`]
+/// does not ask about them again.
+pub(crate) const REVIEWED_STANDARD_ATTENTION: &[&str] = &[
+    // deepseek-ai/DeepSeek-V4-Flash, DeepSeek-V4.1-Flash: no `kv_lora_rank`;
+    // one 512-wide KV head. Their per-layer `compress_ratios` shrink the
+    // cache further and are not modelled, so these are sized high.
+    "deepseek_v4",
+    "deepseek_v41",
+    // deepseek-ai/DeepSeek-OCR: `use_mla` false, `kv_lora_rank` null.
+    "deepseek_vl_v2",
+    // zai-org/GLM-4.5: grouped-query attention, 8 KV heads of 128.
+    "glm4_moe",
+    // zai-org/GLM-4-9B-0414, GLM-4.1V-9B-Thinking: grouped-query attention,
+    // 2 KV heads of 128, as their catalog entries record.
+    "glm4",
+    "glm4v",
+];
+
+/// Name stems of the model lines that have shipped MLA. A new architecture
+/// under one of them is the likeliest place for the next mis-sized KV cache.
+const LATENT_FAMILY_STEMS: &[&str] = &["deepseek_v", "kimi_", "glm"];
+
+/// An architecture needs this many catalog entries before its name alone
+/// asks for a review, so a one-off community `model_type` does not.
+const LATENT_REVIEW_MIN_ENTRIES: usize = 10;
+
+/// At least this share of a repo's stored elements must be one float width
+/// for [`LlmModel::stored_precision`] to name it.
+pub const STORED_PRECISION_MIN_SHARE: f64 = 0.9;
+
+/// Architectures whose KV cache llmfit may be sizing wrongly, each with why.
+/// Empty when every one is accounted for; the catalog test fails otherwise.
+///
+/// Only architectures with at least [`LATENT_REVIEW_MIN_ENTRIES`] catalog
+/// entries are looked at, so a one-off community `model_type` never fails
+/// the weekly refresh. An entry that states `kv_lora_rank` is sized from
+/// its own config whatever this finds; what is at stake is its siblings
+/// without the field (GGUF and MLX repacks, entries not yet re-scraped).
+///
+/// For each such architecture, from the catalog alone:
+/// - Its entries state `kv_lora_rank`, so the models' own configs say MLA,
+///   and [`LATENT_KV_WIDTH`] does not have it, has another width than most
+///   of them state, or [`REVIEWED_STANDARD_ATTENTION`] says it is not MLA.
+/// - None of its entries states one, it is named like an MLA family, and it
+///   is in neither table.
+pub fn unclassified_latent_architectures(models: &[LlmModel]) -> Vec<(String, String)> {
+    use std::collections::BTreeMap;
+    let listed = |arch: &str| {
+        LATENT_KV_WIDTH
+            .iter()
+            .find(|(name, _)| *name == arch)
+            .map(|(_, width)| *width)
+    };
+    // Per architecture: entry count, and per stated width how many entries
+    // state it and the first repo that does.
+    type Stated = BTreeMap<u32, (usize, String)>;
+    let mut seen: BTreeMap<String, (usize, Stated)> = BTreeMap::new();
+    for model in models {
+        let Some(arch) = model.architecture.as_deref() else {
+            continue;
+        };
+        let entry = seen.entry(arch.to_lowercase()).or_default();
+        entry.0 += 1;
+        if let Some(rank) = model.kv_lora_rank.filter(|rank| *rank > 0) {
+            let width = rank + model.qk_rope_head_dim.unwrap_or(0);
+            entry
+                .1
+                .entry(width)
+                .or_insert_with(|| (0, model.name.clone()))
+                .0 += 1;
+        }
+    }
+    let mut out = Vec::new();
+    for (arch, (entries, stated)) in seen {
+        if entries < LATENT_REVIEW_MIN_ENTRIES {
+            continue;
+        }
+        let reviewed_standard = REVIEWED_STANDARD_ATTENTION.contains(&arch.as_str());
+        // The width most entries state; ties go to the smaller width.
+        let usual = stated
+            .iter()
+            .max_by(|a, b| a.1.0.cmp(&b.1.0).then(b.0.cmp(a.0)))
+            .map(|(width, (count, repo))| (*width, *count, repo));
+        match (usual, listed(&arch)) {
+            (Some((width, _, _)), Some(known)) if width == known => {}
+            (Some((width, count, repo)), Some(known)) => out.push((
+                arch.clone(),
+                format!(
+                    "{count} of {entries} entries state a KV width of {width} ({repo}), but LATENT_KV_WIDTH has {known}"
+                ),
+            )),
+            (Some((width, count, repo)), None) if reviewed_standard => out.push((
+                arch.clone(),
+                format!(
+                    "{count} of {entries} entries state kv_lora_rank (KV width {width}, {repo}), but REVIEWED_STANDARD_ATTENTION says it is not MLA"
+                ),
+            )),
+            (Some((width, count, repo)), None) => out.push((
+                arch.clone(),
+                format!(
+                    "{count} of {entries} entries state kv_lora_rank ({repo}); add (\"{arch}\", {width}) to LATENT_KV_WIDTH"
+                ),
+            )),
+            (None, None)
+                if !reviewed_standard
+                    && LATENT_FAMILY_STEMS
+                        .iter()
+                        .any(|stem| arch.starts_with(stem)) =>
+            {
+                out.push((
+                    arch.clone(),
+                    format!(
+                        "{entries} entries under an MLA family name and none states kv_lora_rank; read a config.json, then add it to LATENT_KV_WIDTH or REVIEWED_STANDARD_ATTENTION"
+                    ),
+                ))
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmModel {
     pub name: String,
@@ -816,6 +960,19 @@ pub struct LlmModel {
     /// the input embedding table. `None` when the config does not say.
     #[serde(default)]
     pub tie_word_embeddings: Option<bool>,
+    /// `kv_lora_rank` from config.json: set only for Multi-head Latent
+    /// Attention models, which cache one latent of this rank (plus
+    /// `qk_rope_head_dim`) per token and layer instead of per-head K and V.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_lora_rank: Option<u32>,
+    /// `qk_rope_head_dim` from config.json, beside `kv_lora_rank`. May be 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qk_rope_head_dim: Option<u32>,
+    /// Stored element count per safetensors dtype (`BF16`, `F8_E4M3`, ...),
+    /// from the repo's own metadata: what the weights are, whatever the repo
+    /// name says. `None` for a repo without safetensors metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_dtypes: Option<std::collections::BTreeMap<String, u64>>,
     /// Shared expert FFN intermediate size (0 if no shared experts).
     /// Present in Qwen1.5-MoE, DeepSeek-V2, Qwen3.5-MoE.
     #[serde(default)]
@@ -1696,25 +1853,51 @@ impl LlmModel {
     }
 
     /// Per-token, per-layer KV cache width for Multi-head Latent Attention
-    /// models: `kv_lora_rank + qk_rope_head_dim` (512 + 64 in every config of
-    /// these families). llama.cpp and vLLM cache only this latent.
+    /// models: `kv_lora_rank + qk_rope_head_dim`. llama.cpp and vLLM cache
+    /// only this latent.
     ///
-    /// `glm_moe_dsa` (GLM-5.x) is MLA with a sparse-attention indexer on top:
-    /// its config.json carries the same `kv_lora_rank` 512 and
-    /// `qk_rope_head_dim` 64. The indexer's own per-token keys are not counted.
+    /// The model's own config wins: a catalog entry scraped with
+    /// `kv_lora_rank` is MLA whatever its architecture is called. Entries
+    /// without it (scraped before the field existed, or a repo with no
+    /// config.json of its own) fall back to [`LATENT_KV_WIDTH`].
+    ///
+    /// A sparse-attention indexer on top (`glm_moe_dsa`, `deepseek_v32`,
+    /// `kimi_k31`, `glm5_next`) keeps its own per-token keys, which are not
+    /// counted.
     pub(crate) fn mla_kv_width(&self) -> Option<u32> {
+        if let Some(rank) = self.kv_lora_rank.filter(|rank| *rank > 0) {
+            return Some(rank + self.qk_rope_head_dim.unwrap_or(0));
+        }
         let arch = self.architecture.as_deref()?.to_lowercase();
-        matches!(
-            arch.as_str(),
-            "deepseek_v2"
-                | "deepseek_v3"
-                | "kimi_k2"
-                | "kimi_k25"
-                | "kimi_vl"
-                | "glm4_moe_lite"
-                | "glm_moe_dsa"
-        )
-        .then_some(576)
+        LATENT_KV_WIDTH
+            .iter()
+            .find(|(name, _)| *name == arch)
+            .map(|(_, width)| *width)
+    }
+
+    /// The precision most of this repo's weights are stored at, read from
+    /// its safetensors metadata: `("FP8" | "BF16" | "F32", share)`.
+    ///
+    /// `None` unless one float width holds at least
+    /// [`STORED_PRECISION_MIN_SHARE`] of the stored elements. Packed 4-bit
+    /// checkpoints keep their weights in integer tensors beside float scales
+    /// and unpacked layers, so their metadata does not name one width and
+    /// they are left to the repo name.
+    pub fn stored_precision(&self) -> Option<(&'static str, f64)> {
+        let dtypes = self.weight_dtypes.as_ref()?;
+        let total: u64 = dtypes.values().sum();
+        if total == 0 {
+            return None;
+        }
+        let count = |tags: &[&str]| -> u64 { tags.iter().filter_map(|tag| dtypes.get(*tag)).sum() };
+        [
+            ("FP8", count(&["F8_E4M3", "F8_E5M2"])),
+            ("BF16", count(&["BF16", "F16"])),
+            ("F32", count(&["F32"])),
+        ]
+        .into_iter()
+        .map(|(label, n)| (label, n as f64 / total as f64))
+        .find(|(_, share)| *share >= STORED_PRECISION_MIN_SHARE)
     }
 
     /// Coarse per-session recurrent-state estimate (GB) for hybrid SSM /
@@ -1928,6 +2111,12 @@ struct HfModelEntry {
     vocab_size: Option<u32>,
     #[serde(default)]
     tie_word_embeddings: Option<bool>,
+    #[serde(default)]
+    kv_lora_rank: Option<u32>,
+    #[serde(default)]
+    qk_rope_head_dim: Option<u32>,
+    #[serde(default)]
+    weight_dtypes: Option<std::collections::BTreeMap<String, u64>>,
     #[serde(default)]
     moe_intermediate_size: Option<u32>,
     #[serde(default)]
@@ -2218,6 +2407,14 @@ fn merge_duplicate_entry(existing: &mut HfModelEntry, entry: HfModelEntry) {
     if existing.tie_word_embeddings.is_none() {
         existing.tie_word_embeddings = entry.tie_word_embeddings;
     }
+    // The two MLA fields describe one config, so they move together.
+    if existing.kv_lora_rank.is_none() && entry.kv_lora_rank.is_some() {
+        existing.kv_lora_rank = entry.kv_lora_rank;
+        existing.qk_rope_head_dim = entry.qk_rope_head_dim;
+    }
+    if existing.weight_dtypes.is_none() {
+        existing.weight_dtypes = entry.weight_dtypes;
+    }
     if existing.architecture.is_none() {
         existing.architecture = entry.architecture;
     }
@@ -2256,6 +2453,9 @@ fn catalog_model_from_entry(e: HfModelEntry) -> CatalogModel {
         moe_intermediate_size: e.moe_intermediate_size,
         vocab_size: e.vocab_size,
         tie_word_embeddings: e.tie_word_embeddings,
+        kv_lora_rank: e.kv_lora_rank,
+        qk_rope_head_dim: e.qk_rope_head_dim,
+        weight_dtypes: e.weight_dtypes,
         shared_expert_intermediate_size: e.shared_expert_intermediate_size,
         license: e.license,
         architecture: e.architecture,
@@ -2416,6 +2616,9 @@ impl OnnxModelEntry {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             license: self.license,
             architecture: None,
@@ -3169,6 +3372,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3474,6 +3680,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3559,6 +3768,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3597,6 +3809,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3635,6 +3850,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3673,6 +3891,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3719,6 +3940,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3771,6 +3995,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3807,6 +4034,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3851,6 +4081,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3887,6 +4120,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3933,6 +4169,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3971,6 +4210,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4009,6 +4251,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4163,6 +4408,9 @@ mod tests {
                 vocab_size: None,
                 moe_intermediate_size: None,
                 tie_word_embeddings: None,
+                kv_lora_rank: None,
+                qk_rope_head_dim: None,
+                weight_dtypes: None,
                 shared_expert_intermediate_size: None,
                 architecture: None,
                 license: Some("apache-2.0".to_string()),
@@ -4210,6 +4458,9 @@ mod tests {
                 vocab_size: None,
                 moe_intermediate_size: None,
                 tie_word_embeddings: None,
+                kv_lora_rank: None,
+                qk_rope_head_dim: None,
+                weight_dtypes: None,
                 shared_expert_intermediate_size: None,
                 architecture: None,
                 license: None,
@@ -4375,6 +4626,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4416,6 +4670,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4456,6 +4713,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4575,6 +4835,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4720,6 +4983,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4839,6 +5105,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -5186,6 +5455,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -5448,6 +5720,247 @@ mod tests {
         );
         assert!((model.kv_cache_gb(262_144, KvQuant::Fp16) - 16.0).abs() < 0.01);
         assert!((model.kv_cache_gb(262_144, KvQuant::TurboQuant) - 2.72).abs() < 0.01);
+    }
+
+    /// A catalog entry with just enough set to size a KV cache.
+    fn attention_model(name: &str, arch: &str) -> LlmModel {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "provider": "test",
+            "parameter_count": "10B",
+            "parameters_raw": 10_000_000_000u64,
+            "min_ram_gb": 6.0,
+            "recommended_ram_gb": 10.0,
+            "quantization": "Q4_K_M",
+            "context_length": 131072,
+            "use_case": "General purpose text generation",
+            "architecture": arch,
+            "num_hidden_layers": 40,
+            "hidden_size": 4096,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 64,
+            "head_dim": 64
+        }))
+        .expect("test model")
+    }
+
+    #[test]
+    fn kv_width_comes_from_the_models_own_config_before_its_name() {
+        // An architecture llmfit has never heard of, whose config is MLA.
+        let mut unknown = attention_model("lab/NewModel", "brand_new_arch");
+        assert_eq!(unknown.mla_kv_width(), None);
+        let per_head = unknown.kv_cache_gb(131_072, KvQuant::Fp16);
+        unknown.kv_lora_rank = Some(512);
+        unknown.qk_rope_head_dim = Some(64);
+        assert_eq!(unknown.mla_kv_width(), Some(576));
+        let latent = unknown.kv_cache_gb(131_072, KvQuant::Fp16);
+        // 40 layers * 576 * 131072 ctx * 2 bytes, against 64 heads * 64 * 2.
+        assert!((latent - 40.0 * 576.0 * 131_072.0 * 2.0 / 1_073_741_824.0).abs() < 1e-9);
+        assert!((per_head / latent - 8192.0 / 576.0).abs() < 1e-9);
+
+        // `qk_rope_head_dim` may be 0 (GLM-5.3-Flash) or missing.
+        unknown.qk_rope_head_dim = Some(0);
+        assert_eq!(unknown.mla_kv_width(), Some(512));
+        unknown.qk_rope_head_dim = None;
+        assert_eq!(unknown.mla_kv_width(), Some(512));
+
+        // The stated width wins over the table's for the same architecture.
+        let mut stated = attention_model("lab/Variant", "glm_moe_dsa");
+        assert_eq!(stated.mla_kv_width(), Some(576));
+        stated.kv_lora_rank = Some(256);
+        stated.qk_rope_head_dim = Some(32);
+        assert_eq!(stated.mla_kv_width(), Some(288));
+
+        // A zero rank is not MLA; the table still answers.
+        stated.kv_lora_rank = Some(0);
+        assert_eq!(stated.mla_kv_width(), Some(576));
+    }
+
+    #[test]
+    fn the_latent_table_covers_what_its_configs_state() {
+        let width = |arch: &str| attention_model("x/y", arch).mla_kv_width();
+        for arch in [
+            "deepseek_v32",
+            "kimi_k3",
+            "kimi_k31",
+            "kimi_linear",
+            "glm5v",
+        ] {
+            assert_eq!(width(arch), Some(576), "{arch}");
+        }
+        // GLM-5.3-Flash: kv_lora_rank 512, qk_rope_head_dim 0.
+        assert_eq!(width("glm5_next"), Some(512));
+        assert_eq!(width("GLM5_Next"), Some(512));
+        // Checked and not MLA.
+        for arch in REVIEWED_STANDARD_ATTENTION {
+            assert_eq!(width(arch), None, "{arch}");
+        }
+        // No architecture is in both tables.
+        for (arch, _) in LATENT_KV_WIDTH {
+            assert!(!REVIEWED_STANDARD_ATTENTION.contains(arch), "{arch}");
+        }
+    }
+
+    #[test]
+    fn every_catalog_architecture_under_an_mla_family_name_is_classified() {
+        let models = ModelDatabase::embedded().models;
+        let unclassified = unclassified_latent_architectures(&models);
+        assert!(
+            unclassified.is_empty(),
+            "architectures whose KV cache may be sized wrongly:\n{}",
+            unclassified
+                .iter()
+                .map(|(arch, why)| format!("  {arch}: {why}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    #[test]
+    fn an_unclassified_latent_architecture_is_reported() {
+        let many = |arch: &str, n: usize| -> Vec<LlmModel> {
+            (0..n)
+                .map(|i| attention_model(&format!("org/{arch}-{i}"), arch))
+                .collect()
+        };
+        let state = |models: &mut [LlmModel], which: std::ops::Range<usize>, rank: u32| {
+            for model in &mut models[which] {
+                model.kv_lora_rank = Some(rank);
+                model.qk_rope_head_dim = Some(64);
+            }
+        };
+        let report = |models: &[LlmModel]| unclassified_latent_architectures(models);
+        let archs = |models: &[LlmModel]| -> Vec<String> {
+            report(models).into_iter().map(|(arch, _)| arch).collect()
+        };
+
+        // A new architecture under a family name, with enough entries.
+        assert_eq!(archs(&many("glm6_moe", 10)), ["glm6_moe"]);
+        assert_eq!(archs(&many("kimi_k4", 12)), ["kimi_k4"]);
+        // A one-off community name, a reviewed one, an unrelated one and a
+        // listed one.
+        assert!(archs(&many("glm6_moe", 9)).is_empty());
+        assert!(archs(&many("deepseek_v4", 50)).is_empty());
+        assert!(archs(&many("qwen3_moe", 50)).is_empty());
+        assert!(archs(&many("glm5_next", 50)).is_empty());
+
+        // The models' own configs say MLA, whatever the architecture is
+        // called: one stating entry among enough siblings is reported.
+        let mut stated = many("brand_new_arch", 10);
+        state(&mut stated, 1..2, 512);
+        let found = report(&stated);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "brand_new_arch");
+        assert_eq!(
+            found[0].1,
+            "1 of 10 entries state kv_lora_rank (org/brand_new_arch-1); add (\"brand_new_arch\", 576) to LATENT_KV_WIDTH"
+        );
+        // Under the entry floor it is not: those entries size themselves.
+        let mut few = many("brand_new_arch", 3);
+        state(&mut few, 0..3, 512);
+        assert!(report(&few).is_empty());
+
+        // A listed architecture is checked against what most entries state,
+        // so one variant with a narrower latent does not fail the refresh.
+        let mut listed = many("glm_moe_dsa", 12);
+        state(&mut listed, 0..6, 512);
+        state(&mut listed, 6..7, 256);
+        assert!(report(&listed).is_empty());
+        // Most entries disagreeing with the table does.
+        state(&mut listed, 0..6, 256);
+        let found = report(&listed);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].1,
+            "7 of 12 entries state a KV width of 320 (org/glm_moe_dsa-0), but LATENT_KV_WIDTH has 576"
+        );
+
+        // A reviewed-as-standard architecture whose entries turn out MLA.
+        let mut reviewed = many("glm4_moe", 10);
+        state(&mut reviewed, 0..4, 512);
+        let found = report(&reviewed);
+        assert_eq!(found.len(), 1);
+        assert!(
+            found[0]
+                .1
+                .ends_with("but REVIEWED_STANDARD_ATTENTION says it is not MLA"),
+            "{}",
+            found[0].1
+        );
+    }
+
+    #[test]
+    fn stored_precision_names_the_width_most_weights_are_kept_at() {
+        let with = |dtypes: &[(&str, u64)]| {
+            let mut model = attention_model("x/y", "any");
+            model.weight_dtypes = Some(
+                dtypes
+                    .iter()
+                    .map(|(tag, count)| (tag.to_string(), *count))
+                    .collect(),
+            );
+            model.stored_precision()
+        };
+        assert_eq!(attention_model("x/y", "any").stored_precision(), None);
+        assert_eq!(with(&[]), None);
+
+        // zai-org/GLM-5.3-Flash, as HuggingFace reports it.
+        let (label, share) = with(&[
+            ("BF16", 6_926_096_640),
+            ("F8_E4M3", 314_396_639_232),
+            ("F32", 295_518),
+        ])
+        .expect("FP8");
+        assert_eq!(label, "FP8");
+        assert!((share - 0.9784).abs() < 0.0001, "{share}");
+
+        assert_eq!(with(&[("BF16", 100)]).map(|p| p.0), Some("BF16"));
+        assert_eq!(with(&[("F16", 95), ("F32", 5)]).map(|p| p.0), Some("BF16"));
+        assert_eq!(with(&[("F32", 100)]).map(|p| p.0), Some("F32"));
+        assert_eq!(
+            with(&[("F8_E5M2", 99), ("U8", 1)]).map(|p| p.0),
+            Some("FP8")
+        );
+        // Under 90% in any one float width, or integer weights: undecided.
+        assert_eq!(with(&[("F8_E4M3", 89), ("BF16", 11)]), None);
+        assert_eq!(with(&[("I32", 90), ("BF16", 10)]), None);
+        assert_eq!(with(&[("U8", 100)]), None);
+    }
+
+    #[test]
+    fn the_new_catalog_fields_load_and_stay_out_of_entries_without_them() {
+        let entry = |extra: &str| {
+            format!(
+                r#"[{{"name":"org/M","provider":"org","parameter_count":"1B","min_ram_gb":1.0,
+                "recommended_ram_gb":2.0,"quantization":"Q4_K_M","context_length":4096,
+                "use_case":"General"{extra}}}]"#
+            )
+        };
+        let load = |json: &str| -> LlmModel {
+            let mut entries: Vec<HfModelEntry> = serde_json::from_str(json).expect("entries");
+            catalog_model_from_entry(entries.remove(0)).model
+        };
+        let with = load(&entry(
+            r#","kv_lora_rank":512,"qk_rope_head_dim":0,"weight_dtypes":{"BF16":7,"F8_E4M3":993}"#,
+        ));
+        assert_eq!(with.mla_kv_width(), Some(512));
+        assert_eq!(with.stored_precision().map(|p| p.0), Some("FP8"));
+        let json = serde_json::to_string(&with).expect("json");
+        assert!(
+            json.contains(r#""weight_dtypes":{"BF16":7,"F8_E4M3":993}"#),
+            "{json}"
+        );
+
+        let without = load(&entry(""));
+        assert_eq!(without.kv_lora_rank, None);
+        assert_eq!(without.weight_dtypes, None);
+        let json = serde_json::to_string(&without).expect("json");
+        for key in ["kv_lora_rank", "qk_rope_head_dim", "weight_dtypes"] {
+            assert!(!json.contains(key), "{key} in {json}");
+        }
+        // A null, as the scraper's older output style would write it.
+        let nulls = load(&entry(r#","kv_lora_rank":null,"weight_dtypes":null"#));
+        assert_eq!(nulls.mla_kv_width(), None);
     }
 
     #[test]
@@ -5986,6 +6499,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: Some("gpt_oss".to_string()),
         }];

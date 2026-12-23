@@ -951,6 +951,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -2374,6 +2377,9 @@ mod tests {
         for tie in [Some(false), Some(true), None] {
             let model = LlmModel {
                 tie_word_embeddings: tie,
+                kv_lora_rank: None,
+                qk_rope_head_dim: None,
+                weight_dtypes: None,
                 ..catalog.clone()
             };
             let plan = estimate_model_plan(&model, &req, &specs).unwrap();
@@ -2456,6 +2462,9 @@ mod tests {
         for tie in [Some(false), None] {
             let model = LlmModel {
                 tie_word_embeddings: tie,
+                kv_lora_rank: None,
+                qk_rope_head_dim: None,
+                weight_dtypes: None,
                 ..catalog.clone()
             };
             let vllm = crate::fit::ModelFit::analyze_with_forced_runtime(
@@ -2502,6 +2511,9 @@ mod tests {
         // label, so neither leaves the table out.
         let untied = LlmModel {
             tie_word_embeddings: Some(false),
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             ..catalog.clone()
         };
         let mut unified = specs.clone();
@@ -2545,6 +2557,9 @@ mod tests {
         let specs = test_specs();
         let untied = LlmModel {
             tie_word_embeddings: Some(false),
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             ..catalog
         };
         let q4 = gpu_path_memory_gb(&untied, "Q4_K_M", 20.0, &specs);
