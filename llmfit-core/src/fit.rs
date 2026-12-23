@@ -2194,20 +2194,32 @@ pub fn backend_compatible(model: &LlmModel, system: &SystemSpecs) -> bool {
 }
 
 /// How the GPU in `system` executes the kernels `model`'s pre-quantized
-/// weights need. CUDA checks compute capability. ROCm excludes NVFP4.
-/// Other combinations return [`QuantKernelSupport::Unknown`].
+/// weights need. On CUDA, known GPUs below vLLM's compute-capability floor
+/// are unsupported regardless of the format; newer GPUs use the per-format
+/// kernel check. ROCm excludes NVFP4. Unknown GPUs and other combinations
+/// return [`QuantKernelSupport::Unknown`].
 pub fn kernel_support(model: &LlmModel, system: &SystemSpecs) -> QuantKernelSupport {
     if !model.is_prequantized() {
         return QuantKernelSupport::Unknown;
     }
     let format = crate::hardware::effective_kernel_format(&model.quantization, &model.name);
     match system.backend {
-        GpuBackend::Cuda => system
-            .gpu_name
-            .as_deref()
-            .map_or(QuantKernelSupport::Unknown, |gpu_name| {
-                crate::hardware::quant_kernel_support(format, gpu_name)
-            }),
+        GpuBackend::Cuda => {
+            system
+                .gpu_name
+                .as_deref()
+                .map_or(QuantKernelSupport::Unknown, |gpu_name| {
+                    // vLLM needs compute capability 7.5+, even for formats that
+                    // have no entry in the per-quantization table (issue #1459).
+                    if crate::hardware::gpu_compute_capability(gpu_name)
+                        .is_some_and(|cc| cc < crate::hardware::VLLM_MIN_COMPUTE_CAPABILITY)
+                    {
+                        QuantKernelSupport::Unsupported
+                    } else {
+                        crate::hardware::quant_kernel_support(format, gpu_name)
+                    }
+                })
+        }
         GpuBackend::Rocm if format.eq_ignore_ascii_case("NVFP4") => QuantKernelSupport::Unsupported,
         _ => QuantKernelSupport::Unknown,
     }
@@ -6619,6 +6631,86 @@ mod tests {
 
         let p100_sys = test_system_with_gpu(64.0, 16.0, "Tesla P100");
         assert!(!backend_compatible(&model, &p100_sys));
+    }
+
+    fn autoround_model(name: &str) -> LlmModel {
+        let mut model = test_model("9B", 16.0, Some(8.0));
+        model.name = name.to_string();
+        model.format = models::ModelFormat::Autoround;
+        model.quantization = "AutoRound-4bit".to_string();
+        model
+    }
+
+    #[test]
+    fn test_vllm_runtime_floor_rejects_autoround_on_pascal_and_volta() {
+        // Issue #1459: AutoRound has no entry in quant_min_compute_capability,
+        // but vLLM itself requires CUDA compute capability 7.5 or newer.
+        for name in [
+            "letechlead/MiMo-V2.6-Distill-Qwen-9B-INT4-W4A16-AutoRound",
+            "winninghealth/olmOCR-2-7B-1025-INT4",
+        ] {
+            let model = autoround_model(name);
+            for gpu in ["NVIDIA GeForce GTX 1070 Ti", "Tesla V100-PCIE-16GB"] {
+                let system = test_system_with_gpu(64.0, 16.0, gpu);
+                assert_eq!(
+                    kernel_support(&model, &system),
+                    QuantKernelSupport::Unsupported,
+                    "{name} on {gpu}"
+                );
+                assert!(
+                    !backend_compatible(&model, &system),
+                    "{name} must not be recommended on {gpu}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_vllm_runtime_floor_keeps_supported_and_other_paths_unchanged() {
+        let model = autoround_model("letechlead/MiMo-V2.6-Distill-Qwen-9B-INT4-W4A16-AutoRound");
+
+        // vLLM's floor is 7.5: Turing and newer remain eligible for the
+        // AutoRound model, even though its quant label is not in the table.
+        for gpu in ["Tesla T4", "NVIDIA A100", "NVIDIA GeForce RTX 3090"] {
+            let system = test_system_with_gpu(64.0, 24.0, gpu);
+            assert_eq!(
+                kernel_support(&model, &system),
+                QuantKernelSupport::Unknown,
+                "{gpu}"
+            );
+            assert!(backend_compatible(&model, &system), "{gpu}");
+        }
+
+        // Unknown CUDA names could not be compared with the floor before and
+        // still return Unknown rather than being guessed incompatible.
+        let mut unnamed_cuda = test_system_with_gpu(64.0, 16.0, "NVIDIA Future GPU");
+        assert_eq!(
+            kernel_support(&model, &unnamed_cuda),
+            QuantKernelSupport::Unknown
+        );
+        assert!(backend_compatible(&model, &unnamed_cuda));
+        unnamed_cuda.gpu_name = None;
+        assert_eq!(
+            kernel_support(&model, &unnamed_cuda),
+            QuantKernelSupport::Unknown
+        );
+        assert!(backend_compatible(&model, &unnamed_cuda));
+
+        // Non-vLLM paths keep their previous gates.
+        let mut rocm = test_system_with_gpu(64.0, 24.0, "AMD Instinct MI300X");
+        rocm.backend = GpuBackend::Rocm;
+        assert_eq!(kernel_support(&model, &rocm), QuantKernelSupport::Unknown);
+        assert!(backend_compatible(&model, &rocm));
+
+        let cpu = test_system(64.0, false, None);
+        assert_eq!(kernel_support(&model, &cpu), QuantKernelSupport::Unknown);
+        assert!(!backend_compatible(&model, &cpu));
+
+        // GGUF models still run through llama.cpp on Pascal.
+        let gguf = test_model("7B", 4.0, Some(4.0));
+        let pascal = test_system_with_gpu(64.0, 8.0, "NVIDIA GeForce GTX 1070 Ti");
+        assert_eq!(kernel_support(&gguf, &pascal), QuantKernelSupport::Unknown);
+        assert!(backend_compatible(&gguf, &pascal));
     }
 
     /// The issue #1084 repo: catalog quantization `AWQ-4bit`, but the name

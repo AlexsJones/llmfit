@@ -4145,6 +4145,11 @@ pub fn gpu_compute_capability(name: &str) -> Option<(u8, u8)> {
     None
 }
 
+/// Minimum NVIDIA compute capability supported by vLLM's CUDA backend.
+/// vLLM's GPU installation guide lists compute capability 7.5 or higher:
+/// <https://docs.vllm.ai/en/latest/getting_started/installation/gpu.html>.
+pub(crate) const VLLM_MIN_COMPUTE_CAPABILITY: (u8, u8) = (7, 5);
+
 /// Minimum NVIDIA compute capability required by a quantization format
 /// when running under vLLM. Based on vLLM's documented hardware support:
 /// <https://docs.vllm.ai/en/latest/features/quantization/#supported-hardware>
@@ -4154,13 +4159,13 @@ pub fn gpu_compute_capability(name: &str) -> Option<(u8, u8)> {
 pub fn quant_min_compute_capability(quantization: &str) -> Option<(u8, u8)> {
     match quantization {
         // AWQ requires Turing+ (int4 tensor-core kernels)
-        "AWQ-4bit" | "AWQ-8bit" => Some((7, 5)),
+        "AWQ-4bit" | "AWQ-8bit" => Some(VLLM_MIN_COMPUTE_CAPABILITY),
         // GPTQ Marlin kernels require Turing+
-        "GPTQ-Int4" | "GPTQ-Int8" => Some((7, 5)),
+        "GPTQ-Int4" | "GPTQ-Int8" => Some(VLLM_MIN_COMPUTE_CAPABILITY),
         // NVFP4 weights load on any part the Marlin FP4 kernel supports
         // (Turing+). Native FP4 tensor cores need Blackwell; see
         // `quant_native_min_compute_capability`.
-        "NVFP4" => Some((7, 5)),
+        "NVFP4" => Some(VLLM_MIN_COMPUTE_CAPABILITY),
         // Marlin MXFP4 excludes Turing ("Turing does not support Marlin
         // MXFP4" in the vLLM table), so Ampere is the floor.
         "MXFP4" => Some((8, 0)),
