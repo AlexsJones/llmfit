@@ -303,9 +303,27 @@ llmfit --profile m5ultra512 recommend --json
 | --- | --- |
 | `total_ram_gb` | Capacity (and VRAM when `unified_memory` is true) |
 | `unified_memory` | Shared pool (Apple / APU) vs discrete GPU |
+| `gpu_vram_gb` | VRAM of one discrete card; omit → the host's detected VRAM |
+| `gpu_count` | Identical discrete cards (default 1) |
+| `cpu_name`, `gpu_name` | The names llmfit reports on that machine; see below |
 | `gpu_memory_bandwidth_gbps` | Decode / estimated tok/s |
 | `ddr_bandwidth_gbps` | CPU / offload path |
 | `gpu_compute_tflops_fp16` | Prefill / TTFT; omit → honest `null` |
+
+A discrete-GPU profile should set `gpu_vram_gb`: without it the host's own VRAM is used, so the result describes neither machine. A 2× RTX 3090 workstation is:
+
+```json
+"hardware": {
+  "total_ram_gb": 128.0,
+  "unified_memory": false,
+  "gpu_name": "NVIDIA GeForce RTX 3090",
+  "gpu_vram_gb": 24.0,
+  "gpu_count": 2,
+  "gpu_memory_bandwidth_gbps": 936.0
+}
+```
+
+**Measured speeds under a profile.** llmfit matches benchmark runs (your own and community submissions) to a machine by its CPU and GPU names. A profile replaces both, so runs measured on the host never calibrate the machine you are simulating. Set `cpu_name` and `gpu_name` to exactly what `llmfit system` prints on the profiled machine and community runs from it apply; leave them unset and the profile's name stands in, so estimates come from the profile's figures alone.
 
 #### Managing profiles
 

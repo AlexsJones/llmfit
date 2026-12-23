@@ -48,6 +48,9 @@ A user profile whose `name` matches an embedded one takes precedence.
 | `match.gpu_name_contains` | no | provenance only — llmfit never auto-selects a profile |
 | `hardware.total_ram_gb` | yes | `SystemSpecs` capacity (and VRAM when unified) |
 | `hardware.unified_memory` | yes | `SystemSpecs::unified_memory` |
+| `hardware.gpu_vram_gb` | no | VRAM of one discrete card; replaces the detected GPUs. Not allowed on a unified profile |
+| `hardware.gpu_count` | no | identical discrete cards, default 1; needs `gpu_vram_gb` |
+| `hardware.cpu_name` / `hardware.gpu_name` | no | `SystemSpecs` CPU and GPU names; unset, `<name> (profile)` stands in. `gpu_name` also sets the backend and the bandwidth lookup |
 | `hardware.gpu_memory_bandwidth_gbps` | no | `CalcConfig::gpu_bandwidth_gbps_override` |
 | `hardware.ddr_bandwidth_gbps` | no | `CalcConfig::ddr_bandwidth_gbps` |
 | `hardware.gpu_compute_tflops_fp16` | no | `CalcConfig::gpu_compute_tflops_fp16` (prefill/TTFT) |
@@ -58,9 +61,15 @@ A user profile whose `name` matches an embedded one takes precedence.
 `calibration` records measured anchors with their provenance so they can be
 reviewed now and used by a later schema version; it changes no estimate today.
 
-A discrete-GPU profile does not carry a VRAM figure, so VRAM stays as
-detected on the host. Unified profiles are fully described: VRAM tracks
-`total_ram_gb`.
+A discrete-GPU profile sets its card's VRAM with `gpu_vram_gb` (and
+`gpu_count` for several identical cards); without it the host's detected VRAM
+is kept. Unified profiles size VRAM from `total_ram_gb`.
+
+A profile always replaces the host's CPU and GPU names. Measured throughput
+(local `llmfit bench` runs, community submissions, leaderboard presets) is
+matched by those names, so runs taken on the host never calibrate a machine it
+is only simulating. Set `cpu_name` and `gpu_name` to exactly what llmfit
+reports on the profiled machine to let community runs from it apply.
 
 ## Format
 
@@ -108,7 +117,7 @@ llmfit hardware validate ./my-workstation.json
 | --- | --- | --- | --- |
 | `ryzen-ai-max-plus-395` | 128 GB unified | 256 GB/s | Strix Halo APU: 256-bit LPDDR5X-8000. Radeon 8060S, 40 RDNA 3.5 CUs @ ~2.9 GHz → ~29.7 TFLOP/s packed fp16. |
 | `apple-m3-max-128gb` | 128 GB unified | 400 GB/s | 40-core-GPU M3 Max. fp16 matmul throughput is left unset, so prefill/TTFT report `null` rather than a guess. |
-| `nvidia-rtx-4090` | 64 GB system RAM | 1008 GB/s | Discrete Ada card: 165.2 TFLOP/s dense fp16 (tensor, fp32 accumulate). `ddr_bandwidth_gbps` is dual-channel DDR5-5600. |
+| `nvidia-rtx-4090` | 24 GB VRAM, 64 GB system RAM | 1008 GB/s | Discrete Ada card: 165.2 TFLOP/s dense fp16 (tensor, fp32 accumulate). `ddr_bandwidth_gbps` is dual-channel DDR5-5600. |
 
 ## Validation
 

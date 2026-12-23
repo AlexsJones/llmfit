@@ -2019,10 +2019,9 @@ fn run_hardware(action: HardwareAction, json: bool) -> Result<(), String> {
             let loaded = llmfit_core::hwprofile::resolve(&profile)?;
             let hw = &loaded.profile.hardware;
 
-            // What the profile means for *this* host: capacity is absolute, but
-            // the bandwidth actually used still goes through the same
-            // resolution order the estimator uses, so an unset profile field
-            // falls back to the detected GPU rather than reading as zero.
+            // What the profile means on this host. The bandwidth actually used
+            // goes through the same resolution order the estimator uses, so an
+            // unset profile field reads as the lookup result, not zero.
             let mut config = CalcConfig::default();
             let specs = loaded
                 .profile
@@ -2037,6 +2036,9 @@ fn run_hardware(action: HardwareAction, json: bool) -> Result<(), String> {
                         "total_ram_gb": specs.total_ram_gb,
                         "unified_memory": specs.unified_memory,
                         "gpu_vram_gb": specs.total_gpu_vram_gb,
+                        "gpu_count": specs.gpu_count,
+                        "cpu_name": specs.cpu_name,
+                        "gpu_name": specs.gpu_name,
                         "gpu_bandwidth_gbps": effective_bandwidth,
                         "efficiency": config.efficiency,
                     },
@@ -2066,9 +2068,29 @@ fn run_hardware(action: HardwareAction, json: bool) -> Result<(), String> {
                 "  Unified memory:      {}",
                 if hw.unified_memory { "yes" } else { "no" }
             );
+            if !hw.unified_memory {
+                match hw.gpu_vram_gb {
+                    Some(vram) => println!(
+                        "  GPU VRAM:            {vram:.0} GB x {}",
+                        hw.gpu_count.unwrap_or(1)
+                    ),
+                    None => println!("  GPU VRAM:            not set (detected VRAM is used)"),
+                }
+            }
+            let stand_in = format!("{} (profile)", loaded.profile.name);
+            println!(
+                "  CPU name:            {}",
+                hw.cpu_name.as_deref().unwrap_or(&stand_in)
+            );
+            println!(
+                "  GPU name:            {}",
+                hw.gpu_name.as_deref().unwrap_or(&stand_in)
+            );
             match hw.gpu_memory_bandwidth_gbps {
                 Some(bw) => println!("  GPU bandwidth:       {bw:.0} GB/s"),
-                None => println!("  GPU bandwidth:       not set (detected GPU is used)"),
+                None => println!(
+                    "  GPU bandwidth:       not set (looked up from gpu_name, else the backend default)"
+                ),
             }
             match hw.ddr_bandwidth_gbps {
                 Some(bw) => println!("  DDR bandwidth:       {bw:.0} GB/s"),
