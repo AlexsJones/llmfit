@@ -407,8 +407,8 @@ TARGET_MODELS = [
     "baidu/ERNIE-4.5-300B-A47B-Paddle",
     # Rednote dots.llm
     "rednote-hilab/dots.llm1.inst",
-    # Meituan LongCat
-    "meituan/LongCat-Flash",
+    # Meituan LongCat (moved from meituan/LongCat-Flash, which no longer resolves)
+    "meituan-longcat/LongCat-Flash-Chat",
     # Ant Group Ling
     "inclusionAI/Ling-lite",
     # Liquid AI LFM2 (dense)
@@ -437,8 +437,6 @@ TARGET_MODELS = [
     "hexgrad/Kokoro-82M",
     "microsoft/speecht5_tts",
     "facebook/mms-tts-eng",
-    "suno/bark",
-    "coqui/XTTS-v2",
     # Liquid AI Liquid Nanos (task-specific fine-tunes)
     "LiquidAI/LFM2-1.2B-Tool",
     "LiquidAI/LFM2-1.2B-RAG",
@@ -636,6 +634,8 @@ MOE_ACTIVE_PARAMS = {
     "meta-llama/Llama-4-Scout-17B-16E-Instruct": 17_000_000_000,
     "meta-llama/Llama-4-Maverick-17B-128E-Instruct": 17_000_000_000,
     "xai-org/grok-1": 86_000_000_000,
+    # Dynamic computation: 18.6B-31.3B active per token, ~27B on average.
+    "meituan-longcat/LongCat-Flash-Chat": 27_000_000_000,
     "moonshotai/Kimi-K2-Instruct": 32_000_000_000,
     "moonshotai/Kimi-K2.5": 32_000_000_000,
     "zai-org/GLM-5": 40_000_000_000,
@@ -1074,7 +1074,7 @@ def _config_num_experts(src: dict) -> int | None:
 def _config_active_experts(src: dict) -> int | None:
     return _first_positive_int(
         src.get("num_experts_per_tok"), src.get("num_experts_per_token"),
-        src.get("top_k_experts"), src.get("moe_top_k"))
+        src.get("top_k_experts"), src.get("moe_top_k"), src.get("moe_topk"))
 
 
 def detect_moe(repo_id: str, config: dict | None, architecture: str,
@@ -3585,6 +3585,22 @@ def main():
             "use_case": "General purpose text generation",
             "pipeline_tag": "text-generation", "architecture": "qwen3",
             "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+        },
+        # Grok-1 ships a raw JAX checkpoint (ckpt-0/), with no safetensors
+        # header or config.json to size it from. Figures from xAI's release:
+        # 314B parameters, 8 experts with 2 active per token.
+        {
+            "name": "xai-org/grok-1",
+            "provider": "xAI", "parameter_count": "314B",
+            "parameters_raw": 314000000000,
+            "min_ram_gb": 175.5, "recommended_ram_gb": 292.4, "min_vram_gb": 160.8,
+            "quantization": "Q4_K_M", "context_length": 8192,
+            "use_case": "General purpose text generation, MoE architecture",
+            "pipeline_tag": "text-generation", "architecture": "grok",
+            "is_moe": True, "num_experts": 8, "active_experts": 2,
+            "active_parameters": 86000000000,
+            "license": "apache-2.0",
+            "hf_downloads": 0, "hf_likes": 0, "release_date": "2024-03-17",
         },
         # --- New fallbacks added Feb 2026 ---
         {
