@@ -1698,11 +1698,21 @@ impl LlmModel {
     /// Per-token, per-layer KV cache width for Multi-head Latent Attention
     /// models: `kv_lora_rank + qk_rope_head_dim` (512 + 64 in every config of
     /// these families). llama.cpp and vLLM cache only this latent.
+    ///
+    /// `glm_moe_dsa` (GLM-5.x) is MLA with a sparse-attention indexer on top:
+    /// its config.json carries the same `kv_lora_rank` 512 and
+    /// `qk_rope_head_dim` 64. The indexer's own per-token keys are not counted.
     pub(crate) fn mla_kv_width(&self) -> Option<u32> {
         let arch = self.architecture.as_deref()?.to_lowercase();
         matches!(
             arch.as_str(),
-            "deepseek_v2" | "deepseek_v3" | "kimi_k2" | "kimi_k25" | "kimi_vl" | "glm4_moe_lite"
+            "deepseek_v2"
+                | "deepseek_v3"
+                | "kimi_k2"
+                | "kimi_k25"
+                | "kimi_vl"
+                | "glm4_moe_lite"
+                | "glm_moe_dsa"
         )
         .then_some(576)
     }
@@ -5455,6 +5465,15 @@ mod tests {
         let kv = glm.kv_cache_gb(202_752, KvQuant::Fp16);
         assert!((kv - 10.22).abs() < 0.01, "GLM-4.7-Flash KV {kv:.2} GB");
         assert!((glm.kv_cache_gb(202_752, KvQuant::Q8_0) - kv * 34.0 / 64.0).abs() < 1e-9);
+
+        // GLM-5.x (`glm_moe_dsa`) is MLA too: 78 layers * 576 * 131072 ctx * 2 bytes.
+        // As per-head K and V (64 heads * 192) it would be 42.7 times that.
+        let glm5 = find("zai-org/GLM-5.3");
+        assert_eq!(glm5.architecture.as_deref(), Some("glm_moe_dsa"));
+        let kv = glm5.kv_cache_gb(131_072, KvQuant::Fp16);
+        let expected = 78.0 * 576.0 * 131_072.0 * 2.0 / 1_073_741_824.0;
+        assert!((kv - expected).abs() < 1e-9, "GLM-5.3 KV {kv:.2} GB");
+        assert!((kv - 10.97).abs() < 0.01, "GLM-5.3 KV {kv:.2} GB");
 
         // 27 layers * 576 * 32768 ctx * 2 bytes
         let lite = find("deepseek-ai/DeepSeek-V2-Lite");
