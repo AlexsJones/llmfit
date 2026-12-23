@@ -553,6 +553,12 @@ TARGET_MODELS = [
     "Amazon-FMR/Ergo",
     "Amazon-FMR/Ergo-mxfp8",
     "Amazon-FMR/Ergo-bf16",
+    # Tenet Compact MoE (Apache-2.0 REAP-pruned MoEs for 8-12 GB hardware)
+    "tenet-lab/Tenet-Qwen4-16B-A3B-Compact-Terse-Unslop-v4-GGUF",
+    "tenet-lab/Tenet-Qwen4-12B-A3B-UltraCompact-Terse-Unslop-v4-GGUF",
+    "tenet-lab/Tenet-Qwen3.6-16B-A3B-Compact-Terse-Unslop-v4-GGUF",
+    "tenet-lab/Tenet-Gemma-4-14B-A4B-Compact-Terse-Unslop-v4-GGUF",
+    "tenet-lab/Tenet-Inkling-2-Mini-14B-A3B-Compact-Terse-Unslop-v4-GGUF",
 ]
 
 # Bytes-per-parameter for different quantization levels
@@ -679,6 +685,12 @@ MOE_ACTIVE_PARAMS = {
     "Amazon-FMR/Ergo": 55_000_000_000,
     "Amazon-FMR/Ergo-mxfp8": 55_000_000_000,
     "Amazon-FMR/Ergo-bf16": 55_000_000_000,
+    # Tenet Compact MoE: REAP expert-pruned from 3B/4B-active upstream MoEs.
+    "tenet-lab/Tenet-Qwen4-16B-A3B-Compact-Terse-Unslop-v4-GGUF": 3_000_000_000,
+    "tenet-lab/Tenet-Qwen4-12B-A3B-UltraCompact-Terse-Unslop-v4-GGUF": 3_000_000_000,
+    "tenet-lab/Tenet-Qwen3.6-16B-A3B-Compact-Terse-Unslop-v4-GGUF": 3_000_000_000,
+    "tenet-lab/Tenet-Gemma-4-14B-A4B-Compact-Terse-Unslop-v4-GGUF": 4_000_000_000,
+    "tenet-lab/Tenet-Inkling-2-Mini-14B-A3B-Compact-Terse-Unslop-v4-GGUF": 3_000_000_000,
 }
 
 # Checkpoints vLLM/SGLang load as published. The default Q4_K_M label is the
@@ -698,6 +710,8 @@ CONTEXT_LENGTH_OVERRIDES = {
     # Model card: "natively supports a context length of 1 million tokens";
     # config.json declares max_position_embeddings=10240000.
     "MiniMaxAI/MiniMax-M1-80k": 1_000_000,
+    # Inkling2 stores model_max_length under text_config; GGUF header reports 1,048,576.
+    "tenet-lab/Tenet-Inkling-2-Mini-14B-A3B-Compact-Terse-Unslop-v4-GGUF": 1_048_576,
 }
 
 # HF createdAt is when the repo was uploaded, which for Ergo is before the
