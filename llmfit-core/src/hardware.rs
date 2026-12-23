@@ -4300,218 +4300,225 @@ fn is_nvidia_unified_memory_gpu(name: &str) -> bool {
 /// Fallback VRAM estimation from GPU model name.
 /// Used when nvidia-smi or other tools report 0 VRAM.
 fn estimate_vram_from_name(name: &str) -> f64 {
+    known_vram_from_name(name).unwrap_or_else(|| estimate_vram_generic(&name.to_lowercase()))
+}
+
+/// VRAM of a card the name table recognizes, per card. `None` for mobile
+/// parts and for names the table does not know, where
+/// [`estimate_vram_from_name`] falls back to a per-family guess.
+pub(crate) fn known_vram_from_name(name: &str) -> Option<f64> {
     let lower = name.to_lowercase();
     // Same trap as in `gpu_memory_bandwidth_gbps`: the table below is keyed
     // on the model number, which a mobile part shares with a desktop card
     // that has a different memory configuration (RTX 5070: 12 GB desktop,
     // 8 GB laptop). Skip it and take the generic per-family estimate (#919).
     if is_mobile_gpu_name(&lower) {
-        return estimate_vram_generic(&lower);
+        return None;
     }
     // NVIDIA RTX 50 series
     if lower.contains("5090") {
-        return 32.0;
+        return Some(32.0);
     }
     if lower.contains("5080") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("5070 ti") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("5070") {
-        return 12.0;
+        return Some(12.0);
     }
     if lower.contains("5060 ti") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("5060") {
-        return 8.0;
+        return Some(8.0);
     }
     // NVIDIA RTX 40 series
     if lower.contains("4090") {
-        return 24.0;
+        return Some(24.0);
     }
     if lower.contains("4080") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("4070 ti") {
-        return 12.0;
+        return Some(12.0);
     }
     if lower.contains("4070") {
-        return 12.0;
+        return Some(12.0);
     }
     if lower.contains("4060 ti") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("4060") {
-        return 8.0;
+        return Some(8.0);
     }
     // NVIDIA RTX 30 series
     if lower.contains("3090") {
-        return 24.0;
+        return Some(24.0);
     }
     if lower.contains("3080 ti") {
-        return 12.0;
+        return Some(12.0);
     }
     if lower.contains("3080") {
-        return 10.0;
+        return Some(10.0);
     }
     if lower.contains("3070") {
-        return 8.0;
+        return Some(8.0);
     }
     if lower.contains("3060 ti") {
-        return 8.0;
+        return Some(8.0);
     }
     if lower.contains("3060") {
-        return 12.0;
+        return Some(12.0);
     }
     // Data center / professional
     if lower.contains("h100") {
-        return 80.0;
+        return Some(80.0);
     }
     if lower.contains("a100") {
-        return 80.0;
+        return Some(80.0);
     }
     if lower.contains("l40") {
-        return 48.0;
+        return Some(48.0);
     }
     // NVIDIA RTX professional (Ampere) — must be checked before the broad "a10" match
     if lower.contains("a6000") {
-        return 48.0;
+        return Some(48.0);
     }
     if lower.contains("a5500") {
-        return 24.0;
+        return Some(24.0);
     }
     if lower.contains("a5000") {
-        return 24.0;
+        return Some(24.0);
     }
     if lower.contains("a4500") {
-        return 20.0;
+        return Some(20.0);
     }
     if lower.contains("a4000") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("a2000") {
-        return 12.0;
+        return Some(12.0);
     }
     if lower.contains("a10") {
-        return 24.0;
+        return Some(24.0);
     }
     if lower.contains("t4") {
-        return 16.0;
+        return Some(16.0);
     }
     // NVIDIA Grace / DGX Spark unified memory SoCs.
     // Also match PCI device ID 2e12 (GB10) for Docker/container environments
     // where lspci shows "Device [10de:2e12]" instead of the friendly name.
     if lower.contains("gb10") || lower.contains("2e12") {
-        return 128.0;
+        return Some(128.0);
     }
     if lower.contains("gb20") {
-        return 128.0;
+        return Some(128.0);
     }
     // AMD Radeon AI PRO (RDNA 4 workstation). Checked before the RX 9000
     // series: without an entry here "R9700" misses every model check and
     // lands on the generic 8 GB Radeon fallback (issue #830).
     if lower.contains("r9700") {
-        return 32.0;
+        return Some(32.0);
     }
     // AMD RX 9000 series (RDNA 4)
     if lower.contains("9070 xt") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("9070") {
-        return 12.0;
+        return Some(12.0);
     }
     if lower.contains("9060 xt") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("9060") {
-        return 8.0;
+        return Some(8.0);
     }
     // AMD RX 7000 series
     if lower.contains("7900 xtx") {
-        return 24.0;
+        return Some(24.0);
     }
     if lower.contains("7900") {
-        return 20.0;
+        return Some(20.0);
     }
     if lower.contains("7800") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("7700") {
-        return 12.0;
+        return Some(12.0);
     }
     if lower.contains("7600") {
-        return 8.0;
+        return Some(8.0);
     }
     // AMD RX 6000 series
     if lower.contains("6950") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("6900") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("6800") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("6750") {
-        return 12.0;
+        return Some(12.0);
     }
     if lower.contains("6700") {
-        return 12.0;
+        return Some(12.0);
     }
     if lower.contains("6650") {
-        return 8.0;
+        return Some(8.0);
     }
     if lower.contains("6600") {
-        return 8.0;
+        return Some(8.0);
     }
     if lower.contains("6500") {
-        return 4.0;
+        return Some(4.0);
     }
     // AMD RX 5000 series
     if lower.contains("5700 xt") {
-        return 8.0;
+        return Some(8.0);
     }
     if lower.contains("5700") {
-        return 8.0;
+        return Some(8.0);
     }
     if lower.contains("5600") {
-        return 6.0;
+        return Some(6.0);
     }
     if lower.contains("5500") {
-        return 4.0;
+        return Some(4.0);
     }
     // AMD Radeon 8000 series (Ryzen AI MAX / Strix Halo integrated)
     // These are unified memory APUs; VRAM = system RAM in practice,
     // but this fallback gives a reasonable discrete estimate for name-only detection.
     if lower.contains("8060s") {
-        return 32.0;
+        return Some(32.0);
     }
     if lower.contains("8050s") {
-        return 24.0;
+        return Some(24.0);
     }
     if lower.contains("8060") && !lower.contains("8060s") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("8050") && !lower.contains("8050s") {
-        return 12.0;
+        return Some(12.0);
     }
     // AMD Radeon 800M series (Ryzen AI 9 / Strix Point integrated)
     if lower.contains("890m") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("880m") {
-        return 12.0;
+        return Some(12.0);
     }
     if lower.contains("870m") {
-        return 8.0;
+        return Some(8.0);
     }
     if lower.contains("860m") {
-        return 8.0;
+        return Some(8.0);
     }
 
-    estimate_vram_generic(&lower)
+    None
 }
 
 /// VRAM estimate that does not depend on the model number: the integrated-GPU
