@@ -1000,6 +1000,70 @@ def test_gguf_header_count_beats_a_smaller_config_estimate():
             _gguf_listing("org/no-config-GGUF", 8_000_000_000),
             "text-generation", set(), set(), 10_000, True, _listing_stats()) is None
 
+    # Multi-subfolder / Host-PLE Engram GGUF repos where HF sums multiple files
+    # (37.8B reported on a 16B Compact-MoE with text_config) keep the pruned
+    # architecture estimate instead of inflating 2.3x.
+    compact_moe_cfg = (
+        b'{"model_type": "qwen4_moe", "text_config": {"hidden_size": 2048,'
+        b' "num_hidden_layers": 40, "vocab_size": 248320, "num_attention_heads": 16,'
+        b' "num_key_value_heads": 2, "head_dim": 256, "num_experts": 112,'
+        b' "num_experts_per_tok": 8, "moe_intermediate_size": 512,'
+        b' "shared_expert_intermediate_size": 512}}'
+    )
+    with _FakeHF([_FakeResponse(compact_moe_cfg, None)]):
+        accepted = shm._process_listing(
+            _gguf_listing(
+                "org/compact-moe-16B-A3B-GGUF",
+                37_792_221_056,
+            ),
+            "image-text-to-text", set(), set(), 1_000, True, _listing_stats())
+    assert accepted is not None
+    assert 15_000_000_000 < accepted["_total_params"] < 19_000_000_000, accepted["_total_params"]
+
+    # Null text_config or malformed dimensions in scrape_model skip cleanly
+    # instead of raising AttributeError/TypeError.
+    with _FakeHF([
+        _FakeResponse(b'{"id": "org/null-tc-GGUF", "gguf": {"total": 8000000000}}', None),
+        _FakeResponse(b'{"model_type": "broken", "text_config": null}', None),
+    ]):
+        assert shm.scrape_model("org/null-tc-GGUF") is None
+
+    # Hybrid SSM GGUF repos (e.g. Nemotron-H 30B) never run the transformer
+    # estimator (~101B) and instead use a trustworthy header count (~31.6B).
+    nemotron_h_cfg = (
+        b'{"model_type": "nemotron_h", "hidden_size": 2688, "num_hidden_layers": 56,'
+        b' "vocab_size": 131072, "intermediate_size": 21504}'
+    )
+    with _FakeHF([
+        _FakeResponse(
+            b'{"id": "nvidia/Nemotron-H-30B-GGUF", "gguf": {"total": 31600000000}}',
+            None,
+        ),
+        _FakeResponse(nemotron_h_cfg, None),
+    ]):
+        hybrid = shm.scrape_model("nvidia/Nemotron-H-30B-GGUF")
+    assert hybrid is not None and hybrid["parameters_raw"] == 31_600_000_000
+
+    # Hybrid SSM configs with explicit parameter fields (num_parameters /
+    # n_params / total_params) keep that explicit count even without a size in
+    # the repo name or a usable GGUF header.
+    mamba_explicit_cfg = (
+        b'{"model_type": "mamba", "num_parameters": 2770000000,'
+        b' "hidden_size": 2560, "num_hidden_layers": 64, "vocab_size": 50280}'
+    )
+    with _FakeHF([_FakeResponse(mamba_explicit_cfg, None)]):
+        accepted = shm._process_listing(
+            {"id": "org/mamba-chat", "downloads": 500_000, "tags": []},
+            "text-generation", set(), set(), 10_000, True, _listing_stats())
+    assert accepted is not None and accepted["_total_params"] == 2_770_000_000
+
+    with _FakeHF([
+        _FakeResponse(b'{"id": "org/mamba-chat"}', None),
+        _FakeResponse(mamba_explicit_cfg, None),
+    ]):
+        scraped_mamba = shm.scrape_model("org/mamba-chat")
+    assert scraped_mamba is not None and scraped_mamba["parameters_raw"] == 2_770_000_000
+
 
 def test_discovery_listing_expands_gguf():
     url = shm._build_first_page_url("text-generation", "downloads", 1000)

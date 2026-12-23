@@ -1618,18 +1618,24 @@ def scrape_model(repo_id: str) -> dict | None:
     if not info:
         return None
 
-    # Extract parameter count from safetensors metadata
+    # Extract parameter count from safetensors metadata, falling back to
+    # config.json + GGUF header metadata for GGUF-native repositories.
     total_params = safetensors_param_count(info.get("safetensors"))
+    full_config = fetch_config_json(repo_id)
+    if not total_params and full_config:
+        total_params = _reconcile_gguf_param_count(
+            repo_id,
+            _safe_arch_param_estimate(repo_id, full_config),
+            info.get("gguf"),
+            is_hybrid=_is_hybrid_ssm(full_config),
+        )
 
     if not total_params:
         print(f"  ⚠ No parameter count found for {repo_id}", file=sys.stderr)
         return None
 
-    config = info.get("config", {})
+    config = info.get("config") or {}
     pipeline_tag = info.get("pipeline_tag")
-
-    # Fetch full config.json for accurate context length
-    full_config = fetch_config_json(repo_id)
 
     is_whisper = repo_id.startswith("openai/whisper-")
     if is_whisper:
@@ -1656,7 +1662,7 @@ def scrape_model(repo_id: str) -> dict | None:
     min_ram, rec_ram = estimate_ram(total_params, default_quant)
     min_vram = estimate_vram(total_params, default_quant)
 
-    architecture = config.get("model_type", "unknown")
+    architecture = config.get("model_type") or (full_config or {}).get("model_type", "unknown")
 
     # Detect MoE architecture
     moe_info = detect_moe(repo_id, full_config, architecture, total_params)
@@ -2666,17 +2672,37 @@ def _build_first_page_url(pipeline: str, sort: str, page_size: int) -> str:
     )
 
 
-def _estimate_params_from_config(config: dict) -> int | None:
+def _explicit_config_params(config: dict | None) -> int | None:
+    """Return an explicit parameter count declared directly in config.json."""
+    if not isinstance(config, dict):
+        return None
+    for src in (config, config.get("text_config")):
+        if not isinstance(src, dict):
+            continue
+        for key in ("num_parameters", "n_params", "total_params"):
+            val = src.get(key)
+            if (
+                val
+                and not isinstance(val, bool)
+                and isinstance(val, (int, float))
+                and val > 1000
+            ):
+                return int(val)
+    return None
+
+
+def _estimate_params_from_config(config: dict, repo_id: str = "") -> int | None:
     """Try to estimate parameter count from model config fields.
 
     This is a fallback for models that don't expose safetensors metadata
     in the listing API. Uses common config.json fields to estimate.
     """
-    # Some configs directly state the param count
-    for key in ("num_parameters", "n_params", "total_params"):
-        val = config.get(key)
-        if val and isinstance(val, (int, float)) and val > 1000:
-            return int(val)
+    explicit = _explicit_config_params(config)
+    if explicit is not None:
+        return explicit
+
+    if _is_hybrid_ssm(config):
+        return name_declared_params(repo_id) if repo_id else None
 
     # Estimate from architecture dimensions (rough but useful)
     hidden = config.get("hidden_size") or config.get("d_model")
@@ -2692,7 +2718,60 @@ def _estimate_params_from_config(config: dict) -> int | None:
         if params > 1_000_000:  # sanity check: at least 1M params
             return params
 
+    # Multimodal wrappers (Qwen3.5/3.6/4, Gemma 4, Llama 4) nest dimensions
+    # under text_config and carry MoE expert counts there.
+    if isinstance(config.get("text_config"), dict):
+        return _safe_arch_param_estimate("", config)
+
     return None
+
+
+def _safe_arch_param_estimate(repo_id: str, config: dict | None) -> int | None:
+    """Architecture parameter estimate guarded against malformed configs and hybrid SSMs."""
+    if not isinstance(config, dict):
+        return None
+    explicit = _explicit_config_params(config)
+    if explicit is not None:
+        return explicit
+    if _is_hybrid_ssm(config):
+        return name_declared_params(repo_id) if repo_id else None
+    try:
+        return estimate_params_from_arch(config)
+    except (TypeError, ValueError, AttributeError, KeyError, IndexError, ZeroDivisionError):
+        return None
+
+
+def _reconcile_gguf_param_count(
+    repo_id: str,
+    config_params: int | None,
+    gguf: dict | None,
+    *,
+    is_hybrid: bool = False,
+) -> int | None:
+    """Reconcile a config-based parameter estimate with HF's gguf.total header.
+
+    HF sums gguf.total across subfolders/multi-quant layouts and CPU Host-PLE
+    n-gram tables (e.g. 37.8B on a 16B multi-quant/Engram repo, 2779.9B on
+    multi-quant Kimi-K3). Guard against >1.5x inflation above a declared size,
+    and for hybrid SSM architectures (where dense/MoE estimation is skipped)
+    prefer a non-inflated gguf.total over a coarse name-declared figure.
+    """
+    gguf_total = gguf.get("total") if isinstance(gguf, dict) else None
+    declared = name_declared_params(repo_id) if repo_id else None
+    header_ok = (
+        isinstance(gguf_total, int)
+        and gguf_total > 1_000_000
+        and (not declared or gguf_total <= declared * 1.5)
+    )
+    if is_hybrid:
+        if header_ok and (not declared or gguf_total >= declared * 0.5):
+            return gguf_total
+        return config_params
+    if not config_params:
+        return None
+    if header_ok and gguf_total > config_params:
+        return gguf_total
+    return config_params
 
 
 def _process_listing(
@@ -2754,15 +2833,12 @@ def _process_listing(
     if not total_params and config_attempts < 500:
         full_cfg = fetch_config_json(repo_id)
         if full_cfg:
-            total_params = _estimate_params_from_config(full_cfg)
+            is_hybrid = _is_hybrid_ssm(full_cfg)
+            est = _estimate_params_from_config(full_cfg, repo_id=repo_id)
+            total_params = _reconcile_gguf_param_count(
+                repo_id, est, m.get("gguf"), is_hybrid=is_hybrid
+            )
         param_source = "config"
-        # The estimate leaves out MoE experts and part of a SwiGLU MLP, so a
-        # GGUF repo's header count is the better one when it is larger. A
-        # smaller one can come from an mmproj or draft file HF happened to read.
-        gguf = m.get("gguf")
-        gguf_total = gguf.get("total") if isinstance(gguf, dict) else None
-        if total_params and isinstance(gguf_total, int) and gguf_total > total_params:
-            total_params = gguf_total
 
     if not total_params:
         stats["skip_no_params"] += 1
@@ -2993,7 +3069,7 @@ def _build_discovered_model(listing: dict) -> dict | None:
     min_ram, rec_ram = estimate_ram(total_params, default_quant)
     min_vram = estimate_vram(total_params, default_quant)
 
-    architecture = config.get("model_type", "unknown")
+    architecture = config.get("model_type") or (full_config or {}).get("model_type", "unknown")
     moe_info = detect_moe(repo_id, full_config, architecture, total_params)
     use_case_str = infer_use_case(repo_id, pipeline_tag, config)
 
