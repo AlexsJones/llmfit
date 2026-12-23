@@ -302,6 +302,25 @@ fn qwen_minor_generation_from_name(name_lower: &str) -> Option<f64> {
         .map(|(_, _, generation)| *generation)
 }
 
+/// True when a lowercased model name names Qwen generation 4 (`Qwen4-35B-A3B`,
+/// `mini-qwen4-moe-160m`, `qwen-4-...`) rather than a 4B parameter-size token
+/// (`qwen4b`, `CyberSecQwen-4B`).
+fn has_qwen4_name_token(name_lower: &str) -> bool {
+    for needle in ["qwen4", "qwen-4"] {
+        let mut rest = name_lower;
+        while let Some(idx) = rest.find(needle) {
+            let after = &rest[idx + needle.len()..];
+            rest = after;
+            let mut chars = after.chars();
+            if chars.next() == Some('b') && !chars.next().is_some_and(|c| c.is_ascii_alphabetic()) {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
 /// True for models whose released weights are MXFP4-native (gpt-oss), so
 /// llama.cpp should be sized at MXFP4 rather than along the K-quant ladder.
 ///
@@ -375,12 +394,19 @@ pub fn parse_generation(architecture: Option<&str>, name: &str) -> Option<f64> {
             }
             return Some(1.0);
         }
-        // Qwen: qwen2, qwen3, qwen3_moe, qwen3_5, qwen3_5_moe, qwen3_next
+        // Qwen: qwen2, qwen3, qwen3_moe, qwen3_5, qwen3_5_moe, qwen3_next, qwen4, qwen4_moe
         if let Some(suffix) = arch_lower.strip_prefix("qwen") {
-            // Qwen3.6 and Qwen3.8 ship under the `qwen3_5` architecture string,
-            // so an explicit minor version in the repo name wins over the arch.
-            if let Some(generation) = qwen_minor_generation_from_name(&name.to_lowercase()) {
+            let name_lower = name.to_lowercase();
+            // Qwen3.6 and Qwen3.8 ship under `qwen3_5` / `qwen4_exp` architecture
+            // strings, so an explicit minor version in the repo name wins over arch.
+            if let Some(generation) = qwen_minor_generation_from_name(&name_lower) {
                 return Some(generation);
+            }
+            if suffix.starts_with("4_exp") && !has_qwen4_name_token(&name_lower) {
+                return Some(3.8);
+            }
+            if suffix.starts_with('4') {
+                return Some(4.0);
             }
             if suffix.starts_with("3_5") || suffix.starts_with("3.5") {
                 return Some(3.5);
@@ -465,9 +491,12 @@ pub fn parse_generation(architecture: Option<&str>, name: &str) -> Option<f64> {
     // Fallback: parse generation from model name
     let name_lower = name.to_lowercase();
 
-    // Qwen3.8, Qwen3.6, Qwen3.5, Qwen3, Qwen2.5, Qwen2
+    // Qwen4, Qwen3.8, Qwen3.6, Qwen3.5, Qwen3, Qwen2.5, Qwen2
     if let Some(generation) = qwen_minor_generation_from_name(&name_lower) {
         return Some(generation);
+    }
+    if has_qwen4_name_token(&name_lower) {
+        return Some(4.0);
     }
     if name_lower.contains("qwen3") {
         return Some(3.0);
@@ -5535,6 +5564,9 @@ mod tests {
         assert_eq!(parse_generation(Some("qwen3_5_moe"), ""), Some(3.5));
         assert_eq!(parse_generation(Some("qwen3_5"), ""), Some(3.5));
         assert_eq!(parse_generation(Some("qwen3_next"), ""), Some(3.8));
+        assert_eq!(parse_generation(Some("qwen4_exp"), ""), Some(3.8));
+        assert_eq!(parse_generation(Some("qwen4"), ""), Some(4.0));
+        assert_eq!(parse_generation(Some("qwen4_moe"), ""), Some(4.0));
 
         // DeepSeek family
         assert_eq!(parse_generation(Some("deepseek"), ""), Some(1.0));
@@ -5572,6 +5604,9 @@ mod tests {
         );
 
         // Name-only (no architecture)
+        assert_eq!(parse_generation(None, "Qwen/Qwen4-35B-A3B"), Some(4.0));
+        assert_eq!(parse_generation(None, "example/qwen4b-sft"), None);
+        assert_eq!(parse_generation(None, "example/CyberSecQwen-4B"), None);
         assert_eq!(parse_generation(None, "Qwen/Qwen3.6-35B-A3B"), Some(3.6));
         assert_eq!(parse_generation(None, "Qwen/Qwen3.8-27B"), Some(3.8));
         assert_eq!(parse_generation(None, "Qwen/Qwen2.5-72B"), Some(2.5));
@@ -5621,8 +5656,63 @@ mod tests {
         assert_eq!(generation_quality_bonus(Some("qwen3_5_moe"), ""), 7.5);
         // Gen 4.0: bonus = 9 (capped)
         assert_eq!(generation_quality_bonus(Some("deepseek_v4"), ""), 9.0);
+        assert_eq!(generation_quality_bonus(Some("qwen4_moe"), ""), 9.0);
         // No architecture: bonus = 0
         assert_eq!(generation_quality_bonus(None, "some-unknown-model"), 0.0);
+    }
+
+    #[test]
+    fn test_embedded_qwen4_catalog_entries_receive_generation_bonus() {
+        let db = ModelDatabase::embedded();
+        for (repo, expected_gen, expected_bonus) in [
+            ("Qwen/Qwen4-35B-A3B", 4.0, 9.0),
+            ("Qwen/Qwen4-35B-A3B-FP8", 4.0, 9.0),
+            ("fzkun/mini-qwen4-moe-160m", 4.0, 9.0),
+            ("Qwen/Qwen3.8-Flash-Next", 3.8, 8.4),
+            ("Qwen/Qwen3.8-Flash-Next-FP8", 3.8, 8.4),
+        ] {
+            let model = db
+                .get_all_models()
+                .iter()
+                .find(|m| m.name == repo)
+                .unwrap_or_else(|| panic!("embedded database missing {repo}"));
+            assert_eq!(
+                parse_generation(model.architecture.as_deref(), &model.name),
+                Some(expected_gen),
+                "{repo} should parse as Qwen generation {expected_gen}"
+            );
+            let bonus = generation_quality_bonus(model.architecture.as_deref(), &model.name);
+            assert!(
+                (bonus - expected_bonus).abs() < 1e-9,
+                "{repo} should receive +{expected_bonus} generation bonus, got {bonus}"
+            );
+        }
+
+        // Every qwen4* architecture entry in the embedded catalog must score >= 3.8
+        // rather than falling through to generation 1.0 (+0 bonus).
+        let qwen4_arch_models: Vec<_> = db
+            .get_all_models()
+            .iter()
+            .filter(|m| {
+                m.architecture
+                    .as_deref()
+                    .is_some_and(|a| a.to_ascii_lowercase().starts_with("qwen4"))
+            })
+            .collect();
+        assert!(
+            !qwen4_arch_models.is_empty(),
+            "expected qwen4* models in embedded database"
+        );
+        for model in qwen4_arch_models {
+            let generation = parse_generation(model.architecture.as_deref(), &model.name);
+            assert!(
+                generation.is_some_and(|g| g >= 3.8),
+                "{} ({:?}) unexpectedly parsed as {:?}",
+                model.name,
+                model.architecture,
+                generation
+            );
+        }
     }
 
     #[test]
