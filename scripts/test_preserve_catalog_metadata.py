@@ -1013,7 +1013,7 @@ def test_gguf_header_count_beats_a_smaller_config_estimate():
     with _FakeHF([_FakeResponse(compact_moe_cfg, None)]):
         accepted = shm._process_listing(
             _gguf_listing(
-                "tenet-lab/Tenet-Qwen4-16B-A3B-Compact-Terse-Unslop-v4-GGUF",
+                "org/compact-moe-16B-A3B-GGUF",
                 37_792_221_056,
             ),
             "image-text-to-text", set(), set(), 1_000, True, _listing_stats())

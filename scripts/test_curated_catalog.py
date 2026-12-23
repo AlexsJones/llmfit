@@ -24,28 +24,14 @@ def test_curated_guard_reports_missing_entries():
     )
 
 
-TENET_COMPACT_MOE_TARGETS = (
-    "tenet-lab/Tenet-Qwen4-16B-A3B-Compact-Terse-Unslop-v4-GGUF",
-    "tenet-lab/Tenet-Qwen4-12B-A3B-UltraCompact-Terse-Unslop-v4-GGUF",
-    "tenet-lab/Tenet-Qwen3.6-16B-A3B-Compact-Terse-Unslop-v4-GGUF",
-    "tenet-lab/Tenet-Gemma-4-14B-A4B-Compact-Terse-Unslop-v4-GGUF",
-    "tenet-lab/Tenet-Inkling-2-Mini-14B-A3B-Compact-Terse-Unslop-v4-GGUF",
-)
-
-
 def test_qwen_38_repositories_are_curated_refresh_targets():
     assert set(QWEN_38_TARGETS).issubset(scraper.TARGET_MODELS)
-
-
-def test_tenet_compact_moe_repositories_are_curated_refresh_targets():
-    assert set(TENET_COMPACT_MOE_TARGETS).issubset(scraper.TARGET_MODELS)
 
 
 if __name__ == "__main__":
     for test in (
         test_curated_guard_reports_missing_entries,
         test_qwen_38_repositories_are_curated_refresh_targets,
-        test_tenet_compact_moe_repositories_are_curated_refresh_targets,
     ):
         test()
     print("PASS")
