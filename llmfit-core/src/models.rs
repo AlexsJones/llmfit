@@ -2412,9 +2412,9 @@ fn merge_duplicate_entry(existing: &mut HfModelEntry, entry: HfModelEntry) {
         existing.kv_lora_rank = entry.kv_lora_rank;
         existing.qk_rope_head_dim = entry.qk_rope_head_dim;
     }
-    if existing.weight_dtypes.is_none() {
-        existing.weight_dtypes = entry.weight_dtypes;
-    }
+    // weight_dtypes is not merged: it describes how one repo stores its
+    // weights, and duplicates span owners (an FP8 original and a BF16
+    // mirror share a slug), so it stays with the record's identity repo.
     if existing.architecture.is_none() {
         existing.architecture = entry.architecture;
     }
@@ -4368,6 +4368,18 @@ mod tests {
         untied.tie_word_embeddings = Some(false);
         let m = &dedupe_hf_entries(vec![untied, tied])[0];
         assert_eq!(m.tie_word_embeddings, Some(true));
+
+        // Stored precision belongs to one repo: an FP8 original that has not
+        // been re-scraped yet must not take a BF16 mirror's counts.
+        let original = entry("zai-org/GLM-5.3", "Zhipu AI", 500_000, "glm_moe_dsa");
+        let mut mirror = entry("someone/GLM-5.3", "someone", 1_000, "glm_moe_dsa");
+        mirror.weight_dtypes = Some(std::collections::BTreeMap::from([(
+            "BF16".to_string(),
+            1_000,
+        )]));
+        let m = &dedupe_hf_entries(vec![mirror, original])[0];
+        assert_eq!(m.name, "zai-org/GLM-5.3");
+        assert_eq!(m.weight_dtypes, None);
     }
 
     #[test]

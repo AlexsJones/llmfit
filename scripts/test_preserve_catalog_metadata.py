@@ -164,6 +164,21 @@ def test_preserve_keeps_the_new_fields_only_when_their_fetch_dropped():
     assert "kv_lora_rank" not in plain and "weight_dtypes" not in plain
 
 
+def test_mla_fields_survive_a_dropped_fetch_without_head_counts():
+    # deepseek_vl_v2 keeps its MLA keys under language_config, which
+    # extract_arch_metadata does not read, so the entry has no head counts
+    # and restoring them cannot be the signal that config.json was dropped.
+    old = {"num_attention_heads": None, "kv_lora_rank": 512, "qk_rope_head_dim": 64}
+    dropped = {"num_attention_heads": None, "_config_missing": True}
+    restored = preserve_existing_metadata(old, dropped)
+    assert dropped["kv_lora_rank"] == 512 and dropped["qk_rope_head_dim"] == 64, restored
+
+    # A config that was read and is no longer MLA still drops them.
+    reread = {"num_attention_heads": None, "_config_missing": False}
+    preserve_existing_metadata(old, reread)
+    assert "kv_lora_rank" not in reread
+
+
 def test_both_entry_builders_record_weight_dtypes_and_latent_attention():
     # zai-org/GLM-5.3-Flash as HuggingFace serves it: the MLA keys sit under
     # text_config, and the repo name states no precision for FP8 weights.
@@ -202,6 +217,7 @@ def test_both_entry_builders_record_weight_dtypes_and_latent_attention():
         assert len(hf.requests) == 1, hf.requests
     for built in (scraped, discovered):
         assert {key: built.get(key) for key in expected} == expected, built
+        assert built["_config_missing"] is False, built
 
     # A plain model gets none of the three keys.
     plain_info = {**info, "id": "org/Plain", "safetensors": {"total": 7_000_000_000}}
@@ -1721,6 +1737,7 @@ if __name__ == "__main__":
         test_gated_llama_405b_gets_real_head_counts,
         test_retained_whisper_medium_sizing,
         test_both_entry_builders_record_weight_dtypes_and_latent_attention,
+        test_mla_fields_survive_a_dropped_fetch_without_head_counts,
         test_latent_attention_is_read_from_the_level_that_states_it,
         test_a_config_that_is_not_mla_gets_no_latent_fields,
         test_weight_dtypes_record_what_the_repo_stores,

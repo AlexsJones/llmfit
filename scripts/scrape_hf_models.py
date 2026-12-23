@@ -1011,10 +1011,15 @@ def preserve_existing_metadata(old_model: dict, fresh_model: dict) -> list[str]:
         restored.append("weight_dtypes")
     # The MLA fields come from config.json. Keep them only when that fetch
     # was dropped, so a repo whose config really is not MLA is not resurrected.
+    # The builders record the fetch itself: restored head counts are not a
+    # signal, because extract_latent_attention also reads language_config,
+    # where extract_arch_metadata does not look, so an MLA entry can have no
+    # head counts to restore. Entries built elsewhere fall back to them.
+    config_dropped = fresh_model.get("_config_missing", "num_attention_heads" in restored)
     if (
         old_model.get("kv_lora_rank")
         and fresh_model.get("kv_lora_rank") is None
-        and "num_attention_heads" in restored
+        and config_dropped
     ):
         for key in LATENT_ATTENTION_KEYS:
             if old_model.get(key) is not None:
@@ -1779,6 +1784,8 @@ def scrape_model(repo_id: str) -> dict | None:
         ),
         **arch_meta,
         **extract_latent_attention(full_config),
+        # Read by preserve_existing_metadata, then dropped before writing.
+        "_config_missing": full_config is None,
     }
     weight_dtypes = safetensors_weight_dtypes(info.get("safetensors"))
     if weight_dtypes:
@@ -3116,6 +3123,8 @@ def _build_discovered_model(listing: dict) -> dict | None:
         ),
         **arch_meta,
         **extract_latent_attention(full_config),
+        # Read by preserve_existing_metadata, then dropped before writing.
+        "_config_missing": full_config is None,
         "_discovered": True,
     }
     weight_dtypes = safetensors_weight_dtypes(listing.get("safetensors"))
@@ -4575,6 +4584,9 @@ def main():
     for redacted_name in dropped:
         print(f"  ⚠ Dropped entry containing a credential-shaped string: "
               f"{redacted_name}", file=sys.stderr)
+
+    for model in results:
+        model.pop("_config_missing", None)
 
     # Write to llmfit-core/data (compiled into the binary via include_str!)
     for output_path in output_paths:
