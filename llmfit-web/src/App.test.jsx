@@ -162,8 +162,10 @@ const storagePayload = {
       {
         name: 'Qwen/Qwen2.5-7B-Instruct',
         best_quant: 'Q5_K_M',
-        fit_level: 'Good',
-        runtime: 'LlamaCpp',
+        fit_level: 'good',
+        fit_label: 'Good',
+        runtime: 'llamacpp',
+        runtime_label: 'llama.cpp',
         score: 86,
         disk_size_gb: 5.4,
         effective_context_length: 8192
