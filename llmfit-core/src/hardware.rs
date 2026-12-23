@@ -3095,8 +3095,9 @@ impl SystemSpecs {
     /// A unified profile applied to a host with no detected GPU synthesizes
     /// one, exactly as `--memory` does: without it every model would fall to
     /// the CPU-only path and the profile could never reproduce the machine it
-    /// names. Profiles carry no VRAM figure of their own, so a non-unified
-    /// profile leaves the detected VRAM alone.
+    /// names. Discrete VRAM is applied separately by
+    /// [`Self::with_profile_discrete_gpus`]; a non-unified profile that sets
+    /// none leaves the detected VRAM alone.
     pub fn with_profile_capacity(mut self, total_ram_gb: f64, unified_memory: bool) -> Self {
         if unified_memory && self.gpus.is_empty() {
             self = self.with_gpu_memory_override(total_ram_gb);
@@ -3106,6 +3107,60 @@ impl SystemSpecs {
             gpu.unified_memory = unified_memory;
         }
         self.with_ram_override(total_ram_gb)
+    }
+
+    /// Replace the detected GPUs with a profile's discrete cards: `count`
+    /// identical cards of `vram_per_card_gb` each. Nothing is resident on
+    /// simulated hardware, so free-VRAM and PCIe readings are dropped.
+    ///
+    /// The backend follows the profile's GPU name when it names a vendor,
+    /// then the detected GPU, then CUDA.
+    pub fn with_profile_discrete_gpus(
+        mut self,
+        vram_per_card_gb: f64,
+        count: u32,
+        gpu_name: Option<&str>,
+    ) -> Self {
+        let count = count.max(1);
+        let backend = gpu_name
+            .map(Self::infer_gpu_backend)
+            .or_else(|| self.gpus.first().map(|gpu| gpu.backend))
+            .unwrap_or(GpuBackend::Cuda);
+        self.gpus = vec![GpuInfo {
+            name: gpu_name.unwrap_or("Profile GPU").to_string(),
+            vram_gb: Some(vram_per_card_gb),
+            backend,
+            count,
+            unified_memory: false,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
+        }];
+        self.has_gpu = true;
+        self.unified_memory = false;
+        self.gpu_vram_gb = Some(vram_per_card_gb);
+        self.total_gpu_vram_gb = Some(vram_per_card_gb * count as f64);
+        self.gpu_available_gb = None;
+        self.gpu_name = Some(self.gpus[0].name.clone());
+        self.gpu_count = count;
+        self.backend = backend;
+        self
+    }
+
+    /// Name the machine after a profile. Measured throughput is matched by
+    /// CPU and GPU name, so this is what keeps benchmarks taken on the host
+    /// from being applied to a machine it is only simulating, and what lets
+    /// runs from the profiled machine apply when the names are exact.
+    pub fn with_profile_identity(mut self, cpu_name: &str, gpu_name: &str) -> Self {
+        self.cpu_name = cpu_name.to_string();
+        if self.has_gpu {
+            self.gpu_name = Some(gpu_name.to_string());
+            for gpu in &mut self.gpus {
+                gpu.name = gpu_name.to_string();
+                gpu.pcie_links.clear();
+            }
+        }
+        self
     }
 
     pub fn display(&self) {

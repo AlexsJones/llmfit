@@ -5,6 +5,8 @@
   "hardware": {
     "total_ram_gb": 64.0,
     "unified_memory": false,
+    "gpu_name": "NVIDIA GeForce RTX 4090",
+    "gpu_vram_gb": 24.0,
     "gpu_memory_bandwidth_gbps": 1008.0,
     "ddr_bandwidth_gbps": 89.6,
     "gpu_compute_tflops_fp16": 165.2

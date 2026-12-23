@@ -1343,6 +1343,9 @@ pub struct App {
 
     // Hardware simulation
     pub real_specs: SystemSpecs,
+    /// The host, when `--profile` makes `real_specs` describe another
+    /// machine. Benchmarks run here, so they are recorded against it.
+    pub bench_record_specs: Option<SystemSpecs>,
     pub sim_active: bool,
     pub sim_field: SimulationField,
     pub sim_ram_input: String,
@@ -2063,6 +2066,7 @@ impl App {
             runtime_cursor: 0,
             help_scroll: 0,
             real_specs,
+            bench_record_specs: None,
             sim_active: false,
             sim_field: SimulationField::Ram,
             sim_ram_input: String::new(),
@@ -3214,8 +3218,12 @@ impl App {
         }
         let model_name = self.bench_offer_model.clone();
         let share = self.bench_offer_share;
-        // Share real hardware, never simulated specs.
-        let specs = self.real_specs.clone();
+        // Record and share the host, never simulated specs: neither the
+        // simulation popup nor a `--profile`.
+        let specs = self
+            .bench_record_specs
+            .clone()
+            .unwrap_or_else(|| self.real_specs.clone());
 
         let (tx, rx) = mpsc::channel::<BenchOfferMsg>();
         self.bench_offer_rx = Some(rx);
