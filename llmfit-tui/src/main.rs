@@ -1290,6 +1290,25 @@ impl HardwareOverrides {
             json: false,
         }
     }
+
+    /// The machine llmfit is running on: these overrides without
+    /// `--profile`. Benchmarks are measured here, so they are recorded here;
+    /// recorded under a profile's names they would pass for runs on the
+    /// profiled hardware and calibrate it. `--profile` conflicts with every
+    /// other capacity override and with `--cluster`, so only it is dropped.
+    pub(crate) fn measured_machine(&self) -> Self {
+        Self {
+            memory: self.memory.clone(),
+            memory_percent: self.memory_percent,
+            ram: self.ram.clone(),
+            ram_percent: self.ram_percent,
+            cpu_cores: self.cpu_cores,
+            profile: None,
+            use_cluster: self.use_cluster,
+            no_cluster: self.no_cluster,
+            json: self.json,
+        }
+    }
 }
 
 /// Result of deciding whether to use the saved cluster config for detection.
@@ -2634,6 +2653,9 @@ fn run_tui_inner(
     // Create app state (provider detection runs in background threads)
     let (specs, config) = detect_specs_and_config(overrides);
     let mut app = tui_app::App::with_specs_context_and_config(specs, context_limit, config);
+    if overrides.profile.is_some() {
+        app.bench_record_specs = Some(detect_specs(&overrides.measured_machine()));
+    }
     // `--memory` gives the Cluster Plan page a per-GPU VRAM figure, as it
     // does for `cluster plan`.
     app.cluster_plan_gpu_memory_gb = overrides
@@ -4366,7 +4388,7 @@ fn run_bench(
         }
         store_bench_results(
             &results,
-            &detect_specs(overrides),
+            &detect_specs(&overrides.measured_machine()),
             share_opts.is_none(),
             cluster_args,
         );
@@ -4413,7 +4435,7 @@ fn run_bench(
             if !json {
                 r.display();
             }
-            let specs = detect_specs(overrides);
+            let specs = detect_specs(&overrides.measured_machine());
             if json {
                 let json_out = serde_json::json!({ "result": r });
                 println!("{}", serde_json::to_string_pretty(&json_out).unwrap());
@@ -5778,6 +5800,26 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn benchmarks_are_recorded_against_the_host_not_the_profile() {
+        let mut overrides = HardwareOverrides::none();
+        overrides.profile = Some("nvidia-rtx-4090".to_string());
+        overrides.no_cluster = true;
+        overrides.json = true;
+
+        let host = overrides.measured_machine();
+        assert_eq!(host.profile, None);
+        assert!(host.no_cluster && host.json, "other flags are kept");
+
+        let mut corrected = HardwareOverrides::none();
+        corrected.memory = Some("24G".to_string());
+        assert_eq!(
+            corrected.measured_machine().memory.as_deref(),
+            Some("24G"),
+            "--memory corrects detection of the host, so it stays"
+        );
+    }
     #[test]
     fn explicit_bench_targets_and_runs_are_not_bare() {
         let classify = |args: &[&str]| {
