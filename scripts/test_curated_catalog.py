@@ -31,10 +31,19 @@ def test_qwen_38_repositories_are_curated_refresh_targets():
 def test_curated_targets_without_safetensors_have_fallbacks():
     # Raw-checkpoint repos cannot be sized from Hugging Face metadata, and a
     # curated target that never lands fails every refresh.
-    # FALLBACKS is local to main(), so look for the entry in the source.
-    source = Path(scraper.__file__).read_text(encoding="utf-8")
+    fallbacks = {fb["name"]: fb for fb in scraper.FALLBACKS}
     assert "xai-org/grok-1" in scraper.TARGET_MODELS
-    assert '"name": "xai-org/grok-1"' in source
+    grok = fallbacks["xai-org/grok-1"]
+    # Enough to size and rank it, and the same figures the scraper's own
+    # estimators give for its size.
+    assert grok["parameters_raw"] == 314_000_000_000
+    assert grok["is_moe"] and grok["active_parameters"] == 86_000_000_000
+    assert (grok["min_ram_gb"], grok["recommended_ram_gb"]) == scraper.estimate_ram(
+        grok["parameters_raw"], grok["quantization"]
+    )
+    assert grok["min_vram_gb"] == scraper.estimate_vram(
+        grok["parameters_raw"], grok["quantization"]
+    )
 
 
 def test_longcat_active_experts_key_is_read():
