@@ -1,9 +1,9 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
-// Helper to parse comma-separated allowed hosts or default to 'all' / true
+// Helper to parse comma-separated allowed hosts or accept true for all
 const parseAllowedHosts = (envVal) => {
-  if (!envVal) return false; // Restrictive default to prevent DNS rebinding
+  if (!envVal) return []; // Vite's restrictive default prevents DNS rebinding
   if (envVal === 'all' || envVal === 'true') return true;
   return envVal.split(',').map((h) => h.trim());
 };
