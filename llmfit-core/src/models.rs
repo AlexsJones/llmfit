@@ -38,7 +38,7 @@ pub fn quant_bpp(quant: &str) -> f64 {
         // Qwen3-14B: IQ4_XS ~0.55, IQ3_M ~0.47; Qwen3-8B: IQ4_XS ~0.56, IQ3_M ~0.48).
         "IQ4_XS" => 0.54,
         "Q3_K_M" => 0.48,
-        "IQ3_M" => 0.45,
+        "IQ3_M" => 0.47,
         "Q2_K" => 0.37,
         // Native ternary (1.58-bit): i2_s / ggml TQ1_0/TQ2_0. Whole-model
         // bytes/param derived from released GGUFs (BitNet-2B-4T ~1.2 GB,
@@ -151,10 +151,12 @@ pub fn quant_speed_multiplier(quant: &str) -> f64 {
 /// dequantization instead of the integer dot-product kernels used by K-quants,
 /// so they run slower than the adjacent K-quants on CPU despite fewer bytes.
 pub fn quant_speed_multiplier_cpu(quant: &str) -> f64 {
-    match quant {
+    let upper = quant.to_ascii_uppercase();
+    let base = upper.strip_prefix("UD-").unwrap_or(&upper);
+    match base {
         "IQ4_XS" => 0.95,
         "IQ3_M" => 0.85,
-        other => quant_speed_multiplier(other),
+        _ => quant_speed_multiplier(quant),
     }
 }
 
@@ -3603,6 +3605,14 @@ mod tests {
         assert!(quant_speed_multiplier_cpu("IQ3_M") < quant_speed_multiplier_cpu("Q3_K_M"));
         assert!(quant_speed_multiplier_cpu("IQ3_M") < quant_speed_multiplier_cpu("IQ4_XS"));
         assert!(quant_speed_multiplier_cpu("IQ3_M") < quant_speed_multiplier_cpu("Q2_K"));
+        assert_eq!(quant_speed_multiplier_cpu("UD-IQ4_XS"), 0.95);
+        assert_eq!(quant_speed_multiplier_cpu("UD-IQ3_M"), 0.85);
+        assert_eq!(quant_speed_multiplier_cpu("iq4_xs"), 0.95);
+        assert_eq!(quant_speed_multiplier_cpu("ud-iq3_m"), 0.85);
+        assert_eq!(
+            quant_speed_multiplier_cpu("IQ2_XXS"),
+            quant_speed_multiplier("IQ2_XXS")
+        );
         assert_eq!(
             quant_speed_multiplier_cpu("Q4_K_M"),
             quant_speed_multiplier("Q4_K_M")

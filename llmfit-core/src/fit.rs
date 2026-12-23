@@ -1585,7 +1585,10 @@ impl ModelFit {
         } else {
             model.quantization.clone()
         };
-        if run_mode == RunMode::CpuOnly && models::is_iquant(&best_quant_str) {
+        if run_mode == RunMode::CpuOnly
+            && models::quant_speed_multiplier_cpu(&best_quant_str)
+                < models::quant_speed_multiplier(&best_quant_str)
+        {
             notes.push(format!(
                 "i-quant ({best_quant_str}): fits in less RAM than the next K-quant up, but runs slower on CPU"
             ));
@@ -8638,7 +8641,7 @@ mod tests {
             .expect("catalog is missing Qwen/Qwen3-30B-A3B")
             .clone();
 
-        for (ram, expected_level) in [(16.0, FitLevel::Marginal), (32.0, FitLevel::Good)] {
+        for ram in [16.0, 32.0] {
             let mut system = test_system(ram, false, None);
             system.available_ram_gb = ram * 0.9; // as `--ram` sets it
             let fit = ModelFit::analyze(&model, &system);
@@ -8650,17 +8653,7 @@ mod tests {
                 fit.best_quant,
                 fit.memory_required_gb
             );
-            assert_eq!(fit.fit_level, expected_level, "{ram} GB");
-            if ram == 16.0 {
-                assert_eq!(fit.best_quant, "IQ3_M");
-                assert!(
-                    fit.notes
-                        .iter()
-                        .any(|n| n.contains("i-quant (IQ3_M)") && n.contains("slower on CPU")),
-                    "expected CPU i-quant note, got: {:?}",
-                    fit.notes
-                );
-            }
+            assert_eq!(fit.fit_level, FitLevel::Good, "{ram} GB");
         }
     }
 
@@ -8698,5 +8691,39 @@ mod tests {
         };
         assert!(tps_gpu("IQ4_XS") > tps_gpu("Q4_K_M"));
         assert!(tps_gpu("IQ3_M") > tps_gpu("Q3_K_M"));
+
+        // UD- prefixed variants get the same CPU penalty and note, while an
+        // unpriced i-quant without a CPU penalty does not claim one.
+        assert_eq!(tps_cpu("UD-IQ4_XS"), tps_cpu("IQ4_XS"));
+        assert_eq!(tps_cpu("UD-IQ3_M"), tps_cpu("IQ3_M"));
+
+        let mut ud_model = model.clone();
+        ud_model.quantization = "UD-IQ4_XS".to_string();
+        let tight_cpu = test_system(4.0, false, None);
+        let ud_fit = ModelFit::analyze(&ud_model, &tight_cpu);
+        assert_eq!(ud_fit.run_mode, RunMode::CpuOnly);
+        assert_eq!(ud_fit.best_quant, "UD-IQ4_XS");
+        assert!(
+            ud_fit
+                .notes
+                .iter()
+                .any(|n| n.contains("i-quant (UD-IQ4_XS)") && n.contains("slower on CPU")),
+            "expected CPU i-quant note for UD-IQ4_XS, got: {:?}",
+            ud_fit.notes
+        );
+
+        let mut unpenalized_model = model.clone();
+        unpenalized_model.quantization = "IQ2_XXS".to_string();
+        let unpenalized_fit = ModelFit::analyze(&unpenalized_model, &tight_cpu);
+        assert_eq!(unpenalized_fit.run_mode, RunMode::CpuOnly);
+        assert_eq!(unpenalized_fit.best_quant, "IQ2_XXS");
+        assert!(
+            !unpenalized_fit
+                .notes
+                .iter()
+                .any(|n| n.contains("slower on CPU")),
+            "unexpected CPU i-quant note for IQ2_XXS, got: {:?}",
+            unpenalized_fit.notes
+        );
     }
 }
