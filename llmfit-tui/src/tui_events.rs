@@ -2186,12 +2186,6 @@ mod tests {
     #[test]
     fn click_outside_a_selection_popup_closes_it_without_activating_the_backdrop() {
         let area = Rect::new(0, 0, 160, 24);
-        let table = crate::tui_ui::main_layout(area)[2];
-        let outside = mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            table.x + 1,
-            table.y + 1,
-        );
         let modes = [
             InputMode::ProviderPopup,
             InputMode::UseCasePopup,
@@ -2205,6 +2199,12 @@ mod tests {
         for mode in modes {
             let mut app = normal_mode_app();
             app.input_mode = mode;
+            let table = crate::tui_ui::app_layout(&app, area)[2];
+            let outside = mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                table.x + 1,
+                table.y + 1,
+            );
             let (popup, _, _) = crate::tui_ui::selection_popup(&app, mode, area)
                 .expect("selection popup should have geometry");
             assert!(
@@ -2221,7 +2221,6 @@ mod tests {
     #[test]
     fn click_on_another_filter_box_only_closes_the_open_popup() {
         let area = Rect::new(0, 0, 160, 24);
-        let top = crate::tui_ui::search_and_filter_layout(crate::tui_ui::main_layout(area)[1]);
         let mut app = normal_mode_app();
         app.input_mode = InputMode::ProviderPopup;
         app.provider_search = "dep".to_string();
@@ -2229,11 +2228,18 @@ mod tests {
             *first = false;
         }
         let before = app.selected_providers.clone();
-        let use_case = top[2];
+        let filter_row = crate::tui_ui::app_layout(&app, area)[1];
+        let filter_layout = crate::tui_ui::search_and_filter_layout(&app, filter_row);
+        let use_case = (filter_row.y..filter_row.bottom())
+            .flat_map(|row| {
+                (filter_row.x..filter_row.right()).map(move |column| Position::new(column, row))
+            })
+            .find(|&position| filter_layout.key_at(position) == Some('U'))
+            .expect("use case filter box should be visible");
         let click = mouse(
             MouseEventKind::Down(MouseButton::Left),
-            use_case.x + 1,
-            use_case.y + 1,
+            use_case.x,
+            use_case.y,
         );
         let (popup, _, _) =
             crate::tui_ui::selection_popup(&app, InputMode::ProviderPopup, area).expect("popup");
