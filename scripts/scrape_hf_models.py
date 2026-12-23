@@ -902,6 +902,77 @@ def safetensors_param_count(safetensors: dict | None) -> int | None:
 
 
 
+# safetensors dtype tags that name a stored element width. Anything else in
+# the metadata (a tag HuggingFace adds later, a malformed value) is dropped,
+# because the catalog schema lists these tags and the Rust side reads them.
+WEIGHT_DTYPE_TAGS = (
+    "F64", "F32", "F16", "BF16", "F8_E4M3", "F8_E5M2",
+    "I64", "I32", "I16", "I8", "U64", "U32", "U16", "U8", "BOOL",
+)
+
+
+def safetensors_weight_dtypes(safetensors: dict | None) -> dict | None:
+    """Stored element count per dtype, from HuggingFace safetensors metadata.
+
+    This is what the weights are, as opposed to what the repo name says they
+    are. zai-org/GLM-5.3 names no precision and stores 751B of its 753B
+    elements as F8_E4M3: an FP8 checkpoint the name alone reads as 16-bit.
+
+    Returns None when the metadata carries no usable count, so a repo without
+    safetensors metadata gets no field at all.
+    """
+    st = safetensors or {}
+    params = st.get("parameters")
+    if not isinstance(params, dict):
+        return None
+    dtypes = {
+        tag: count
+        for tag, count in params.items()
+        if tag in WEIGHT_DTYPE_TAGS
+        and isinstance(count, int)
+        and not isinstance(count, bool)
+        and count > 0
+    }
+    return dict(sorted(dtypes.items())) or None
+
+
+# Multi-head Latent Attention fields. A model with a `kv_lora_rank` caches one
+# latent of `kv_lora_rank + qk_rope_head_dim` values per token and layer, not
+# per-head K and V. Emitted only when the config is MLA, so every other
+# catalog entry stays as it is.
+LATENT_ATTENTION_KEYS = ("kv_lora_rank", "qk_rope_head_dim")
+
+
+def extract_latent_attention(config: dict | None) -> dict:
+    """`kv_lora_rank` and `qk_rope_head_dim` of an MLA config, else ``{}``.
+
+    Reads the top level, then ``text_config`` (Kimi-K3, GLM-5.3-Flash and
+    GLM-5.2-Vision keep the language model there) and ``language_config``.
+    A null or zero rank is not MLA: DeepSeek-OCR ships ``kv_lora_rank: null``
+    beside ``use_mla: false``. ``qk_rope_head_dim`` may be 0 (GLM-5.3-Flash).
+    """
+    cfg = config or {}
+    sources = [cfg]
+    for nested in ("text_config", "language_config"):
+        if isinstance(cfg.get(nested), dict):
+            sources.append(cfg[nested])
+
+    def is_count(value, floor):
+        return isinstance(value, int) and not isinstance(value, bool) and value >= floor
+
+    for src in sources:
+        rank = src.get("kv_lora_rank")
+        if not is_count(rank, 1) or src.get("use_mla") is False:
+            continue
+        rope = src.get("qk_rope_head_dim")
+        return {
+            "kv_lora_rank": rank,
+            "qk_rope_head_dim": rope if is_count(rope, 0) else 0,
+        }
+    return {}
+
+
+
 # Architecture fields filled from config.json. A failed fetch returns all-null
 # and used to overwrite good catalog values on the weekly merge. Keep the old
 # numbers when the fresh scrape did not produce them.
@@ -947,6 +1018,27 @@ def preserve_existing_metadata(old_model: dict, fresh_model: dict) -> list[str]:
         if old_model.get(key) is not None and fresh_model.get(key) is None:
             fresh_model[key] = old_model[key]
             restored.append(key)
+    # The dtype breakdown comes from the model-info request, which can come
+    # back without safetensors metadata while a repo is being re-indexed.
+    if old_model.get("weight_dtypes") and not fresh_model.get("weight_dtypes"):
+        fresh_model["weight_dtypes"] = old_model["weight_dtypes"]
+        restored.append("weight_dtypes")
+    # The MLA fields come from config.json. Keep them only when that fetch
+    # was dropped, so a repo whose config really is not MLA is not resurrected.
+    # The builders record the fetch itself: restored head counts are not a
+    # signal, because extract_latent_attention also reads language_config,
+    # where extract_arch_metadata does not look, so an MLA entry can have no
+    # head counts to restore. Entries built elsewhere fall back to them.
+    config_dropped = fresh_model.get("_config_missing", "num_attention_heads" in restored)
+    if (
+        old_model.get("kv_lora_rank")
+        and fresh_model.get("kv_lora_rank") is None
+        and config_dropped
+    ):
+        for key in LATENT_ATTENTION_KEYS:
+            if old_model.get(key) is not None:
+                fresh_model[key] = old_model[key]
+        restored.append("kv_lora_rank")
     if (
         fresh_model.get("context_length") == DEFAULT_CONTEXT_LENGTH
         and old_model.get("context_length") not in (None, DEFAULT_CONTEXT_LENGTH)
@@ -1711,7 +1803,13 @@ def scrape_model(repo_id: str) -> dict | None:
             repo_id, release_date_from_created_at(info.get("createdAt"))
         ),
         **arch_meta,
+        **extract_latent_attention(full_config),
+        # Read by preserve_existing_metadata, then dropped before writing.
+        "_config_missing": full_config is None,
     }
+    weight_dtypes = safetensors_weight_dtypes(info.get("safetensors"))
+    if weight_dtypes:
+        result["weight_dtypes"] = weight_dtypes
 
     if license_name:
         result["license"] = license_name
@@ -3061,7 +3159,7 @@ def _build_discovered_model(listing: dict) -> dict | None:
     if listing.get("downloads") is None or listing.get("likes") is None:
         info = fetch_model_info(repo_id)
         if info:
-            for key in ("downloads", "likes", "createdAt", "tags"):
+            for key in ("downloads", "likes", "createdAt", "tags", "safetensors"):
                 if listing.get(key) is None and info.get(key) is not None:
                     listing[key] = info[key]
 
@@ -3114,8 +3212,14 @@ def _build_discovered_model(listing: dict) -> dict | None:
             repo_id, release_date_from_created_at(listing.get("createdAt"))
         ),
         **arch_meta,
+        **extract_latent_attention(full_config),
+        # Read by preserve_existing_metadata, then dropped before writing.
+        "_config_missing": full_config is None,
         "_discovered": True,
     }
+    weight_dtypes = safetensors_weight_dtypes(listing.get("safetensors"))
+    if weight_dtypes:
+        model["weight_dtypes"] = weight_dtypes
 
     if license_name:
         model["license"] = license_name
@@ -4587,6 +4691,9 @@ def main():
     for redacted_name in dropped:
         print(f"  ⚠ Dropped entry containing a credential-shaped string: "
               f"{redacted_name}", file=sys.stderr)
+
+    for model in results:
+        model.pop("_config_missing", None)
 
     # Write to llmfit-core/data (compiled into the binary via include_str!)
     for output_path in output_paths:

@@ -252,6 +252,43 @@ pub fn served_precision(
     }
 }
 
+/// A catalog entry's served precision, from the best evidence there is:
+/// the repo name when it states one, then a full-precision label the catalog
+/// carries, then the weights' own safetensors metadata, and only after all
+/// three the assumption that an unlabelled base repo is the 16-bit release.
+///
+/// The metadata step is what reads `zai-org/GLM-5.3` as the FP8 checkpoint
+/// it is: the name says nothing, and 751B of its 753B stored elements are
+/// `F8_E4M3`.
+fn member_precision(
+    model: &LlmModel,
+    is_base_repo: bool,
+) -> (ServedPrecision, Option<&'static str>, String) {
+    let name_states_it = served_precision(&model.name, "", false).0 != ServedPrecision::Unstated;
+    let catalog_states_it = matches!(model.quantization.as_str(), "BF16" | "F16" | "F32");
+    if !name_states_it
+        && !catalog_states_it
+        && let Some((label, share)) = model.stored_precision()
+    {
+        let precision = if label == "FP8" {
+            ServedPrecision::EightBit
+        } else {
+            ServedPrecision::Full
+        };
+        // Keep a label the catalog already has at this width (MXFP8).
+        let same_width = (quant_bpp(&model.quantization) - quant_bpp(label)).abs() < 0.1;
+        return (
+            precision,
+            (!same_width).then_some(label),
+            format!(
+                "safetensors metadata: {:.1}% of the stored weights are {label}",
+                share * 100.0
+            ),
+        );
+    }
+    served_precision(&model.name, &model.quantization, is_base_repo)
+}
+
 /// True when a repo name says the weights themselves were changed:
 /// abliterated or otherwise "uncensored" fine-tunes, pruned or distilled
 /// builds. Such a repo is not the base model at another precision, so the
@@ -489,8 +526,7 @@ pub fn select_family_on(
             }
         }
         let is_base = basename(&model.name).to_lowercase() == family_lower;
-        let (precision, relabel, basis) =
-            served_precision(&model.name, &model.quantization, is_base);
+        let (precision, relabel, basis) = member_precision(model, is_base);
         let modified = is_modified_in_family(&model.name, &family_lower);
         let mut model = model.clone();
         let mut basis = basis;
@@ -1847,6 +1883,134 @@ mod tests {
         // The org is not part of the family name.
         assert!(!name_in_family("GLM-5.3/other-model", "GLM-5.3"));
         assert!(!name_in_family("zai-org/GLM-5.3", "  "));
+    }
+
+    /// `model` with the safetensors dtype counts a scrape would record.
+    fn stored(mut model: LlmModel, dtypes: &[(&str, u64)]) -> LlmModel {
+        model.weight_dtypes = Some(
+            dtypes
+                .iter()
+                .map(|(tag, count)| (tag.to_string(), *count))
+                .collect(),
+        );
+        model
+    }
+
+    #[test]
+    fn an_unlabelled_repo_takes_its_precision_from_its_stored_weights() {
+        // zai-org/GLM-5.3 as HuggingFace reports it: an FP8 checkpoint whose
+        // name states no precision.
+        let glm = stored(
+            model("zai-org/GLM-5.3", 753.3, "Q4_K_M", 78, "2026-11-01"),
+            &[
+                ("BF16", 2_150_000_000),
+                ("F8_E4M3", 751_150_000_000),
+                ("F32", 2_400_000),
+            ],
+        );
+        let (precision, relabel, basis) = member_precision(&glm, true);
+        assert_eq!(precision, ServedPrecision::EightBit);
+        assert_eq!(relabel, Some("FP8"));
+        assert_eq!(
+            basis,
+            "safetensors metadata: 99.7% of the stored weights are FP8"
+        );
+
+        // The same repo without the metadata is still the old assumption.
+        let unscraped = model("zai-org/GLM-5.3", 753.3, "Q4_K_M", 78, "2026-11-01");
+        let (precision, relabel, basis) = member_precision(&unscraped, true);
+        assert_eq!(precision, ServedPrecision::Full);
+        assert_eq!(relabel, Some("BF16"));
+        assert!(basis.starts_with("assumed:"), "{basis}");
+
+        // A 16-bit release is confirmed as one, and no longer "assumed".
+        let bf16 = stored(
+            model("org/Base", 100.0, "Q4_K_M", 40, "2026-01-01"),
+            &[("BF16", 100_000_000_000)],
+        );
+        let (precision, relabel, basis) = member_precision(&bf16, true);
+        assert_eq!((precision, relabel), (ServedPrecision::Full, Some("BF16")));
+        assert!(basis.starts_with("safetensors metadata: 100.0%"), "{basis}");
+
+        // A repo that is not the base one is no longer "unstated" either.
+        let (precision, _, _) = member_precision(
+            &stored(
+                model("other/Base-Tuned", 100.0, "Q4_K_M", 40, "2026-01-01"),
+                &[("F8_E4M3", 100_000_000_000)],
+            ),
+            false,
+        );
+        assert_eq!(precision, ServedPrecision::EightBit);
+    }
+
+    #[test]
+    fn the_repo_name_and_a_catalog_label_still_win_over_stored_weights() {
+        // A packed 4-bit repo keeps float scales beside its integer weights;
+        // its name says what it is.
+        let packed = stored(
+            model("org/Base-NVFP4", 100.0, "Q4_K_M", 40, "2026-01-01"),
+            &[("F8_E4M3", 95_000_000_000), ("U8", 5_000_000_000)],
+        );
+        let (precision, _, basis) = member_precision(&packed, false);
+        assert_eq!(precision, ServedPrecision::FourBit);
+        assert_eq!(basis, "\"nvfp4\" in the repo name");
+
+        // A full-precision label the catalog carries is curated.
+        let curated = stored(
+            model("org/Base", 100.0, "BF16", 40, "2026-01-01"),
+            &[("F8_E4M3", 100_000_000_000)],
+        );
+        let (precision, _, basis) = member_precision(&curated, true);
+        assert_eq!(precision, ServedPrecision::Full);
+        assert_eq!(basis, "catalog quantization BF16");
+
+        // No single width holds 90% of the elements: the metadata does not
+        // decide, and the old reading stands.
+        let mixed = stored(
+            model("org/Base", 100.0, "Q4_K_M", 40, "2026-01-01"),
+            &[("F8_E4M3", 60_000_000_000), ("BF16", 40_000_000_000)],
+        );
+        assert!(mixed.stored_precision().is_none());
+        let (precision, _, basis) = member_precision(&mixed, true);
+        assert_eq!(precision, ServedPrecision::Full);
+        assert!(basis.starts_with("assumed:"), "{basis}");
+
+        // An 8-bit label the catalog already has is kept, not relabelled.
+        let mxfp8 = stored(
+            model("org/Base", 100.0, "MXFP8", 40, "2026-01-01"),
+            &[("F8_E4M3", 96_000_000_000), ("U8", 3_000_000_000)],
+        );
+        let (precision, relabel, _) = member_precision(&mxfp8, true);
+        assert_eq!((precision, relabel), (ServedPrecision::EightBit, None));
+    }
+
+    #[test]
+    fn a_base_repo_stored_as_fp8_is_ranked_and_sized_as_fp8() {
+        // The base repo is FP8 and a sibling is the 16-bit release. Before
+        // the metadata was read, the base repo was sized as 16-bit and so
+        // left out of an 8-bit ranking altogether.
+        let catalog = vec![
+            stored(
+                model("zai-org/GLM-5.3", 753.3, "Q4_K_M", 78, "2026-11-01"),
+                &[("F8_E4M3", 751_150_000_000), ("BF16", 2_150_000_000)],
+            ),
+            model("zai-org/GLM-5.3-BF16", 753.3, "Q4_K_M", 78, "2026-11-01"),
+        ];
+        let selection = select_family(&catalog, "GLM-5.3");
+        let precision_of = |name: &str| {
+            selection
+                .members
+                .iter()
+                .find(|member| member.model.name == name)
+                .unwrap_or_else(|| panic!("{name} in {:?}", selection.skipped))
+        };
+        let base = precision_of("zai-org/GLM-5.3");
+        assert_eq!(base.precision, ServedPrecision::EightBit);
+        assert_eq!(base.model.quantization, "FP8");
+        assert_eq!(
+            precision_of("zai-org/GLM-5.3-BF16").precision,
+            ServedPrecision::Full
+        );
     }
 
     #[test]

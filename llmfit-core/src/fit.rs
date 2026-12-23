@@ -3580,6 +3580,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -4463,6 +4466,9 @@ mod tests {
         // model whose tying is unknown stays at Q5_K_M there.
         let untied = LlmModel {
             tie_word_embeddings: Some(false),
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             ..model.clone()
         };
         let system = test_system_with_gpu(64.0, 24.35, "NVIDIA GeForce RTX 4090");
@@ -4971,6 +4977,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         };
@@ -5017,6 +5026,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         };
@@ -6982,6 +6994,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -7271,6 +7286,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -7558,6 +7576,9 @@ mod tests {
             moe_intermediate_size: Some(moe_intermediate_size),
             vocab_size: Some(vocab_size),
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: if shared_expert_intermediate_size > 0 {
                 Some(shared_expert_intermediate_size)
             } else {
