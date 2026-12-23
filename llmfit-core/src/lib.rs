@@ -12,6 +12,7 @@ pub mod fit;
 mod gguf_header;
 pub mod hardware;
 pub mod hwprofile;
+pub mod image;
 pub mod kube;
 pub mod models;
 pub mod placement;
