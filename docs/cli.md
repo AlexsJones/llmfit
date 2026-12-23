@@ -175,13 +175,13 @@ Any other OpenAI-compatible server can be benchmarked by declaring what it is:
 
 ```sh
 llmfit bench --provider openai_compat --url http://127.0.0.1:8080 \
-  --engine-name capy-flash --engine-version 0.16.0 \
-  --engine-repo https://github.com/ValerioDolci/capy-flash
+  --engine-name my-engine --engine-version 1.0.0 \
+  --engine-repo https://github.com/you/my-engine
 ```
 
 `--url` is the base URL (llmfit adds `/v1/models` and `/v1/chat/completions`);
 the model is picked from `/v1/models`, or by name if you pass one. The results
-are labelled `name version` (e.g. `capy-flash 0.16.0`) on the benchmark page,
+are labelled `name version` (e.g. `my-engine 1.0.0`) on the benchmark page,
 one row per result, never averaged with other rows. They stay **out of the fit
 table**: a declared engine never becomes a measured ✓ value or a calibration
 anchor, locally or for the community, because its speed says nothing about the
