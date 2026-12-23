@@ -2815,11 +2815,16 @@ fn recommend_models_rejects_a_list_with_no_names() {
 
 #[test]
 fn recommend_models_shows_a_too_tight_model_unless_min_fit_is_given() {
-    let baseline = recommend_on_rtx_4090(&["recommend", "-n", "1"]);
+    // A GGUF model, because the tight profile below runs on the host's
+    // backend: the RTX 4090 profile ranks CUDA-only formats (AWQ, GPTQ) first,
+    // and Metal on a macOS runner cannot run those at all.
+    let baseline = recommend_on_rtx_4090(&["recommend", "-n", "30"]);
     let baseline: Value = serde_json::from_slice(&baseline).expect("recommend did not emit JSON");
-    let known = models_array(&baseline)[0]["name"]
-        .as_str()
-        .expect("recommend output missing a model name")
+    let known = models_array(&baseline)
+        .iter()
+        .find(|m| m["format"] == "gguf")
+        .and_then(|m| m["name"].as_str())
+        .expect("recommend on an RTX 4090 found no GGUF model in its top 30")
         .to_string();
 
     let profiles = unique_temp_dir("tight-profile");
