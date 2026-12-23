@@ -29,6 +29,22 @@ def qwen_minor_generation_from_name(name_lower: str) -> float | None:
     return None
 
 
+def has_qwen4_name_token(name_lower: str) -> bool:
+    """Mirror of models::has_qwen4_name_token in Rust."""
+    for needle in ("qwen4", "qwen-4"):
+        start = 0
+        while True:
+            idx = name_lower.find(needle, start)
+            if idx == -1:
+                break
+            after = name_lower[idx + len(needle):]
+            start = idx + len(needle)
+            if after.startswith("b") and (len(after) == 1 or not after[1].isalpha()):
+                continue
+            return True
+    return False
+
+
 def parse_generation(architecture: str | None, name: str) -> float | None:
     """Mirror of models::parse_generation in Rust."""
     if architecture:
@@ -47,11 +63,16 @@ def parse_generation(architecture: str | None, name: str) -> float | None:
         # Qwen
         if arch.startswith("qwen"):
             suffix = arch[len("qwen"):]
-            # Qwen3.6 and Qwen3.8 ship under the `qwen3_5` architecture string,
-            # so an explicit minor version in the repo name wins over the arch.
-            named = qwen_minor_generation_from_name(name.lower())
+            name_lower = name.lower()
+            # Qwen3.6 and Qwen3.8 ship under `qwen3_5` / `qwen4_exp` architecture
+            # strings, so an explicit minor version in the repo name wins over arch.
+            named = qwen_minor_generation_from_name(name_lower)
             if named is not None:
                 return named
+            if suffix.startswith("4_exp") and not has_qwen4_name_token(name_lower):
+                return 3.8
+            if suffix.startswith("4"):
+                return 4.0
             if suffix.startswith("3_5") or suffix.startswith("3.5"):
                 return 3.5
             if suffix.startswith("3_next") or suffix.startswith("3next"):
@@ -124,6 +145,8 @@ def parse_generation(architecture: str | None, name: str) -> float | None:
     named = qwen_minor_generation_from_name(name_lower)
     if named is not None:
         return named
+    if has_qwen4_name_token(name_lower):
+        return 4.0
     if "qwen3" in name_lower:
         return 3.0
     if "qwen2" in name_lower:
