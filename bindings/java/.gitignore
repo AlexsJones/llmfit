@@ -1,0 +1,10 @@
+target/
+build/classes/
+build/test-classes/
+build/fusion-native/
+*.log
+hs_err*.log
+core*
+
+# local hub cache symlink (created by fusion examples)
+.cache/

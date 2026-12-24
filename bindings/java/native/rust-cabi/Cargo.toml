@@ -1,0 +1,20 @@
+[package]
+name = "nb-llmfit-cabi"
+version = "1.1.27"
+edition = "2021"
+license = "MIT"
+description = "C ABI shim over llmfit-core for nativebridge Java transpilation (879 nb_* exports)"
+
+[lib]
+name = "nb_llmfit_cabi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+llmfit-core = { path = "../../../../llmfit-core" }
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+
+[profile.release]
+opt-level = 2
+
+[workspace]
