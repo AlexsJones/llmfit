@@ -211,7 +211,7 @@ model with no GPU is `CPU` and uses `min_ram_gb`.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `method` | string | `gpu_bandwidth_roofline`, `gpu_ddr_offload_roofline`, `backend_constant`, `cpu_constant`, or `unsupported`. |
+| `method` | string | `gpu_bandwidth_roofline`, `gpu_ddr_offload_roofline`, `unified_ram_bandwidth_roofline`, `backend_constant`, `cpu_constant`, or `unsupported`. |
 | `gpu_bandwidth_gbps` | number or null | GPU bandwidth assumed by a roofline method. |
 | `ddr_bandwidth_gbps` | number or null | System-RAM bandwidth when the estimate reads DDR. |
 | `efficiency` | number | Factor applied to raw bandwidth. Not pre-rounded. |

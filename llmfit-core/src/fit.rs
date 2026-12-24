@@ -627,6 +627,8 @@ pub struct EstimateBasis {
     /// `"gpu_bandwidth_roofline"` — derived from the GPU's memory bandwidth;
     /// `"gpu_ddr_offload_roofline"` — dense CPU offload, GPU-resident weights
     /// at the GPU roofline and spilled weights at system RAM bandwidth;
+    /// `"unified_ram_bandwidth_roofline"` — unified-memory GPU absent from the
+    /// static GPU table, bounded by achievable system RAM bandwidth;
     /// `"backend_constant"` — GPU not in the bandwidth table, per-backend
     /// heuristic constant used; `"cpu_constant"` — CPU-only path;
     /// `"unsupported"` — no estimate produced.
@@ -634,7 +636,8 @@ pub struct EstimateBasis {
     /// GPU memory bandwidth assumed (GB/s), when the roofline path was used.
     pub gpu_bandwidth_gbps: Option<f64>,
     /// System RAM bandwidth assumed (GB/s) when the estimate reads DDR:
-    /// MoE expert streaming, or dense weights spilled off the GPU.
+    /// MoE expert streaming, dense weights spilled off the GPU, or an
+    /// unrecognized unified-memory GPU using host RAM bandwidth.
     /// Unset when the estimate does not consult DDR.
     pub ddr_bandwidth_gbps: Option<f64>,
     /// Efficiency factor applied to raw bandwidth (default 0.55).
@@ -1620,6 +1623,14 @@ impl ModelFit {
         let estimate_basis = {
             let gpu_bw =
                 speed_bandwidth(model, &best_quant_str, system, run_mode, runtime, &config);
+            let unified_ram_bw = (run_mode != RunMode::CpuOnly
+                && !matches!(
+                    runtime,
+                    InferenceRuntime::Unsupported | InferenceRuntime::BitNet
+                )
+                && gpu_bw.is_none())
+            .then(|| unified_ram_bandwidth_gbps(system, &config))
+            .flatten();
             let dense_ddr_offload =
                 run_mode == RunMode::CpuOffload && !model.is_moe && gpu_bw.is_some();
             let method = if run_mode == RunMode::CpuOnly {
@@ -1628,6 +1639,8 @@ impl ModelFit {
                 "gpu_ddr_offload_roofline"
             } else if gpu_bw.is_some() {
                 "gpu_bandwidth_roofline"
+            } else if unified_ram_bw.is_some() {
+                "unified_ram_bandwidth_roofline"
             } else {
                 "backend_constant"
             };
@@ -1635,7 +1648,8 @@ impl ModelFit {
             EstimateBasis {
                 method: method.to_string(),
                 gpu_bandwidth_gbps: (run_mode != RunMode::CpuOnly).then_some(gpu_bw).flatten(),
-                ddr_bandwidth_gbps: reads_ddr.then(|| ddr_bandwidth_gbps(&config)),
+                ddr_bandwidth_gbps: unified_ram_bw
+                    .or_else(|| reads_ddr.then(|| ddr_bandwidth_gbps(&config))),
                 efficiency: config.efficiency,
                 assumed_context: estimation_ctx,
                 local_calibration: None,
@@ -2650,6 +2664,61 @@ fn estimate_prefill(
     (Some(prefill_tps), Some(ttft_ms))
 }
 
+/// Measured RAM bandwidth (`hardware::measured_ram_bandwidth_gbps`) is
+/// achievable STREAM-copy throughput (~60-80% of spec-sheet peak), whereas
+/// `CalcConfig::efficiency` (default 0.55) scales spec-sheet peak to decode
+/// throughput. Converting with the midpoint (0.70) maps default efficiency
+/// to ~79% of achievable RAM bandwidth, capped at 1.0 so estimates never
+/// exceed the physical `ram_bw / active_gb` ceiling (issue #1483).
+const MEASURED_RAM_PEAK_FRACTION: f64 = 0.70;
+
+/// Achievable system RAM bandwidth (GB/s) for a unified-memory GPU that is
+/// absent from `hardware::gpu_memory_bandwidth_gbps` (for example consumer
+/// AMD Radeon 890M/780M or Intel Arc/Iris Xe iGPUs whose memory speed depends
+/// on installed RAM rather than the GPU name, issue #1483).
+///
+/// Returns `None` when:
+/// - the system is not single-host unified memory with a non-Metal GPU,
+/// - `resolve_gpu_bandwidth` already resolved an override or table entry
+///   (preserving calibrated entries and the Asahi Vulkan path in #1267),
+/// - no configured or measured RAM bandwidth is available (unlike
+///   [`ddr_bandwidth_gbps`], never invents a 50 GB/s fallback).
+pub(crate) fn unified_ram_bandwidth_gbps(system: &SystemSpecs, config: &CalcConfig) -> Option<f64> {
+    if !system.unified_memory
+        || system.cluster_mode
+        || !system.has_gpu
+        || system.backend == GpuBackend::Metal
+        || system.is_apple_gpu_on_vulkan()
+        || system
+            .gpu_name
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case("Apple Silicon GPU (Asahi)"))
+        || resolve_gpu_bandwidth(system, config).is_some()
+    {
+        return None;
+    }
+    if let Some(bw) = config.ddr_bandwidth_gbps.filter(|b| *b > 0.0) {
+        return Some(bw);
+    }
+    if let Some(bw) = std::env::var("LLMFIT_DDR_BANDWIDTH")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|b| *b > 0.0)
+    {
+        return Some(bw);
+    }
+    // Never leak the host's measured RAM bandwidth onto an anonymous simulated
+    // `--profile` whose identity was replaced.
+    if system
+        .gpu_name
+        .as_deref()
+        .is_some_and(|n| n.ends_with(" (profile)"))
+    {
+        return None;
+    }
+    crate::hardware::measured_ram_bandwidth_gbps()
+}
+
 /// System DDR bandwidth (GB/s) used when an estimate reads system RAM:
 /// MoE-offload expert streaming, and dense CPU-offload weights that do not
 /// fit in VRAM.
@@ -3062,6 +3131,23 @@ fn estimate_tps_with_bandwidth(
 
         let mode_factor = config.run_mode_factors.for_run_mode(run_mode);
 
+        return (raw_tps * mode_factor).max(0.1);
+    }
+
+    // Unified-memory GPU absent from the static GPU bandwidth table (issue #1483):
+    // GPU weights live in system RAM, so decode cannot outrun achievable RAM
+    // bandwidth divided by active weight bytes per token.
+    if run_mode != RunMode::CpuOnly
+        && !matches!(
+            runtime,
+            InferenceRuntime::Unsupported | InferenceRuntime::BitNet
+        )
+        && let Some(ram_bw) = unified_ram_bandwidth_gbps(system, config)
+    {
+        let active_gb = params * models::quant_bytes_per_param(quant);
+        let ram_efficiency = (config.efficiency / MEASURED_RAM_PEAK_FRACTION).min(1.0);
+        let raw_tps = (ram_bw / active_gb) * ram_efficiency;
+        let mode_factor = config.run_mode_factors.for_run_mode(run_mode);
         return (raw_tps * mode_factor).max(0.1);
     }
 
@@ -7766,6 +7852,107 @@ mod tests {
 
         assert_eq!(fit.estimate_basis.gpu_bandwidth_gbps, Some(300.0));
         assert_eq!(fit.estimate_basis.method, "gpu_bandwidth_roofline");
+    }
+
+    #[test]
+    fn unified_igpu_uses_ram_bandwidth_roofline_below_physical_ceiling() {
+        // Reproduces issue #1483: Radeon 880M / 890M unified memory with ~64 GB/s
+        // measured RAM bandwidth running openai/gpt-oss-20b (MXFP4, ~3.53B active).
+        // Previously fell through to the Vulkan K=150 constant (~53.8 tok/s),
+        // exceeding the 64 / (3.529 * 0.53) = 34.2 tok/s physical ceiling.
+        let mut model = test_model("20.9B", 11.7, Some(10.7));
+        model.name = "openai/gpt-oss-20b".to_string();
+        model.parameters_raw = Some(20_914_757_184);
+        model.is_moe = true;
+        model.active_parameters = Some(3_529_365_271);
+        model.num_experts = Some(32);
+        model.active_experts = Some(4);
+        model.quantization = "MXFP4".to_string();
+
+        let mut system = test_system(31.0, true, Some(24.5));
+        system.total_cpu_cores = 24;
+        system.cpu_name = "AMD Ryzen AI 9 HX 470 w/ Radeon 890M".to_string();
+        system.gpu_name = Some("Radeon 880M / 890M".to_string());
+        system.unified_memory = true;
+        system.backend = GpuBackend::Vulkan;
+
+        let config = CalcConfig {
+            ddr_bandwidth_gbps: Some(64.0),
+            ..CalcConfig::default()
+        };
+        let fit = ModelFit::analyze_with_config(&model, &system, config.clone());
+
+        let active_gb = (3_529_365_271_f64 / 1e9) * models::quant_bytes_per_param("MXFP4");
+        let physical_ceiling = 64.0 / active_gb;
+        assert_eq!(fit.run_mode, RunMode::Gpu);
+        assert_eq!(fit.estimate_basis.method, "unified_ram_bandwidth_roofline");
+        assert_eq!(fit.estimate_basis.gpu_bandwidth_gbps, None);
+        assert_eq!(fit.estimate_basis.ddr_bandwidth_gbps, Some(64.0));
+        assert!(
+            fit.estimated_tps < physical_ceiling,
+            "estimate {:.1} tok/s must stay below physical ceiling {:.1} tok/s",
+            fit.estimated_tps,
+            physical_ceiling
+        );
+        assert!(
+            (fit.estimated_tps - 26.9).abs() < 0.2,
+            "expected ~26.9 tok/s (measured ~28), got {:.2}",
+            fit.estimated_tps
+        );
+
+        // Even with high user efficiency, the estimate cannot exceed the RAM ceiling.
+        let high_eff = CalcConfig {
+            efficiency: 0.95,
+            ..config.clone()
+        };
+        let capped = estimate_tps(
+            &model,
+            "MXFP4",
+            &system,
+            RunMode::Gpu,
+            InferenceRuntime::LlamaCpp,
+            &high_eff,
+        );
+        assert!(
+            capped <= physical_ceiling + 1e-9,
+            "capped={capped:.2} exceeded ceiling={physical_ceiling:.2}"
+        );
+
+        // An explicit GPU bandwidth override still takes precedence over RAM bandwidth.
+        let override_cfg = CalcConfig {
+            gpu_bandwidth_gbps_override: Some(120.0),
+            ..config
+        };
+        let override_fit = ModelFit::analyze_with_config(&model, &system, override_cfg);
+        assert_eq!(override_fit.estimate_basis.method, "gpu_bandwidth_roofline");
+        assert_eq!(override_fit.estimate_basis.gpu_bandwidth_gbps, Some(120.0));
+    }
+
+    #[test]
+    fn unified_ram_bandwidth_preserves_known_gpus_and_anonymous_profiles() {
+        // Known unified-memory GPU (Strix Halo 8060S) keeps its table entry.
+        let mut strix = test_system(128.0, true, Some(128.0));
+        strix.gpu_name = Some("Radeon 8060S".to_string());
+        strix.unified_memory = true;
+        strix.backend = GpuBackend::Vulkan;
+        assert_eq!(unified_ram_bandwidth_gbps(&strix, &test_config()), None);
+
+        // Anonymous simulated profile without explicit DDR bandwidth must not
+        // inherit the host's measured RAM speed.
+        let mut profile = test_system(64.0, true, Some(64.0));
+        profile.gpu_name = Some("custom-apu (profile)".to_string());
+        profile.unified_memory = true;
+        profile.backend = GpuBackend::Vulkan;
+        assert_eq!(
+            unified_ram_bandwidth_gbps(&profile, &CalcConfig::default()),
+            None
+        );
+        // An explicit profile DDR bandwidth is respected.
+        let cfg = CalcConfig {
+            ddr_bandwidth_gbps: Some(80.0),
+            ..CalcConfig::default()
+        };
+        assert_eq!(unified_ram_bandwidth_gbps(&profile, &cfg), Some(80.0));
     }
 
     // ────────────────────────────────────────────────────────────────────

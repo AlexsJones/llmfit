@@ -702,6 +702,13 @@ fn display_estimate_basis(fit: &ModelFit) {
                 bw, basis.efficiency, ddr
             );
         }
+        "unified_ram_bandwidth_roofline" => {
+            let ddr = basis.ddr_bandwidth_gbps.unwrap_or(0.0);
+            println!(
+                "  Method: unified-memory RAM bandwidth roofline — ~{:.0} GB/s system RAM",
+                ddr
+            );
+        }
         "cpu_constant" => {
             println!("  Method: CPU heuristic constant (no GPU acceleration assumed)");
         }
