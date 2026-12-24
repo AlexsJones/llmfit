@@ -176,6 +176,14 @@ impl OllamaProvider {
         Self::default()
     }
 
+    /// Point this provider at an explicit base URL, with no fallback.
+    pub fn with_base_url(url: &str) -> Self {
+        Self {
+            base_url: url.to_string(),
+            fallback_url: None,
+        }
+    }
+
     /// Build the full API URL for a given endpoint path.
     fn api_url(&self, path: &str) -> String {
         format!("{}/api/{}", self.base_url.trim_end_matches('/'), path)
@@ -1404,18 +1412,33 @@ impl LlamaCppProvider {
         self.models_dir = dir;
     }
 
-    /// Delete a GGUF model file by tag (file stem match).
+    /// Delete a GGUF model by tag (file stem match). A multi-part shard set
+    /// is deleted as a whole so no unusable sibling shards remain.
     pub fn delete_model(&self, model_tag: &str) -> Result<(), String> {
         let tag_lower = model_tag.to_lowercase();
-        for path in self.list_gguf_files() {
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                && stem.to_lowercase() == tag_lower
-            {
-                return std::fs::remove_file(&path)
-                    .map_err(|e| format!("Failed to delete {}: {}", path.display(), e));
-            }
+        let files = self.list_gguf_files();
+        let matched = files
+            .iter()
+            .find(|p| {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| stem.to_lowercase() == tag_lower)
+            })
+            .ok_or_else(|| format!("Model file not found for '{}'", model_tag))?;
+        // `shard_group` keys on the full path prefix, so siblings share the
+        // directory as well as the `-NNNNN-of-MMMMM.gguf` naming rule.
+        let group = matched.to_str().and_then(shard_group);
+        let targets: Vec<_> = files
+            .iter()
+            .filter(|p| {
+                p == &matched || (group.is_some() && p.to_str().and_then(shard_group) == group)
+            })
+            .collect();
+        for path in targets {
+            std::fs::remove_file(path)
+                .map_err(|e| format!("Failed to delete {}: {}", path.display(), e))?;
         }
-        Err(format!("Model file not found for '{}'", model_tag))
+        Ok(())
     }
 
     /// Path to the binary used for CLI mode (`llama-cli`, or `llama` for
@@ -6813,6 +6836,23 @@ mod tests {
         // 4GB budget: shard group (8GB) doesn't fit, Q2_K does.
         let (path, _) = LlamaCppProvider::select_best_gguf(&files, 4.0).unwrap();
         assert!(path.contains("Q2_K") && !path.contains("-of-"));
+    }
+
+    #[test]
+    fn test_llamacpp_delete_model_removes_whole_shard_set_or_single_file() {
+        let tree = TempTree::new("llamacpp-delete");
+        tree.touch("m-00001-of-00002.gguf");
+        tree.touch("m-00002-of-00002.gguf");
+        tree.touch("single-Q4_K_M.gguf");
+        let mut provider = LlamaCppProvider::new();
+        provider.set_models_dir(tree.path().to_path_buf());
+        provider.delete_model("m-00001-of-00002").expect("delete");
+        provider.delete_model("single-q4_k_m").expect("delete");
+        assert!(provider.list_gguf_files().is_empty());
+        assert_eq!(
+            provider.delete_model("missing").unwrap_err(),
+            "Model file not found for 'missing'"
+        );
     }
 
     // ── urlencoding ──────────────────────────────────────────────────

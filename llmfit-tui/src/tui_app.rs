@@ -2946,6 +2946,11 @@ impl App {
         }
     }
 
+    /// Tag to send to Ollama's `/api/delete`: pulls use the mapped registry tag.
+    fn ollama_delete_tag(model_name: &str) -> String {
+        providers::ollama_pull_tag(model_name).unwrap_or_else(|| model_name.to_string())
+    }
+
     pub fn delete_selected_download(&mut self) {
         let len = self.download_history.records.len();
         if len == 0 || self.dm_history_cursor >= len {
@@ -2970,19 +2975,20 @@ impl App {
 
         // For successful downloads, attempt provider-level deletion
         let result = match provider_name.as_str() {
-            "Ollama" => self.ollama.delete_model(&model_name),
+            "Ollama" => self
+                .ollama
+                .delete_model(&Self::ollama_delete_tag(&model_name)),
             "llama.cpp" => {
-                if let Some(ref path) = file_path {
-                    let p = std::path::Path::new(path);
-                    if p.exists() {
-                        std::fs::remove_file(p).map_err(|e| format!("Failed to delete file: {}", e))
-                    } else {
-                        Err("File not found on disk".to_string())
-                    }
-                } else {
-                    // Try matching by name in the models dir
-                    self.llamacpp.delete_model(&model_name)
-                }
+                // Delete through the provider so it removes a shard set whole.
+                let stem = file_path
+                    .as_deref()
+                    .and_then(|path| {
+                        std::path::Path::new(path)
+                            .file_stem()
+                            .and_then(|stem| stem.to_str())
+                    })
+                    .unwrap_or(model_name.as_str());
+                self.llamacpp.delete_model(stem)
             }
             _ => Err(format!("Deletion not supported for {}", provider_name)),
         };
@@ -6111,6 +6117,18 @@ impl App {
                     let done_msg = format!("Download complete via {}!", provider_label);
                     self.pull_status = Some(done_msg);
 
+                    // llama.cpp writes the GGUF to `models_dir/<filename>`; record it for delete.
+                    let file_path = if self.pull_provider == Some(ActivePullProvider::LlamaCpp) {
+                        self.pull_active.as_ref().map(|handle| {
+                            let tag = &handle.model_tag;
+                            let name = tag.rsplit('/').next().unwrap_or(tag);
+                            let path = self.llamacpp.models_dir().join(name);
+                            path.to_string_lossy().into_owned()
+                        })
+                    } else {
+                        None
+                    };
+
                     // Record in download history
                     self.record_download(DownloadRecord {
                         model_name: self
@@ -6120,7 +6138,7 @@ impl App {
                         provider: provider_label,
                         result: DownloadResult::Success,
                         timestamp: DownloadHistory::epoch_now(),
-                        file_path: None,
+                        file_path,
                     });
 
                     self.pull_percent = None;
@@ -11579,5 +11597,142 @@ mod tests {
         // no visible rows — the exact failure mode that broke unit tests when
         // tests loaded the developer's filters.json.
         assert!(app.filtered_fits.is_empty());
+    }
+
+    fn temp_models_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("llmfit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create models dir");
+        dir
+    }
+
+    fn start_llamacpp_done_pull(app: &mut App, model_tag: &str) {
+        let (tx, rx) = mpsc::channel();
+        tx.send(PullEvent::Done).expect("send done");
+        app.pull_model_name = Some("Qwen/Qwen2.5-7B-Instruct".to_string());
+        app.pull_provider = Some(ActivePullProvider::LlamaCpp);
+        app.pull_active = Some(PullHandle {
+            model_tag: model_tag.to_string(),
+            receiver: rx,
+        });
+        app.tick_pull();
+    }
+
+    #[test]
+    fn llamacpp_pull_done_records_downloaded_file_and_delete_removes_it() {
+        let mut app = test_app();
+        let dir = temp_models_dir("llamacpp-pull-delete");
+        let gguf = dir.join("Qwen2.5-7B-Instruct-Q4_K_M.gguf");
+        std::fs::write(&gguf, b"gguf").expect("write gguf");
+        app.llamacpp.set_models_dir(dir.clone());
+        start_llamacpp_done_pull(
+            &mut app,
+            "Qwen/Qwen2.5-7B-Instruct-GGUF/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        );
+        let record = &app.download_history.records[0];
+        assert_eq!(record.provider, "llama.cpp");
+        assert_eq!(record.model_name, "Qwen/Qwen2.5-7B-Instruct");
+        assert_eq!(record.file_path.as_deref(), gguf.to_str());
+        app.delete_selected_download();
+        assert!(!gguf.exists(), "delete removes the downloaded GGUF file");
+        assert!(app.download_history.records.is_empty());
+        assert!(app.pull_status.as_deref() == Some("Deleted Qwen/Qwen2.5-7B-Instruct"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn llamacpp_delete_removes_all_shards_of_a_multi_part_model() {
+        let mut app = test_app();
+        let dir = temp_models_dir("llamacpp-shard-delete");
+        let first = dir.join("Qwen2.5-7B-Instruct-Q4_K_M-00001-of-00002.gguf");
+        let second = dir.join("Qwen2.5-7B-Instruct-Q4_K_M-00002-of-00002.gguf");
+        std::fs::write(&first, b"shard1").expect("write first shard");
+        std::fs::write(&second, b"shard2").expect("write second shard");
+        app.llamacpp.set_models_dir(dir.clone());
+        start_llamacpp_done_pull(
+            &mut app,
+            "Qwen/Qwen2.5-7B-Instruct-GGUF/Qwen2.5-7B-Instruct-Q4_K_M-00001-of-00002.gguf",
+        );
+        app.delete_selected_download();
+        assert!(!first.exists(), "first shard removed");
+        assert!(!second.exists(), "sibling shard removed");
+        assert!(app.download_history.records.is_empty());
+        assert!(app.pull_status.as_deref() == Some("Deleted Qwen/Qwen2.5-7B-Instruct"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Serve one `/api/delete` request on loopback and report the raw request.
+    fn serve_ollama_delete_once() -> (String, mpsc::Receiver<String>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().expect("test listener addr");
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept delete request");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let (mut head, mut body_len) = (String::new(), 0usize);
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read header line");
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    body_len = v.trim().parse().expect("content-length");
+                }
+                head.push_str(&line);
+            }
+            let mut body = vec![0u8; body_len];
+            reader.read_exact(&mut body).expect("read body");
+            let response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
+            let body = String::from_utf8(body).expect("utf8 body");
+            tx.send(format!("{head}\r\n{body}")).expect("send request");
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    #[test]
+    fn ollama_delete_sends_the_pulled_registry_tag() {
+        assert_eq!(
+            App::ollama_delete_tag("meta-llama/Llama-3.1-8B-Instruct"),
+            "llama3.1:8b"
+        );
+        assert_eq!(App::ollama_delete_tag("acme/Unknown-9B"), "acme/Unknown-9B");
+        for (model_name, expected_body) in [
+            (
+                "meta-llama/Llama-3.1-8B-Instruct",
+                r#"{"name":"llama3.1:8b"}"#,
+            ),
+            ("acme/Unknown-9B", r#"{"name":"acme/Unknown-9B"}"#),
+        ] {
+            let mut app = test_app();
+            let (base_url, observed) = serve_ollama_delete_once();
+            app.ollama = OllamaProvider::with_base_url(&base_url);
+            app.download_history.records.push(DownloadRecord {
+                model_name: model_name.to_string(),
+                provider: "Ollama".to_string(),
+                result: DownloadResult::Success,
+                timestamp: 0,
+                file_path: None,
+            });
+            app.delete_selected_download();
+            let request = observed
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("observed delete request");
+            let (head, body) = request.split_once("\r\n\r\n").expect("request headers");
+            assert!(
+                head.starts_with("DELETE /api/delete "),
+                "request head: {head}"
+            );
+            assert_eq!(body, expected_body);
+            assert!(app.download_history.records.is_empty());
+            assert_eq!(
+                app.pull_status.as_deref(),
+                Some(format!("Deleted {model_name}").as_str())
+            );
+        }
     }
 }
