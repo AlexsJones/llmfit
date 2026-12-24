@@ -54,6 +54,9 @@ Source modules in `llmfit-core/src/`:
 - `cluster.rs`: Loads, saves, and discovers multi-node cluster configs (Ray
   Dashboard API). It aggregates nodes into one cluster `SystemSpecs` and maps
   each node's GPUs to a TP/PP shard for the planner and the Cluster Plan grid.
+- `community_review.rs`: Flags community benchmark submissions that disagree with
+  earlier runs, memory bandwidth, or a card's usual VRAM. CI runs it through the
+  `review_community_benchmarks` example.
 - `doctor.rs`: Collects installation, hardware, runtime, and model diagnostics.
 - `family.rs`: Selects the vLLM-servable repos of one model family, reads each
   repo's served precision from its name, then from its stored weight dtypes,

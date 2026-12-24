@@ -10,25 +10,41 @@
 //! appends it to the job summary and annotates each flagged file. Flags never
 //! fail the run: they are for the reviewer.
 
+use clap::Parser;
 use llmfit_core::community_review::{Submission, render_markdown, review};
 use llmfit_core::models::ModelDatabase;
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// Compare community benchmark submissions with earlier runs and with what
+/// their hardware allows.
+#[derive(Parser)]
+struct Args {
+    /// Submission files to review
+    #[arg(required = true, value_name = "FILE")]
+    files: Vec<PathBuf>,
+}
+
 fn main() {
+    let args = Args::parse();
     let community = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/community");
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("llmfit-core sits in the repo root")
         .to_path_buf();
 
-    let new_paths: Vec<PathBuf> = std::env::args()
-        .skip(1)
-        .map(PathBuf::from)
-        .filter(|p| p.extension().is_some_and(|e| e == "json") && p.exists())
-        .filter_map(|p| p.canonicalize().ok())
+    let new_paths: Vec<PathBuf> = args
+        .files
+        .iter()
         .filter(|p| p.file_name().is_some_and(|n| n != "schema.json"))
+        .filter_map(|p| match p.canonicalize() {
+            Ok(canonical) => Some(canonical),
+            Err(e) => {
+                eprintln!("Skipping {}: {e}", p.display());
+                None
+            }
+        })
         .collect();
     if new_paths.is_empty() {
         println!("No community submissions to review.");
@@ -49,7 +65,13 @@ fn main() {
     }
     let new: Vec<Submission> = new_paths
         .iter()
-        .filter_map(|p| load(p, &repo_root))
+        .filter_map(|p| {
+            let submission = load(p, &repo_root);
+            if submission.is_none() {
+                eprintln!("Skipping {}: not readable as JSON", p.display());
+            }
+            submission
+        })
         .collect();
 
     let db = ModelDatabase::new();
