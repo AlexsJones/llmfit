@@ -1552,6 +1552,23 @@ impl LlamaCppProvider {
         fitting.last().map(|(f, s)| (f.clone(), *s))
     }
 
+    /// Find the GGUF file for one quantization label, such as the `Q4_K_M`
+    /// a fit was rated at. Case is ignored and the label must stand alone in
+    /// the path, so `Q2_K` does not match `Q2_K_L` and `F16` does not match
+    /// `BF16`. Projectors and shards are handled as in `select_best_gguf`.
+    pub fn select_gguf_for_quant(files: &[(String, u64)], quant: &str) -> Option<(String, u64)> {
+        let q = quant.to_lowercase();
+        build_gguf_candidates(files).into_iter().find(|(f, _)| {
+            let name = f.to_lowercase();
+            name.match_indices(&q).any(|(i, _)| {
+                let before = name[..i].chars().next_back();
+                let after = name[i + q.len()..].chars().next();
+                !before.is_some_and(|c| c.is_ascii_alphanumeric())
+                    && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+        })
+    }
+
     /// Pick the smallest model for the CLI's over-budget fallback.
     /// As in `select_best_gguf`, size zero means unknown.
     pub fn select_smallest_gguf(files: &[(String, u64)]) -> Option<(String, u64)> {
@@ -6566,6 +6583,48 @@ mod tests {
         ];
         let (name, _) = LlamaCppProvider::select_best_gguf(&files, 7.0).unwrap();
         assert_eq!(name, "model-Q6_K_L.gguf");
+    }
+
+    #[test]
+    fn test_select_gguf_for_quant_matches_the_fit_quant() {
+        // Part of the unsloth/Qwen3-14B-GGUF listing. A 12 GB GPU fit rates
+        // this model at Q5_K_M, which is the file the download should fetch.
+        let gib = |g: f64| (g * 1024.0 * 1024.0 * 1024.0) as u64;
+        let files = vec![
+            ("Qwen3-14B-BF16.gguf".to_string(), gib(27.51)),
+            ("Qwen3-14B-Q2_K_L.gguf".to_string(), gib(5.53)),
+            ("Qwen3-14B-Q2_K.gguf".to_string(), gib(5.36)),
+            ("Qwen3-14B-Q4_K_M.gguf".to_string(), gib(8.38)),
+            ("Qwen3-14B-Q5_K_M.gguf".to_string(), gib(9.79)),
+            ("Qwen3-14B-Q6_K.gguf".to_string(), gib(11.29)),
+            ("Qwen3-14B-Q8_0.gguf".to_string(), gib(14.62)),
+            ("Qwen3-14B-UD-Q4_K_XL.gguf".to_string(), gib(8.53)),
+        ];
+        let pick = |q: &str| LlamaCppProvider::select_gguf_for_quant(&files, q).map(|(f, _)| f);
+        assert_eq!(pick("Q5_K_M").as_deref(), Some("Qwen3-14B-Q5_K_M.gguf"));
+        assert_eq!(pick("q4_k_m").as_deref(), Some("Qwen3-14B-Q4_K_M.gguf"));
+        // `Q2_K` must not pick the `Q2_K_L` listed before it.
+        assert_eq!(pick("Q2_K").as_deref(), Some("Qwen3-14B-Q2_K.gguf"));
+        // `F16` is not `BF16`, and labels the repo lacks give no match.
+        assert_eq!(pick("F16"), None);
+        assert_eq!(pick("Q3_K_M"), None);
+        assert_eq!(pick("mlx-4bit"), None);
+        assert_eq!(pick(""), None);
+
+        // Projectors are skipped and a shard set comes back as its first
+        // shard with the total size.
+        let files = vec![
+            ("mmproj-Q8_0.gguf".to_string(), gib(0.6)),
+            ("Q8_0/model-Q8_0-00002-of-00002.gguf".to_string(), gib(3.0)),
+            ("Q8_0/model-Q8_0-00001-of-00002.gguf".to_string(), gib(4.0)),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_gguf_for_quant(&files, "Q8_0"),
+            Some((
+                "Q8_0/model-Q8_0-00001-of-00002.gguf".to_string(),
+                gib(3.0) + gib(4.0)
+            ))
+        );
     }
 
     #[test]
