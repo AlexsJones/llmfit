@@ -2625,12 +2625,13 @@ impl SystemSpecs {
     /// True for the RADV name of an AMD integrated GPU that libdrm has no
     /// marketing name for: "AMD Radeon Graphics (RADV GFX1150)", lowercased.
     /// A discrete card too new for libdrm reads the same up to its chip name
-    /// ("RADV NAVI48"), so those chips are left out.
+    /// ("RADV NAVI48", or "RADV GFX1201" for RDNA4 on some Mesa versions), so
+    /// those chips are left out.
     fn is_unnamed_radv_igpu(lower: &str) -> bool {
         lower
             .strip_prefix("amd radeon graphics (radv ")
             .is_some_and(|chip| {
-                !["navi", "vega", "polaris"]
+                !["navi", "vega", "polaris", "gfx12"]
                     .iter()
                     .any(|discrete| chip.starts_with(discrete))
             })
@@ -5948,6 +5949,8 @@ GPU id = 1 (Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU))
         // one, or when the entry already listed is a discrete card.
         for (listed, radv) in [
             ("Radeon 880M / 890M", "AMD Radeon Graphics (RADV NAVI48)"),
+            ("Radeon 880M / 890M", "AMD Radeon Graphics (RADV GFX1200)"),
+            ("Radeon 880M / 890M", "AMD Radeon Graphics (RADV GFX1201)"),
             ("Radeon RX 7600", "AMD Radeon Graphics (RADV GFX1150)"),
         ] {
             let vulkan = format!("GPU0:\n\tdeviceName = {radv}\n");
