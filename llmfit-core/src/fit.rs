@@ -3583,6 +3583,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -4980,6 +4981,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         };
@@ -5029,6 +5031,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         };
@@ -6997,6 +7000,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -7289,6 +7293,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -7579,6 +7584,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: if shared_expert_intermediate_size > 0 {
                 Some(shared_expert_intermediate_size)
             } else {

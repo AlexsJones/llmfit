@@ -1306,7 +1306,7 @@ fn model_col_text_width(area: Rect, widths: [Constraint; 14]) -> usize {
         .unwrap_or(0)
 }
 
-const MODEL_TABLE_WIDTHS: [Constraint; 15] = [
+static MODEL_TABLE_WIDTHS: [Constraint; 16] = [
     Constraint::Length(2),                         // indicator
     Constraint::Length(5),                         // installed / pull %
     Constraint::Min(20),                           // model name
@@ -1322,20 +1322,37 @@ const MODEL_TABLE_WIDTHS: [Constraint; 15] = [
     Constraint::Length(8),                         // date
     Constraint::Length(10),                        // fit
     Constraint::Min(10),                           // use case
+    Constraint::Length(6),                         // HF downloads
 ];
 
+/// Narrowest table that holds every column at its full width: the widths above,
+/// one space between columns, the highlight symbol, and the borders.
+const DOWNLOADS_MIN_TABLE_WIDTH: u16 = 156;
+
+/// Column widths for a table this wide. Downloads is the last column and the
+/// first to go when the terminal is too narrow for all of them.
+fn model_table_widths(table_width: u16) -> &'static [Constraint] {
+    if table_width < DOWNLOADS_MIN_TABLE_WIDTH {
+        &MODEL_TABLE_WIDTHS[..MODEL_TABLE_WIDTHS.len() - 1]
+    } else {
+        &MODEL_TABLE_WIDTHS
+    }
+}
+
 /// Match Table's border, highlight symbol, and default column spacing
-pub(crate) fn model_table_columns(area: Rect) -> [Rect; 15] {
+pub(crate) fn model_table_columns(area: Rect) -> Vec<Rect> {
     let inner = area.inner(Margin::new(1, 1));
     let [_, columns] = Layout::horizontal([Constraint::Length(2), Constraint::Fill(0)])
         .areas(Rect::new(0, 0, inner.width, 1));
     // Table solves column constraints at the origin before translating them
     // Match that exactly, including rounding in narrow terminals
-    let columns: [Rect; 15] = Layout::horizontal(MODEL_TABLE_WIDTHS)
+    Layout::horizontal(model_table_widths(area.width).iter().copied())
         .flex(Flex::Start)
         .spacing(1)
-        .areas(columns);
-    columns.map(|column| Rect::new(inner.x + column.x, inner.y, column.width, 1))
+        .split(columns)
+        .iter()
+        .map(|column| Rect::new(inner.x + column.x, inner.y, column.width, 1))
+        .collect()
 }
 
 /// Visible range for the model table's single-line rows. Keep the widget offset
@@ -1365,11 +1382,34 @@ pub(crate) fn model_table_viewport(
     start..start.saturating_add(capacity).min(len)
 }
 
+/// Short download count for the model table, e.g. `337`, `1.2K`, `34K`, `1.2M`.
+fn compact_count(count: u64) -> String {
+    let (value, unit) = match count {
+        0..1_000 => return count.to_string(),
+        1_000..999_500 => (count as f64 / 1e3, "K"),
+        _ => (count as f64 / 1e6, "M"),
+    };
+    if value < 9.95 {
+        format!("{value:.1}{unit}")
+    } else {
+        format!("{value:.0}{unit}")
+    }
+}
+
+/// Full count with thousands separators, e.g. `1,234,567`.
+fn grouped_count(count: u64) -> String {
+    if count < 1_000 {
+        count.to_string()
+    } else {
+        format!("{},{:03}", grouped_count(count / 1_000), count % 1_000)
+    }
+}
+
 fn draw_table(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
     let rank_preset = app.sort_column.rank_preset();
     let mut header_names = [
         "", "Inst", "Model", "Provider", "Params", "Score", "tok/s*", "Quant", "Disk", "Mode",
-        "Mem %", "Ctx", "Date", "Fit", "Use Case",
+        "Mem %", "Ctx", "Date", "Fit", "Use Case", "HF DLs",
     ];
     // Under a ranking preset the Score column shows the preset's mix.
     if rank_preset.is_some() {
@@ -1608,6 +1648,12 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                 .style(Style::default().fg(tc.muted)),
                 Cell::from(fit.fit_text().to_string()).style(Style::default().fg(color)),
                 Cell::from(fit.use_case.label().to_string()).style(Style::default().fg(tc.muted)),
+                Cell::from(
+                    fit.model
+                        .hf_downloads
+                        .map_or_else(|| "\u{2014}".to_string(), compact_count),
+                )
+                .style(Style::default().fg(tc.muted)),
             ])
             .style(row_style)
         })
@@ -1646,7 +1692,7 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
         );
     }
 
-    let table = Table::new(rows, MODEL_TABLE_WIDTHS)
+    let table = Table::new(rows, model_table_widths(area.width).iter().copied())
         .header(header)
         .block(table_block)
         .row_highlight_style(
@@ -2512,6 +2558,16 @@ fn detail_metadata_lines<'a>(app: &'a App, fit: &'a ModelFit, tc: &ThemeColors) 
             Span::styled("  License:     ", Style::default().fg(tc.muted)),
             Span::styled(
                 fit.model.license.as_deref().unwrap_or("Unknown"),
+                Style::default().fg(tc.fg),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  Downloads:   ", Style::default().fg(tc.muted)),
+            Span::styled(
+                fit.model.hf_downloads.map_or_else(
+                    || "\u{2014}".to_string(),
+                    |count| format!("{} (last 30 days)", grouped_count(count)),
+                ),
                 Style::default().fg(tc.fg),
             ),
         ]),
@@ -3970,7 +4026,7 @@ pub(crate) fn status_keys_and_mode(app: &App) -> (String, String) {
         InputMode::Select => {
             let header_names = [
                 "", "Inst", "Model", "Provider", "Params", "Score", "tok/s*", "Quant", "Disk",
-                "Mode", "Mem %", "Ctx", "Date", "Fit", "Use Case",
+                "Mode", "Mem %", "Ctx", "Date", "Fit", "Use Case", "HF DLs",
             ];
             let col_name = header_names.get(app.select_column).unwrap_or(&"");
             (
@@ -8117,6 +8173,40 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_counts_are_short_in_the_table_and_full_in_the_detail_view() {
+        for (count, short, full) in [
+            (0, "0", "0"),
+            (337, "337", "337"),
+            (999, "999", "999"),
+            (1_000, "1.0K", "1,000"),
+            (9_949, "9.9K", "9,949"),
+            (9_950, "10K", "9,950"),
+            (34_210, "34K", "34,210"),
+            (999_499, "999K", "999,499"),
+            (999_500, "1.0M", "999,500"),
+            (1_234_567, "1.2M", "1,234,567"),
+            (37_144_735, "37M", "37,144,735"),
+        ] {
+            assert_eq!(compact_count(count), short);
+            assert_eq!(grouped_count(count), full);
+        }
+    }
+
+    #[test]
+    fn downloads_column_shows_only_when_every_column_has_its_full_width() {
+        let columns_at = |width| model_table_columns(Rect::new(0, 0, width, 10));
+        assert_eq!(columns_at(DOWNLOADS_MIN_TABLE_WIDTH - 1).len(), 15);
+        let columns = columns_at(DOWNLOADS_MIN_TABLE_WIDTH);
+        assert_eq!(columns.len(), 16);
+        for (i, (column, constraint)) in columns.iter().zip(&MODEL_TABLE_WIDTHS).enumerate() {
+            let (Constraint::Length(full) | Constraint::Min(full)) = *constraint else {
+                panic!("unexpected constraint for column {i}: {constraint:?}");
+            };
+            assert_eq!(column.width, full, "column {i}");
+        }
+    }
 
     #[test]
     fn detail_vram_by_context_matches_untied_gguf_gpu_fit() {
