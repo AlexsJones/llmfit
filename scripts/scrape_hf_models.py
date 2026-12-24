@@ -1924,15 +1924,61 @@ def _is_hybrid_ssm(config: dict | None) -> bool:
     return False
 
 
+# Architectures whose checkpoints carry an n-gram embedding table.
+NGRAM_TABLE_ARCHITECTURES = frozenset(
+    {"qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"})
+
+
+def ngram_table_params(config: dict | None) -> int:
+    """Elements in the n-gram embedding table a config declares, or 0.
+
+    Qwen4 looks bigrams and trigrams up in a table next to the network. It is
+    stored in the checkpoint but is not part of the model's size: the
+    Qwen4-35B-A3B card gives "35B with 3B activated, plus 20B n-gram
+    embedding". Runtimes keep it in host memory or on disk.
+
+    Each layer in `ple_layer_ids` has a table of about `ngram_vocab_size_base`
+    rows per hash head, and the heads split `ple_embed_dim` between them.
+    """
+    cfg = config or {}
+    for src in (cfg, cfg.get("text_config")):
+        if not isinstance(src, dict):
+            continue
+        rows = _first_positive_int(src.get("ngram_vocab_size_base"))
+        width = _first_positive_int(src.get("ple_embed_dim"))
+        layers = src.get("ple_layer_ids")
+        if rows and width and isinstance(layers, list):
+            return rows * width * len(layers)
+    return 0
+
+
+def _params_without_ngram_table(total_params: int, table_params: int,
+                                arch_params: int) -> int:
+    """Model size of a repo whose config declares an n-gram table.
+
+    Repos ship the table whole, quantized on its own, or not at all, so the
+    count is checked against the architecture estimate, which leaves the
+    table out. The estimate also omits vision and MTP layers, so a sound
+    count is a little above it. When neither reading fits, the weights are
+    packed and the estimate stands in, as for any other packed repo.
+    """
+    for count in (total_params - table_params, total_params):
+        if arch_params <= count <= arch_params * 1.25:
+            return count
+    return arch_params
+
+
 def correct_packed_param_count(repo_id: str, total_params: int,
                                config: dict | None, *,
                                card_data: dict | None = None) -> int:
-    """Replace an understated safetensors count with a better figure.
+    """Replace a misleading safetensors count with a better figure.
 
     safetensors.total counts tensor elements, so int4 weights packed into
     int32 report ~1/6 of the real parameters (#1045), and some repos publish
     a placeholder (ornith-ai/Ornith-1.0-35B reports ~0). The architecture
     estimate rescues both when it is more than twice the reported count.
+    An n-gram embedding table overstates the count instead and is taken out
+    (see ngram_table_params).
 
     Guards, because the estimate is not always right:
     - hybrid SSM architectures are never estimated (see
@@ -1967,6 +2013,9 @@ def correct_packed_param_count(repo_id: str, total_params: int,
         print(f"  ⚠ {repo_id}: architecture estimate failed ({e}), "
               f"keeping the reported parameter count", file=sys.stderr)
         return total_params
+    table_params = ngram_table_params(config)
+    if arch_params and table_params:
+        return _params_without_ngram_table(total_params, table_params, arch_params)
     if not arch_params or arch_params <= total_params * 2:
         return total_params
     if declared and arch_params > declared * 1.5:
@@ -1976,6 +2025,16 @@ def correct_packed_param_count(repo_id: str, total_params: int,
     if base_params and base_params < arch_params <= base_params * 2:
         return base_params
     return arch_params
+
+
+def _stored_params(model: dict) -> int:
+    """Elements the repo stores, for comparison with another safetensors.total.
+
+    Above `parameters_raw` when the count left out an n-gram table, and below
+    it when packed weights were corrected upwards; the larger one is used.
+    """
+    stored = sum((model.get("weight_dtypes") or {}).values())
+    return max(stored, model.get("parameters_raw") or 0)
 
 
 def revalidation_priority(model: dict) -> int | None:
@@ -1992,6 +2051,11 @@ def revalidation_priority(model: dict) -> int | None:
         return 0  # packed parameter count nothing has been able to correct
     if (model.get("context_length") or 0) > SUSPECT_CONTEXT_LENGTH:
         return 1
+    if (
+        model.get("architecture") in NGRAM_TABLE_ARCHITECTURES
+        and _stored_params(model) == model.get("parameters_raw")
+    ):
+        return 2  # n-gram table may still be counted as parameters
     # A missing release_date is not a reason to re-fetch the whole record:
     # backfill_release_dates() fills it at one request per model, with its
     # own cache, and the two passes do not share bookkeeping.
@@ -2002,9 +2066,10 @@ def revalidation_lost_parameters(before: dict, after: dict) -> bool:
     """True when a re-fetch reports far fewer parameters than the retained
     entry. Revalidation exists to fix understated counts, so a sharp drop is
     more likely a packed count the estimator could not correct (gpt-oss-20b
-    3-bit repos: 22.3B retained, 2.9B re-fetched) than a real correction."""
+    3-bit repos: 22.3B retained, 2.9B re-fetched) than a real correction.
+    A count that fell because an n-gram table was left out is not a loss."""
     old = before.get("parameters_raw") or 0
-    new = after.get("parameters_raw") or 0
+    new = _stored_params(after)
     return old > 0 and new < old / 1.5
 
 
@@ -2413,7 +2478,8 @@ def enrich_gguf_sources(models: list[dict], threads: int = 1,
             stale = cache.get(repo_id, {}).get("sources")
             if stale and not model.get("gguf_sources"):
                 model["gguf_sources"] = stale
-            to_check.append((i, repo_id, model.get("parameters_raw")))
+            # Compared with the declared base repo's safetensors.total.
+            to_check.append((i, repo_id, _stored_params(model) or None))
             continue
 
         if sources:
@@ -4427,7 +4493,8 @@ def main():
         "--revalidate", type=int, default=RETAINED_REVALIDATION_BUDGET,
         help="Max retained (not re-discovered) entries to re-fetch per run, "
              "most suspect first: pre-quantized repos with no architecture "
-             "metadata, implausible context windows, missing release dates "
+             "metadata, implausible context windows, missing release dates, "
+             "n-gram tables counted as parameters "
              f"(default: {RETAINED_REVALIDATION_BUDGET}, 0 to disable)."
     )
     parser.add_argument(
