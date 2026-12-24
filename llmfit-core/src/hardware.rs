@@ -97,6 +97,9 @@ pub(crate) struct AmdSysfsCard {
     /// `mem_info_vram_total - mem_info_vram_used`, `None` when either is
     /// unreadable.
     pub free_vram_gb: Option<f64>,
+    /// `mem_info_gtt_total`, the system RAM amdgpu lets the GPU map, `None`
+    /// when unreadable.
+    pub gtt_gb: Option<f64>,
     /// PCIe lane widths of the card's slot from sysfs (see
     /// `SystemSpecs::sysfs_pcie_link`), `None` when either width is missing,
     /// malformed, zero, or outside the positive `u8` range.
@@ -407,6 +410,16 @@ impl SystemSpecs {
             );
         }
 
+        // An AMD integrated GPU on Linux maps system RAM through the GTT, so
+        // the carveout amdgpu reports as VRAM is not its limit (issue #1471).
+        if cfg!(target_os = "linux") && Self::lone_amd_igpu_index(&gpus).is_some() {
+            let cards =
+                Self::scan_amd_sysfs_cards(std::path::Path::new("/sys/class/drm"), |_, hints| {
+                    Self::get_amd_gpu_name_lspci(hints)
+                });
+            Self::apply_amd_gtt_pool(&mut gpus, &cards, total_ram_gb);
+        }
+
         // Sort by VRAM descending so the best GPU is primary
         gpus.sort_by(|a, b| {
             let va = a.vram_gb.unwrap_or(0.0);
@@ -454,6 +467,50 @@ impl SystemSpecs {
                 pcie_links: Vec::new(),
             });
         }
+    }
+
+    /// Index of the AMD integrated GPU that still carries its carveout as
+    /// dedicated VRAM. `None` beside a discrete GPU, when two entries qualify,
+    /// or when an earlier step already gave the GPU a unified pool. An entry
+    /// without a memory size is the Vulkan name of the same device.
+    fn lone_amd_igpu_index(gpus: &[GpuInfo]) -> Option<usize> {
+        if !gpus.iter().all(|g| Self::is_integrated_gpu_name(&g.name)) {
+            return None;
+        }
+        let mut sized = gpus.iter().enumerate().filter(|(_, g)| g.vram_gb.is_some());
+        let (idx, gpu) = sized.next()?;
+        let is_amd = gpu.name.to_lowercase().contains("radeon");
+        (sized.next().is_none() && is_amd && gpu.count == 1 && !gpu.unified_memory).then_some(idx)
+    }
+
+    /// Report an AMD integrated GPU on Linux as unified memory, sized as its
+    /// carveout plus the GTT. RADV splits the same sum over its two heaps. The
+    /// GTT defaults to half of RAM and can be raised with `ttm.pages_limit`,
+    /// so the pool is capped at `total_ram_gb`, not set to it. The free figure
+    /// describes only the carveout and is dropped.
+    fn apply_amd_gtt_pool(gpus: &mut [GpuInfo], cards: &[AmdSysfsCard], total_ram_gb: f64) {
+        let Some(idx) = Self::lone_amd_igpu_index(gpus) else {
+            return;
+        };
+        let [card] = cards else {
+            return;
+        };
+        let (true, Some(carveout), Some(gtt)) = (
+            Self::is_integrated_gpu_name(&card.name),
+            card.vram_gb,
+            card.gtt_gb,
+        ) else {
+            return;
+        };
+        let pool_gb = (carveout + gtt).min(total_ram_gb);
+        let gpu = &mut gpus[idx];
+        if pool_gb <= gpu.vram_gb.unwrap_or(0.0) {
+            return;
+        }
+        gpu.unified_memory = true;
+        gpu.vram_gb = Some(pool_gb);
+        gpu.free_vram_gb = None;
+        gpu.free_vram_per_card_gb = Vec::new();
     }
 
     /// Detect NVIDIA GPUs via nvidia-smi. Returns one GpuInfo per unique model,
@@ -1172,6 +1229,12 @@ impl SystemSpecs {
                 }
             }
 
+            let gtt_gb = std::fs::read_to_string(device_path.join("mem_info_gtt_total"))
+                .ok()
+                .and_then(|text| text.trim().parse::<u64>().ok())
+                .filter(|bytes| *bytes > 0)
+                .map(|bytes| bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+
             let pcie_link = Self::sysfs_pcie_link(&device_path);
 
             // Resolve this card's PCI slot so lspci yields a per-card name.
@@ -1191,6 +1254,7 @@ impl SystemSpecs {
                 name,
                 vram_gb,
                 free_vram_gb,
+                gtt_gb,
                 pcie_link,
             });
         }
@@ -4631,6 +4695,7 @@ mod tests {
             name: name.to_string(),
             vram_gb,
             free_vram_gb: None,
+            gtt_gb: None,
             pcie_link: None,
         }
     }
@@ -4806,6 +4871,7 @@ mod tests {
             name: "AMD Radeon AI PRO R9700".to_string(),
             vram_gb: Some(32.0),
             free_vram_gb: free,
+            gtt_gb: None,
             pcie_link: None,
         };
         let both =
@@ -6654,6 +6720,7 @@ deviceName         = Apple M1 Max (G13C C0)
             name: name.to_string(),
             vram_gb: vram,
             free_vram_gb: None,
+            gtt_gb: None,
             pcie_link: None,
         };
 
@@ -6699,6 +6766,56 @@ deviceName         = Apple M1 Max (G13C C0)
         assert!((126.9..=128.0).contains(&total), "{total}");
     }
 
+    // Issue #1471: Ryzen AI 9 HX 470 with a 0.5 GiB carveout and the GTT raised
+    // to 24 GiB, plus the RADV entry the Vulkan probe adds for the same device.
+    #[test]
+    fn amd_sysfs_fixture_strix_point_igpu_gets_gtt_pool() {
+        let name = "Radeon 880M / 890M";
+        let root = sysfs_fixture("strix-point");
+        let detect = || {
+            let mut gpus = SystemSpecs::detect_amd_gpu_sysfs_info_from_root(&root, |_, _| {
+                Some(name.to_string())
+            });
+            assert_eq!(gpus[0].vram_gb, Some(0.5));
+            gpus.push(GpuInfo {
+                name: "AMD Radeon Graphics (RADV GFX1150)".to_string(),
+                vram_gb: None,
+                ..gpus[0].clone()
+            });
+            gpus
+        };
+        let cards = SystemSpecs::scan_amd_sysfs_cards(&root, |_, _| Some(name.to_string()));
+
+        let mut gpus = detect();
+        SystemSpecs::apply_amd_gtt_pool(&mut gpus, &cards, 31.49);
+        assert_eq!(gpus[0].vram_gb, Some(24.5));
+        assert!(gpus[0].unified_memory);
+        assert_eq!(gpus[0].free_vram_gb, None);
+
+        // Never more than the machine has.
+        let mut gpus = detect();
+        SystemSpecs::apply_amd_gtt_pool(&mut gpus, &cards, 16.0);
+        assert_eq!(gpus[0].vram_gb, Some(16.0));
+
+        // A discrete card has a GTT too, and keeps its own VRAM.
+        let mut gpus = detect();
+        gpus.truncate(1);
+        gpus[0].name = "Radeon RX 7600".to_string();
+        gpus[0].vram_gb = Some(8.0);
+        let mut discrete = cards.clone();
+        discrete[0].name = gpus[0].name.clone();
+        SystemSpecs::apply_amd_gtt_pool(&mut gpus, &discrete, 31.49);
+        assert_eq!(gpus[0].vram_gb, Some(8.0));
+        assert!(!gpus[0].unified_memory);
+
+        // Without a readable GTT the carveout stays, as before.
+        let mut unreadable = cards.clone();
+        unreadable[0].gtt_gb = None;
+        let mut gpus = detect();
+        SystemSpecs::apply_amd_gtt_pool(&mut gpus, &unreadable, 31.49);
+        assert_eq!(gpus[0].vram_gb, Some(0.5));
+    }
+
     // The measured scan must not fall back to the name-based VRAM estimate:
     // a 8060S without a readable carveout would otherwise "measure" 32 GB.
     #[test]
@@ -6713,6 +6830,7 @@ deviceName         = Apple M1 Max (G13C C0)
                 name: "AMD Radeon 8060S Graphics".to_string(),
                 vram_gb: None,
                 free_vram_gb: None,
+                gtt_gb: None,
                 pcie_link: None,
             }]
         );
