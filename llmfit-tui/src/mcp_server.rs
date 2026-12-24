@@ -289,9 +289,9 @@ impl LlmfitMcpServer {
 
         let config = self.calc_config.clone().unwrap_or_default();
         match estimate_model_plan_with_config(model, &request, &self.specs, &config) {
-            Ok(estimate) => {
-                Ok(serde_json::to_string_pretty(&serde_json::json!(estimate)).unwrap_or_default())
-            }
+            Ok(estimate) => serve_shared::plan_to_json(&estimate)
+                .and_then(|plan| serde_json::to_string_pretty(&plan))
+                .map_err(|e| serde_json::json!({ "error": e.to_string() }).to_string()),
             Err(e) => Err(serde_json::json!({ "error": e }).to_string()),
         }
     }
@@ -393,10 +393,11 @@ impl LlmfitMcpServer {
             None => {}
         }
         let estimate = llmfit_core::storage::estimate_storage(fits, &request).map_err(error)?;
+        let storage = serve_shared::storage_to_json(&estimate).map_err(|e| error(e.to_string()))?;
 
         let result = serde_json::json!({
             "system": serve_shared::system_json(&self.specs),
-            "storage": estimate,
+            "storage": storage,
         });
         Ok(serde_json::to_string_pretty(&result).unwrap_or_default())
     }
@@ -767,6 +768,17 @@ mod tests {
         let q8_json: Value =
             serde_json::from_str(&plan(Some("q8_0")).expect("q8_0 plan")).expect("plan JSON");
         assert_eq!(q8_json["kv_quant"], "q8_0");
+        assert_eq!(q8_json["current"]["run_mode"], "gpu");
+        assert_eq!(q8_json["current"]["run_mode_label"], "GPU");
+        let cpu_path = &q8_json["run_paths"][2];
+        assert_eq!(cpu_path["path"], "cpu_only");
+        // The verdict sits near a threshold, so accept either side of it.
+        let verdict = (&cpu_path["fit_level"], &cpu_path["fit_label"]);
+        assert!(
+            verdict == (&"marginal".into(), &"Marginal".into())
+                || verdict == (&"too_tight".into(), &"Too Tight".into()),
+            "{cpu_path}"
+        );
         let default_ram = default_json["minimum"]["ram_gb"]
             .as_f64()
             .expect("numeric default ram");
@@ -870,7 +882,9 @@ mod tests {
         let expected =
             llmfit_core::storage::estimate_storage(server.analyze_all(), &request).expect("core");
         // Parse both sides so floats take the same JSON round trip.
-        let expected_json = serde_json::to_string(&expected).expect("core JSON");
+        let expected_json = serve_shared::storage_to_json(&expected)
+            .expect("storage JSON")
+            .to_string();
         let expected: Value = serde_json::from_str(&expected_json).expect("core JSON");
         assert_eq!(json["storage"], expected);
         assert_eq!(json["storage"]["keep_requested"], 2);
