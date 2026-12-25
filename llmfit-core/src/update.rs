@@ -52,6 +52,7 @@ const HF_LIST_EXPAND: &[&str] = &[
     "safetensors",
     "gguf",
     "cardData",
+    "downloads",
 ];
 
 fn pipeline_query_limit(limit: usize, pipeline: &str) -> usize {
@@ -174,6 +175,9 @@ struct HfApiModel {
     /// Model-card metadata, including the base model for quantized repos.
     #[serde(rename = "cardData", default)]
     card_data: Option<HfCardData>,
+    /// Downloads over the last 30 days.
+    #[serde(default)]
+    downloads: Option<u64>,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -1075,6 +1079,7 @@ fn catalog_model_from_hf_with(
         kv_lora_rank: latent_attention.map(|(rank, _)| rank),
         qk_rope_head_dim: latent_attention.map(|(_, rope)| rope),
         weight_dtypes: weight_dtypes(hf.safetensors.as_ref()),
+        hf_downloads: hf.downloads,
         shared_expert_intermediate_size,
         architecture,
     };
@@ -1519,10 +1524,12 @@ mod tests {
             "pipeline_tag": "text-generation",
             "tags": ["transformers", "safetensors", "text-generation", "license:llama3.1"],
             "createdAt": "2026-07-18T16:00:00.000Z",
-            "safetensors": {"total": 8030261248}
+            "safetensors": {"total": 8030261248},
+            "downloads": 1234567
         }]"#;
         let list: Vec<HfApiModel> = serde_json::from_str(json).unwrap();
         assert!(is_accepted_pipeline(&list[0]));
+        assert_eq!(list[0].downloads, Some(1_234_567));
         assert_eq!(list[0].author.as_deref(), Some("meta-llama"));
         assert_eq!(
             list[0].created_at.as_deref(),

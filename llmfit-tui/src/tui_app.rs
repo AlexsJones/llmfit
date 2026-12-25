@@ -7689,6 +7689,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -10338,6 +10339,43 @@ mod tests {
         // Shrinking again wraps the header afresh.
         let (rows, header) = render(&mut app, 80, 30);
         assert!(header > 4 && rows.iter().any(|row| row.contains("RamaLama:")));
+    }
+
+    #[test]
+    fn downloads_show_in_the_wide_table_and_always_in_the_detail_view() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = test_app();
+        let render = |app: &mut App, width: u16| -> String {
+            let mut terminal = Terminal::new(TestBackend::new(width, 50)).expect("terminal");
+            terminal
+                .draw(|frame| crate::tui_ui::draw(frame, app))
+                .expect("frame");
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect()
+        };
+        for fit in &mut app.all_fits {
+            fit.model.hf_downloads = Some(7_654_321);
+        }
+        let wide = render(&mut app, 200);
+        assert!(wide.contains("HF DLs") && wide.contains("7.7M"), "{wide}");
+        assert!(!render(&mut app, 120).contains("HF DLs"));
+
+        app.show_detail = true;
+        let detail = render(&mut app, 120);
+        assert!(
+            detail.contains("Downloads:   7,654,321 (last 30 days)"),
+            "{detail}"
+        );
+        for fit in &mut app.all_fits {
+            fit.model.hf_downloads = None;
+        }
+        let detail = render(&mut app, 120);
+        assert!(detail.contains("Downloads:   \u{2014}"), "{detail}");
     }
 
     #[test]
