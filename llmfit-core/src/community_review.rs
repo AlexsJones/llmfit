@@ -93,11 +93,10 @@ pub fn review(new: &[Submission], earlier: &[Submission], models: &[LlmModel]) -
     for s in earlier {
         let hw = &s.payload["hardware"];
         for r in results(&s.payload) {
-            if let (Some(model), Some(tps)) = (r["model"].as_str(), r["avgTps"].as_f64()) {
-                history
-                    .entry(group_key(hw, model, &r["serving"]))
-                    .or_default()
-                    .push(tps);
+            if let (Some(model), Some(tps)) = (r["model"].as_str(), r["avgTps"].as_f64())
+                && let Some(key) = group_key(hw, model, &r["serving"])
+            {
+                history.entry(key).or_default().push(tps);
             }
         }
     }
@@ -149,8 +148,8 @@ fn review_file(
             let provider = r["provider"].as_str().unwrap_or("").to_string();
             let mut flags = Vec::new();
 
-            let earlier = history
-                .get(&group_key(hw, &model, &r["serving"]))
+            let earlier = group_key(hw, &model, &r["serving"])
+                .and_then(|key| history.get(&key))
                 .map(|runs| (median(runs), runs.len()));
             if let Some((median, n)) = earlier
                 && median > 0.0
@@ -242,9 +241,10 @@ fn printable(s: &str) -> String {
 /// Runs compare when the GPU, the GPU count and the model tag all match. The
 /// CPU stands in for a missing GPU, and joins a GPU name without a model
 /// number (`AMD GPU`, `Intel(R) Graphics`), which any number of different
-/// GPUs report. Cluster runs must also share the node layout and the way the
-/// model was split over it.
-fn group_key(hw: &Value, model: &str, serving: &Value) -> String {
+/// GPUs report. Cluster runs must also share the node layout (in any node
+/// order) and the way the model was split over it; `None` when a cluster run
+/// does not say how, since it then compares with nothing.
+fn group_key(hw: &Value, model: &str, serving: &Value) -> Option<String> {
     let cpu = hw["cpu"].as_str().unwrap_or("");
     let device = match hw["hardwareName"].as_str() {
         Some(gpu) if gpu.contains(|c: char| c.is_ascii_digit()) => gpu.to_lowercase(),
@@ -252,15 +252,27 @@ fn group_key(hw: &Value, model: &str, serving: &Value) -> String {
         None => cpu.to_lowercase(),
     };
     let cluster = &hw["cluster"];
-    format!(
-        "{device}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
+    let layout = if cluster.is_object() {
+        let mut per_node: Vec<u64> = cluster["gpusPerNode"]
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_u64)
+            .collect();
+        per_node.sort_unstable();
+        format!(
+            "{} nodes {per_node:?} TP={} PP={}",
+            cluster["nodeCount"].as_u64()?,
+            serving["tpSize"].as_u64()?,
+            serving["ppSize"].as_u64()?
+        )
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{device}\u{0}{}\u{0}{layout}\u{0}{}",
         hw["gpuCount"].as_u64().unwrap_or(0),
-        cluster["nodeCount"],
-        cluster["gpusPerNode"],
-        serving["tpSize"],
-        serving["ppSize"],
         model.to_lowercase()
-    )
+    ))
 }
 
 fn median(sorted: &[f64]) -> f64 {
@@ -544,7 +556,12 @@ pub fn render_markdown(reviews: &[FileReview]) -> String {
     }
 
     for file in reviews {
-        out.push_str(&format!("\n### `{}`\n\n{}\n\n", file.path, file.hardware));
+        // The label keeps submitted text off the start of the line, where
+        // Actions would read a name like `::warning::` as a command.
+        out.push_str(&format!(
+            "\n### `{}`\n\nHardware: {}\n\n",
+            file.path, file.hardware
+        ));
         for flag in &file.flags {
             out.push_str(&format!("> ⚠️ {flag}\n\n"));
         }
@@ -873,6 +890,30 @@ mod tests {
     }
 
     #[test]
+    fn cluster_node_order_does_not_matter() {
+        let nodes = |per_node: [u64; 2]| {
+            let mut hw = gb10_cluster(12);
+            hw["cluster"] = json!({ "nodeCount": 2, "gpusPerNode": per_node });
+            hw
+        };
+        let run = || json!([served("llama3.1:8b", 100.0, 4, 3)]);
+        let earlier = [submission("a.json", nodes([4, 8]), run())];
+        let new = [submission("b.json", nodes([8, 4]), run())];
+        assert_eq!(
+            review(&new, &earlier, &[])[0].results[0].earlier,
+            Some((100.0, 1))
+        );
+    }
+
+    #[test]
+    fn cluster_runs_without_a_serving_layout_are_not_compared() {
+        let run = || json!([run("llama3.1:8b", 100.0)]);
+        let earlier = [submission("a.json", gb10_cluster(4), run())];
+        let new = [submission("b.json", gb10_cluster(4), run())];
+        assert_eq!(review(&new, &earlier, &[])[0].results[0].earlier, None);
+    }
+
+    #[test]
     fn a_gpu_name_without_a_model_number_compares_only_on_the_same_cpu() {
         let generic = |cpu: &str| {
             json!({
@@ -931,7 +972,7 @@ mod tests {
     #[test]
     fn submitted_text_cannot_break_out_of_its_line() {
         let mut hw = rtx_3090();
-        hw["hardwareName"] = json!("RTX 3090\n::error::x");
+        hw["hardwareName"] = json!("::warning::RTX 3090\n::error::x");
         let new = [submission(
             "a.json",
             hw,
