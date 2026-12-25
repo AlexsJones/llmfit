@@ -2636,6 +2636,14 @@ impl SystemSpecs {
             if !e_nums.is_empty() && e_nums.iter().any(|n| c_nums.contains(n)) {
                 return true;
             }
+            // An APU has one integrated GPU, so an integrated entry is the
+            // same device as a RADV one that names only an APU chip.
+            if (Self::is_integrated_gpu_name(existing_name) && Self::is_unnamed_radv_igpu(&c_lower))
+                || (Self::is_integrated_gpu_name(candidate_name)
+                    && Self::is_unnamed_radv_igpu(&e_lower))
+            {
+                return true;
+            }
         }
 
         // Intel: lspci reports platform names ("Intel Arc Graphics 130V/140V
@@ -2676,6 +2684,21 @@ impl SystemSpecs {
         }
 
         false
+    }
+
+    /// True for the RADV name of an AMD integrated GPU that libdrm has no
+    /// marketing name for: "AMD Radeon Graphics (RADV GFX1150)", lowercased.
+    /// A discrete card too new for libdrm reads the same up to its chip name
+    /// ("RADV NAVI48", or "RADV GFX1201" for RDNA4 on some Mesa versions), so
+    /// those chips are left out.
+    fn is_unnamed_radv_igpu(lower: &str) -> bool {
+        lower
+            .strip_prefix("amd radeon graphics (radv ")
+            .is_some_and(|chip| {
+                !["navi", "vega", "polaris", "gfx12"]
+                    .iter()
+                    .any(|discrete| chip.starts_with(discrete))
+            })
     }
 
     /// Extract Intel Arc model tokens — a series letter (A/B/C/D) followed by
@@ -5961,6 +5984,48 @@ GPU id = 1 (Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU))
             "AMD Radeon RX 6600",
             "AMD Radeon RX 7900 XTX (RADV NAVI31)"
         ));
+    }
+
+    // Issue #1471: libdrm has no marketing name for the Ryzen AI 9 HX 470's
+    // iGPU, so RADV lists the lspci "Radeon 880M / 890M" without a model
+    // number and `llmfit doctor` counted two GPUs on a one-GPU machine.
+    #[test]
+    fn test_amd_igpu_is_not_counted_again_under_its_radv_name() {
+        let lspci = |name: &str| GpuInfo {
+            name: name.to_string(),
+            vram_gb: Some(0.5),
+            backend: GpuBackend::Vulkan,
+            count: 1,
+            unified_memory: false,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
+        };
+        let vulkan = "GPU0:\n\tdeviceName         = AMD Radeon Graphics (RADV GFX1150)\n\
+                      GPU1:\n\tdeviceName         = llvmpipe (LLVM 19.1.7, 256 bits)\n";
+        let gpus = SystemSpecs::merge_gpu_sources(
+            vec![lspci("Radeon 880M / 890M")],
+            SystemSpecs::parse_vulkan_gpus(vulkan),
+        );
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        assert_eq!(gpus[0].name, "Radeon 880M / 890M");
+        assert_eq!(gpus[0].vram_gb, Some(0.5));
+
+        // The nameless device is a card of its own when its chip is a discrete
+        // one, or when the entry already listed is a discrete card.
+        for (listed, radv) in [
+            ("Radeon 880M / 890M", "AMD Radeon Graphics (RADV NAVI48)"),
+            ("Radeon 880M / 890M", "AMD Radeon Graphics (RADV GFX1200)"),
+            ("Radeon 880M / 890M", "AMD Radeon Graphics (RADV GFX1201)"),
+            ("Radeon RX 7600", "AMD Radeon Graphics (RADV GFX1150)"),
+        ] {
+            let vulkan = format!("GPU0:\n\tdeviceName = {radv}\n");
+            let gpus = SystemSpecs::merge_gpu_sources(
+                vec![lspci(listed)],
+                SystemSpecs::parse_vulkan_gpus(&vulkan),
+            );
+            assert_eq!(gpus.len(), 2, "{gpus:?}");
+        }
     }
 
     #[test]
