@@ -33,10 +33,21 @@ fn table() -> &'static [FamilyEntry] {
     })
 }
 
-/// True when `after` completes a trailing digit in a pattern into a parameter
-/// size token (`Qwen-4B` -> `"b"`, `TeenyTinyLlama-460m` -> `"60m"`).
+/// True when `after` completes a trailing digit in a pattern into an integer or
+/// decimal parameter-size token (`Qwen-4B` -> `"b"`, `TeenyTinyLlama-460m` -> `"60m"`,
+/// `xglm-4.5B` -> `".5b"`), while leaving decimal model versions (`GLM-4.5`,
+/// `GLM-4.5-Air`, `GLM-4.5V`) untouched.
 fn is_param_size_suffix(after: &str) -> bool {
     let rest = after.trim_start_matches(|c: char| c.is_ascii_digit());
+    let rest = if let Some(frac) = rest.strip_prefix('.') {
+        let stripped = frac.trim_start_matches(|c: char| c.is_ascii_digit());
+        if stripped.len() == frac.len() {
+            return false;
+        }
+        stripped
+    } else {
+        rest
+    };
     let mut chars = rest.chars();
     matches!(chars.next(), Some('b' | 'm' | 'k'))
         && !chars.next().is_some_and(|c| c.is_ascii_alphabetic())
@@ -123,9 +134,10 @@ mod tests {
 
     #[test]
     fn test_param_size_tokens_do_not_trigger_generation_entries() {
-        // Parameter-size tokens (`-4b`, `-3b`, `-460m`) must not match
-        // generation entries (`gemma-4`, `gemma-3`, `llama-4`, `qwen3`).
+        // Integer and decimal parameter-size tokens (`-4b`, `-4.5b`, `-3b`, `-460m`)
+        // must not match generation entries (`gemma-4`, `glm-4`, `gemma-3`, `llama-4`, `qwen3`).
         assert_eq!(score("google/medgemma-4b-it", "chat"), None);
+        assert_eq!(score("facebook/xglm-4.5b", "chat"), None);
         assert_eq!(score("google/paligemma-3b-pt-224", "chat"), None);
         assert_eq!(score("nicholaskluge/teenytinyllama-460m", "chat"), None);
         assert_eq!(score("acme/tinyqwen3b-instruct", "coding"), None);
@@ -149,9 +161,12 @@ mod tests {
         ));
         assert!(!matches_family_pattern("acme/llama-3.30-8b", "llama-3.3"));
 
-        // Legitimate alphabetic sub-variants still match their parent family.
+        // Legitimate alphabetic and decimal-versioned sub-variants still match their parent family.
         assert!(score("google/gemma-3n-e4b-it", "chat").is_some());
         assert!(score("thox-ai/thoxmini-phi4mini", "reasoning").is_some());
         assert!(score("internlm/caprl-qwen3vl-2b", "chat").is_some());
+        assert!(score("zai-org/glm-4.5", "chat").is_some());
+        assert!(score("zai-org/glm-4.5-air", "chat").is_some());
+        assert!(score("zai-org/glm-4.5v", "chat").is_some());
     }
 }
