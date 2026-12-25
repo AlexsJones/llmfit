@@ -33,6 +33,39 @@ fn table() -> &'static [FamilyEntry] {
     })
 }
 
+/// True when `after` completes a trailing digit in a pattern into a parameter
+/// size token (`Qwen-4B` -> `"b"`, `TeenyTinyLlama-460m` -> `"60m"`).
+fn is_param_size_suffix(after: &str) -> bool {
+    let rest = after.trim_start_matches(|c: char| c.is_ascii_digit());
+    let mut chars = rest.chars();
+    matches!(chars.next(), Some('b' | 'm' | 'k'))
+        && !chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+}
+
+/// True when `name_lower` contains `pattern` without mistaking a parameter-size
+/// token (`CyberSecQwen-4B`, `medgemma-4b-it`, `paligemma-3b`, `TeenyTinyLlama-460m`)
+/// or a longer dotted minor version (`Qwen3.81` vs `qwen3.8`) for a family match.
+/// Alphabetic sub-variants (`Qwen3VL`, `Phi4Mini`, `Gemma4NPC`, `gemma-3n`) remain matched.
+fn matches_family_pattern(name_lower: &str, pattern: &str) -> bool {
+    let ends_with_digit = pattern.ends_with(|c: char| c.is_ascii_digit());
+    let has_minor_sep = pattern.contains('.') || pattern.contains('_');
+    let mut rest = name_lower;
+    while let Some(idx) = rest.find(pattern) {
+        let after = &rest[idx + pattern.len()..];
+        rest = after;
+        if ends_with_digit {
+            if is_param_size_suffix(after) {
+                continue;
+            }
+            if has_minor_sep && after.starts_with(|c: char| c.is_ascii_digit()) {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
 /// Benchmark score for a model on a task (`"coding"`, `"reasoning"`,
 /// `"chat"`), or `None` if no family entry matches.
 ///
@@ -42,7 +75,7 @@ pub fn score(name_lower: &str, task: &str) -> Option<f64> {
     let mut best: Option<(usize, f64)> = None;
     for entry in table() {
         for pattern in &entry.patterns {
-            if name_lower.contains(pattern.as_str())
+            if matches_family_pattern(name_lower, pattern.as_str())
                 && let Some(s) = entry.scores.get(task)
                 && best.is_none_or(|(len, _)| pattern.len() > len)
             {
@@ -86,5 +119,39 @@ mod tests {
         let starcoder_chat = score("bigcode/starcoder2-15b", "chat").unwrap();
         let llama_chat = score("meta-llama/llama-3.3-70b", "chat").unwrap();
         assert!(llama_chat > starcoder_chat);
+    }
+
+    #[test]
+    fn test_param_size_tokens_do_not_trigger_generation_entries() {
+        // Parameter-size tokens (`-4b`, `-3b`, `-460m`) must not match
+        // generation entries (`gemma-4`, `gemma-3`, `llama-4`, `qwen3`).
+        assert_eq!(score("google/medgemma-4b-it", "chat"), None);
+        assert_eq!(score("google/paligemma-3b-pt-224", "chat"), None);
+        assert_eq!(score("nicholaskluge/teenytinyllama-460m", "chat"), None);
+        assert_eq!(score("acme/tinyqwen3b-instruct", "coding"), None);
+
+        // Direct matcher checks for hyphenated/underscored/dotted patterns.
+        assert!(!matches_family_pattern(
+            "athena129/cybersecqwen-4b",
+            "qwen-4"
+        ));
+        assert!(!matches_family_pattern(
+            "fritzstack/hitop-qwen4b-mlx-q4",
+            "qwen4"
+        ));
+        assert!(!matches_family_pattern(
+            "heaaaaa/story_generation_qwen3_8b_rl",
+            "qwen3_8"
+        ));
+        assert!(!matches_family_pattern(
+            "vince62s/qwen3.81-27b-nvfp4",
+            "qwen3.8"
+        ));
+        assert!(!matches_family_pattern("acme/llama-3.30-8b", "llama-3.3"));
+
+        // Legitimate alphabetic sub-variants still match their parent family.
+        assert!(score("google/gemma-3n-e4b-it", "chat").is_some());
+        assert!(score("thox-ai/thoxmini-phi4mini", "reasoning").is_some());
+        assert!(score("internlm/caprl-qwen3vl-2b", "chat").is_some());
     }
 }
