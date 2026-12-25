@@ -31,7 +31,7 @@ pub const CLUSTER_CONFIG_VERSION: u32 = 1;
 /// Serde helpers for `Option<GpuBackend>` using lowercase string representation.
 ///
 /// Accepted values: `"cuda"`, `"metal"`, `"rocm"`, `"vulkan"`, `"sycl"`,
-/// `"cpu_arm"`, `"cpu_x86"`, `"ascend"`.
+/// `"cpu_arm"`, `"cpu_x86"`, `"ascend"`, `"hailo"`.
 ///
 /// Omit the field (or leave it out of the TOML) to let llmfit auto-detect; a
 /// warning will be emitted when the backend cannot be determined unambiguously.
@@ -50,6 +50,7 @@ mod gpu_backend_opt {
             GpuBackend::CpuArm => "cpu_arm",
             GpuBackend::CpuX86 => "cpu_x86",
             GpuBackend::Ascend => "ascend",
+            GpuBackend::Hailo => "hailo",
         }
     }
 
@@ -73,10 +74,11 @@ mod gpu_backend_opt {
                 "cpu_arm" | "arm" => GpuBackend::CpuArm,
                 "cpu_x86" | "x86" | "cpu" => GpuBackend::CpuX86,
                 "ascend" => GpuBackend::Ascend,
+                "hailo" => GpuBackend::Hailo,
                 other => {
                     return Err(serde::de::Error::custom(format!(
                         "unknown GPU backend '{}'; expected one of: \
-                         cuda, metal, rocm, vulkan, sycl, cpu_arm, cpu_x86, ascend",
+                         cuda, metal, rocm, vulkan, sycl, cpu_arm, cpu_x86, ascend, hailo",
                         other
                     )));
                 }
@@ -1496,6 +1498,25 @@ mod tests {
         assert_eq!(
             loaded.nodes[1].backend, None,
             "node without backend should deserialize as None"
+        );
+    }
+
+    /// The Hailo NPU backend must be accepted in `cluster.toml` and survive
+    /// a round trip (issue #154).
+    #[test]
+    fn test_backend_hailo_roundtrip() {
+        let mut cluster = make_test_cluster();
+        cluster.nodes[0].backend = Some(GpuBackend::Hailo);
+        let toml_str = toml::to_string_pretty(&cluster).unwrap();
+        assert!(
+            toml_str.contains("hailo"),
+            "serialized TOML should name the hailo backend"
+        );
+        let loaded: ClusterConfig = toml::from_str(&toml_str).unwrap();
+        assert_eq!(
+            loaded.nodes[0].backend,
+            Some(GpuBackend::Hailo),
+            "Hailo backend should survive TOML roundtrip"
         );
     }
 

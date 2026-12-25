@@ -3091,6 +3091,11 @@ fn estimate_tps_with_bandwidth(
         (GpuBackend::CpuArm, _) => 90.0,
         (GpuBackend::CpuX86, _) => 70.0,
         (GpuBackend::Ascend, _) => 390.0,
+        // Uncalibrated placeholder: no runtime in llmfit serves Hailo yet,
+        // so an estimate for a Hailo-only system (reachable through a
+        // --memory override) should not promise more than the CPU path it
+        // would actually run on.
+        (GpuBackend::Hailo, _) => 90.0,
     };
 
     let mut base = k / params;
