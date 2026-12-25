@@ -6,7 +6,8 @@
 //! them with. This module supplies that comparison for every result:
 //!
 //! - **Earlier runs**: the median of runs already in the repo on the same
-//!   hardware (GPU name and count) for the same model tag.
+//!   hardware (GPU name and count, and for a cluster its layout) for the same
+//!   model tag.
 //! - **Speed ceiling**: generating a token reads every active weight once, so
 //!   tok/s cannot exceed memory bandwidth divided by the bytes read per token.
 //!   A result above it was run on faster hardware than it names, or measured
@@ -92,8 +93,10 @@ pub fn review(new: &[Submission], earlier: &[Submission], models: &[LlmModel]) -
     for s in earlier {
         let hw = &s.payload["hardware"];
         for r in results(&s.payload) {
-            if let (Some(model), Some(tps)) = (r["model"].as_str(), r["avgTps"].as_f64()) {
-                history.entry(group_key(hw, model)).or_default().push(tps);
+            if let (Some(model), Some(tps)) = (r["model"].as_str(), r["avgTps"].as_f64())
+                && let Some(key) = group_key(hw, model, &r["serving"])
+            {
+                history.entry(key).or_default().push(tps);
             }
         }
     }
@@ -125,11 +128,18 @@ fn review_file(
     }
 
     // Single-stream decode reads weights from VRAM (or the unified pool).
-    // Tensor parallelism can spread that read over every card, so count them
-    // all: the ceiling only has to be an upper bound.
+    // Tensor parallelism can spread that read over every memory pool, so
+    // count them all: the ceiling only has to be an upper bound. A discrete
+    // card is its own pool; a unified machine has one however many GPUs it
+    // reports, and a cluster of them has one per node.
+    let pools = if unified {
+        hw["cluster"]["nodeCount"].as_u64().unwrap_or(1).max(1)
+    } else {
+        gpu_count
+    };
     let bandwidth = gpu_name
         .and_then(crate::hardware::gpu_memory_bandwidth_gbps)
-        .map(|bw| if unified { bw } else { bw * gpu_count as f64 });
+        .map(|bw| bw * pools as f64);
 
     let results = results(&s.payload)
         .filter_map(|r| {
@@ -138,14 +148,14 @@ fn review_file(
             let provider = r["provider"].as_str().unwrap_or("").to_string();
             let mut flags = Vec::new();
 
-            let earlier = history
-                .get(&group_key(hw, &model))
+            let earlier = group_key(hw, &model, &r["serving"])
+                .and_then(|key| history.get(&key))
                 .map(|runs| (median(runs), runs.len()));
             if let Some((median, n)) = earlier
                 && median > 0.0
             {
                 let ratio = avg_tps / median;
-                if !(1.0 / BASELINE_RATIO..=BASELINE_RATIO).contains(&ratio) {
+                if !near_baseline(ratio) {
                     let runs = if n == 1 { "run" } else { "runs" };
                     flags.push(format!(
                         "{avg_tps:.1} tok/s is {} the median of {n} earlier {runs} \
@@ -166,10 +176,11 @@ fn review_file(
             if let Some(c) = &ceiling
                 && avg_tps > c.tps * CEILING_SLACK
             {
-                // Earlier runs that agree point at the model, not this
-                // submission: it reads fewer bytes than its tag suggests.
+                // Earlier runs that are above the ceiling too point at the
+                // model, not this submission: it reads fewer bytes than its
+                // tag suggests.
                 let why = match earlier {
-                    Some((median, n)) if avg_tps / median <= BASELINE_RATIO => {
+                    Some((median, n)) if median > c.tps && near_baseline(avg_tps / median) => {
                         let runs = if n == 1 { "run agrees" } else { "runs agree" };
                         format!(
                             "{n} earlier {runs}, so the model probably reads less per token \
@@ -186,8 +197,8 @@ fn review_file(
             }
 
             Some(ResultReview {
-                model,
-                provider,
+                model: printable(&model),
+                provider: printable(&provider),
                 avg_tps,
                 earlier,
                 ceiling,
@@ -208,19 +219,60 @@ fn results(payload: &Value) -> impl Iterator<Item = &Value> {
     payload["results"].as_array().into_iter().flatten()
 }
 
-/// Runs compare when the GPU (or, without one, the CPU), the GPU count and
-/// the model tag all match.
-fn group_key(hw: &Value, model: &str) -> String {
-    let device = hw["hardwareName"]
-        .as_str()
-        .or_else(|| hw["cpu"].as_str())
-        .unwrap_or("")
-        .to_lowercase();
-    format!(
-        "{device}\u{0}{}\u{0}{}",
+/// Whether a result is within [`BASELINE_RATIO`] of the earlier median,
+/// either way.
+fn near_baseline(ratio: f64) -> bool {
+    (1.0 / BASELINE_RATIO..=BASELINE_RATIO).contains(&ratio)
+}
+
+/// Submitted text made safe to print on one line inside a Markdown code span.
+/// A line break in a model tag would otherwise break the table, or start a
+/// log line that GitHub Actions reads as a workflow command.
+fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '`' => '\'',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+/// Runs compare when the GPU, the GPU count and the model tag all match. The
+/// CPU stands in for a missing GPU, and joins a GPU name without a model
+/// number (`AMD GPU`, `Intel(R) Graphics`), which any number of different
+/// GPUs report. Cluster runs must also share the node layout (in any node
+/// order) and the way the model was split over it; `None` when a cluster run
+/// does not say how, since it then compares with nothing.
+fn group_key(hw: &Value, model: &str, serving: &Value) -> Option<String> {
+    let cpu = hw["cpu"].as_str().unwrap_or("");
+    let device = match hw["hardwareName"].as_str() {
+        Some(gpu) if gpu.contains(|c: char| c.is_ascii_digit()) => gpu.to_lowercase(),
+        Some(gpu) => format!("{gpu}\u{0}{cpu}").to_lowercase(),
+        None => cpu.to_lowercase(),
+    };
+    let cluster = &hw["cluster"];
+    let layout = if cluster.is_object() {
+        let mut per_node: Vec<u64> = cluster["gpusPerNode"]
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_u64)
+            .collect();
+        per_node.sort_unstable();
+        format!(
+            "{} nodes {per_node:?} TP={} PP={}",
+            cluster["nodeCount"].as_u64()?,
+            serving["tpSize"].as_u64()?,
+            serving["ppSize"].as_u64()?
+        )
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{device}\u{0}{}\u{0}{layout}\u{0}{}",
         hw["gpuCount"].as_u64().unwrap_or(0),
         model.to_lowercase()
-    )
+    ))
 }
 
 fn median(sorted: &[f64]) -> f64 {
@@ -243,8 +295,11 @@ fn ratio_label(ratio: f64) -> String {
 fn hardware_label(hw: &Value) -> String {
     let name = hw["hardwareName"]
         .as_str()
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("{} (CPU only)", hw["cpu"].as_str().unwrap_or("unknown CPU")));
+        .map(printable)
+        .unwrap_or_else(|| {
+            let cpu = hw["cpu"].as_str().unwrap_or("unknown CPU");
+            format!("{} (CPU only)", printable(cpu))
+        });
     let count = hw["gpuCount"].as_u64().unwrap_or(0);
     let count = if count > 1 {
         format!(" ×{count}")
@@ -265,7 +320,7 @@ fn vram_flag(hw: &Value) -> Option<String> {
     if hw["unifiedMemory"].as_bool().unwrap_or(false) {
         return None;
     }
-    let name = hw["hardwareName"].as_str()?;
+    let name = printable(hw["hardwareName"].as_str()?);
     let total = hw["vramGb"].as_f64()?;
     let count = hw["gpuCount"].as_u64().unwrap_or(1).max(1);
     let per_card = total / count as f64;
@@ -276,7 +331,7 @@ fn vram_flag(hw: &Value) -> Option<String> {
     }
     // Only cards the VRAM table knows by name: a per-family guess is no
     // basis for a flag.
-    let usual = crate::hardware::known_vram_from_name(name)?;
+    let usual = crate::hardware::known_vram_from_name(&name)?;
     if usual > 0.0 && ((per_card - usual) / usual).abs() > VRAM_TOLERANCE {
         let cards = if count > 1 {
             format!(" ({total:.1} GB over {count} GPUs)")
@@ -296,17 +351,22 @@ fn vram_flag(hw: &Value) -> Option<String> {
 /// The size comes from the tag (`llama3.1:8b`, `qwen3:30b-a3b`, `e4b`); a tag
 /// without one (`mistral:latest`) gets no ceiling, since an alias can stand
 /// for any size. A tag often hides that a model is a mixture of experts
-/// (`qwen3.6:35b` is 35B-A3B), so when any catalog model of the same family
-/// and size is a MoE, its active size is used. The ceiling only has to be an
-/// upper bound, so every ambiguity resolves to the smaller size. `None` for
+/// (`qwen3.6:35b` is 35B-A3B), so when most catalog models of the same family
+/// and size are MoE, their active size is used. A tag that states its active
+/// size (`30b-a3b`) is taken at its word. `None` for
 /// speculative-decoding tags, which can rightly beat single-stream
 /// generation.
 fn gb_per_token(tag: &str, models: &[LlmModel]) -> Option<f64> {
     if is_speculative(tag) {
         return None;
     }
-    let size_b = tag_active_params_b(tag)?;
-    let active_b = family_moe_active_b(tag, size_b, models).map_or(size_b, |a| a.min(size_b));
+    let active_b = match active_suffix_b(tag) {
+        Some(active) => active,
+        None => {
+            let size_b = tag_size_b(tag)?;
+            family_moe_active_b(tag, size_b, models).map_or(size_b, |a| a.min(size_b))
+        }
+    };
     (active_b > 0.0).then(|| active_b * bytes_per_weight(tag))
 }
 
@@ -392,7 +452,7 @@ fn family_words(tag: &str) -> Vec<String> {
     last.split([':', '_', '-', ' '])
         .filter(|w| w.chars().any(|c| c.is_ascii_alphabetic()))
         .filter(|w| !size.is_match(w) && !NOISE.contains(w))
-        .filter(|w| bytes_per_weight(w) == DEFAULT_BYTES_PER_WEIGHT)
+        .filter(|w| quant_bytes_per_weight(w).is_none())
         .map(squash)
         .filter(|w| w.len() >= 3)
         .collect()
@@ -412,7 +472,8 @@ fn size_regex() -> &'static Regex {
     })
 }
 
-/// Every size written in a model name: `Qwen3.6-35B-A3B` → 35, 3.
+/// Every total size written in a model name: `Qwen3.6-35B-A3B` → 35. The
+/// active size is [`active_suffix_b`]'s.
 fn name_sizes_b(name: &str) -> impl Iterator<Item = f64> {
     let lower = name.to_lowercase();
     size_regex()
@@ -433,21 +494,24 @@ fn active_suffix_b(name: &str) -> Option<f64> {
         .and_then(|c| c[1].parse().ok())
 }
 
-/// Active size written in the tag itself: `qwen3:30b-a3b` → 3,
+/// Size written in the tag, the smallest when it writes several:
 /// `llama3.1:8b` → 8, `Qwen2.5-0.5B-Instruct` → 0.5, `gemma4:e4b` → 4.
-fn tag_active_params_b(tag: &str) -> Option<f64> {
-    active_suffix_b(tag).or_else(|| {
-        name_sizes_b(tag)
-            .filter(|s| *s > 0.0)
-            .min_by(|a, b| a.partial_cmp(b).expect("sizes are finite"))
-    })
+fn tag_size_b(tag: &str) -> Option<f64> {
+    name_sizes_b(tag)
+        .filter(|s| *s > 0.0)
+        .min_by(|a, b| a.partial_cmp(b).expect("sizes are finite"))
 }
 
 /// Bytes per weight from the quantization a tag names, else 4-bit.
 fn bytes_per_weight(tag: &str) -> f64 {
+    quant_bytes_per_weight(tag).unwrap_or(DEFAULT_BYTES_PER_WEIGHT)
+}
+
+/// Bytes per weight of the quantization a tag names, if it names one.
+fn quant_bytes_per_weight(tag: &str) -> Option<f64> {
     let lower = tag.to_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
-    if has(&["iq1", "tq1", "1bit", "1.58bit", "bitnet"]) {
+    let bytes = if has(&["iq1", "tq1", "1bit", "1.58bit", "bitnet"]) {
         0.2
     } else if has(&["q2", "iq2", "2bit", "tq2"]) {
         0.25
@@ -466,8 +530,9 @@ fn bytes_per_weight(tag: &str) -> f64 {
     } else if has(&["fp16", "f16", "bf16"]) {
         2.0
     } else {
-        DEFAULT_BYTES_PER_WEIGHT
-    }
+        return None;
+    };
+    Some(bytes)
 }
 
 /// The review as Markdown, for a CI job summary or a PR comment.
@@ -491,7 +556,12 @@ pub fn render_markdown(reviews: &[FileReview]) -> String {
     }
 
     for file in reviews {
-        out.push_str(&format!("\n### `{}`\n\n{}\n\n", file.path, file.hardware));
+        // The label keeps submitted text off the start of the line, where
+        // Actions would read a name like `::warning::` as a command.
+        out.push_str(&format!(
+            "\n### `{}`\n\nHardware: {}\n\n",
+            file.path, file.hardware
+        ));
         for flag in &file.flags {
             out.push_str(&format!("> ⚠️ {flag}\n\n"));
         }
@@ -628,11 +698,11 @@ mod tests {
 
     #[test]
     fn moe_tags_are_sized_by_their_active_parameters() {
-        assert_eq!(tag_active_params_b("qwen3:30b-a3b"), Some(3.0));
-        assert_eq!(tag_active_params_b("llama3.1:8b"), Some(8.0));
-        assert_eq!(tag_active_params_b("Qwen2.5-0.5B-Instruct-GGUF"), Some(0.5));
-        assert_eq!(tag_active_params_b("gemma4:e4b"), Some(4.0));
-        assert_eq!(tag_active_params_b("mistral:latest"), None);
+        assert_eq!(gb_per_token("qwen3:30b-a3b", &[]), Some(1.5));
+        assert_eq!(tag_size_b("llama3.1:8b"), Some(8.0));
+        assert_eq!(tag_size_b("Qwen2.5-0.5B-Instruct-GGUF"), Some(0.5));
+        assert_eq!(tag_size_b("gemma4:e4b"), Some(4.0));
+        assert_eq!(tag_size_b("mistral:latest"), None);
     }
 
     #[test]
@@ -733,6 +803,204 @@ mod tests {
         assert_eq!(gb_per_token("deepseek-r1:latest", &[]), None);
         assert_eq!(gb_per_token("qwen3.6:27b-mtp-q8_0", &[]), None);
         assert_eq!(gb_per_token("Qwen3.6-35B-A3B-DFlash", &[]), None);
+    }
+
+    #[test]
+    fn a_stated_active_size_is_not_shrunk_by_the_catalog() {
+        // The catalog has a smaller MoE of the family whose total size equals
+        // the tag's active size.
+        let catalog = [catalog_model("x/Mellum2-2.5B-A0.5B", "2.5B", None)];
+        assert_eq!(
+            gb_per_token("Mellum2-12B-A2.5B-Instruct-Q4_K_M.gguf", &catalog),
+            Some(1.25)
+        );
+    }
+
+    #[test]
+    fn a_quantization_is_not_a_family_word() {
+        let catalog = [catalog_model("x/LFM2-8B-A1B-4bit", "8B", None)];
+        assert_eq!(
+            gb_per_token("Apertus-8B-Instruct-2509-4bit", &catalog),
+            Some(4.0)
+        );
+    }
+
+    /// `nodes` DGX Sparks, one GPU each.
+    fn gb10_cluster(nodes: u64) -> Value {
+        json!({
+            "cpu": "Cortex-X925", "hardwareName": "NVIDIA GB10",
+            "gpuCount": nodes, "unifiedMemory": true, "vramGb": 121.0 * nodes as f64,
+            "cluster": { "nodeCount": nodes, "gpusPerNode": vec![1; nodes as usize] }
+        })
+    }
+
+    fn served(model: &str, tps: f64, tp: u64, pp: u64) -> Value {
+        let mut r = run(model, tps);
+        r["serving"] = json!({ "tpSize": tp, "ppSize": pp, "layoutSource": "declared" });
+        r
+    }
+
+    #[test]
+    fn a_unified_cluster_has_one_memory_pool_per_node() {
+        let mut two_gpus_one_pool = gb10_cluster(1);
+        two_gpus_one_pool["gpuCount"] = json!(2);
+        two_gpus_one_pool["cluster"] = Value::Null;
+        let new = [
+            submission("a.json", gb10_cluster(4), json!([run("llama3.1:8b", 1.0)])),
+            submission(
+                "b.json",
+                two_gpus_one_pool,
+                json!([run("llama3.1:8b", 1.0)]),
+            ),
+        ];
+        let bandwidths: Vec<f64> = review(&new, &[], &[])
+            .iter()
+            .map(|f| f.results[0].ceiling.as_ref().expect("known").bandwidth_gbps)
+            .collect();
+        assert_eq!(bandwidths, [4.0 * 273.0, 273.0]);
+    }
+
+    #[test]
+    fn cluster_runs_compare_only_within_the_same_layout() {
+        let mut two_per_node = gb10_cluster(4);
+        two_per_node["cluster"] = json!({ "nodeCount": 2, "gpusPerNode": [2, 2] });
+        let earlier = [
+            submission(
+                "a.json",
+                gb10_cluster(4),
+                json!([served("llama3.1:8b", 100.0, 4, 1)]),
+            ),
+            submission(
+                "b.json",
+                two_per_node,
+                json!([served("llama3.1:8b", 50.0, 4, 1)]),
+            ),
+        ];
+        let new = [submission(
+            "c.json",
+            gb10_cluster(4),
+            json!([
+                served("llama3.1:8b", 90.0, 4, 1),
+                served("llama3.1:8b", 20.0, 1, 4)
+            ]),
+        )];
+        let rows = &review(&new, &earlier, &[])[0].results;
+        assert_eq!(rows[0].earlier, Some((100.0, 1)));
+        assert_eq!(rows[1].earlier, None);
+    }
+
+    #[test]
+    fn cluster_node_order_does_not_matter() {
+        let nodes = |per_node: [u64; 2]| {
+            let mut hw = gb10_cluster(12);
+            hw["cluster"] = json!({ "nodeCount": 2, "gpusPerNode": per_node });
+            hw
+        };
+        let run = || json!([served("llama3.1:8b", 100.0, 4, 3)]);
+        let earlier = [submission("a.json", nodes([4, 8]), run())];
+        let new = [submission("b.json", nodes([8, 4]), run())];
+        assert_eq!(
+            review(&new, &earlier, &[])[0].results[0].earlier,
+            Some((100.0, 1))
+        );
+    }
+
+    #[test]
+    fn cluster_runs_without_a_serving_layout_are_not_compared() {
+        let run = || json!([run("llama3.1:8b", 100.0)]);
+        let earlier = [submission("a.json", gb10_cluster(4), run())];
+        let new = [submission("b.json", gb10_cluster(4), run())];
+        assert_eq!(review(&new, &earlier, &[])[0].results[0].earlier, None);
+    }
+
+    #[test]
+    fn a_gpu_name_without_a_model_number_compares_only_on_the_same_cpu() {
+        let generic = |cpu: &str| {
+            json!({
+                "cpu": cpu, "hardwareName": "AMD GPU",
+                "gpuCount": 1, "unifiedMemory": false, "vramGb": 8.0
+            })
+        };
+        let earlier = [submission(
+            "a.json",
+            generic("Ryzen 5 3600"),
+            json!([run("llama3.1:8b", 10.0)]),
+        )];
+        let new = [
+            submission(
+                "b.json",
+                generic("Ryzen 5 3600"),
+                json!([run("llama3.1:8b", 10.0)]),
+            ),
+            submission(
+                "c.json",
+                generic("Ryzen 9 9950X"),
+                json!([run("llama3.1:8b", 90.0)]),
+            ),
+        ];
+        let reviews = review(&new, &earlier, &[]);
+        assert_eq!(reviews[0].results[0].earlier, Some((10.0, 1)));
+        assert_eq!(reviews[1].results[0].earlier, None);
+    }
+
+    #[test]
+    fn earlier_runs_agree_only_when_they_are_near_and_above_the_ceiling_too() {
+        // The ceiling here is 234 tok/s.
+        let over_ceiling = |earlier_tps: f64, tps: f64| {
+            let earlier = [submission(
+                "a.json",
+                rtx_3090(),
+                json!([run("llama3.1:8b", earlier_tps)]),
+            )];
+            let new = [submission(
+                "b.json",
+                rtx_3090(),
+                json!([run("llama3.1:8b", tps)]),
+            )];
+            review(&new, &earlier, &[])[0].results[0]
+                .flags
+                .iter()
+                .find(|f| f.contains("above the 234 tok/s"))
+                .expect("above the ceiling")
+                .clone()
+        };
+        assert!(over_ceiling(390.0, 400.0).contains("1 earlier run agrees"));
+        assert!(!over_ceiling(2000.0, 400.0).contains("agree"));
+        assert!(!over_ceiling(210.0, 400.0).contains("agree"));
+    }
+
+    #[test]
+    fn submitted_text_cannot_break_out_of_its_line() {
+        let mut hw = rtx_3090();
+        hw["hardwareName"] = json!("::warning::RTX 3090\n::error::x");
+        let new = [submission(
+            "a.json",
+            hw,
+            json!([run("llama3.1:8b`\n::error::y", 1.0)]),
+        )];
+        let md = render_markdown(&review(&new, &[], &[]));
+        assert!(!md.lines().any(|l| l.starts_with("::")), "{md}");
+        assert!(md.contains("| `llama3.1:8b' ::error::y` |"), "{md}");
+    }
+
+    #[test]
+    fn usual_vram_covers_only_cards_with_one() {
+        let card = |name: &str, vram: f64| {
+            json!({
+                "cpu": "x", "hardwareName": name,
+                "gpuCount": 1, "unifiedMemory": false, "vramGb": vram
+            })
+        };
+        for (name, vram) in [
+            ("AMD Radeon RX 9070", 15.92),
+            ("NVIDIA GeForce RTX 4070 Ti SUPER", 15.99),
+            ("AMD Radeon PRO W7900", 47.98),
+            ("NVIDIA RTX A1000", 8.0),
+            // An integrated GPU's carve-out is a firmware setting.
+            ("AMD Radeon 890M Graphics", 4.0),
+        ] {
+            assert_eq!(vram_flag(&card(name, vram)), None, "{name}");
+        }
     }
 
     #[test]

@@ -62,7 +62,8 @@ A second job, **Compare with earlier runs**, puts each new result next to
 what the repo already knows and flags anything a reviewer should look at:
 
 - a result more than 2× away from the median of earlier runs on the same
-  hardware (GPU name and count) for the same model tag;
+  hardware (GPU name and count, and for a cluster its node and serving
+  layout) for the same model tag;
 - a result faster than the hardware's memory bandwidth allows: generating a
   token reads every active weight once, so tok/s cannot exceed bandwidth ÷
   GB read per token;

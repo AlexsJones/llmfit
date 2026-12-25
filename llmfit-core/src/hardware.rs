@@ -3891,7 +3891,7 @@ pub fn gpu_memory_bandwidth_gbps(name: &str) -> Option<f64> {
         return Some(448.0);
     }
     if lower.contains("5060") {
-        return Some(256.0);
+        return Some(448.0);
     }
 
     // RTX 40 series (Ada Lovelace)
@@ -4014,6 +4014,11 @@ pub fn gpu_memory_bandwidth_gbps(name: &str) -> Option<f64> {
     if lower.contains("h200") {
         return Some(4800.0);
     }
+    // The RTX A1000 is a small workstation card, not the A100 or A10 its name
+    // contains.
+    if lower.contains("a1000") {
+        return None;
+    }
     if lower.contains("a100 sxm") {
         return Some(2039.0);
     }
@@ -4070,10 +4075,10 @@ pub fn gpu_memory_bandwidth_gbps(name: &str) -> Option<f64> {
     // ── AMD Discrete (RDNA) ────────────────────────────────────────
     // RX 9000 series (RDNA 4)
     if lower.contains("9070 xt") {
-        return Some(624.0);
+        return Some(640.0);
     }
     if lower.contains("9070") {
-        return Some(488.0);
+        return Some(640.0);
     }
 
     // RX 7000 series (RDNA 3)
@@ -4442,12 +4447,18 @@ fn is_nvidia_unified_memory_gpu(name: &str) -> bool {
 /// Fallback VRAM estimation from GPU model name.
 /// Used when nvidia-smi or other tools report 0 VRAM.
 fn estimate_vram_from_name(name: &str) -> f64 {
-    known_vram_from_name(name).unwrap_or_else(|| estimate_vram_generic(&name.to_lowercase()))
+    let lower = name.to_lowercase();
+    if is_mobile_gpu_name(&lower) {
+        return estimate_vram_generic(&lower);
+    }
+    known_vram_from_name(name)
+        .or_else(|| estimate_vram_amd_apu(&lower))
+        .unwrap_or_else(|| estimate_vram_generic(&lower))
 }
 
 /// VRAM of a card the name table recognizes, per card. `None` for mobile
-/// parts and for names the table does not know, where
-/// [`estimate_vram_from_name`] falls back to a per-family guess.
+/// parts, integrated GPUs and names the table does not know, where
+/// [`estimate_vram_from_name`] falls back to a guess.
 pub(crate) fn known_vram_from_name(name: &str) -> Option<f64> {
     let lower = name.to_lowercase();
     // Same trap as in `gpu_memory_bandwidth_gbps`: the table below is keyed
@@ -4483,6 +4494,9 @@ pub(crate) fn known_vram_from_name(name: &str) -> Option<f64> {
     if lower.contains("4080") {
         return Some(16.0);
     }
+    if lower.contains("4070 ti super") {
+        return Some(16.0);
+    }
     if lower.contains("4070 ti") {
         return Some(12.0);
     }
@@ -4513,6 +4527,11 @@ pub(crate) fn known_vram_from_name(name: &str) -> Option<f64> {
     }
     if lower.contains("3060") {
         return Some(12.0);
+    }
+    // The RTX A1000 is a small workstation card, not the A100 or A10 its name
+    // contains.
+    if lower.contains("a1000") {
+        return None;
     }
     // Data center / professional
     if lower.contains("h100") {
@@ -4569,13 +4588,20 @@ pub(crate) fn known_vram_from_name(name: &str) -> Option<f64> {
         return Some(16.0);
     }
     if lower.contains("9070") {
-        return Some(12.0);
+        return Some(16.0);
     }
     if lower.contains("9060 xt") {
         return Some(16.0);
     }
     if lower.contains("9060") {
         return Some(8.0);
+    }
+    // AMD Radeon PRO W series. Before the RX cards, whose numbers they share.
+    if lower.contains("w7900") {
+        return Some(48.0);
+    }
+    if lower.contains("w7800") || lower.contains("w6800") {
+        return Some(32.0);
     }
     // AMD RX 7000 series
     if lower.contains("7900 xtx") {
@@ -4631,6 +4657,13 @@ pub(crate) fn known_vram_from_name(name: &str) -> Option<f64> {
     if lower.contains("5500") {
         return Some(4.0);
     }
+
+    None
+}
+
+/// VRAM guess for an integrated AMD GPU. Its real carve-out is a firmware
+/// setting, so unlike [`known_vram_from_name`] this is no fact about the part.
+fn estimate_vram_amd_apu(lower: &str) -> Option<f64> {
     // AMD Radeon 8000 series (Ryzen AI MAX / Strix Halo integrated)
     // These are unified memory APUs; VRAM = system RAM in practice,
     // but this fallback gives a reasonable discrete estimate for name-only detection.
@@ -6994,7 +7027,7 @@ deviceName         = Apple M1 Max (G13C C0)
         );
         assert_eq!(
             super::gpu_memory_bandwidth_gbps("NVIDIA GeForce RTX 5060"),
-            Some(256.0)
+            Some(448.0)
         );
     }
 
@@ -7070,6 +7103,20 @@ deviceName         = Apple M1 Max (G13C C0)
             super::estimate_vram_from_name("NVIDIA GeForce RTX 4090"),
             24.0
         );
+    }
+
+    #[test]
+    fn the_rtx_a1000_is_not_read_as_an_a100() {
+        let name = "NVIDIA RTX A1000";
+        assert_eq!(super::gpu_memory_bandwidth_gbps(name), None);
+        assert_eq!(super::estimate_vram_from_name(name), 8.0);
+    }
+
+    #[test]
+    fn integrated_amd_gpus_keep_their_vram_guess() {
+        let name = "AMD Radeon 890M Graphics";
+        assert_eq!(super::known_vram_from_name(name), None);
+        assert_eq!(super::estimate_vram_from_name(name), 16.0);
     }
 
     // ── bandwidth: AMD RX 6000 series ────────────────────────────────
@@ -7189,11 +7236,11 @@ deviceName         = Apple M1 Max (G13C C0)
     fn test_bandwidth_amd_rdna4() {
         assert_eq!(
             super::gpu_memory_bandwidth_gbps("AMD Radeon RX 9070 XT"),
-            Some(624.0)
+            Some(640.0)
         );
         assert_eq!(
             super::gpu_memory_bandwidth_gbps("AMD Radeon RX 9070"),
-            Some(488.0)
+            Some(640.0)
         );
     }
 
