@@ -1,5 +1,36 @@
 # Changelog
 
+## [1.1.28](https://github.com/AlexsJones/llmfit/compare/v1.1.27...v1.1.28) (2026-12-26)
+
+
+### Features
+
+* **bench:** benchmark engines llmfit does not detect as openai_compat ([#1268](https://github.com/AlexsJones/llmfit/issues/1268)) ([50658ba](https://github.com/AlexsJones/llmfit/commit/50658babf9e3348883727e78b3a30bbd0d32a910))
+* **catalog:** read weight precision and MLA KV width from model metadata ([#1477](https://github.com/AlexsJones/llmfit/issues/1477)) ([6d55e49](https://github.com/AlexsJones/llmfit/commit/6d55e49f162ee455927e0c2e3b40d3c85d2c83f2))
+* **cli:** add --codes to plan and storage JSON output ([#1447](https://github.com/AlexsJones/llmfit/issues/1447)) ([1a05b85](https://github.com/AlexsJones/llmfit/commit/1a05b85f350eb9eadb96d60a0e68a447bc53503e))
+* **hardware:** discrete GPUs in profiles; keep host benchmarks out of them ([#1476](https://github.com/AlexsJones/llmfit/issues/1476)) ([6246195](https://github.com/AlexsJones/llmfit/commit/6246195c417c209c11307d43adcb5bdcc01f30bd))
+* **models:** add five Tenet Compact-MoE checkpoints (6–9 GB VRAM) ([#1474](https://github.com/AlexsJones/llmfit/issues/1474)) ([99d5fb1](https://github.com/AlexsJones/llmfit/commit/99d5fb155c233400f57609d9d59f5fdaf2944a58))
+* **models:** add IQ4_XS and IQ3_M rungs with CPU speed handling ([#1467](https://github.com/AlexsJones/llmfit/issues/1467)) ([971dcb3](https://github.com/AlexsJones/llmfit/commit/971dcb3f626bafbb53dc847c5af275f6abd2b1d6))
+* **tui:** forget a bench model that is not running with x ([#1432](https://github.com/AlexsJones/llmfit/issues/1432)) ([4a64af9](https://github.com/AlexsJones/llmfit/commit/4a64af9e55976b9a68a46d4f003eebfa0d0c1a56))
+
+
+### Bug Fixes
+
+* **bench:** correct the community submission review from [#1478](https://github.com/AlexsJones/llmfit/issues/1478) ([#1492](https://github.com/AlexsJones/llmfit/issues/1492)) ([537bcc7](https://github.com/AlexsJones/llmfit/commit/537bcc7db87e4f7ae48d3afcada32164e54e0381))
+* **cluster:** size GLM-5.x KV as MLA and note pending pods, taints and unadvertised GPUs ([#1470](https://github.com/AlexsJones/llmfit/issues/1470)) ([92cd2f6](https://github.com/AlexsJones/llmfit/commit/92cd2f6798560363854d19df0aba90c157147bbd))
+* **fit:** enforce CUDA compute capability floor for vLLM ([#1461](https://github.com/AlexsJones/llmfit/issues/1461)) ([af55b34](https://github.com/AlexsJones/llmfit/commit/af55b347d4743ab4d0143db0f6a239c95d55fad2))
+* **hardware:** do not count an AMD integrated GPU twice when RADV has no name for it ([#1489](https://github.com/AlexsJones/llmfit/issues/1489)) ([94718c9](https://github.com/AlexsJones/llmfit/commit/94718c9fef09c33d754c427cf51f2b3eb4ef4512))
+* **hardware:** size AMD integrated GPUs on Linux from the GTT ([#1472](https://github.com/AlexsJones/llmfit/issues/1472)) ([bdc8c3b](https://github.com/AlexsJones/llmfit/commit/bdc8c3b13132d1ec3b3622fe3187730864fae9b5))
+* **hardware:** treat the Panther Lake Arc B390/B370 as an integrated GPU ([#1460](https://github.com/AlexsJones/llmfit/issues/1460)) ([dcc8fd2](https://github.com/AlexsJones/llmfit/commit/dcc8fd237246d297c8c31298ed361d29dbf16787)), closes [#1449](https://github.com/AlexsJones/llmfit/issues/1449)
+* **models:** score Qwen4 and qwen4_exp checkpoints in generation parsing ([#1481](https://github.com/AlexsJones/llmfit/issues/1481)) ([b5eac19](https://github.com/AlexsJones/llmfit/commit/b5eac19909c579d7da5b40220b571e71727452fc))
+* **providers:** read dot-separated and MXFP4 quant suffixes in GGUF file names ([#1490](https://github.com/AlexsJones/llmfit/issues/1490)) ([711f14b](https://github.com/AlexsJones/llmfit/commit/711f14bd611f96df6396c3f2a4ca1b24f86cc3a2))
+* **scoring:** guard task benchmark family matching against parameter-size suffixes ([#1499](https://github.com/AlexsJones/llmfit/issues/1499)) ([8b3762a](https://github.com/AlexsJones/llmfit/commit/8b3762af1af99f42bead8554b87b50db4b736cb6))
+* **scraper:** support text_config GGUF sizing, cap multi-file gguf.total, and guard hybrid SSMs ([#1466](https://github.com/AlexsJones/llmfit/issues/1466)) ([e9ca496](https://github.com/AlexsJones/llmfit/commit/e9ca496724252f3a46d55c0c8421c552b3d74eda))
+* **scraper:** unblock the weekly refresh: curated targets that never land ([#1479](https://github.com/AlexsJones/llmfit/issues/1479)) ([28a429d](https://github.com/AlexsJones/llmfit/commit/28a429df5c884ea6b5607f083be74d8148c57b6a))
+* **serve:** plan and storage REST/MCP send machine codes (cpu_offload, not CpuOffload) ([#1485](https://github.com/AlexsJones/llmfit/issues/1485)) ([0db5572](https://github.com/AlexsJones/llmfit/commit/0db55728f09ab986371c692cb33e72fbeffb60b5)), closes [#1444](https://github.com/AlexsJones/llmfit/issues/1444)
+* **tui:** dismiss filter popups when clicking outside ([#1385](https://github.com/AlexsJones/llmfit/issues/1385)) ([e03ba9d](https://github.com/AlexsJones/llmfit/commit/e03ba9db5d666ee0508cb97c52fe55e8c8d4f706))
+* **tui:** keep unit tests off the user's saved state ([#1463](https://github.com/AlexsJones/llmfit/issues/1463)) ([0fa3686](https://github.com/AlexsJones/llmfit/commit/0fa3686ff9856975560f9ae2a7df3356ef564c4a))
+
 ## [1.1.27](https://github.com/AlexsJones/llmfit/compare/v1.1.26...v1.1.27) (2026-12-21)
 
 
