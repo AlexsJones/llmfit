@@ -47,13 +47,6 @@ def test_mark_uncensored_skips_already_flagged():
     assert models[0]["uncensored"] is True
 
 
-def test_build_first_page_url_includes_tag():
-    url = shm._build_first_page_url("text-generation", "downloads", 100, tag="uncensored")
-    assert "&filter=uncensored" in url
-    url_no_tag = shm._build_first_page_url("text-generation", "downloads", 100)
-    assert "filter=" not in url_no_tag
-
-
 def test_fetch_uncensored_tagged_ids_paginates_and_dedupes():
     seen_urls = []
 

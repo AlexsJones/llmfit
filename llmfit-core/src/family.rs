@@ -281,7 +281,6 @@ pub fn is_uncensored(name: &str) -> bool {
 
 fn has_uncensored_marker(repo: &str) -> bool {
     [
-        "abliterat",
         "ablit",
         "obliterat",
         "uncensored",

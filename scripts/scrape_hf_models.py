@@ -241,9 +241,9 @@ def rate_limit_summary() -> str:
     )
 
 
-# HuggingFace tags used to surface uncensored (refusal-removal) models that
-# may not rank in the top downloads. The weekly sweep fetches models carrying
-# any of these tags and flags them `uncensored: true` in the catalog.
+# HuggingFace tags that mark uncensored (refusal-removal) models. The weekly
+# sweep flags catalog entries carrying any of them `uncensored: true`; it never
+# adds models to the catalog.
 UNCENSORED_TAGS = ("uncensored", "abliterated", "heretic", "obliterated")
 
 # Top text-generation models to scrape (owner/repo)
@@ -2658,15 +2658,9 @@ def _fetch_models_page(url: str) -> tuple[list[dict], str | None]:
     return models, next_url
 
 
-def _build_first_page_url(
-    pipeline: str, sort: str, page_size: int, tag: str | None = None
-) -> str:
-    """Build the initial API URL for a pipeline query.
-
-    When `tag` is given, the listing is filtered to models carrying that
-    HuggingFace tag (e.g. an uncensored/refusal-removal tag).
-    """
-    url = (
+def _build_first_page_url(pipeline: str, sort: str, page_size: int) -> str:
+    """Build the initial API URL for a pipeline query."""
+    return (
         f"{HF_API}?"
         f"pipeline_tag={pipeline}&"
         f"sort={sort}&"
@@ -2678,11 +2672,6 @@ def _build_first_page_url(
         f"expand[]=cardData&"
         f"expand[]=createdAt"
     )
-    if tag:
-        # The HF list API filters by tag with `filter=`; an unknown `tag=`
-        # parameter is silently ignored and returns the unfiltered listing.
-        url += f"&filter={tag}"
-    return url
 
 
 def fetch_uncensored_tagged_ids(max_pages_per_tag: int = 20) -> set[str]:
@@ -2695,6 +2684,7 @@ def fetch_uncensored_tagged_ids(max_pages_per_tag: int = 20) -> set[str]:
     """
     tagged_ids: set[str] = set()
     for tag in UNCENSORED_TAGS:
+        # The list API filters by tag with `filter=`; `tag=` is silently ignored.
         url = f"{HF_API}?filter={tag}&sort=downloads&direction=-1&limit=1000"
         pages = 0
         try:
@@ -2845,9 +2835,7 @@ def _process_listing(
     return m
 
 
-def discover_trending_models(
-    limit: int = 30, min_downloads: int = 10000, tag: str | None = None
-) -> list[dict]:
+def discover_trending_models(limit: int = 30, min_downloads: int = 10000) -> list[dict]:
     """Discover popular models from HuggingFace using multiple sort strategies.
 
     Queries the HF API with three sort strategies (all-time downloads,
@@ -2859,9 +2847,7 @@ def discover_trending_models(
     config.json when safetensors metadata is unavailable.
 
     Returns a list of dicts with model listing data for models NOT already
-    in TARGET_MODELS. When `tag` is given, each page query is filtered to
-    models carrying that HuggingFace tag (an extra pass can surface uncensored
-    models that rank outside the top downloads).
+    in TARGET_MODELS.
     """
     curated = set(TARGET_MODELS)
     discovered = []
@@ -2911,7 +2897,7 @@ def discover_trending_models(
                 continue
 
             next_url: str | None = _build_first_page_url(
-                pipeline, sort_strategy, PAGE_SIZE, tag=tag
+                pipeline, sort_strategy, PAGE_SIZE
             )
             pipeline_accepted = 0
             hit_floor = False
@@ -4366,18 +4352,6 @@ def main():
             limit=args.discover_limit,
             min_downloads=args.min_downloads,
         )
-        # Uncensored builds rarely reach the overall top downloads; give each
-        # uncensored tag its own small, additive discovery budget.
-        seen_trending = {l["id"] for l in trending}
-        for tag in UNCENSORED_TAGS:
-            for listing in discover_trending_models(
-                limit=max(1, args.discover_limit // 4),
-                min_downloads=args.min_downloads,
-                tag=tag,
-            ):
-                if listing["id"] not in seen_trending:
-                    seen_trending.add(listing["id"])
-                    trending.append(listing)
         already_scraped = sum(1 for l in trending if l["id"] in scraped_names)
         print(f"\n  Discovery returned {len(trending)} candidates"
               f" ({already_scraped} already scraped)\n")
