@@ -24,3 +24,10 @@ save/
 
 # IntelliJ project files
 .idea
+
+# Java bindings build output
+bindings/java/target/
+bindings/java/*/target/
+bindings/java/build/classes/
+bindings/java/build/test-classes/
+bindings/java/build/fusion-native/
