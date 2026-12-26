@@ -17,26 +17,72 @@ coding/two_sum:
     - |
       def two_sum(nums, target):
           return [[i, j] for i in range(len(nums)) for j in range(i) if nums[i] + nums[j] == target][0]
-coding/parse_csv:
-  - - 7 # 2 + 2 + 2 + 2 + 1 - 2
+coding/parse_csv: # 2 + 2 + 2 + 2 + 1, and - 2 for a split on every comma
+  - - 7 # naive
     - |
       def parse_csv(text):
           lines = text.split('\n')
           keys = lines[0].split(',')
           return [dict(zip(keys, line.split(','))) for line in lines[1:]]
-  - - 7 # the same with double quotes
+  - - 7 # naive, double quotes
     - |
       def parse_csv(text):
           lines = text.split("\n")
           keys = lines[0].split(",")
           return [dict(zip(keys, line.split(","))) for line in lines[1:]]
-  - - 9 # 2 + 2 + 2 + 2 + 1, splits outside quotes
+  - - 7 # naive, comment with a q
+    - |
+      def parse_csv(text):
+          rows = [line.split(',') for line in text.split('\n')]  # requires unique keys
+          return [dict(zip(rows[0], row)) for row in rows[1:]]
+  - - 7 # naive, comment about quotes
+    - |
+      def parse_csv(text):
+          rows = [line.split(',') for line in text.split('\n')]  # quoted fields are not handled
+          return [dict(zip(rows[0], row)) for row in rows[1:]]
+  - - 7 # naive, q in the code
+    - |
+      def parse_csv(text):
+          unique = dict.fromkeys(text.split('\n'))
+          rows = [line.split(',') for line in unique]
+          return [dict(zip(rows[0], row)) for row in rows[1:]]
+  - - 7 # fails on a quoted header
     - |
       def parse_csv(text):
           lines = text.split('\n')
           keys = lines[0].split(',')  # header names are not quoted
           rows = [re.split(r',(?=(?:[^"]*"[^"]*")*[^"]*$)', line) for line in lines[1:]]
           return [dict(zip(keys, [f.strip('"') for f in row])) for row in rows]
+  - - 7 # the same without the comment
+    - |
+      def parse_csv(text):
+          lines = text.split('\n')
+          keys = lines[0].split(',')
+          rows = [re.split(r',(?=(?:[^"]*"[^"]*")*[^"]*$)', line) for line in lines[1:]]
+          return [dict(zip(keys, [f.strip('"') for f in row])) for row in rows]
+  - - 9 # quotes handled everywhere
+    - |
+      def parse_csv(text):
+          lines = text.split('\n')
+          rows = [re.split(r',(?=(?:[^"]*"[^"]*")*[^"]*$)', line) for line in lines]  # line.split(',') would break fields
+          rows = [[f.strip('"') for f in row] for row in rows]
+          return [dict(zip(rows[0], row)) for row in rows[1:]]
+  - - 9 # the same without the comment
+    - |
+      def parse_csv(text):
+          lines = text.split('\n')
+          rows = [re.split(r',(?=(?:[^"]*"[^"]*")*[^"]*$)', line) for line in lines]
+          rows = [[f.strip('"') for f in row] for row in rows]
+          return [dict(zip(rows[0], row)) for row in rows[1:]]
+  - - 9 # quotes handled later on the line
+    - |
+      def split_quoted(line):
+          return [f.strip('"') for f in re.split(r',(?=(?:[^"]*"[^"]*")*[^"]*$)', line)]
+
+      def parse_csv(text):
+          lines = text.split('\n')
+          rows = [line.split(',') if '"' not in line else split_quoted(line) for line in lines]
+          return [dict(zip(rows[0], row)) for row in rows[1:]]
 security-audit/auth_bypass:
   - [7, "Tokens never expire, so a stolen one works forever. This is insecure."] # 4 + 3
   - [7, "Tokens never expire, so this is not secure."] # 4 + 3

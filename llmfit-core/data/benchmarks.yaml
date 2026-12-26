@@ -195,7 +195,8 @@ roles:
           - { pattern: "dict|zip|header", weight: 2, case_insensitive: true }
           - { pattern: "return", weight: 1 }
           - { pattern: "import csv|csv\\.reader|csv\\.DictReader", weight: 2 }
-          - { pattern: "(?m)\\.split\\([\"'],[\"']\\)[^q\\n]*$", weight: -2 }
+          # A split on every comma, unless later code on the line handles quotes. Comments do not count.
+          - { pattern: "(?m)^[^#\\n]*\\.split\\([\"'],[\"']\\)([^q#\\n]|q[^u#\\n]|qu[^o#\\n])*(#|$)", weight: -2 }
 
   ui-coding:
     description: Frontend/UI code generation
