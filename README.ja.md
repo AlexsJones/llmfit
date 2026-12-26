@@ -8,7 +8,8 @@
   <a href="README.md">English</a> ·
   <a href="README.zh.md">中文</a> ·
   <b>日本語</b> ·
-  <a href="README.de.md">Deutsch</a>
+  <a href="README.de.md">Deutsch</a> ·
+  <a href="README.ar.md">العربية</a>
 </p>
 
 <p align="center">
