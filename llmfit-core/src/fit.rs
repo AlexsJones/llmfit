@@ -904,7 +904,7 @@ impl ModelFit {
         // Cluster mode: size this pipeline layout (TP, PP) and nothing else.
         pipeline_pin: Option<(u32, u32)>,
     ) -> Self {
-        let config = config.unwrap_or_default();
+        let mut config = config.unwrap_or_default();
         let mut notes = Vec::new();
         // When no explicit context limit is given, cap the estimation at
         // DEFAULT_ESTIMATION_CTX. Most runtimes (llama.cpp, Ollama) use a
@@ -932,6 +932,9 @@ impl ModelFit {
             Some(cap) => estimation_ctx.min(cap),
             None => estimation_ctx,
         };
+        // Keep throughput estimation aligned with the effective context used
+        // for memory. The CLI passes --max-context separately from CalcConfig.
+        config.context_cap = Some(estimation_ctx);
 
         let min_vram = model.min_vram_gb.unwrap_or(model.min_ram_gb);
         let use_case = UseCase::from_model(model);
@@ -2684,8 +2687,8 @@ fn ddr_bandwidth_gbps(config: &CalcConfig) -> f64 {
 /// Dense `CpuOffload` decode tok/s when GPU bandwidth is known (issue #1085).
 ///
 /// Weight bytes are the same `active_gb` the dense GPU roofline uses. VRAM
-/// left after the fp16 KV cache (context capped by [`DEFAULT_ESTIMATION_CTX`]
-/// and [`CalcConfig::context_cap`]) and the 0.5 GB runtime overhead from
+/// left after the fp16 KV cache (the explicit context cap when set, otherwise
+/// [`DEFAULT_ESTIMATION_CTX`]) and the 0.5 GB runtime overhead from
 /// [`LlmModel::estimate_memory_gb_with_kv`] holds a prefix of those weights;
 /// the rest streams from DDR. When `num_hidden_layers` is known, the GPU
 /// share snaps down to a whole-layer count — llama.cpp offloads whole layers
@@ -2702,10 +2705,10 @@ fn dense_cpu_offload_tps(
     gpu_bandwidth_gbps: f64,
     weight_gb: f64,
 ) -> f64 {
-    let ctx = model
-        .context_length
-        .min(DEFAULT_ESTIMATION_CTX)
-        .min(config.context_cap.unwrap_or(u32::MAX));
+    let ctx = config
+        .context_cap
+        .map(|cap| cap.min(model.context_length))
+        .unwrap_or_else(|| model.context_length.min(DEFAULT_ESTIMATION_CTX));
     // Same 0.5 GB runtime overhead as `LlmModel::estimate_memory_gb_with_kv`.
     let vram_for_weights =
         (system.gpu_fit_pool_gb() - model.kv_cache_gb(ctx, KvQuant::Fp16) - 0.5).max(0.0);
@@ -5562,6 +5565,31 @@ mod tests {
                 fit.notes
             );
         }
+    }
+
+    #[test]
+    fn test_analyze_with_context_limit_reduces_dense_offload_throughput() {
+        let mut model = test_model("30B", 20.0, Some(20.0));
+        model.context_length = 32768;
+        model.num_hidden_layers = Some(64);
+        model.num_attention_heads = Some(32);
+        model.num_key_value_heads = Some(8);
+        model.head_dim = Some(128);
+        let system = test_system_with_gpu(128.0, 8.0, "NVIDIA GeForce RTX 4090");
+        let analyze = |context| {
+            ModelFit::analyze_inner(&model, &system, Some(context), None, Some(test_config()))
+        };
+
+        let at_8k = analyze(8192);
+        let at_32k = analyze(32768);
+        assert_eq!(at_8k.run_mode, RunMode::CpuOffload);
+        assert_eq!(at_32k.run_mode, RunMode::CpuOffload);
+        assert!(
+            at_32k.estimated_tps < at_8k.estimated_tps * 0.9,
+            "32k fit must use the larger KV cache in its offload estimate: 8k={:.1}, 32k={:.1}",
+            at_8k.estimated_tps,
+            at_32k.estimated_tps
+        );
     }
 
     // ── Estimate calibration against measured community benchmarks ──────
