@@ -872,6 +872,32 @@ impl ModelFit {
         Self::analyze_inner(model, system, context_limit, None, Some(config), None)
     }
 
+    /// Analyze with both a runtime override and a custom calculation
+    /// configuration.
+    ///
+    /// A server started under `--profile` still honors a runtime filter: the
+    /// picked runtime determines quantization, memory and speed, while the
+    /// profile's bandwidth and efficiency keep reaching the estimates
+    /// (issue #1342, see also #969).
+    pub fn analyze_with_forced_runtime_and_config(
+        model: &LlmModel,
+        system: &SystemSpecs,
+        context_limit: Option<u32>,
+        force_runtime: InferenceRuntime,
+        mut config: CalcConfig,
+    ) -> Self {
+        config.context_cap = context_limit.or(config.context_cap);
+        let context_limit = config.context_cap;
+        Self::analyze_inner(
+            model,
+            system,
+            context_limit,
+            Some(force_runtime),
+            Some(config),
+            None,
+        )
+    }
+
     /// Analyze for vLLM on a cluster, sized only as the pipeline-parallel
     /// layout `tp` x `pp`: `pp` stages, one per node, each a `tp`-way
     /// tensor-parallel group. The automatic choice prefers a single-stage
@@ -2125,6 +2151,24 @@ fn moe_memory_for_quant(model: &LlmModel, quant: &str) -> Option<(f64, f64)> {
     let offloaded_ram = (inactive_params * bpp) / (1024.0 * 1024.0 * 1024.0);
 
     Some((active_vram, offloaded_ram))
+}
+
+/// The runtime a `runtime` row filter should estimate rows for.
+///
+/// On Apple Silicon (Metal with unified memory) automatic selection picks MLX
+/// for every non-prequantized model, so a llama.cpp filter would match no
+/// rows. Asking for llama.cpp there means the rows should carry llama.cpp's
+/// own quantization, memory and speed (#1342), so the sweep pins that runtime.
+/// Every other filter and every other machine keeps automatic selection and
+/// returns `None`.
+pub fn runtime_for_filter(
+    system: &SystemSpecs,
+    runtime_filter: Option<InferenceRuntime>,
+) -> Option<InferenceRuntime> {
+    (runtime_filter == Some(InferenceRuntime::LlamaCpp)
+        && system.backend == GpuBackend::Metal
+        && system.unified_memory)
+        .then_some(InferenceRuntime::LlamaCpp)
 }
 
 /// Whether llama.cpp sizing applies to the model's GGUF weights.
@@ -3692,6 +3736,68 @@ mod tests {
                 fit.notes
             );
         }
+    }
+
+    #[test]
+    fn only_the_llama_cpp_filter_on_apple_silicon_pins_the_runtime() {
+        let mut apple = test_system(32.0, true, Some(32.0));
+        apple.backend = GpuBackend::Metal;
+        apple.unified_memory = true;
+        assert_eq!(
+            runtime_for_filter(&apple, Some(InferenceRuntime::LlamaCpp)),
+            Some(InferenceRuntime::LlamaCpp)
+        );
+        assert_eq!(
+            runtime_for_filter(&apple, Some(InferenceRuntime::Mlx)),
+            None
+        );
+        assert_eq!(
+            runtime_for_filter(&apple, Some(InferenceRuntime::Vllm)),
+            None
+        );
+        assert_eq!(runtime_for_filter(&apple, None), None);
+
+        // Unified memory on another backend already selects llama.cpp.
+        let mut rocm = test_system(32.0, true, Some(32.0));
+        rocm.backend = GpuBackend::Rocm;
+        rocm.unified_memory = true;
+        assert_eq!(
+            runtime_for_filter(&rocm, Some(InferenceRuntime::LlamaCpp)),
+            None
+        );
+
+        // Metal without unified memory is a discrete GPU and also selects llama.cpp.
+        let mut discrete = test_system(32.0, true, Some(32.0));
+        discrete.backend = GpuBackend::Metal;
+        assert_eq!(
+            runtime_for_filter(&discrete, Some(InferenceRuntime::LlamaCpp)),
+            None
+        );
+    }
+
+    #[test]
+    fn forced_runtime_and_config_reach_the_estimates_together() {
+        let model = test_model("7B", 8.0, Some(8.0));
+        let mut system = test_system(32.0, true, Some(32.0));
+        system.backend = GpuBackend::Metal;
+        system.unified_memory = true;
+        let config = CalcConfig {
+            gpu_bandwidth_gbps_override: Some(777.0),
+            ..test_config()
+        };
+
+        let automatic = ModelFit::analyze_with_config(&model, &system, config.clone());
+        assert_eq!(automatic.runtime, InferenceRuntime::Mlx);
+        let forced = ModelFit::analyze_with_forced_runtime_and_config(
+            &model,
+            &system,
+            None,
+            InferenceRuntime::LlamaCpp,
+            config,
+        );
+        assert_eq!(forced.runtime, InferenceRuntime::LlamaCpp);
+        assert_ne!(forced.best_quant, automatic.best_quant);
+        assert_eq!(forced.estimate_basis.gpu_bandwidth_gbps, Some(777.0));
     }
 
     fn headed(name: &str, attn: Option<u32>, kv: Option<u32>) -> LlmModel {

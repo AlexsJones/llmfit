@@ -340,7 +340,10 @@ Supported on `/api/v1/models` and `/api/v1/models/top` (also `/api/v1/models/{na
 - `limit` (or alias `n`): max rows returned.
 - `perfect`: `true|false` (when `true`, only perfect fits).
 - `min_fit`: `perfect|good|marginal|too_tight`.
-- `runtime`: `any|mlx|llamacpp|vllm|bitnetcpp`.
+- `runtime`: `any|mlx|llamacpp|vllm|bitnetcpp`. On Apple Silicon (Metal with
+  unified memory), `llamacpp` returns GGUF rows estimated for llama.cpp —
+  `best_quant`, memory and throughput are the llama.cpp figures — while MLX-only
+  rows stay under `mlx`.
 - `use_case`: `general|coding|reasoning|chat|multimodal|embedding`.
 - `provider`: provider substring filter.
 - `search`: free-text filter (name/provider/params/use-case/category).
