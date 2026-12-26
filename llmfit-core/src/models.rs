@@ -3045,6 +3045,10 @@ pub fn infer_attention_layout_from_name(name: &str) -> Option<AttentionLayout> {
     // cache: 2 attention layers before the loop, 3 in it and 1 after it make
     // 2 + 4 x 3 + 1 = 15 caches (`layer_types`, `n_input_layers`,
     // `n_recurrent_layers` and `n_recurrent_loops` in config.json).
+    // The other 37 only bring the total to 52, because a layout with another
+    // total is rescaled to `num_hidden_layers`. They are not a count of
+    // recurrent states: there are 56 of those, about 49 MiB per session, and
+    // `recurrent_state_estimate_gb` arrives at 69 MiB from the 37.
     if lower.contains("dory2.0") {
         return Some(AttentionLayout {
             full: 15,
