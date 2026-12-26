@@ -3039,6 +3039,19 @@ pub fn infer_attention_layout_from_name(name: &str) -> Option<AttentionLayout> {
         });
     }
 
+    // Dory2.0 (`dory2`) lists 52 layers, of which only 6 attend; the others
+    // are MLPs and gated-delta (linear attention) layers. It runs the middle
+    // 24 of them up to 4 times per token, and each pass keeps its own KV
+    // cache: 2 attention layers before the loop, 3 in it and 1 after it make
+    // 2 + 4 x 3 + 1 = 15 caches (`layer_types`, `n_input_layers`,
+    // `n_recurrent_layers` and `n_recurrent_loops` in config.json).
+    if lower.contains("dory2.0") {
+        return Some(AttentionLayout {
+            full: 15,
+            linear: 37,
+        });
+    }
+
     // Jamba (Mamba + Transformer hybrid). Jamba 1.5 Mini and Large both
     // use a 1:7 attention to mamba ratio in their 32 layer blocks.
     if lower.contains("jamba") {
@@ -5821,6 +5834,31 @@ mod tests {
         let moe = infer_attention_layout_from_name("Qwen/Qwen3.8-2.4T-A95B").unwrap();
         assert_eq!(moe.full, 23);
         assert_eq!(moe.linear, 69);
+    }
+
+    #[test]
+    fn test_dory2_kv_counts_attention_layers_once_per_loop() {
+        let db = ModelDatabase::embedded();
+        let model = db
+            .get_all_models()
+            .iter()
+            .find(|m| m.name == "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16")
+            .expect("Dory2.0 should be in the catalog");
+        assert_eq!(
+            model.effective_attention_layout(),
+            Some(AttentionLayout {
+                full: 15,
+                linear: 37
+            })
+        );
+        // 15 caches x 2 (K and V) x 8 heads x 128 x 2 bytes = 61,440 bytes per token.
+        let kv = model.kv_cache_gb(262_144, KvQuant::Fp16);
+        assert!((kv - 15.0).abs() < 1e-9, "got {kv} GiB");
+        // Dory1.0 has another layout (sliding windows) and is left alone.
+        assert!(
+            infer_attention_layout_from_name("nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16")
+                .is_none()
+        );
     }
 
     #[test]
