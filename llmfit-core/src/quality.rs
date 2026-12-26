@@ -26,6 +26,13 @@ pub struct ScoringRule {
     pub case_insensitive: bool,
 }
 
+impl ScoringRule {
+    fn regex(&self) -> Result<Regex, regex::Error> {
+        let flags = if self.case_insensitive { "(?i)" } else { "" };
+        Regex::new(&format!("{}{}", flags, self.pattern))
+    }
+}
+
 /// Definition of a single quality test loaded from YAML.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QualityTestDef {
@@ -65,6 +72,33 @@ pub struct QualityConfig {
 
 fn default_rubric_version() -> u32 {
     1
+}
+
+impl QualityConfig {
+    /// Describe each rule whose pattern does not compile, one line per rule.
+    /// `evaluate_response` ignores these rules.
+    pub fn invalid_rules(&self) -> Vec<String> {
+        let mut invalid = Vec::new();
+        for (role_name, role) in &self.roles {
+            for test in &role.tests {
+                for rule in &test.rules {
+                    if let Err(e) = rule.regex() {
+                        // Syntax errors span several lines; the last one has the reason.
+                        let error = e.to_string();
+                        let reason = error.lines().last().unwrap_or_default();
+                        invalid.push(format!(
+                            "role '{}', test '{}', pattern {:?}: {}",
+                            role_name,
+                            test.name,
+                            rule.pattern,
+                            reason.trim_start_matches("error: ")
+                        ));
+                    }
+                }
+            }
+        }
+        invalid
+    }
 }
 
 /// Result of a single quality test against one model.
@@ -128,21 +162,15 @@ pub struct RoutingRecommendation {
 
 /// Evaluate a model response against a set of scoring rules.
 ///
-/// Returns a quality score clamped to 0-10.
+/// A rule whose pattern does not compile is ignored; see
+/// `QualityConfig::invalid_rules`. Returns a quality score clamped to 0-10.
 pub fn evaluate_response(text: &str, rules: &[ScoringRule]) -> f64 {
     let mut score: i32 = 0;
     for rule in rules {
-        let flags = if rule.case_insensitive { "(?i)" } else { "" };
-        let pattern = format!("{}{}", flags, rule.pattern);
-        let matched = Regex::new(&pattern)
-            .map(|re| re.is_match(text))
-            .unwrap_or(false);
-
-        if rule.negate {
-            if !matched {
-                score += rule.weight;
-            }
-        } else if matched {
+        let Ok(regex) = rule.regex() else {
+            continue;
+        };
+        if regex.is_match(text) != rule.negate {
             score += rule.weight;
         }
     }
@@ -995,7 +1023,7 @@ roles:
             config.roles.contains_key("general"),
             "default config should have 'general' role"
         );
-        assert_eq!(config.rubric_version, 2);
+        assert_eq!(config.rubric_version, 3);
     }
 
     #[test]
@@ -1016,6 +1044,71 @@ roles:
                 "role {role}, filter {filter:?}"
             );
         }
+    }
+
+    #[test]
+    fn every_built_in_pattern_compiles() {
+        assert_eq!(
+            default_quality_config().invalid_rules(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_pattern_that_does_not_compile_is_reported_and_ignored() {
+        let config = load_quality_config(
+            r#"
+roles:
+  general:
+    description: Greeting
+    tests:
+      - name: greet
+        prompt: "Say hello"
+        rules:
+          - { pattern: "hello", weight: 3 }
+          - { pattern: "hello(?!.*bye)", weight: 4 }
+          - { pattern: "(bye", weight: 2, negate: true }
+"#,
+        )
+        .expect("quality config");
+
+        let invalid = config.invalid_rules();
+        assert_eq!(invalid.len(), 2, "{invalid:?}");
+        assert!(
+            invalid[0].starts_with(
+                r#"role 'general', test 'greet', pattern "hello(?!.*bye)": look-around"#
+            ),
+            "{invalid:?}"
+        );
+        assert!(invalid.iter().all(|line| !line.contains('\n')));
+
+        let rules = &config.roles["general"].tests[0].rules;
+        assert_eq!(evaluate_response("hello", rules), 3.0);
+    }
+
+    #[test]
+    fn built_in_rules_score_known_answers() {
+        let controls: BTreeMap<String, Vec<(f64, String)>> =
+            yaml_serde::from_str(include_str!("../tests/fixtures/quality_controls.yaml"))
+                .expect("quality controls");
+        let config = default_quality_config();
+
+        let mut wrong = Vec::new();
+        for (name, answers) in &controls {
+            let (role, test_name) = name.split_once('/').expect("role/test");
+            let test = config.roles[role]
+                .tests
+                .iter()
+                .find(|t| t.name == test_name)
+                .expect("built-in test");
+            for (expected, answer) in answers {
+                let score = evaluate_response(answer, &test.rules);
+                if score != *expected {
+                    wrong.push(format!("{name}: {score}, not {expected}: {answer}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
@@ -1061,7 +1154,7 @@ roles:
     #[test]
     fn stale_baselines_are_not_compared_with_a_new_rubric() {
         assert!(!load_baselines(1).is_empty());
-        assert!(load_baselines(2).is_empty());
+        assert!(load_baselines(default_quality_config().rubric_version).is_empty());
     }
 
     #[test]

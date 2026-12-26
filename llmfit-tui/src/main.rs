@@ -4806,7 +4806,12 @@ fn run_quality_bench(
                 }
             };
             match quality::load_quality_config(&yaml) {
-                Ok(c) => c,
+                Ok(c) => {
+                    for rule in c.invalid_rules() {
+                        eprintln!("Warning: ignoring a rule in '{}': {}", path, rule);
+                    }
+                    c
+                }
                 Err(e) => {
                     eprintln!("Error parsing quality config '{}': {}", path, e);
                     std::process::exit(1);
