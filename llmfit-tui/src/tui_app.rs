@@ -6004,10 +6004,9 @@ impl App {
     /// Start downloading a GGUF model via the llama.cpp provider.
     fn start_llamacpp_download_for_model(&mut self, model_name: String) {
         // Check catalog gguf_sources first (instant), then fall back to HTTP probe
-        let catalog_repo = self
-            .all_fits
-            .iter()
-            .find(|f| f.model.name == model_name)
+        let fit = self.all_fits.iter().find(|f| f.model.name == model_name);
+        let best_quant = fit.map(|f| f.best_quant.clone());
+        let catalog_repo = fit
             .and_then(|f| f.model.gguf_sources.first())
             .map(|s| s.repo.clone());
         let Some(repo) = catalog_repo.or_else(|| providers::first_existing_gguf_repo(&model_name))
@@ -6016,7 +6015,16 @@ impl App {
             return;
         };
 
-        match self.llamacpp.start_pull(&repo) {
+        // Fetch the file for the quant the fit was rated at. A bare repo makes
+        // start_pull take the largest quant (Q8_0), which may not fit.
+        let files = LlamaCppProvider::list_repo_gguf_files(&repo);
+        let fit_file = best_quant.and_then(|q| LlamaCppProvider::select_gguf_for_quant(&files, &q));
+        let result = match fit_file {
+            Some((filename, _)) => self.llamacpp.download_gguf(&repo, &filename),
+            None => self.llamacpp.start_pull(&repo),
+        };
+
+        match result {
             Ok(handle) => {
                 self.pull_model_name = Some(model_name);
                 self.pull_status = Some(format!("Downloading GGUF from {}...", repo));
