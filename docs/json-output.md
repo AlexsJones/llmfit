@@ -211,10 +211,10 @@ model with no GPU is `CPU` and uses `min_ram_gb`.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `method` | string | `gpu_bandwidth_roofline`, `gpu_ddr_offload_roofline`, `backend_constant`, `cpu_constant`, or `unsupported`. |
+| `method` | string | `gpu_bandwidth_roofline`, `gpu_ddr_offload_roofline`, `unified_ram_bandwidth_roofline`, `backend_constant`, `cpu_constant`, or `unsupported`. |
 | `gpu_bandwidth_gbps` | number or null | GPU bandwidth assumed by a roofline method. |
 | `ddr_bandwidth_gbps` | number or null | System-RAM bandwidth when the estimate reads DDR. |
-| `efficiency` | number | Factor applied to raw bandwidth. Not pre-rounded. |
+| `efficiency` | number | Factor applied to raw bandwidth (for `unified_ram_bandwidth_roofline`, the effective multiplier `(config.efficiency / 0.70).clamp(0.0, 1.0)` applied to system RAM bandwidth). Not pre-rounded. |
 | `assumed_context` | number | Context length the generation estimate models. Integer. |
 | `local_calibration` | number or null | Scale already applied to `estimated_tps` from local or llmfit-community runs. `null` when none applied. |
 

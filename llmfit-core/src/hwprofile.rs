@@ -385,6 +385,10 @@ impl HardwareProfile {
     /// Apply the profile's estimator inputs, leaving unset fields untouched so
     /// a partial profile keeps the calculated defaults.
     pub fn apply_to_config(&self, config: &mut CalcConfig) {
+        // A profile simulates another machine; never fall back to this host's
+        // measured RAM bandwidth unless the profile supplies its own.
+        config.skip_host_ram_bandwidth_probe = true;
+
         let hw = &self.hardware;
         if let Some(bandwidth) = hw.gpu_memory_bandwidth_gbps {
             config.gpu_bandwidth_gbps_override = Some(bandwidth);
