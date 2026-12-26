@@ -206,7 +206,21 @@ pub fn estimate_fit_concurrency(
             1.0,
         );
     }
-    estimate_concurrency(
+    let tp = fit.tp_size.unwrap_or(1);
+    // A pipeline fit reports the memory pool of one stage.
+    if let Some(pp) = fit.pp_size.filter(|&pp| pp > 1) {
+        return estimate_pipeline_concurrency(
+            model,
+            pool_gb,
+            quant,
+            kv,
+            contexts,
+            context_cap,
+            tp,
+            pp,
+        );
+    }
+    estimate_tensor_parallel_concurrency(
         model,
         pool_gb,
         quant,
@@ -214,6 +228,7 @@ pub fn estimate_fit_concurrency(
         contexts,
         fit.run_mode,
         context_cap,
+        tp,
     )
 }
 
@@ -855,6 +870,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: Some(32000),
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -1076,9 +1094,10 @@ mod tests {
 
     // ── separate instances (issue #542) ──────────────────────────────────
 
-    /// `calibrated_model` at Q4_K_M, 4k, fp16 KV: 7 * 0.58 GB of weights,
-    /// 0.5 GB of KV cache and 0.5 GB of runtime overhead = 5.06 GB.
-    const CALIBRATED_PER_INSTANCE_GB: f64 = 5.06;
+    /// `calibrated_model` at Q4_K_M, 4k, fp16 KV: 7 * 0.58 GB of weights
+    /// (3.78 GiB), 0.5 GiB of KV cache and 0.5 GiB of runtime overhead =
+    /// 4.78 GiB.
+    const CALIBRATED_PER_INSTANCE_GB: f64 = 7.0 * 0.58 * 1e9 / 1_073_741_824.0 + 1.0;
 
     fn card_pools(cards: &[f64]) -> InstancePools {
         InstancePools {
@@ -1112,7 +1131,7 @@ mod tests {
 
     #[test]
     fn instances_pack_per_card() {
-        // Two 5.06 GB instances on each 12 GB card, none on the 4 GB one.
+        // Two 4.78 GiB instances on each 12 GB card, none on the 4 GB one.
         let row = instances_on(&[12.0, 12.0, 4.0]);
         assert_eq!(row.per_pool, vec![2, 2, 0]);
         assert_eq!(row.instances, 4);
@@ -1123,15 +1142,15 @@ mod tests {
 
     #[test]
     fn a_card_keeps_the_fit_headroom() {
-        // 5.06 / 5.10 = 0.992 of the card: above the 0.98 ceiling `fit`
-        // applies, so it does not load there. 5.06 / 5.17 = 0.979 does.
-        let tight = instances_on(&[5.10]);
+        // 4.78 / 4.85 = 0.986 of the card: above the 0.98 ceiling `fit`
+        // applies, so it does not load there. 4.78 / 4.90 = 0.976 does.
+        let tight = instances_on(&[4.85]);
         assert_eq!(tight.instances, 0);
-        assert!((tight.left_over_gb - 5.10).abs() < 1e-9);
-        assert_eq!(instances_on(&[5.17]).instances, 1);
-        // Same rule for two instances on one card: 10.12 / 10.3 = 0.983.
-        assert_eq!(instances_on(&[10.3]).instances, 1);
-        assert_eq!(instances_on(&[10.4]).instances, 2);
+        assert!((tight.left_over_gb - 4.85).abs() < 1e-9);
+        assert_eq!(instances_on(&[4.90]).instances, 1);
+        // Same rule for two instances on one card: 9.56 / 9.7 = 0.986.
+        assert_eq!(instances_on(&[9.7]).instances, 1);
+        assert_eq!(instances_on(&[9.8]).instances, 2);
     }
 
     #[test]
@@ -1146,7 +1165,7 @@ mod tests {
 
     #[test]
     fn instance_too_big_for_any_card_falls_back_to_pooled_vram() {
-        // 5.06 GB fits neither 4 GB card, but fits the 8 GB they hold together.
+        // 4.78 GiB fits neither 4 GB card, but fits the 8 GB they hold together.
         let row = instances_on(&[4.0, 4.0]);
         assert!(row.pooled);
         assert_eq!(row.instances, 1);
@@ -1291,7 +1310,8 @@ mod tests {
             .expect("catalog is missing Qwen/Qwen3.8-27B")
             .clone();
         model.tie_word_embeddings = Some(false);
-        let specs = test_specs(vec![test_gpu(19.98, 1, &[])], false);
+        // 18.5 GB holds the untied Q5_K_M instance but not the full-size one.
+        let specs = test_specs(vec![test_gpu(18.5, 1, &[])], false);
         let quant = ["Q5_K_M".to_string()];
         let fit = ModelFit::analyze_with_context_limit(&model, &specs, Some(8192));
         let pools = instance_pools_at(&model, &specs, 8192);
@@ -1542,12 +1562,12 @@ mod tests {
 
         let smallest = models::QUANT_HIERARCHY.last().expect("ladder");
         // On the 16 GB shared pool with 40 GB of RAM available: 7B fits the
-        // pool at every context below; 50B fits only RAM. 37B fits the pool
+        // pool at every context below; 50B fits only RAM. 40B fits the pool
         // up to 8k but not at 16k, so at 32k (where `fit` also tries half the
         // context) it runs on the CPU, while at 4k it stays on the pool: the
         // run mode must come from the rows' context, not `fit`'s default 8k.
         let small = calibrated_model(262_144);
-        let mid = sized_model(37);
+        let mid = sized_model(40);
         let large = sized_model(50);
         assert!(mid.estimate_memory_gb(smallest, 8_192) <= quant_budget(16.0));
         assert!(mid.estimate_memory_gb(smallest, 16_384) > quant_budget(16.0));

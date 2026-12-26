@@ -483,7 +483,7 @@ fn wheel_key(kind: MouseEventKind) -> Option<KeyEvent> {
     Some(KeyEvent::new(code, KeyModifiers::NONE))
 }
 
-/// The bench selection key (Space, `c` or `o`) drawn at `position` on the
+/// The bench selection key (Space, `x`, `c` or `o`) drawn at `position` on the
 /// footer row above the key bar, if any.
 pub(crate) fn selection_hint_at(app: &App, footer: Rect, position: Position) -> Option<KeyEvent> {
     let area = crate::tui_ui::status_selection_area(app, footer)?;
@@ -574,6 +574,13 @@ fn handle_selection_popup_mouse(
     let position = Position::new(mouse.column, mouse.row);
     let click = mouse.kind == MouseEventKind::Down(MouseButton::Left);
     if !popup.contains(position) {
+        // A filter popup is modal: a click on the backdrop dismisses it. The
+        // click only dismisses the popup; it does not also switch to whatever
+        // filter box is under the pointer. That remains a second click.
+        if click {
+            app.close_selection_popup();
+            return true;
+        }
         return false;
     }
     if let Some(key) = wheel_key(mouse.kind) {
@@ -1074,7 +1081,7 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
             app.toggle_bench_view();
         }
         KeyCode::Char('c') if app.show_bench => {
-            app.run_pending_bench();
+            app.refresh_and_run_pending_bench();
         }
         // Choosing what gets benched works from the results table only, the
         // view whose key bar names these keys.
@@ -1091,6 +1098,13 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
                 && app.bench_view_mode == crate::tui_app::BenchViewMode::Results =>
         {
             app.bench_only_listed_models();
+        }
+        KeyCode::Char('x')
+            if app.show_bench
+                && !app.bench_show_detail
+                && app.bench_view_mode == crate::tui_app::BenchViewMode::Results =>
+        {
+            app.forget_bench_model();
         }
         KeyCode::Enter if app.show_bench => {
             if app.bench_show_detail {
@@ -1187,7 +1201,7 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
         KeyCode::Char('b') => app.open_benchmarks(),
 
         // Live inference-bench view (llmfit bench — I=open, I again=rerun)
-        KeyCode::Char('I') if app.show_bench => app.rerun_bench(),
+        KeyCode::Char('I') if app.show_bench => app.refresh_and_rerun_bench(),
         KeyCode::Char('I') => app.open_bench(),
 
         // Cluster plan view: rank a model family against the saved cluster.toml
@@ -1820,7 +1834,7 @@ mod tests {
     use llmfit_core::hardware::{GpuBackend, SystemSpecs};
 
     fn plan_mode_app() -> App {
-        let mut app = App::with_specs_context_and_config(
+        let mut app = App::for_test(
             SystemSpecs {
                 total_ram_gb: 16.0,
                 available_ram_gb: 12.0,
@@ -1881,6 +1895,43 @@ mod tests {
         app.bench_view_mode = crate::tui_app::BenchViewMode::Results;
         handle_key(&mut app, plain('o'));
         assert!(app.bench_progress.contains("o needs a search or a filter"));
+    }
+
+    #[test]
+    fn x_only_acts_on_the_bench_results_table() {
+        let mut app = plan_mode_app();
+        app.input_mode = InputMode::Normal;
+        app.show_plan = false;
+        app.show_bench = true;
+        // A row with no provider serving it: what `x` forgets. During a run
+        // it only answers, and nothing is saved.
+        app.bench_running = true;
+        app.bench_model_status = vec![crate::tui_app::BenchModelStatus {
+            name: "a (lmstudio)".to_string(),
+            state: crate::tui_app::BenchModelState::Complete,
+            roles_done: 1,
+            roles_total: 1,
+            current_role: "done".to_string(),
+            last_quality: 0.0,
+            last_speed: 0.0,
+        }];
+
+        app.bench_show_detail = true;
+        handle_key(&mut app, plain('x'));
+        app.bench_show_detail = false;
+        app.bench_view_mode = crate::tui_app::BenchViewMode::Routing;
+        handle_key(&mut app, plain('x'));
+        assert_eq!(app.bench_model_status.len(), 1);
+        assert!(app.bench_progress.is_empty());
+
+        app.bench_view_mode = crate::tui_app::BenchViewMode::Results;
+        handle_key(&mut app, plain('x'));
+        assert!(app.bench_progress.starts_with("Stop the run"));
+        assert_eq!(app.bench_model_status.len(), 1);
+        assert_eq!(
+            key_hint_at(" x:forget  c:run pending", 3).map(|key| key.code),
+            Some(KeyCode::Char('x'))
+        );
     }
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
@@ -2107,11 +2158,7 @@ mod tests {
             table.x + 4,
             table.y + 3,
         );
-        for mode in [
-            InputMode::HelpPopup,
-            InputMode::ProviderPopup,
-            InputMode::BenchOffer,
-        ] {
+        for mode in [InputMode::HelpPopup, InputMode::BenchOffer] {
             app.input_mode = mode;
             assert!(!handle_mouse(&mut app, click, area));
             assert!(!handle_mouse(
@@ -2120,6 +2167,25 @@ mod tests {
                 area
             ));
             assert_eq!(app.selected_row, 0);
+        }
+        // A left click outside a selection popup dismisses it; wheel, release,
+        // and right-click events outside it do not.
+        app.input_mode = InputMode::ProviderPopup;
+        assert!(handle_mouse(&mut app, click, area));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.selected_row, 0);
+        app.input_mode = InputMode::ProviderPopup;
+        for kind in [
+            MouseEventKind::ScrollDown,
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::Down(MouseButton::Right),
+        ] {
+            assert!(!handle_mouse(
+                &mut app,
+                mouse(kind, click.column, click.row),
+                area
+            ));
+            assert_eq!(app.input_mode, InputMode::ProviderPopup);
         }
         app.input_mode = InputMode::Normal;
         app.show_detail = true;
@@ -2159,6 +2225,77 @@ mod tests {
         }
         assert_eq!(app.selected_row, 0);
         assert!(!handle_mouse(&mut app, click, Rect::new(0, 0, 1, 1)));
+    }
+
+    #[test]
+    fn click_outside_a_selection_popup_closes_it_without_activating_the_backdrop() {
+        let area = Rect::new(0, 0, 160, 24);
+        let modes = [
+            InputMode::ProviderPopup,
+            InputMode::UseCasePopup,
+            InputMode::CapabilityPopup,
+            InputMode::QuantPopup,
+            InputMode::RunModePopup,
+            InputMode::ParamsBucketPopup,
+            InputMode::LicensePopup,
+            InputMode::RuntimePopup,
+        ];
+        for mode in modes {
+            let mut app = normal_mode_app();
+            app.input_mode = mode;
+            let table = crate::tui_ui::app_layout(&app, area)[2];
+            let outside = mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                table.x + 1,
+                table.y + 1,
+            );
+            let (popup, _, _) = crate::tui_ui::selection_popup(&app, mode, area)
+                .expect("selection popup should have geometry");
+            assert!(
+                !popup.contains(Position::new(outside.column, outside.row)),
+                "{mode:?} test click must land outside the popup"
+            );
+            let selected_row = app.selected_row;
+            assert!(handle_mouse(&mut app, outside, area), "{mode:?}");
+            assert_eq!(app.input_mode, InputMode::Normal, "{mode:?}");
+            assert_eq!(app.selected_row, selected_row, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn click_on_another_filter_box_only_closes_the_open_popup() {
+        let area = Rect::new(0, 0, 160, 24);
+        let mut app = normal_mode_app();
+        app.input_mode = InputMode::ProviderPopup;
+        app.provider_search = "dep".to_string();
+        if let Some(first) = app.selected_providers.first_mut() {
+            *first = false;
+        }
+        let before = app.selected_providers.clone();
+        let filter_row = crate::tui_ui::app_layout(&app, area)[1];
+        let filter_layout = crate::tui_ui::search_and_filter_layout(&app, filter_row);
+        let use_case = (filter_row.y..filter_row.bottom())
+            .flat_map(|row| {
+                (filter_row.x..filter_row.right()).map(move |column| Position::new(column, row))
+            })
+            .find(|&position| filter_layout.key_at(position) == Some('U'))
+            .expect("use case filter box should be visible");
+        let click = mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            use_case.x,
+            use_case.y,
+        );
+        let (popup, _, _) =
+            crate::tui_ui::selection_popup(&app, InputMode::ProviderPopup, area).expect("popup");
+        assert!(!popup.contains(Position::new(click.column, click.row)));
+
+        assert!(handle_mouse(&mut app, click, area));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.selected_providers, before);
+        assert!(
+            app.provider_search.is_empty(),
+            "closing the provider popup clears its search"
+        );
     }
 
     fn rendered_position(app: &mut App, area: Rect, label: &str) -> Position {
@@ -2744,7 +2881,13 @@ mod tests {
         );
         assert_eq!(app.provider_cursor, 20);
         assert_eq!(app.selected_row, model_row);
-        assert!(!click_at(&mut app, area, 1, 5));
+        // A click outside the popup dismisses it, but must not reach the model
+        // table underneath or change the provider selection.
+        assert!(click_at(&mut app, area, 1, 5));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.selected_row, model_row);
+        assert_eq!(app.selected_providers.iter().filter(|&&s| !s).count(), 1);
+        app.open_provider_popup();
         app.provider_search = "no matches here".to_string();
         app.provider_cursor = 0;
         let (popup, _, _) =
@@ -4053,7 +4196,7 @@ mod tests {
         let press = |app: &mut App, code: KeyCode| {
             handle_cluster_plan_mode(app, KeyEvent::new(code, KeyModifiers::NONE))
         };
-        let mut app = App::with_specs_context_and_config(
+        let mut app = App::for_test(
             llmfit_core::cluster::ClusterConfig::from_nodes("10.0.0.1", Vec::new())
                 .to_system_specs(),
             None,

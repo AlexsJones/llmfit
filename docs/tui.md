@@ -20,9 +20,9 @@ The search and filter bar uses compact labels in narrow terminals. When only sea
 | `/`                        | Enter search mode (partial match on name, provider, params, use case) |
 | `Esc` or `Enter`           | Exit search mode                                                      |
 | `Ctrl-U`                   | Clear search                                                          |
-| `f`                        | Cycle fit filter: All, Runnable, Perfect, Good, Marginal              |
+| `f`                        | Cycle fit filter: All, Runnable, Trade-off, Perfect, Good, Marginal   |
 | `a`                        | Cycle availability filter: All, GGUF Avail, Installed                 |
-| `s`                        | Cycle sort column: Score, Params, Mem%, Ctx, Date, Use Case           |
+| `s`                        | Cycle sort: Score, Qual+, Speed+, Room+, tok/s, Mem%, Ctx, Date, …    |
 | `v`                        | Enter Visual mode (select multiple models)                            |
 | `V`                        | Enter Select mode (column-based filtering)                            |
 | `t`                        | Cycle color theme (saved automatically)                               |
@@ -51,7 +51,7 @@ The search and filter bar uses compact labels in narrow terminals. When only sea
 
 ### Mouse navigation
 
-Click a model row to select it; double-click to open details. Use the mouse wheel or scrollbar to scroll without changing selection. Keyboard navigation brings the selected row back into view. Click a column header to sort; click again to reverse direction. Search/filter boxes, hotkey hints, checkbox options and editable fields also accept clicks.
+Click a model row to select it; double-click to open details. Use the mouse wheel or scrollbar to scroll without changing selection. Keyboard navigation brings the selected row back into view. Click a column header to sort; click again to reverse direction. Search/filter boxes, hotkey hints, checkbox options and editable fields also accept clicks. Clicking outside a filter popup dismisses it; clicking another filter box closes the current popup first, and a second click opens the new one.
 
 ### Vim-like modes
 
@@ -111,6 +111,31 @@ Plan mode shows estimates for:
 - minimum and recommended VRAM/RAM/CPU cores
 - feasible run paths (GPU, CPU offload, CPU-only)
 - upgrade deltas to reach better fit targets
+
+### Best trade-offs (`◆`)
+
+A model marked `◆` in the Score column is a best trade-off: no other model in the list has higher or equal quality, higher or equal speed and lower or equal memory, while beating it on at least one of the three. Every other runnable model is beaten on all three by at least one `◆` model.
+
+- Press `f` until the fit filter reads **Trade-off** to list only these models. On a typical machine this leaves a few dozen out of thousands.
+- The front is computed over the models your other filters leave (provider, use case, capability, runtime and so on), so "best trade-offs among coding models" works. Search does not change it, and it is recalculated when you simulate other hardware with `S`.
+- Models that do not run on this hardware are left out.
+- The detail view (`Enter`) shows a **Trade-off** line: either that the model is a best trade-off, or which model beats it and by how much, for example `beaten by Qwen3-8B: quality +4, 2.1× faster, 1.4 GB less memory`.
+
+The three axes are the quality score component (shown in the detail view's Score Breakdown), the estimated tok/s, and the memory the model needs. Context length is not one of them.
+
+### Ranking presets (`s`)
+
+Besides the columns, the `s` cycle includes three ranking presets for choosing among models that already fit:
+
+| Preset   | Leans on                                   | Weights (quality : speed : headroom) |
+|----------|--------------------------------------------|--------------------------------------|
+| `Qual+`  | The smartest model that still runs well    | 3 : 1 : 0.5                          |
+| `Speed+` | The fastest model that is still good       | 1 : 3 : 0.5                          |
+| `Room+`  | Leaving memory free for other models/apps  | 1 : 1 : 3                            |
+
+While a preset is active, the Score column is renamed **Mix** and shows the preset's score (0-100), and the detail view adds a **Mix** line.
+
+A preset combines its factors as a weighted geometric mean rather than the weighted sum behind the default Score, so a model has to be decent on every factor: an excellent model at 1 tok/s cannot win on quality alone. Speed is log-scaled, so going from 2 to 20 tok/s counts as much as 20 to 200. Headroom is the share of the memory pool the model leaves free. The default Score and its per-use-case weights (tunable in Advanced Configuration, `A`) are unchanged.
 
 ### Hardware Simulation (`S`)
 
@@ -239,7 +264,7 @@ llmfit --api-key "bhk_your_key_here"
 
 ### Inference Bench (`I`)
 
-Press `I` (uppercase) to open the Inference Bench view. This runs **live inference benchmarks against your locally running providers** — Ollama, vLLM, and MLX — measuring time-to-first-token (TTFT), tokens per second (TPS), and total latency with real inference requests.
+Press `I` (uppercase) to open the Inference Bench view. This runs **live inference benchmarks against your locally running providers** — Ollama, vLLM, Ferrum, LM Studio, MLX, and llama-server — measuring time-to-first-token (TTFT), tokens per second (TPS), and total latency with real inference requests.
 
 Unlike the Community Leaderboard (which shows crowd-sourced data from other users), Inference Bench measures your actual hardware with your actual models.
 
@@ -251,13 +276,14 @@ Unlike the Community Leaderboard (which shows crowd-sourced data from other user
 | `I` (again) | Rerun the included models from within the bench view (skipped models keep their results) |
 | `c` | Run only the included models that have no result yet |
 | `Space` | Skip the selected model in runs, or include it again |
+| `x` | Forget the selected model when it is `not running`: its row, its result and its place in the routing matrix |
 | `o` | When a search or filter narrows the main list, include only the installed models it shows and skip the others (the line above the key bar shows how many) |
 | `j` / `k` or arrows | Navigate model results |
 | `Enter` | Open detail view for selected model (during a run, the model in progress fills in test by test) |
 | `r` | Switch to routing matrix view |
 | `q` / `Esc` | Close bench view (during a run, `q` again stops it; finished models are kept) |
 
-Results are cached to `~/.config/llmfit/bench-cache.json` after each model and loaded instantly on subsequent opens. Installing or removing models keeps the results of the models still installed. When some models have no result yet (a run was stopped, llmfit quit before it finished, or models were installed since), reopening the view shows the results so far and `c` runs the rest. A model re-pulled under the same name keeps its old numbers until `I` re-runs it. The models you skip are saved in the same cache; a skipped model keeps the result it has, and one that is uninstalled leaves the list.
+Results are cached to `~/.config/llmfit/bench-cache.json` after each model and loaded instantly on subsequent opens. Installing or removing models keeps the results of the models still installed. `I` and `c` look again at which models are served before they run. When some models have no result yet (a run was stopped, llmfit quit before it finished, or models were installed since), reopening the view shows the results so far and `c` runs the rest. A model re-pulled under the same name keeps its old numbers until `I` re-runs it. Ollama's cloud-hosted models are left out, since they don't run on your hardware. Models from providers other than Ollama show their provider, as in `qwen3 (lmstudio)`, so the same model served by two providers gets two rows. Those providers only report what they serve right now (for LM Studio, the loaded models), so a model you unload keeps its row and its result, marked `not running`, and still counts in the routing matrix: load your LM Studio models one at a time and press `c` after each to compare them. Press `x` on such a row to forget its result. The models you skip are saved in the same cache; a skipped model keeps the result it has, and one that is uninstalled leaves the list.
 
 The detail view shows what the model answered to each test. Tests run since llmfit started show the whole response; the cache only keeps the first 150 characters of each one, so results loaded from it after a restart show a `Preview:` that ends with `…` until `I` re-runs the model.
 

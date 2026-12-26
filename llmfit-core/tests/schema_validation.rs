@@ -190,3 +190,85 @@ fn hf_models_include_amazon_ergo() {
         );
     }
 }
+
+#[test]
+fn hf_models_schema_takes_the_weight_and_latent_attention_fields() {
+    let schema_value = load_schema();
+    let schema = jsonschema::validator_for(&schema_value).expect("valid model schema");
+    let entry = |extra: serde_json::Value| {
+        let mut data = serde_json::json!({
+            "name": "test/model",
+            "provider": "test",
+            "parameter_count": "1B",
+            "min_ram_gb": 1,
+            "recommended_ram_gb": 2,
+            "quantization": "Q4_K_M",
+            "context_length": 4096,
+            "use_case": "test"
+        });
+        for (key, value) in extra.as_object().expect("object") {
+            data[key] = value.clone();
+        }
+        serde_json::json!([data])
+    };
+    // zai-org/GLM-5.3-Flash as the scraper records it.
+    assert!(schema.is_valid(&entry(serde_json::json!({
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 0,
+        "weight_dtypes": {"BF16": 6926096640u64, "F8_E4M3": 314396639232u64, "F32": 295518}
+    }))));
+    assert!(schema.is_valid(&entry(serde_json::json!({
+        "kv_lora_rank": null, "qk_rope_head_dim": null, "weight_dtypes": null
+    }))));
+    for bad in [
+        serde_json::json!({"kv_lora_rank": 0}),
+        serde_json::json!({"qk_rope_head_dim": -1}),
+        serde_json::json!({"weight_dtypes": {}}),
+        serde_json::json!({"weight_dtypes": {"Q4_K_M": 5}}),
+        serde_json::json!({"weight_dtypes": {"BF16": 0}}),
+        serde_json::json!({"weight_dtypes": {"BF16": "many"}}),
+    ] {
+        assert!(
+            !schema.is_valid(&entry(bad.clone())),
+            "{bad} should be invalid"
+        );
+    }
+}
+
+#[test]
+fn hf_models_latent_attention_architectures_are_classified() {
+    // Gates the weekly refresh (it runs `hf_models_*`): a new architecture
+    // whose config states `kv_lora_rank`, or a new one under an MLA family
+    // name, has to be classified before its catalog entries ship. Until then
+    // its KV cache is sized as per-head K and V, 8 to 43 times high
+    // for the families found so far.
+    let catalog = llmfit_core::ModelDatabase::embedded();
+    let unclassified =
+        llmfit_core::models::unclassified_latent_architectures(catalog.get_all_models());
+    assert!(
+        unclassified.is_empty(),
+        "classify these in llmfit-core/src/models.rs (LATENT_KV_WIDTH or REVIEWED_STANDARD_ATTENTION):\n{}",
+        unclassified
+            .iter()
+            .map(|(arch, why)| format!("  {arch}: {why}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+#[test]
+fn schema_accepts_the_uncensored_flag() {
+    let schema = jsonschema::validator_for(&load_schema()).expect("valid model schema");
+    let data = serde_json::json!([{
+        "name": "test/model",
+        "provider": "test",
+        "parameter_count": "1B",
+        "min_ram_gb": 1,
+        "recommended_ram_gb": 2,
+        "quantization": "Q4_K_M",
+        "context_length": 4096,
+        "use_case": "test",
+        "uncensored": true
+    }]);
+    assert!(schema.is_valid(&data));
+}

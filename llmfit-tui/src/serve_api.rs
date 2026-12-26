@@ -1040,7 +1040,9 @@ async fn plan_estimate(
 
     let config = state.calc_config.clone().unwrap_or_default();
     match estimate_model_plan_with_config(model, &request, &specs, &config) {
-        Ok(estimate) => Ok(Json(serde_json::json!(estimate))),
+        Ok(estimate) => serve_shared::plan_to_json(&estimate)
+            .map(Json)
+            .map_err(|e| ApiError::internal(format!("could not serialize plan: {e}"))),
         Err(e) => Err(ApiError::bad_request(e)),
     }
 }
@@ -1112,7 +1114,7 @@ async fn concurrency_estimate(
 }
 
 /// Disk needed to keep a library of runnable models: the same estimate as
-/// `llmfit storage --json`.
+/// `llmfit storage --json`, with fit level and runtime as API codes.
 async fn storage_estimate(
     State(state): State<Arc<AppState>>,
     ApiQuery(query): ApiQuery<StorageQuery>,
@@ -1137,10 +1139,12 @@ async fn storage_estimate(
     })
     .await?
     .map_err(ApiError::bad_request)?;
+    let storage = serve_shared::storage_to_json(&estimate)
+        .map_err(|e| ApiError::internal(format!("could not serialize storage: {e}")))?;
 
     Ok(Json(serde_json::json!({
         "system": system_json(&specs),
-        "storage": estimate,
+        "storage": storage,
     })))
 }
 
@@ -1518,6 +1522,76 @@ mod tests {
         build_router(test_state())
     }
 
+    /// `unified_specs` with a discrete 24 GB card, so a 32B model has to split
+    /// between VRAM and RAM.
+    fn discrete_specs() -> SystemSpecs {
+        SystemSpecs {
+            gpu_vram_gb: Some(24.0),
+            total_gpu_vram_gb: Some(24.0),
+            gpu_name: Some("Test Discrete GPU".to_string()),
+            unified_memory: false,
+            backend: GpuBackend::Cuda,
+            ..unified_specs()
+        }
+    }
+
+    async fn post_plan(specs: SystemSpecs, body: &'static str) -> serde_json::Value {
+        let response = build_router(state_with(specs, None))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plan")
+                    .header(CONTENT_TYPE, "application/json")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))))
+                    .body(Body::from(body))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        serde_json::from_slice(&bytes).expect("plan JSON")
+    }
+
+    #[test]
+    fn plan_endpoint_emits_machine_codes_with_labels() {
+        run_async(async {
+            let body = r#"{"model":"Qwen/Qwen3-32B","context":4096,"quant":"Q8_0"}"#;
+
+            let split = post_plan(discrete_specs(), body).await;
+            assert_eq!(split["current"]["run_mode"], "cpu_offload", "{split}");
+            assert_eq!(split["current"]["run_mode_label"], "CPU+GPU");
+            let gpu_path = &split["run_paths"][0];
+            assert_eq!(gpu_path["path"], "gpu");
+            assert_eq!(gpu_path["fit_level"], "too_tight");
+            assert_eq!(gpu_path["fit_label"], "Too Tight");
+            let deltas = split["upgrade_deltas"].as_array().expect("upgrade deltas");
+            assert!(!deltas.is_empty(), "{split}");
+            for delta in deltas {
+                let code = delta["target_fit"].as_str();
+                assert!(
+                    matches!(code, None | Some("perfect" | "good" | "marginal")),
+                    "{delta}"
+                );
+                assert_eq!(code.is_none(), delta["target_fit_label"].is_null());
+            }
+
+            // Unified memory has no CPU offload path: its fit stays null.
+            let unified = post_plan(unified_specs(), body).await;
+            assert_eq!(unified["current"]["run_mode"], "gpu");
+            let offload = &unified["run_paths"][1];
+            assert_eq!(offload["path"], "cpu_offload");
+            let offload = offload.as_object().expect("run path");
+            assert_eq!(offload.get("fit_level"), Some(&serde_json::Value::Null));
+            assert_eq!(offload.get("fit_label"), Some(&serde_json::Value::Null));
+        });
+    }
+
     #[test]
     fn plan_json_reports_disk_size_at_the_requested_quant() {
         run_async(async {
@@ -1823,6 +1897,32 @@ mod tests {
     }
 
     #[test]
+    fn cluster_concurrency_sizes_pipeline_stages_separately() {
+        run_async(async {
+            // The model spans three stages. Its weights cannot fit on one card.
+            let specs = SystemSpecs {
+                cluster_mode: true,
+                cluster_node_count: 3,
+                cluster_node_gpu_counts: vec![1; 3],
+                gpu_count: 3,
+                gpu_vram_gb: Some(16.0),
+                total_gpu_vram_gb: Some(48.0),
+                unified_memory: false,
+                ..unified_specs()
+            };
+            let (status, value) = get_json(
+                build_router(state_with(specs, None)),
+                "/api/v1/concurrency?model=Qwen/Qwen2.5-72B-Instruct-AWQ&context=4096&users=1",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{value}");
+            assert_eq!(value["estimate"]["pool_gb"], 48.0);
+            assert_eq!(value["estimate"]["ladder"][0]["max_sessions"], 8);
+            assert_eq!(value["max_context_for_target"], 4096);
+        });
+    }
+
+    #[test]
     fn concurrency_endpoint_rejects_unknown_model_and_kv_quant() {
         run_async(async {
             let (status, _) =
@@ -1888,7 +1988,18 @@ mod tests {
             assert_eq!(storage["keep_requested"], 2);
             assert_eq!(storage["os_reserve_gb"], 50.0);
             assert_eq!(storage["headroom_percent"], 10);
-            assert!(storage["models"].as_array().expect("models").len() <= 2);
+            let models = storage["models"].as_array().expect("models");
+            assert_eq!(models.len(), 2);
+            for model in models {
+                // The catalog refresh decides which models win, so check the
+                // vocabulary and not one model's verdict.
+                let fit = model["fit_level"].as_str().expect("fit code");
+                assert!(["perfect", "good", "marginal"].contains(&fit), "{model}");
+                let runtime = model["runtime"].as_str().expect("runtime code");
+                assert!(["llamacpp", "mlx", "vllm", "bitnetcpp"].contains(&runtime));
+                assert!(model["fit_label"].is_string(), "{model}");
+                assert!(model["runtime_label"].is_string(), "{model}");
+            }
             assert_eq!(value["system"]["total_ram_gb"], 128.0);
         });
     }

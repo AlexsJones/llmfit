@@ -167,6 +167,12 @@ pub enum SortColumn {
     ReleaseDate,
     UseCase,
     Provider,
+    /// Ranking preset: weighted geometric mean leaning on quality.
+    QualityFirst,
+    /// Ranking preset: weighted geometric mean leaning on speed.
+    SpeedFirst,
+    /// Ranking preset: weighted geometric mean leaning on memory headroom.
+    Headroom,
 }
 
 impl SortColumn {
@@ -180,13 +186,29 @@ impl SortColumn {
             SortColumn::ReleaseDate => "Date",
             SortColumn::UseCase => "Use",
             SortColumn::Provider => "Provider",
+            SortColumn::QualityFirst => "Qual+",
+            SortColumn::SpeedFirst => "Speed+",
+            SortColumn::Headroom => "Room+",
+        }
+    }
+
+    /// The ranking preset this sort applies, if it is one.
+    pub fn rank_preset(&self) -> Option<RankPreset> {
+        match self {
+            SortColumn::QualityFirst => Some(RankPreset::QualityFirst),
+            SortColumn::SpeedFirst => Some(RankPreset::SpeedFirst),
+            SortColumn::Headroom => Some(RankPreset::Headroom),
+            _ => None,
         }
     }
 
     pub fn next(&self) -> Self {
         match self {
             SortColumn::Params => SortColumn::Score,
-            SortColumn::Score => SortColumn::Tps,
+            SortColumn::Score => SortColumn::QualityFirst,
+            SortColumn::QualityFirst => SortColumn::SpeedFirst,
+            SortColumn::SpeedFirst => SortColumn::Headroom,
+            SortColumn::Headroom => SortColumn::Tps,
             SortColumn::Tps => SortColumn::MemPct,
             SortColumn::MemPct => SortColumn::Ctx,
             SortColumn::Ctx => SortColumn::ReleaseDate,
@@ -420,14 +442,14 @@ pub(crate) fn pipeline_busiest_stage(
     const STAGE_OVERHEAD_GB: f64 = 0.5;
     let pp = pp.max(1);
     let bpp = models::quant_bpp(quant);
-    let weights = model.params_b() * bpp;
+    let weights = models::weights_gib(model.params_b(), bpp);
     // One vocab x hidden table on each edge stage: the embedding on the
     // first, the LM head on the last. The parameter count is taken to
     // include one such table, so a tied model is sized with the extra copy
     // the last stage needs, and an untied one slightly over.
     let edge_gb = match (model.vocab_size, model.hidden_size) {
         (Some(v), Some(h)) if v > 0 && h > 0 => {
-            (f64::from(v) * f64::from(h) / 1e9 * bpp).min(weights / 2.0)
+            models::weights_gib(f64::from(v) * f64::from(h) / 1e9, bpp).min(weights / 2.0)
         }
         _ => 0.0,
     };
@@ -1563,6 +1585,14 @@ impl ModelFit {
         } else {
             model.quantization.clone()
         };
+        if run_mode == RunMode::CpuOnly
+            && models::quant_speed_multiplier_cpu(&best_quant_str)
+                < models::quant_speed_multiplier(&best_quant_str)
+        {
+            notes.push(format!(
+                "i-quant ({best_quant_str}): fits in less RAM than the next K-quant up, but runs slower on CPU"
+            ));
+        }
 
         // Speed estimation
         // A layout vLLM refuses to start has no speed to estimate.
@@ -1789,6 +1819,15 @@ impl ModelFit {
     /// does not: displays show `-` rather than its `estimated_tps` of 0.
     pub fn reports_speed(&self) -> bool {
         !self.tp_layout_invalid && self.layout_refusal.is_none()
+    }
+
+    /// The cluster layout this fit plans, for matching measured results
+    /// taken at the same layout. `None` when no layout was chosen.
+    pub fn serving_layout(&self) -> Option<crate::benchmarks::ServingLayout> {
+        Some(crate::benchmarks::ServingLayout {
+            tp_size: self.tp_size?,
+            pp_size: self.pp_size?,
+        })
     }
 
     /// Attach a measured throughput, unless this is a cluster layout vLLM
@@ -2163,20 +2202,32 @@ pub fn backend_compatible(model: &LlmModel, system: &SystemSpecs) -> bool {
 }
 
 /// How the GPU in `system` executes the kernels `model`'s pre-quantized
-/// weights need. CUDA checks compute capability. ROCm excludes NVFP4.
-/// Other combinations return [`QuantKernelSupport::Unknown`].
+/// weights need. On CUDA, known GPUs below vLLM's compute-capability floor
+/// are unsupported regardless of the format; newer GPUs use the per-format
+/// kernel check. ROCm excludes NVFP4. Unknown GPUs and other combinations
+/// return [`QuantKernelSupport::Unknown`].
 pub fn kernel_support(model: &LlmModel, system: &SystemSpecs) -> QuantKernelSupport {
     if !model.is_prequantized() {
         return QuantKernelSupport::Unknown;
     }
     let format = crate::hardware::effective_kernel_format(&model.quantization, &model.name);
     match system.backend {
-        GpuBackend::Cuda => system
-            .gpu_name
-            .as_deref()
-            .map_or(QuantKernelSupport::Unknown, |gpu_name| {
-                crate::hardware::quant_kernel_support(format, gpu_name)
-            }),
+        GpuBackend::Cuda => {
+            system
+                .gpu_name
+                .as_deref()
+                .map_or(QuantKernelSupport::Unknown, |gpu_name| {
+                    // vLLM needs compute capability 7.5+, even for formats that
+                    // have no entry in the per-quantization table (issue #1459).
+                    if crate::hardware::gpu_compute_capability(gpu_name)
+                        .is_some_and(|cc| cc < crate::hardware::VLLM_MIN_COMPUTE_CAPABILITY)
+                    {
+                        QuantKernelSupport::Unsupported
+                    } else {
+                        crate::hardware::quant_kernel_support(format, gpu_name)
+                    }
+                })
+        }
         GpuBackend::Rocm if format.eq_ignore_ascii_case("NVFP4") => QuantKernelSupport::Unsupported,
         _ => QuantKernelSupport::Unknown,
     }
@@ -2312,6 +2363,13 @@ pub fn rank_models_by_fit_opts_col_dir(
                 } else {
                     dir(cmp)
                 }
+            }
+            SortColumn::QualityFirst | SortColumn::SpeedFirst | SortColumn::Headroom => {
+                let preset = sort_column
+                    .rank_preset()
+                    .expect("preset sort columns map to a preset");
+                dir(rank_preset_score(b, preset).total_cmp(&rank_preset_score(a, preset)))
+                    .then_with(|| dir(b.score.total_cmp(&a.score)))
             }
             SortColumn::Provider => {
                 let cmp = a
@@ -3071,7 +3129,7 @@ fn estimate_tps_with_bandwidth(
         } else {
             70.0
         };
-        base = (cpu_k / params) * models::quant_speed_multiplier(quant);
+        base = (cpu_k / params) * models::quant_speed_multiplier_cpu(quant);
         if system.total_cpu_cores >= 8 {
             base *= 1.1;
         }
@@ -3328,6 +3386,134 @@ fn context_score(model: &LlmModel, use_case: UseCase) -> f64 {
     }
 }
 
+/// A named mix of what matters when ranking models that already fit.
+///
+/// Unlike the default `score` (a weighted *sum*), a preset combines its
+/// factors as a weighted *geometric mean*, so a model has to be decent on
+/// every factor: a brilliant model at 1 tok/s cannot win on quality alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RankPreset {
+    QualityFirst,
+    SpeedFirst,
+    Headroom,
+}
+
+impl RankPreset {
+    /// Full name for the detail view; the sort label is kept short so the
+    /// filter bar still fits an 80-100 column terminal.
+    pub fn name(self) -> &'static str {
+        match self {
+            RankPreset::QualityFirst => "quality first",
+            RankPreset::SpeedFirst => "speed first",
+            RankPreset::Headroom => "leave headroom",
+        }
+    }
+
+    /// Weights for (quality, speed, headroom).
+    fn weights(self) -> (f64, f64, f64) {
+        match self {
+            RankPreset::QualityFirst => (3.0, 1.0, 0.5),
+            RankPreset::SpeedFirst => (1.0, 3.0, 0.5),
+            RankPreset::Headroom => (1.0, 1.0, 3.0),
+        }
+    }
+}
+
+/// Speed factor in 0..=1, log-scaled so going from 2 to 20 tok/s counts as
+/// much as 20 to 200: doubling a slow model matters more than a fast one.
+fn speed_factor(tps: f64) -> f64 {
+    const CEILING_TPS: f64 = 200.0;
+    ((1.0 + tps.max(0.0)).ln() / (1.0 + CEILING_TPS).ln()).clamp(0.0, 1.0)
+}
+
+/// A model's score under a ranking preset, 0-100. TooTight fits score 0.
+pub fn rank_preset_score(fit: &ModelFit, preset: RankPreset) -> f64 {
+    if fit.fit_level == FitLevel::TooTight {
+        return 0.0;
+    }
+    // Floor each factor so one zero does not erase the whole product.
+    const FLOOR: f64 = 0.01;
+    let quality = (fit.score_components.quality / 100.0).clamp(FLOOR, 1.0);
+    let speed = speed_factor(fit.estimated_tps).max(FLOOR);
+    let headroom = (1.0 - fit.utilization_pct / 100.0).clamp(FLOOR, 1.0);
+    let (wq, ws, wh) = preset.weights();
+    let log_mean = (wq * quality.ln() + ws * speed.ln() + wh * headroom.ln()) / (wq + ws + wh);
+    log_mean.exp() * 100.0
+}
+
+/// Where a model stands on the quality / speed / memory trade-off.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tradeoff {
+    /// Not considered: the model does not run on this hardware.
+    NotRunnable,
+    /// No other considered model has higher-or-equal quality and speed and
+    /// lower-or-equal memory with at least one strictly better.
+    Front,
+    /// Beaten on all three axes by the model at this index of the input.
+    BeatenBy(usize),
+}
+
+fn tradeoff_axes(fit: &ModelFit) -> (f64, f64, f64) {
+    (
+        fit.score_components.quality,
+        fit.estimated_tps,
+        fit.memory_required_gb,
+    )
+}
+
+/// True when `a` beats `b`: at least as good on quality, speed and memory,
+/// and strictly better on one of them.
+fn dominates(a: (f64, f64, f64), b: (f64, f64, f64)) -> bool {
+    let ge = a.0 >= b.0 && a.1 >= b.1 && a.2 <= b.2;
+    let gt = a.0 > b.0 || a.1 > b.1 || a.2 < b.2;
+    ge && gt
+}
+
+/// The Pareto front over quality, estimated speed and required memory.
+///
+/// Returns one entry per input fit. TooTight fits are left out of the
+/// comparison. A model off the front names the front model that beats it
+/// with the highest `score`, which is the most useful one to suggest.
+///
+/// Runs in O(n log n + n·f) for a front of size f by visiting models in
+/// lexicographic order: a model can only be beaten by one visited earlier.
+pub fn tradeoff_front(fits: &[&ModelFit]) -> Vec<Tradeoff> {
+    let mut out = vec![Tradeoff::NotRunnable; fits.len()];
+    let mut order: Vec<usize> = (0..fits.len())
+        .filter(|&i| fits[i].fit_level != FitLevel::TooTight)
+        .collect();
+    let axes: Vec<(f64, f64, f64)> = fits.iter().map(|f| tradeoff_axes(f)).collect();
+    order.sort_by(|&i, &j| {
+        let (a, b) = (axes[i], axes[j]);
+        b.0.total_cmp(&a.0)
+            .then(b.1.total_cmp(&a.1))
+            .then(a.2.total_cmp(&b.2))
+    });
+    let mut front: Vec<usize> = Vec::new();
+    for &i in &order {
+        if !front.iter().any(|&f| dominates(axes[f], axes[i])) {
+            front.push(i);
+        }
+    }
+    for &i in &front {
+        out[i] = Tradeoff::Front;
+    }
+    for &i in &order {
+        if out[i] == Tradeoff::Front {
+            continue;
+        }
+        let best = front
+            .iter()
+            .copied()
+            .filter(|&f| dominates(axes[f], axes[i]))
+            .max_by(|&x, &y| fits[x].score.total_cmp(&fits[y].score));
+        if let Some(f) = best {
+            out[i] = Tradeoff::BeatenBy(f);
+        }
+    }
+    out
+}
+
 /// Weighted composite score based on use-case category.
 /// Weights: [Quality, Speed, Fit, Context]
 fn weighted_score(sc: ScoreComponents, use_case: UseCase, config: &CalcConfig) -> f64 {
@@ -3402,6 +3588,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -3957,7 +4146,7 @@ mod tests {
 
     #[test]
     fn pipeline_usable_context_fits_every_stage() {
-        // Greptile on #1241: on 3 x 9.6 GB, Qwen3-32B-AWQ runs at TP=1, PP=3
+        // Greptile on #1241: on 3 x 9 GB, Qwen3-32B-AWQ runs at TP=1, PP=3
         // and an edge stage is busiest at the estimation context, but the
         // middle stage has more layers, so its KV grows faster and it runs
         // out of room first. Usable context must fit every stage.
@@ -3968,7 +4157,7 @@ mod tests {
             .find(|m| m.name == "Qwen/Qwen3-32B-AWQ")
             .expect("catalog model")
             .clone();
-        let fit = ModelFit::analyze(&model, &cluster_system(3, 3, 9.6));
+        let fit = ModelFit::analyze(&model, &cluster_system(3, 3, 9.0));
         assert_eq!(
             (fit.tp_size, fit.pp_size),
             (Some(1), Some(3)),
@@ -4158,8 +4347,10 @@ mod tests {
 
     #[test]
     fn best_quant_is_one_the_verdict_accepts() {
-        // With the original 32.7B input, Q3_K_M needs 23.7 GB (98.7%) on a
-        // 24 GB card, above the Marginal ceiling. Both cards must pick Q2_K.
+        // With the original 32.7B input, Q3_K_M needs 22.61 GiB (98.3%) on a
+        // 23 GB card, above the Marginal ceiling, while IQ3_M fits in the gap
+        // above Q2_K. On a 22 GB card IQ3_M is also above the ceiling, so the
+        // recommendation falls back to Q2_K.
         let db = models::ModelDatabase::embedded();
         let mut model = db
             .get_all_models()
@@ -4171,20 +4362,20 @@ mod tests {
         model.parameters_raw = Some(32_682_372_656);
         model.parameter_count = "32.7B".into();
 
-        let fit_24 = ModelFit::analyze(
-            &model,
-            &test_system_with_gpu(64.0, 24.0, "NVIDIA GeForce RTX 4090"),
-        );
-        assert_eq!(fit_24.run_mode, RunMode::Gpu);
-        assert_eq!(fit_24.best_quant, "Q2_K");
-        assert_eq!(fit_24.fit_level, FitLevel::Good);
-
         let fit_23 = ModelFit::analyze(
             &model,
             &test_system_with_gpu(64.0, 23.0, "NVIDIA GeForce RTX 4090"),
         );
-        assert_eq!(fit_23.best_quant, "Q2_K");
+        assert_eq!(fit_23.run_mode, RunMode::Gpu);
+        assert_eq!(fit_23.best_quant, "IQ3_M");
         assert_eq!(fit_23.fit_level, FitLevel::Marginal);
+
+        let fit_22 = ModelFit::analyze(
+            &model,
+            &test_system_with_gpu(64.0, 22.0, "NVIDIA GeForce RTX 4090"),
+        );
+        assert_eq!(fit_22.best_quant, "Q2_K");
+        assert_eq!(fit_22.fit_level, FitLevel::Marginal);
     }
 
     #[test]
@@ -4281,13 +4472,16 @@ mod tests {
         }
 
         // llama.cpp keeps an untied model's input embedding in system RAM, so
-        // on 26 GB every expert loads at Q6_K, sized without that table. A
+        // on 24.35 GB every expert loads at Q6_K, sized without that table. A
         // model whose tying is unknown stays at Q5_K_M there.
         let untied = LlmModel {
             tie_word_embeddings: Some(false),
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             ..model.clone()
         };
-        let system = test_system_with_gpu(64.0, 26.0, "NVIDIA GeForce RTX 4090");
+        let system = test_system_with_gpu(64.0, 24.35, "NVIDIA GeForce RTX 4090");
         assert_eq!(ModelFit::analyze(&model, &system).best_quant, "Q5_K_M");
         let fit = ModelFit::analyze(&untied, &system);
         assert_eq!(fit.run_mode, RunMode::Gpu);
@@ -4376,17 +4570,94 @@ mod tests {
     // ModelFit::analyze tests
     // ────────────────────────────────────────────────────────────────────
 
+    /// A runnable fit with the three trade-off axes set by hand.
+    fn tradeoff_fit(name: &str, quality: f64, tps: f64, mem_gb: f64) -> ModelFit {
+        let model = test_model("7B", 4.0, Some(4.0));
+        let system = test_system(16.0, true, Some(10.0));
+        let mut fit = ModelFit::analyze(&model, &system);
+        fit.model.name = name.to_string();
+        fit.fit_level = FitLevel::Good;
+        fit.score_components.quality = quality;
+        fit.estimated_tps = tps;
+        fit.memory_required_gb = mem_gb;
+        fit.utilization_pct = mem_gb * 10.0;
+        fit
+    }
+
+    #[test]
+    fn tradeoff_front_keeps_only_unbeaten_models() {
+        let fits = [
+            tradeoff_fit("big-smart", 90.0, 10.0, 8.0),
+            tradeoff_fit("small-fast", 60.0, 80.0, 2.0),
+            tradeoff_fit("middle", 75.0, 30.0, 4.0),
+            // Worse than "middle" on every axis.
+            tradeoff_fit("beaten", 70.0, 25.0, 5.0),
+        ];
+        let refs: Vec<&ModelFit> = fits.iter().collect();
+        let t = tradeoff_front(&refs);
+        assert_eq!(t[0], Tradeoff::Front);
+        assert_eq!(t[1], Tradeoff::Front);
+        assert_eq!(t[2], Tradeoff::Front);
+        assert_eq!(t[3], Tradeoff::BeatenBy(2));
+    }
+
+    #[test]
+    fn tradeoff_front_skips_too_tight_and_keeps_exact_ties() {
+        let mut huge = tradeoff_fit("huge", 99.0, 99.0, 1.0);
+        huge.fit_level = FitLevel::TooTight;
+        let fits = [
+            huge,
+            tradeoff_fit("twin-a", 70.0, 20.0, 4.0),
+            tradeoff_fit("twin-b", 70.0, 20.0, 4.0),
+        ];
+        let refs: Vec<&ModelFit> = fits.iter().collect();
+        let t = tradeoff_front(&refs);
+        assert_eq!(t[0], Tradeoff::NotRunnable);
+        assert_eq!(t[1], Tradeoff::Front);
+        assert_eq!(t[2], Tradeoff::Front);
+    }
+
+    #[test]
+    fn rank_presets_reorder_by_their_emphasis() {
+        let smart = tradeoff_fit("smart", 90.0, 8.0, 7.0);
+        let fast = tradeoff_fit("fast", 60.0, 120.0, 3.0);
+        assert!(
+            rank_preset_score(&smart, RankPreset::QualityFirst)
+                > rank_preset_score(&fast, RankPreset::QualityFirst)
+        );
+        assert!(
+            rank_preset_score(&fast, RankPreset::SpeedFirst)
+                > rank_preset_score(&smart, RankPreset::SpeedFirst)
+        );
+        assert!(
+            rank_preset_score(&fast, RankPreset::Headroom)
+                > rank_preset_score(&smart, RankPreset::Headroom)
+        );
+    }
+
+    #[test]
+    fn rank_preset_geometric_mean_punishes_one_bad_factor() {
+        // Excellent quality at a crawl loses to a balanced model even when
+        // quality is weighted 3:1.
+        let crawler = tradeoff_fit("crawler", 100.0, 0.5, 5.0);
+        let balanced = tradeoff_fit("balanced", 70.0, 30.0, 5.0);
+        assert!(
+            rank_preset_score(&balanced, RankPreset::QualityFirst)
+                > rank_preset_score(&crawler, RankPreset::QualityFirst)
+        );
+    }
+
     #[test]
     fn test_model_fit_gpu_path() {
         let model = test_model("7B", 4.0, Some(4.0));
-        let system = test_system(16.0, true, Some(8.0));
+        let system = test_system(16.0, true, Some(10.0));
 
         let fit = ModelFit::analyze(&model, &system);
 
         // Should use GPU path
         assert_eq!(fit.run_mode, RunMode::Gpu);
         assert!(matches!(fit.fit_level, FitLevel::Good | FitLevel::Perfect));
-        assert_eq!(fit.memory_available_gb, 8.0);
+        assert_eq!(fit.memory_available_gb, 10.0);
     }
 
     #[test]
@@ -4550,7 +4821,7 @@ mod tests {
         for backend in [GpuBackend::Metal, GpuBackend::Vulkan] {
             let mut system = unified_system_with_pool(32.0, 32.0);
             system.backend = backend;
-            for params in ["50B", "70B", "85B", "120B"] {
+            for params in ["50B", "70B", "90B", "120B"] {
                 let model = test_model(params, 30.0, Some(30.0));
 
                 let fit = ModelFit::analyze(&model, &system);
@@ -4643,9 +4914,10 @@ mod tests {
     fn test_autoround_fixed_quant_respects_memory_budget() {
         let mut model = test_model("8B", 4.5, Some(4.5));
         model.format = models::ModelFormat::Autoround;
-        for (quant, required_gb) in [("AutoRound-4bit", 4.5), ("AutoRound-8bit", 8.5)] {
+        for (quant, weights_gb) in [("AutoRound-4bit", 4.0), ("AutoRound-8bit", 8.0)] {
             model.quantization = quant.to_string();
-            // Full weights plus 0.5 GB overhead, without context-scaled KV cache.
+            // Full weights in GiB plus 0.5 overhead, without context-scaled KV cache.
+            let required_gb = weights_gb * 1e9 / 1_073_741_824.0 + 0.5;
             let fitting =
                 best_quant_for_runtime_budget(&model, InferenceRuntime::Vllm, required_gb, 0)
                     .expect("fixed quant fits at its required capacity");
@@ -4715,6 +4987,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         };
@@ -4761,6 +5036,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         };
@@ -5617,13 +5895,13 @@ mod tests {
         assert_eq!(fit.usable_context, 50_385);
 
         // The same model in a pool that holds every weight keeps charging the
-        // whole model: Q5_K_M is 30 * 0.68 = 20.4 GB of weights + 0.5 of
-        // overhead, so (23.52 - 20.9) / 9.1553e-5 = 28,617.
+        // whole model: Q5_K_M is 30 * 0.68 = 20.4 GB of weights, 19.00 GiB,
+        // + 0.5 of overhead, so (23.52 - 19.4990) / 9.1553e-5 = 43,920.
         let system = test_system_with_gpu(64.0, 24.0, "NVIDIA GeForce RTX 4090");
         let fit = ModelFit::analyze(&model, &system);
         assert_eq!(fit.run_mode, RunMode::Gpu);
         assert_eq!(fit.best_quant, "Q5_K_M");
-        assert_eq!(fit.usable_context, 28_617);
+        assert_eq!(fit.usable_context, 43_920);
     }
 
     #[test]
@@ -5639,7 +5917,8 @@ mod tests {
             full: 10,
             linear: 30,
         });
-        let system = test_system(32.0, true, Some(8.0));
+        // Both pick Q6_K here, so the difference is the attention fraction alone.
+        let system = test_system(32.0, true, Some(7.5));
 
         let dense_fit = ModelFit::analyze(&dense, &system);
         let hybrid_fit = ModelFit::analyze(&hybrid, &system);
@@ -6376,6 +6655,86 @@ mod tests {
         assert!(!backend_compatible(&model, &p100_sys));
     }
 
+    fn autoround_model(name: &str) -> LlmModel {
+        let mut model = test_model("9B", 16.0, Some(8.0));
+        model.name = name.to_string();
+        model.format = models::ModelFormat::Autoround;
+        model.quantization = "AutoRound-4bit".to_string();
+        model
+    }
+
+    #[test]
+    fn test_vllm_runtime_floor_rejects_autoround_on_pascal_and_volta() {
+        // Issue #1459: AutoRound has no entry in quant_min_compute_capability,
+        // but vLLM itself requires CUDA compute capability 7.5 or newer.
+        for name in [
+            "letechlead/MiMo-V2.6-Distill-Qwen-9B-INT4-W4A16-AutoRound",
+            "winninghealth/olmOCR-2-7B-1025-INT4",
+        ] {
+            let model = autoround_model(name);
+            for gpu in ["NVIDIA GeForce GTX 1070 Ti", "Tesla V100-PCIE-16GB"] {
+                let system = test_system_with_gpu(64.0, 16.0, gpu);
+                assert_eq!(
+                    kernel_support(&model, &system),
+                    QuantKernelSupport::Unsupported,
+                    "{name} on {gpu}"
+                );
+                assert!(
+                    !backend_compatible(&model, &system),
+                    "{name} must not be recommended on {gpu}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_vllm_runtime_floor_keeps_supported_and_other_paths_unchanged() {
+        let model = autoround_model("letechlead/MiMo-V2.6-Distill-Qwen-9B-INT4-W4A16-AutoRound");
+
+        // vLLM's floor is 7.5: Turing and newer remain eligible for the
+        // AutoRound model, even though its quant label is not in the table.
+        for gpu in ["Tesla T4", "NVIDIA A100", "NVIDIA GeForce RTX 3090"] {
+            let system = test_system_with_gpu(64.0, 24.0, gpu);
+            assert_eq!(
+                kernel_support(&model, &system),
+                QuantKernelSupport::Unknown,
+                "{gpu}"
+            );
+            assert!(backend_compatible(&model, &system), "{gpu}");
+        }
+
+        // Unknown CUDA names could not be compared with the floor before and
+        // still return Unknown rather than being guessed incompatible.
+        let mut unnamed_cuda = test_system_with_gpu(64.0, 16.0, "NVIDIA Future GPU");
+        assert_eq!(
+            kernel_support(&model, &unnamed_cuda),
+            QuantKernelSupport::Unknown
+        );
+        assert!(backend_compatible(&model, &unnamed_cuda));
+        unnamed_cuda.gpu_name = None;
+        assert_eq!(
+            kernel_support(&model, &unnamed_cuda),
+            QuantKernelSupport::Unknown
+        );
+        assert!(backend_compatible(&model, &unnamed_cuda));
+
+        // Non-vLLM paths keep their previous gates.
+        let mut rocm = test_system_with_gpu(64.0, 24.0, "AMD Instinct MI300X");
+        rocm.backend = GpuBackend::Rocm;
+        assert_eq!(kernel_support(&model, &rocm), QuantKernelSupport::Unknown);
+        assert!(backend_compatible(&model, &rocm));
+
+        let cpu = test_system(64.0, false, None);
+        assert_eq!(kernel_support(&model, &cpu), QuantKernelSupport::Unknown);
+        assert!(!backend_compatible(&model, &cpu));
+
+        // GGUF models still run through llama.cpp on Pascal.
+        let gguf = test_model("7B", 4.0, Some(4.0));
+        let pascal = test_system_with_gpu(64.0, 8.0, "NVIDIA GeForce GTX 1070 Ti");
+        assert_eq!(kernel_support(&gguf, &pascal), QuantKernelSupport::Unknown);
+        assert!(backend_compatible(&gguf, &pascal));
+    }
+
     /// The issue #1084 repo: catalog quantization `AWQ-4bit`, but the name
     /// declares NVFP4, whose kernels need Blackwell.
     fn nvfp4_named_awq_model() -> LlmModel {
@@ -6645,6 +7004,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -6934,6 +7296,9 @@ mod tests {
             moe_intermediate_size: None,
             vocab_size: None,
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: None,
             architecture: None,
         }
@@ -7221,6 +7586,9 @@ mod tests {
             moe_intermediate_size: Some(moe_intermediate_size),
             vocab_size: Some(vocab_size),
             tie_word_embeddings: None,
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
             shared_expert_intermediate_size: if shared_expert_intermediate_size > 0 {
                 Some(shared_expert_intermediate_size)
             } else {
@@ -8398,7 +8766,77 @@ mod tests {
                 fit.best_quant,
                 fit.memory_required_gb
             );
-            assert_eq!(fit.fit_level, FitLevel::Marginal, "{ram} GB");
+            assert_eq!(fit.fit_level, FitLevel::Good, "{ram} GB");
         }
+    }
+
+    #[test]
+    fn cpu_only_iquant_speed_is_slower_than_kquant() {
+        let model = test_model("8B", 4.0, Some(4.0));
+        let cpu_system = test_system(32.0, false, None);
+        let config = CalcConfig::default();
+
+        let tps_cpu = |q: &str| {
+            estimate_tps(
+                &model,
+                q,
+                &cpu_system,
+                RunMode::CpuOnly,
+                InferenceRuntime::LlamaCpp,
+                &config,
+            )
+        };
+        assert!(tps_cpu("IQ4_XS") < tps_cpu("Q4_K_M"));
+        assert!(tps_cpu("IQ3_M") < tps_cpu("Q3_K_M"));
+        assert!(tps_cpu("IQ3_M") < tps_cpu("IQ4_XS"));
+        assert!(tps_cpu("IQ3_M") < tps_cpu("Q2_K"));
+
+        let gpu_system = test_system_with_gpu(64.0, 24.0, "NVIDIA GeForce RTX 4090");
+        let tps_gpu = |q: &str| {
+            estimate_tps(
+                &model,
+                q,
+                &gpu_system,
+                RunMode::Gpu,
+                InferenceRuntime::LlamaCpp,
+                &config,
+            )
+        };
+        assert!(tps_gpu("IQ4_XS") > tps_gpu("Q4_K_M"));
+        assert!(tps_gpu("IQ3_M") > tps_gpu("Q3_K_M"));
+
+        // UD- prefixed variants get the same CPU penalty and note, while an
+        // unpriced i-quant without a CPU penalty does not claim one.
+        assert_eq!(tps_cpu("UD-IQ4_XS"), tps_cpu("IQ4_XS"));
+        assert_eq!(tps_cpu("UD-IQ3_M"), tps_cpu("IQ3_M"));
+
+        let mut ud_model = model.clone();
+        ud_model.quantization = "UD-IQ4_XS".to_string();
+        let tight_cpu = test_system(4.0, false, None);
+        let ud_fit = ModelFit::analyze(&ud_model, &tight_cpu);
+        assert_eq!(ud_fit.run_mode, RunMode::CpuOnly);
+        assert_eq!(ud_fit.best_quant, "UD-IQ4_XS");
+        assert!(
+            ud_fit
+                .notes
+                .iter()
+                .any(|n| n.contains("i-quant (UD-IQ4_XS)") && n.contains("slower on CPU")),
+            "expected CPU i-quant note for UD-IQ4_XS, got: {:?}",
+            ud_fit.notes
+        );
+
+        let mut unpenalized_model = model.clone();
+        unpenalized_model.quantization = "IQ2_XXS".to_string();
+        let unpenalized_fit = ModelFit::analyze(&unpenalized_model, &tight_cpu);
+        assert_eq!(unpenalized_fit.run_mode, RunMode::CpuOnly);
+        assert_eq!(unpenalized_fit.best_quant, "IQ2_XXS");
+        assert!(
+            !unpenalized_fit
+                .notes
+                .iter()
+                .any(|n| n.contains("slower on CPU")),
+            "unexpected CPU i-quant note for IQ2_XXS, got: {:?}",
+            unpenalized_fit.notes
+        );
     }
 }

@@ -29,9 +29,34 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["total_ram_gb", "unified_memory"],
+      "dependencies": { "gpu_count": ["gpu_vram_gb"] },
+      "if": { "properties": { "unified_memory": { "const": true } } },
+      "then": { "not": { "required": ["gpu_vram_gb"] } },
       "properties": {
         "total_ram_gb": { "type": "number", "exclusiveMinimum": 0, "maximum": 16384 },
         "unified_memory": { "type": "boolean" },
+        "cpu_name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "CPU name exactly as llmfit reports it on the profiled machine. Measured runs match by CPU and GPU name; unset, none do."
+        },
+        "gpu_name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "GPU name exactly as llmfit reports it on the profiled machine. Also used to look up bandwidth when gpu_memory_bandwidth_gbps is unset."
+        },
+        "gpu_vram_gb": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 16384,
+          "description": "VRAM of one discrete card. Not allowed when unified_memory is true."
+        },
+        "gpu_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024,
+          "description": "Identical discrete cards, each with gpu_vram_gb. Defaults to 1."
+        },
         "gpu_memory_bandwidth_gbps": { "type": "number", "exclusiveMinimum": 0, "maximum": 100000 },
         "ddr_bandwidth_gbps": { "type": "number", "exclusiveMinimum": 0, "maximum": 100000 },
         "gpu_compute_tflops_fp16": { "type": "number", "exclusiveMinimum": 0, "maximum": 100000 }

@@ -56,19 +56,31 @@ impl DownloadHistory {
         }
     }
 
-    pub fn add_record(&mut self, record: DownloadRecord) {
+    pub fn push_record(&mut self, record: DownloadRecord) {
         self.records.push(record);
         // Keep only the most recent entries.
         if self.records.len() > MAX_RECORDS {
             let excess = self.records.len() - MAX_RECORDS;
             self.records.drain(0..excess);
         }
+    }
+
+    pub fn add_record(&mut self, record: DownloadRecord) {
+        self.push_record(record);
         self.save();
     }
 
-    pub fn remove(&mut self, index: usize) {
+    pub fn remove_record(&mut self, index: usize) -> bool {
         if index < self.records.len() {
             self.records.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove(&mut self, index: usize) {
+        if self.remove_record(index) {
             self.save();
         }
     }

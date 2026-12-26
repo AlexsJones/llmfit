@@ -326,10 +326,15 @@ pub fn annotate_measured(fits: &mut [ModelFit], specs: &SystemSpecs) {
     for fit in fits.iter_mut() {
         let name = fit.model.name.as_str();
         // `set_measured_tps` drops it for a refused cluster layout.
+        let layout = fit.serving_layout();
         let measured = local_index
             .as_ref()
-            .and_then(|idx| idx.lookup(name))
-            .or_else(|| community_index.as_ref().and_then(|idx| idx.lookup(name)))
+            .and_then(|idx| idx.lookup(name, layout))
+            .or_else(|| {
+                community_index
+                    .as_ref()
+                    .and_then(|idx| idx.lookup(name, layout))
+            })
             .or_else(|| {
                 measured_index
                     .as_ref()
@@ -339,6 +344,25 @@ pub fn annotate_measured(fits: &mut [ModelFit], specs: &SystemSpecs) {
         fit.refresh_estimate_confidence();
     }
     apply_local_calibration(fits);
+}
+
+/// The measured throughput for one fit, from the same sources in the same
+/// order as [`annotate_measured`]. For surfaces that analyze a single model
+/// (`llmfit info`); it loads the indexes on every call and calibrates
+/// nothing, so use [`annotate_measured`] for a sweep.
+pub fn measured_for_fit(
+    fit: &ModelFit,
+    specs: &SystemSpecs,
+) -> Option<crate::benchmarks::MeasuredTps> {
+    let name = fit.model.name.as_str();
+    let layout = fit.serving_layout();
+    crate::share::LocalBenchIndex::load(specs)
+        .and_then(|idx| idx.lookup(name, layout))
+        .or_else(|| {
+            crate::benchmarks::CommunityBenchIndex::for_specs(specs)
+                .and_then(|idx| idx.lookup(name, layout))
+        })
+        .or_else(|| crate::benchmarks::measured_tps_for(specs, name, &fit.best_quant))
 }
 
 /// Calibrate formula estimates from local and community benchmark runs.
@@ -442,6 +466,13 @@ mod sanitization_gate_tests {
         }
     }
 
+    fn specs_with_gpu_name(gpu_name: &str) -> SystemSpecs {
+        SystemSpecs {
+            gpu_name: Some(gpu_name.to_string()),
+            ..specs_with_gpu()
+        }
+    }
+
     fn demoted_names(db: &ModelDatabase) -> std::collections::HashSet<String> {
         let names: std::collections::HashSet<String> = db
             .get_all_models()
@@ -499,5 +530,43 @@ mod sanitization_gate_tests {
             rankable.len() < db.get_all_models().len(),
             "rankable_models should be a strict subset of the catalog"
         );
+    }
+
+    #[test]
+    fn pascal_does_not_rank_autoround_vllm_models() {
+        // Issue #1459: both catalog entries were in the GTX 1070 Ti top five.
+        let db = ModelDatabase::new();
+        let reported = [
+            "letechlead/MiMo-V2.6-Distill-Qwen-9B-INT4-W4A16-AutoRound",
+            "winninghealth/olmOCR-2-7B-1025-INT4",
+        ];
+
+        let pascal = specs_with_gpu_name("NVIDIA GeForce GTX 1070 Ti");
+        let pascal_rankable: std::collections::HashSet<&str> =
+            rankable_models(db.get_all_models(), &pascal)
+                .map(|m| m.name.as_str())
+                .collect();
+        for name in reported {
+            assert!(
+                !pascal_rankable.contains(name),
+                "{name} must not be recommended on Pascal"
+            );
+        }
+
+        // The same entries stay in the ranked sweep at vLLM's 7.5 floor and
+        // on Ampere; the runtime check must not hide them there.
+        for gpu in ["Tesla T4", "NVIDIA A100"] {
+            let specs = specs_with_gpu_name(gpu);
+            let rankable: std::collections::HashSet<&str> =
+                rankable_models(db.get_all_models(), &specs)
+                    .map(|m| m.name.as_str())
+                    .collect();
+            for name in reported {
+                assert!(
+                    rankable.contains(name),
+                    "{name} should stay rankable on {gpu}"
+                );
+            }
+        }
     }
 }

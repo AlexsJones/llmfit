@@ -315,7 +315,7 @@ Query parameters:
 
 ### `GET /api/v1/storage`
 Disk needed to keep a library of runnable models, used one at a time: the same
-estimate as `llmfit storage --json`, returned as `{ "system": ..., "storage": ... }`.
+estimate as `llmfit storage --json --codes`, returned as `{ "system": ..., "storage": ... }`.
 
 Query parameters (defaults match the CLI):
 - `keep`: number of distinct runnable models to keep (default `3`).
@@ -330,6 +330,8 @@ Query parameters (defaults match the CLI):
 The `storage` object carries `models` (name, best quant, fit level, runtime,
 score, disk size, context), `library_gb`, `download_scratch_gb`, `need_gb`,
 `target_capacity_gb`, `minimum_ssd_gb`, `suggested_ssd_gb` and `warnings`.
+`fit_level` and `runtime` use the same codes as `/api/v1/models`, with the
+display text under `fit_label` and `runtime_label`.
 
 ## Query parameters
 
@@ -441,7 +443,7 @@ Add to your MCP client config (e.g. `claude_desktop_config.json`):
 | `get_system_specs` | Node hardware info (RAM, GPU, CPU) | None |
 | `recommend_models` | Top models for this hardware | `limit?`, `use_case?`, `min_fit?`, `runtime?`, `license?`, `sort?` |
 | `search_models` | Free-text model search | `query`, `limit?` |
-| `plan_hardware` | Hardware requirements for a model | `model`, `context?`, `quant?`, `target_tps?` |
+| `plan_hardware` | Hardware requirements for a model | `model`, `context?`, `quant?`, `target_tps?`, `kv_quant?` |
 | `estimate_storage` | SSD size for a library of runnable models, same as `GET /api/v1/storage` | `keep?`, `selection?`, `os_reserve?`, `scratch?`, `headroom?`, `perfect?`, `search?` |
 | `get_runtimes` | Installed inference runtimes | None |
 | `get_installed_models` | Models in local runtimes | None |
@@ -451,7 +453,11 @@ Add to your MCP client config (e.g. `claude_desktop_config.json`):
 `plan_hardware` and `POST /api/v1/plan` return the shared plan estimate,
 including `disk_size_gb`: estimated weight storage in decimal GB at the
 resolved `quantization`. This excludes KV cache, inference buffers, and
-download scratch. `llmfit plan --json` returns the same plan fields.
+download scratch. `fit_level`, `run_mode` and `target_fit` are machine codes
+(`too_tight`, `cpu_offload`), with the display text under `fit_label`,
+`run_mode_label` and `target_fit_label`. `llmfit plan --json --codes` returns
+the same document. Earlier releases sent Rust variant names here and in the
+storage estimate (`TooTight`, `CpuOffload`, `LlamaCpp`).
 
 ---
 

@@ -5,6 +5,7 @@
   "hardware": {
     "total_ram_gb": 128.0,
     "unified_memory": true,
+    "gpu_name": "Apple M3 Max",
     "gpu_memory_bandwidth_gbps": 400.0,
     "ddr_bandwidth_gbps": 400.0
   }

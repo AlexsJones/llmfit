@@ -412,8 +412,8 @@ TARGET_MODELS = [
     "baidu/ERNIE-4.5-300B-A47B-Paddle",
     # Rednote dots.llm
     "rednote-hilab/dots.llm1.inst",
-    # Meituan LongCat
-    "meituan/LongCat-Flash",
+    # Meituan LongCat (moved from meituan/LongCat-Flash, which no longer resolves)
+    "meituan-longcat/LongCat-Flash-Chat",
     # Ant Group Ling
     "inclusionAI/Ling-lite",
     # Liquid AI LFM2 (dense)
@@ -442,8 +442,6 @@ TARGET_MODELS = [
     "hexgrad/Kokoro-82M",
     "microsoft/speecht5_tts",
     "facebook/mms-tts-eng",
-    "suno/bark",
-    "coqui/XTTS-v2",
     # Liquid AI Liquid Nanos (task-specific fine-tunes)
     "LiquidAI/LFM2-1.2B-Tool",
     "LiquidAI/LFM2-1.2B-RAG",
@@ -560,6 +558,12 @@ TARGET_MODELS = [
     "Amazon-FMR/Ergo",
     "Amazon-FMR/Ergo-mxfp8",
     "Amazon-FMR/Ergo-bf16",
+    # Tenet Compact MoE (Apache-2.0 REAP-pruned MoEs for 8-12 GB hardware)
+    "tenet-lab/Tenet-Qwen4-16B-A3B-Compact-Terse-Unslop-v4-GGUF",
+    "tenet-lab/Tenet-Qwen4-12B-A3B-UltraCompact-Terse-Unslop-v4-GGUF",
+    "tenet-lab/Tenet-Qwen3.6-16B-A3B-Compact-Terse-Unslop-v4-GGUF",
+    "tenet-lab/Tenet-Gemma-4-14B-A4B-Compact-Terse-Unslop-v4-GGUF",
+    "tenet-lab/Tenet-Inkling-2-Mini-14B-A3B-Compact-Terse-Unslop-v4-GGUF",
 ]
 
 # Bytes-per-parameter for different quantization levels
@@ -641,6 +645,8 @@ MOE_ACTIVE_PARAMS = {
     "meta-llama/Llama-4-Scout-17B-16E-Instruct": 17_000_000_000,
     "meta-llama/Llama-4-Maverick-17B-128E-Instruct": 17_000_000_000,
     "xai-org/grok-1": 86_000_000_000,
+    # Dynamic computation: 18.6B-31.3B active per token, ~27B on average.
+    "meituan-longcat/LongCat-Flash-Chat": 27_000_000_000,
     "moonshotai/Kimi-K2-Instruct": 32_000_000_000,
     "moonshotai/Kimi-K2.5": 32_000_000_000,
     "zai-org/GLM-5": 40_000_000_000,
@@ -684,6 +690,12 @@ MOE_ACTIVE_PARAMS = {
     "Amazon-FMR/Ergo": 55_000_000_000,
     "Amazon-FMR/Ergo-mxfp8": 55_000_000_000,
     "Amazon-FMR/Ergo-bf16": 55_000_000_000,
+    # Tenet Compact MoE: REAP expert-pruned from 3B/4B-active upstream MoEs.
+    "tenet-lab/Tenet-Qwen4-16B-A3B-Compact-Terse-Unslop-v4-GGUF": 3_000_000_000,
+    "tenet-lab/Tenet-Qwen4-12B-A3B-UltraCompact-Terse-Unslop-v4-GGUF": 3_000_000_000,
+    "tenet-lab/Tenet-Qwen3.6-16B-A3B-Compact-Terse-Unslop-v4-GGUF": 3_000_000_000,
+    "tenet-lab/Tenet-Gemma-4-14B-A4B-Compact-Terse-Unslop-v4-GGUF": 4_000_000_000,
+    "tenet-lab/Tenet-Inkling-2-Mini-14B-A3B-Compact-Terse-Unslop-v4-GGUF": 3_000_000_000,
 }
 
 # Checkpoints vLLM/SGLang load as published. The default Q4_K_M label is the
@@ -703,6 +715,8 @@ CONTEXT_LENGTH_OVERRIDES = {
     # Model card: "natively supports a context length of 1 million tokens";
     # config.json declares max_position_embeddings=10240000.
     "MiniMaxAI/MiniMax-M1-80k": 1_000_000,
+    # Inkling2 stores model_max_length under text_config; GGUF header reports 1,048,576.
+    "tenet-lab/Tenet-Inkling-2-Mini-14B-A3B-Compact-Terse-Unslop-v4-GGUF": 1_048_576,
 }
 
 # HF createdAt is when the repo was uploaded, which for Ergo is before the
@@ -893,6 +907,77 @@ def safetensors_param_count(safetensors: dict | None) -> int | None:
 
 
 
+# safetensors dtype tags that name a stored element width. Anything else in
+# the metadata (a tag HuggingFace adds later, a malformed value) is dropped,
+# because the catalog schema lists these tags and the Rust side reads them.
+WEIGHT_DTYPE_TAGS = (
+    "F64", "F32", "F16", "BF16", "F8_E4M3", "F8_E5M2",
+    "I64", "I32", "I16", "I8", "U64", "U32", "U16", "U8", "BOOL",
+)
+
+
+def safetensors_weight_dtypes(safetensors: dict | None) -> dict | None:
+    """Stored element count per dtype, from HuggingFace safetensors metadata.
+
+    This is what the weights are, as opposed to what the repo name says they
+    are. zai-org/GLM-5.3 names no precision and stores 751B of its 753B
+    elements as F8_E4M3: an FP8 checkpoint the name alone reads as 16-bit.
+
+    Returns None when the metadata carries no usable count, so a repo without
+    safetensors metadata gets no field at all.
+    """
+    st = safetensors or {}
+    params = st.get("parameters")
+    if not isinstance(params, dict):
+        return None
+    dtypes = {
+        tag: count
+        for tag, count in params.items()
+        if tag in WEIGHT_DTYPE_TAGS
+        and isinstance(count, int)
+        and not isinstance(count, bool)
+        and count > 0
+    }
+    return dict(sorted(dtypes.items())) or None
+
+
+# Multi-head Latent Attention fields. A model with a `kv_lora_rank` caches one
+# latent of `kv_lora_rank + qk_rope_head_dim` values per token and layer, not
+# per-head K and V. Emitted only when the config is MLA, so every other
+# catalog entry stays as it is.
+LATENT_ATTENTION_KEYS = ("kv_lora_rank", "qk_rope_head_dim")
+
+
+def extract_latent_attention(config: dict | None) -> dict:
+    """`kv_lora_rank` and `qk_rope_head_dim` of an MLA config, else ``{}``.
+
+    Reads the top level, then ``text_config`` (Kimi-K3, GLM-5.3-Flash and
+    GLM-5.2-Vision keep the language model there) and ``language_config``.
+    A null or zero rank is not MLA: DeepSeek-OCR ships ``kv_lora_rank: null``
+    beside ``use_mla: false``. ``qk_rope_head_dim`` may be 0 (GLM-5.3-Flash).
+    """
+    cfg = config or {}
+    sources = [cfg]
+    for nested in ("text_config", "language_config"):
+        if isinstance(cfg.get(nested), dict):
+            sources.append(cfg[nested])
+
+    def is_count(value, floor):
+        return isinstance(value, int) and not isinstance(value, bool) and value >= floor
+
+    for src in sources:
+        rank = src.get("kv_lora_rank")
+        if not is_count(rank, 1) or src.get("use_mla") is False:
+            continue
+        rope = src.get("qk_rope_head_dim")
+        return {
+            "kv_lora_rank": rank,
+            "qk_rope_head_dim": rope if is_count(rope, 0) else 0,
+        }
+    return {}
+
+
+
 # Architecture fields filled from config.json. A failed fetch returns all-null
 # and used to overwrite good catalog values on the weekly merge. Keep the old
 # numbers when the fresh scrape did not produce them.
@@ -941,6 +1026,27 @@ def preserve_existing_metadata(old_model: dict, fresh_model: dict) -> list[str]:
         if old_model.get(key) is not None and fresh_model.get(key) is None:
             fresh_model[key] = old_model[key]
             restored.append(key)
+    # The dtype breakdown comes from the model-info request, which can come
+    # back without safetensors metadata while a repo is being re-indexed.
+    if old_model.get("weight_dtypes") and not fresh_model.get("weight_dtypes"):
+        fresh_model["weight_dtypes"] = old_model["weight_dtypes"]
+        restored.append("weight_dtypes")
+    # The MLA fields come from config.json. Keep them only when that fetch
+    # was dropped, so a repo whose config really is not MLA is not resurrected.
+    # The builders record the fetch itself: restored head counts are not a
+    # signal, because extract_latent_attention also reads language_config,
+    # where extract_arch_metadata does not look, so an MLA entry can have no
+    # head counts to restore. Entries built elsewhere fall back to them.
+    config_dropped = fresh_model.get("_config_missing", "num_attention_heads" in restored)
+    if (
+        old_model.get("kv_lora_rank")
+        and fresh_model.get("kv_lora_rank") is None
+        and config_dropped
+    ):
+        for key in LATENT_ATTENTION_KEYS:
+            if old_model.get(key) is not None:
+                fresh_model[key] = old_model[key]
+        restored.append("kv_lora_rank")
     if (
         fresh_model.get("context_length") == DEFAULT_CONTEXT_LENGTH
         and old_model.get("context_length") not in (None, DEFAULT_CONTEXT_LENGTH)
@@ -1082,7 +1188,7 @@ def _config_num_experts(src: dict) -> int | None:
 def _config_active_experts(src: dict) -> int | None:
     return _first_positive_int(
         src.get("num_experts_per_tok"), src.get("num_experts_per_token"),
-        src.get("top_k_experts"), src.get("moe_top_k"))
+        src.get("top_k_experts"), src.get("moe_top_k"), src.get("moe_topk"))
 
 
 def detect_moe(repo_id: str, config: dict | None, architecture: str,
@@ -1626,18 +1732,24 @@ def scrape_model(repo_id: str) -> dict | None:
     if not info:
         return None
 
-    # Extract parameter count from safetensors metadata
+    # Extract parameter count from safetensors metadata, falling back to
+    # config.json + GGUF header metadata for GGUF-native repositories.
     total_params = safetensors_param_count(info.get("safetensors"))
+    full_config = fetch_config_json(repo_id)
+    if not total_params and full_config:
+        total_params = _reconcile_gguf_param_count(
+            repo_id,
+            _safe_arch_param_estimate(repo_id, full_config),
+            info.get("gguf"),
+            is_hybrid=_is_hybrid_ssm(full_config),
+        )
 
     if not total_params:
         print(f"  ⚠ No parameter count found for {repo_id}", file=sys.stderr)
         return None
 
-    config = info.get("config", {})
+    config = info.get("config") or {}
     pipeline_tag = info.get("pipeline_tag")
-
-    # Fetch full config.json for accurate context length
-    full_config = fetch_config_json(repo_id)
 
     is_whisper = repo_id.startswith("openai/whisper-")
     if is_whisper:
@@ -1664,7 +1776,7 @@ def scrape_model(repo_id: str) -> dict | None:
     min_ram, rec_ram = estimate_ram(total_params, default_quant)
     min_vram = estimate_vram(total_params, default_quant)
 
-    architecture = config.get("model_type", "unknown")
+    architecture = config.get("model_type") or (full_config or {}).get("model_type", "unknown")
 
     # Detect MoE architecture
     moe_info = detect_moe(repo_id, full_config, architecture, total_params)
@@ -1699,7 +1811,13 @@ def scrape_model(repo_id: str) -> dict | None:
             repo_id, release_date_from_created_at(info.get("createdAt"))
         ),
         **arch_meta,
+        **extract_latent_attention(full_config),
+        # Read by preserve_existing_metadata, then dropped before writing.
+        "_config_missing": full_config is None,
     }
+    weight_dtypes = safetensors_weight_dtypes(info.get("safetensors"))
+    if weight_dtypes:
+        result["weight_dtypes"] = weight_dtypes
 
     if license_name:
         result["license"] = license_name
@@ -2722,17 +2840,37 @@ def mark_uncensored(models: list[dict], tagged_ids: set[str]) -> int:
     return newly_flagged
 
 
-def _estimate_params_from_config(config: dict) -> int | None:
+def _explicit_config_params(config: dict | None) -> int | None:
+    """Return an explicit parameter count declared directly in config.json."""
+    if not isinstance(config, dict):
+        return None
+    for src in (config, config.get("text_config")):
+        if not isinstance(src, dict):
+            continue
+        for key in ("num_parameters", "n_params", "total_params"):
+            val = src.get(key)
+            if (
+                val
+                and not isinstance(val, bool)
+                and isinstance(val, (int, float))
+                and val > 1000
+            ):
+                return int(val)
+    return None
+
+
+def _estimate_params_from_config(config: dict, repo_id: str = "") -> int | None:
     """Try to estimate parameter count from model config fields.
 
     This is a fallback for models that don't expose safetensors metadata
     in the listing API. Uses common config.json fields to estimate.
     """
-    # Some configs directly state the param count
-    for key in ("num_parameters", "n_params", "total_params"):
-        val = config.get(key)
-        if val and isinstance(val, (int, float)) and val > 1000:
-            return int(val)
+    explicit = _explicit_config_params(config)
+    if explicit is not None:
+        return explicit
+
+    if _is_hybrid_ssm(config):
+        return name_declared_params(repo_id) if repo_id else None
 
     # Estimate from architecture dimensions (rough but useful)
     hidden = config.get("hidden_size") or config.get("d_model")
@@ -2748,7 +2886,60 @@ def _estimate_params_from_config(config: dict) -> int | None:
         if params > 1_000_000:  # sanity check: at least 1M params
             return params
 
+    # Multimodal wrappers (Qwen3.5/3.6/4, Gemma 4, Llama 4) nest dimensions
+    # under text_config and carry MoE expert counts there.
+    if isinstance(config.get("text_config"), dict):
+        return _safe_arch_param_estimate("", config)
+
     return None
+
+
+def _safe_arch_param_estimate(repo_id: str, config: dict | None) -> int | None:
+    """Architecture parameter estimate guarded against malformed configs and hybrid SSMs."""
+    if not isinstance(config, dict):
+        return None
+    explicit = _explicit_config_params(config)
+    if explicit is not None:
+        return explicit
+    if _is_hybrid_ssm(config):
+        return name_declared_params(repo_id) if repo_id else None
+    try:
+        return estimate_params_from_arch(config)
+    except (TypeError, ValueError, AttributeError, KeyError, IndexError, ZeroDivisionError):
+        return None
+
+
+def _reconcile_gguf_param_count(
+    repo_id: str,
+    config_params: int | None,
+    gguf: dict | None,
+    *,
+    is_hybrid: bool = False,
+) -> int | None:
+    """Reconcile a config-based parameter estimate with HF's gguf.total header.
+
+    HF sums gguf.total across subfolders/multi-quant layouts and CPU Host-PLE
+    n-gram tables (e.g. 37.8B on a 16B multi-quant/Engram repo, 2779.9B on
+    multi-quant Kimi-K3). Guard against >1.5x inflation above a declared size,
+    and for hybrid SSM architectures (where dense/MoE estimation is skipped)
+    prefer a non-inflated gguf.total over a coarse name-declared figure.
+    """
+    gguf_total = gguf.get("total") if isinstance(gguf, dict) else None
+    declared = name_declared_params(repo_id) if repo_id else None
+    header_ok = (
+        isinstance(gguf_total, int)
+        and gguf_total > 1_000_000
+        and (not declared or gguf_total <= declared * 1.5)
+    )
+    if is_hybrid:
+        if header_ok and (not declared or gguf_total >= declared * 0.5):
+            return gguf_total
+        return config_params
+    if not config_params:
+        return None
+    if header_ok and gguf_total > config_params:
+        return gguf_total
+    return config_params
 
 
 def _process_listing(
@@ -2810,15 +3001,12 @@ def _process_listing(
     if not total_params and config_attempts < 500:
         full_cfg = fetch_config_json(repo_id)
         if full_cfg:
-            total_params = _estimate_params_from_config(full_cfg)
+            is_hybrid = _is_hybrid_ssm(full_cfg)
+            est = _estimate_params_from_config(full_cfg, repo_id=repo_id)
+            total_params = _reconcile_gguf_param_count(
+                repo_id, est, m.get("gguf"), is_hybrid=is_hybrid
+            )
         param_source = "config"
-        # The estimate leaves out MoE experts and part of a SwiGLU MLP, so a
-        # GGUF repo's header count is the better one when it is larger. A
-        # smaller one can come from an mmproj or draft file HF happened to read.
-        gguf = m.get("gguf")
-        gguf_total = gguf.get("total") if isinstance(gguf, dict) else None
-        if total_params and isinstance(gguf_total, int) and gguf_total > total_params:
-            total_params = gguf_total
 
     if not total_params:
         stats["skip_no_params"] += 1
@@ -3027,7 +3215,7 @@ def _build_discovered_model(listing: dict) -> dict | None:
     if listing.get("downloads") is None or listing.get("likes") is None:
         info = fetch_model_info(repo_id)
         if info:
-            for key in ("downloads", "likes", "createdAt", "tags"):
+            for key in ("downloads", "likes", "createdAt", "tags", "safetensors"):
                 if listing.get(key) is None and info.get(key) is not None:
                     listing[key] = info[key]
 
@@ -3049,7 +3237,7 @@ def _build_discovered_model(listing: dict) -> dict | None:
     min_ram, rec_ram = estimate_ram(total_params, default_quant)
     min_vram = estimate_vram(total_params, default_quant)
 
-    architecture = config.get("model_type", "unknown")
+    architecture = config.get("model_type") or (full_config or {}).get("model_type", "unknown")
     moe_info = detect_moe(repo_id, full_config, architecture, total_params)
     use_case_str = infer_use_case(repo_id, pipeline_tag, config)
 
@@ -3080,8 +3268,14 @@ def _build_discovered_model(listing: dict) -> dict | None:
             repo_id, release_date_from_created_at(listing.get("createdAt"))
         ),
         **arch_meta,
+        **extract_latent_attention(full_config),
+        # Read by preserve_existing_metadata, then dropped before writing.
+        "_config_missing": full_config is None,
         "_discovered": True,
     }
+    weight_dtypes = safetensors_weight_dtypes(listing.get("safetensors"))
+    if weight_dtypes:
+        model["weight_dtypes"] = weight_dtypes
 
     if license_name:
         model["license"] = license_name
@@ -3128,6 +3322,1137 @@ def drop_secret_bearing_models(models: list[dict]) -> tuple[list[dict], list[str
 def missing_curated_models(models: list[dict], curated_models: list[str]) -> list[str]:
     present = {model.get("name") for model in models}
     return [name for name in curated_models if name not in present]
+
+
+# Fallback entries for gated/auth-required models where the API
+# doesn't return safetensors metadata without a token.
+FALLBACKS = [
+    {
+        "name": "meta-llama/Llama-3.3-70B-Instruct",
+        "provider": "Meta", "parameter_count": "70.6B",
+        "parameters_raw": 70_553_706_496,
+        "min_ram_gb": 39.4, "recommended_ram_gb": 65.7, "min_vram_gb": 36.1,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "Instruction following, chat",
+        "pipeline_tag": "text-generation", "architecture": "llama",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "mistralai/Mistral-Small-24B-Instruct-2501",
+        "provider": "Mistral AI", "parameter_count": "24B",
+        "parameters_raw": 24_000_000_000,
+        "min_ram_gb": 13.4, "recommended_ram_gb": 22.4, "min_vram_gb": 12.3,
+        "quantization": "Q4_K_M", "context_length": 32768,
+        "use_case": "Instruction following, chat",
+        "pipeline_tag": "text-generation", "architecture": "mistral",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "Qwen/Qwen2.5-14B-Instruct",
+        "provider": "Alibaba", "parameter_count": "14.8B",
+        "parameters_raw": 14_770_000_000,
+        "min_ram_gb": 8.2, "recommended_ram_gb": 13.7, "min_vram_gb": 7.6,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "Instruction following, chat",
+        "pipeline_tag": "text-generation", "architecture": "qwen2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "Qwen/Qwen2.5-32B-Instruct",
+        "provider": "Alibaba", "parameter_count": "32.5B",
+        "parameters_raw": 32_510_000_000,
+        "min_ram_gb": 18.2, "recommended_ram_gb": 30.3, "min_vram_gb": 16.7,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "Instruction following, chat",
+        "pipeline_tag": "text-generation", "architecture": "qwen2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "microsoft/phi-3-mini-4k-instruct",
+        "provider": "Microsoft", "parameter_count": "3.8B",
+        "parameters_raw": 3_821_000_000,
+        "min_ram_gb": 2.1, "recommended_ram_gb": 3.6, "min_vram_gb": 2.0,
+        "quantization": "Q4_K_M", "context_length": 4096,
+        "use_case": "Lightweight, edge deployment",
+        "pipeline_tag": "text-generation", "architecture": "phi3",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "microsoft/phi-4",
+        "provider": "Microsoft", "parameter_count": "14B",
+        "parameters_raw": 14_000_000_000,
+        "min_ram_gb": 7.8, "recommended_ram_gb": 13.0, "min_vram_gb": 7.2,
+        "quantization": "Q4_K_M", "context_length": 16384,
+        "use_case": "Reasoning, STEM, code generation",
+        "pipeline_tag": "text-generation", "architecture": "phi",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "google/gemma-3-12b-it",
+        "provider": "Google", "parameter_count": "12B",
+        "parameters_raw": 12_000_000_000,
+        "min_ram_gb": 6.7, "recommended_ram_gb": 11.2, "min_vram_gb": 6.1,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "Multimodal, vision and text",
+        "capabilities": ["vision", "tool_use"],
+        "pipeline_tag": "image-text-to-text", "architecture": "gemma3",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "deepseek-ai/DeepSeek-V3",
+        "provider": "DeepSeek", "parameter_count": "685B",
+        "parameters_raw": 685_000_000_000,
+        "min_ram_gb": 382.8, "recommended_ram_gb": 638.0, "min_vram_gb": 351.3,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "State-of-the-art, MoE architecture",
+        "pipeline_tag": "text-generation", "architecture": "deepseek_v3",
+        "is_moe": True, "num_experts": 256, "active_experts": 8,
+        "active_parameters": 37_000_000_000,
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "CohereForAI/c4ai-command-r-v01",
+        "provider": "Cohere", "parameter_count": "35B",
+        "parameters_raw": 35_000_000_000,
+        "min_ram_gb": 19.5, "recommended_ram_gb": 32.6, "min_vram_gb": 17.9,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "RAG, tool use, agents",
+        "pipeline_tag": "text-generation", "architecture": "cohere",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "bigcode/starcoder2-15b",
+        "provider": "BigCode", "parameter_count": "15.7B",
+        "parameters_raw": 15_700_000_000,
+        "min_ram_gb": 8.8, "recommended_ram_gb": 14.6, "min_vram_gb": 8.0,
+        "quantization": "Q4_K_M", "context_length": 16384,
+        "use_case": "Code generation and completion",
+        "pipeline_tag": "text-generation", "architecture": "starcoder2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "nomic-ai/nomic-embed-text-v1.5",
+        "provider": "Nomic", "parameter_count": "137M",
+        "parameters_raw": 137_000_000,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
+        "quantization": "F16", "context_length": 8192,
+        "use_case": "Text embeddings for RAG",
+        "pipeline_tag": "feature-extraction", "architecture": "nomic_bert",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct",
+        "provider": "DeepSeek", "parameter_count": "16B",
+        "parameters_raw": 15_700_000_000,
+        "min_ram_gb": 8.8, "recommended_ram_gb": 14.6, "min_vram_gb": 8.0,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "Code generation and completion",
+        "pipeline_tag": "text-generation", "architecture": "deepseek_v2",
+        "is_moe": True, "num_experts": 64, "active_experts": 6,
+        "active_parameters": 2_400_000_000,
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "microsoft/Phi-3-medium-14b-instruct",
+        "provider": "Microsoft", "parameter_count": "14B",
+        "parameters_raw": 14_000_000_000,
+        "min_ram_gb": 7.8, "recommended_ram_gb": 13.0, "min_vram_gb": 7.2,
+        "quantization": "Q4_K_M", "context_length": 4096,
+        "use_case": "Balanced performance and size",
+        "pipeline_tag": "text-generation", "architecture": "phi3",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    # NEW FALLBACKS for popular models
+    {
+        "name": "google/gemma-2-2b-it",
+        "provider": "Google", "parameter_count": "2.6B",
+        "parameters_raw": 2614341376,
+        "min_ram_gb": 1.5, "recommended_ram_gb": 2.4, "min_vram_gb": 1.3,
+        "quantization": "Q4_K_M", "context_length": 8192,
+        "use_case": "Lightweight, edge deployment",
+        "pipeline_tag": "text-generation", "architecture": "gemma2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "meta-llama/CodeLlama-7b-Instruct-hf",
+        "provider": "Meta", "parameter_count": "7.0B",
+        "parameters_raw": 7016400896,
+        "min_ram_gb": 3.9, "recommended_ram_gb": 6.5, "min_vram_gb": 3.6,
+        "quantization": "Q4_K_M", "context_length": 16384,
+        "use_case": "Code generation and completion",
+        "pipeline_tag": "text-generation", "architecture": "llama",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "meta-llama/CodeLlama-13b-Instruct-hf",
+        "provider": "Meta", "parameter_count": "13.0B",
+        "parameters_raw": 13015864320,
+        "min_ram_gb": 7.3, "recommended_ram_gb": 12.1, "min_vram_gb": 6.7,
+        "quantization": "Q4_K_M", "context_length": 16384,
+        "use_case": "Code generation and completion",
+        "pipeline_tag": "text-generation", "architecture": "llama",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "meta-llama/CodeLlama-34b-Instruct-hf",
+        "provider": "Meta", "parameter_count": "34.0B",
+        "parameters_raw": 34018971648,
+        "min_ram_gb": 19.0, "recommended_ram_gb": 31.7, "min_vram_gb": 17.4,
+        "quantization": "Q4_K_M", "context_length": 16384,
+        "use_case": "Code generation and completion",
+        "pipeline_tag": "text-generation", "architecture": "llama",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "meta-llama/Llama-3.2-11B-Vision-Instruct",
+        "provider": "Meta", "parameter_count": "11.0B",
+        "parameters_raw": 10665463808,
+        "min_ram_gb": 6.0, "recommended_ram_gb": 9.9, "min_vram_gb": 5.5,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "Multimodal, vision and text",
+        "pipeline_tag": "image-text-to-text", "architecture": "llama",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "mistralai/Ministral-8B-Instruct-2410",
+        "provider": "Mistral AI", "parameter_count": "8.0B",
+        "parameters_raw": 8030261248,
+        "min_ram_gb": 4.5, "recommended_ram_gb": 7.5, "min_vram_gb": 4.1,
+        "quantization": "Q4_K_M", "context_length": 32768,
+        "use_case": "Instruction following, chat",
+        "pipeline_tag": "text-generation", "architecture": "mistral",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "mistralai/Mistral-Nemo-Instruct-2407",
+        "provider": "Mistral AI", "parameter_count": "12.2B",
+        "parameters_raw": 12247076864,
+        "min_ram_gb": 6.8, "recommended_ram_gb": 11.4, "min_vram_gb": 6.3,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "Instruction following, chat",
+        "pipeline_tag": "text-generation", "architecture": "mistral",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "microsoft/Phi-3.5-mini-instruct",
+        "provider": "Microsoft", "parameter_count": "3.8B",
+        "parameters_raw": 3821000000,
+        "min_ram_gb": 2.1, "recommended_ram_gb": 3.6, "min_vram_gb": 2.0,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "Lightweight, long context",
+        "pipeline_tag": "text-generation", "architecture": "phi3",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "microsoft/Orca-2-7b",
+        "provider": "Microsoft", "parameter_count": "7.0B",
+        "parameters_raw": 7016400896,
+        "min_ram_gb": 3.9, "recommended_ram_gb": 6.5, "min_vram_gb": 3.6,
+        "quantization": "Q4_K_M", "context_length": 4096,
+        "use_case": "Reasoning, step-by-step solutions",
+        "pipeline_tag": "text-generation", "architecture": "llama",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "microsoft/Orca-2-13b",
+        "provider": "Microsoft", "parameter_count": "13.0B",
+        "parameters_raw": 13015864320,
+        "min_ram_gb": 7.3, "recommended_ram_gb": 12.1, "min_vram_gb": 6.7,
+        "quantization": "Q4_K_M", "context_length": 4096,
+        "use_case": "Reasoning, step-by-step solutions",
+        "pipeline_tag": "text-generation", "architecture": "llama",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "01-ai/Yi-6B-Chat",
+        "provider": "01.ai", "parameter_count": "6.1B",
+        "parameters_raw": 6061356032,
+        "min_ram_gb": 3.4, "recommended_ram_gb": 5.6, "min_vram_gb": 3.1,
+        "quantization": "Q4_K_M", "context_length": 4096,
+        "use_case": "Multilingual, Chinese/English chat",
+        "pipeline_tag": "text-generation", "architecture": "yi",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "01-ai/Yi-34B-Chat",
+        "provider": "01.ai", "parameter_count": "34.4B",
+        "parameters_raw": 34386780160,
+        "min_ram_gb": 19.2, "recommended_ram_gb": 32.0, "min_vram_gb": 17.6,
+        "quantization": "Q4_K_M", "context_length": 4096,
+        "use_case": "Multilingual, Chinese/English chat",
+        "pipeline_tag": "text-generation", "architecture": "yi",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "upstage/SOLAR-10.7B-Instruct-v1.0",
+        "provider": "Upstage", "parameter_count": "10.7B",
+        "parameters_raw": 10700000000,
+        "min_ram_gb": 6.0, "recommended_ram_gb": 10.0, "min_vram_gb": 5.5,
+        "quantization": "Q4_K_M", "context_length": 4096,
+        "use_case": "High-performance instruction following",
+        "pipeline_tag": "text-generation", "architecture": "llama",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "tiiuae/falcon-7b-instruct",
+        "provider": "TII", "parameter_count": "7.0B",
+        "parameters_raw": 7000000000,
+        "min_ram_gb": 3.9, "recommended_ram_gb": 6.5, "min_vram_gb": 3.6,
+        "quantization": "Q4_K_M", "context_length": 2048,
+        "use_case": "Instruction following, chat",
+        "pipeline_tag": "text-generation", "architecture": "falcon",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "tiiuae/falcon-40b-instruct",
+        "provider": "TII", "parameter_count": "40.0B",
+        "parameters_raw": 40000000000,
+        "min_ram_gb": 22.4, "recommended_ram_gb": 37.3, "min_vram_gb": 20.5,
+        "quantization": "Q4_K_M", "context_length": 2048,
+        "use_case": "Instruction following, chat",
+        "pipeline_tag": "text-generation", "architecture": "falcon",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "HuggingFaceH4/zephyr-7b-beta",
+        "provider": "HuggingFace", "parameter_count": "7.2B",
+        "parameters_raw": 7241732096,
+        "min_ram_gb": 4.0, "recommended_ram_gb": 6.7, "min_vram_gb": 3.7,
+        "quantization": "Q4_K_M", "context_length": 32768,
+        "use_case": "Instruction following, chat",
+        "pipeline_tag": "text-generation", "architecture": "mistral",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "openchat/openchat-3.5-0106",
+        "provider": "OpenChat", "parameter_count": "7.0B",
+        "parameters_raw": 7000000000,
+        "min_ram_gb": 3.9, "recommended_ram_gb": 6.5, "min_vram_gb": 3.6,
+        "quantization": "Q4_K_M", "context_length": 8192,
+        "use_case": "Instruction following, chat",
+        "pipeline_tag": "text-generation", "architecture": "mistral",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "lmsys/vicuna-7b-v1.5",
+        "provider": "LMSYS", "parameter_count": "7.0B",
+        "parameters_raw": 6738415616,
+        "min_ram_gb": 3.8, "recommended_ram_gb": 6.3, "min_vram_gb": 3.4,
+        "quantization": "Q4_K_M", "context_length": 4096,
+        "use_case": "Instruction following, chat",
+        "pipeline_tag": "text-generation", "architecture": "llama",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "lmsys/vicuna-13b-v1.5",
+        "provider": "LMSYS", "parameter_count": "13.0B",
+        "parameters_raw": 13015864320,
+        "min_ram_gb": 7.3, "recommended_ram_gb": 12.1, "min_vram_gb": 6.7,
+        "quantization": "Q4_K_M", "context_length": 4096,
+        "use_case": "Instruction following, chat",
+        "pipeline_tag": "text-generation", "architecture": "llama",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "NousResearch/Nous-Hermes-2-Mixtral-8x7B-DPO",
+        "provider": "NousResearch", "parameter_count": "46.7B",
+        "parameters_raw": 46702792704,
+        "min_ram_gb": 26.1, "recommended_ram_gb": 43.5, "min_vram_gb": 23.9,
+        "quantization": "Q4_K_M", "context_length": 32768,
+        "use_case": "Instruction following, chat",
+        "pipeline_tag": "text-generation", "architecture": "mixtral",
+        "is_moe": True, "num_experts": 8, "active_experts": 2,
+        "active_parameters": 12900000000,
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "WizardLMTeam/WizardLM-13B-V1.2",
+        "provider": "WizardLM", "parameter_count": "13.0B",
+        "parameters_raw": 13015864320,
+        "min_ram_gb": 7.3, "recommended_ram_gb": 12.1, "min_vram_gb": 6.7,
+        "quantization": "Q4_K_M", "context_length": 4096,
+        "use_case": "Instruction following, chat",
+        "pipeline_tag": "text-generation", "architecture": "llama",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "WizardLMTeam/WizardCoder-15B-V1.0",
+        "provider": "WizardLM", "parameter_count": "15.5B",
+        "parameters_raw": 15515334656,
+        "min_ram_gb": 8.7, "recommended_ram_gb": 14.5, "min_vram_gb": 7.9,
+        "quantization": "Q4_K_M", "context_length": 8192,
+        "use_case": "Code generation and completion",
+        "pipeline_tag": "text-generation", "architecture": "starcoder",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "Qwen/Qwen2.5-Coder-1.5B-Instruct",
+        "provider": "Alibaba", "parameter_count": "1.5B",
+        "parameters_raw": 1539938304,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.8,
+        "quantization": "Q4_K_M", "context_length": 32768,
+        "use_case": "Code generation and completion",
+        "pipeline_tag": "text-generation", "architecture": "qwen2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "Qwen/Qwen2.5-Coder-7B-Instruct",
+        "provider": "Alibaba", "parameter_count": "7.6B",
+        "parameters_raw": 7615616000,
+        "min_ram_gb": 4.3, "recommended_ram_gb": 7.1, "min_vram_gb": 3.9,
+        "quantization": "Q4_K_M", "context_length": 32768,
+        "use_case": "Code generation and completion",
+        "pipeline_tag": "text-generation", "architecture": "qwen2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "Qwen/Qwen2.5-Coder-14B-Instruct",
+        "provider": "Alibaba", "parameter_count": "14.7B",
+        "parameters_raw": 14770000000,
+        "min_ram_gb": 8.2, "recommended_ram_gb": 13.7, "min_vram_gb": 7.6,
+        "quantization": "Q4_K_M", "context_length": 32768,
+        "use_case": "Code generation and completion",
+        "pipeline_tag": "text-generation", "architecture": "qwen2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "Qwen/Qwen2.5-Coder-32B-Instruct",
+        "provider": "Alibaba", "parameter_count": "32.5B",
+        "parameters_raw": 32510000000,
+        "min_ram_gb": 18.2, "recommended_ram_gb": 30.3, "min_vram_gb": 16.7,
+        "quantization": "Q4_K_M", "context_length": 32768,
+        "use_case": "Code generation and completion",
+        "pipeline_tag": "text-generation", "architecture": "qwen2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "Qwen/Qwen2.5-VL-3B-Instruct",
+        "provider": "Alibaba", "parameter_count": "3.8B",
+        "parameters_raw": 3821000000,
+        "min_ram_gb": 2.1, "recommended_ram_gb": 3.6, "min_vram_gb": 2.0,
+        "quantization": "Q4_K_M", "context_length": 32768,
+        "use_case": "Multimodal, vision and text",
+        "pipeline_tag": "image-text-to-text", "architecture": "qwen2_vl",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "Qwen/Qwen2.5-VL-7B-Instruct",
+        "provider": "Alibaba", "parameter_count": "8.3B",
+        "parameters_raw": 8290000000,
+        "min_ram_gb": 4.6, "recommended_ram_gb": 7.7, "min_vram_gb": 4.2,
+        "quantization": "Q4_K_M", "context_length": 32768,
+        "use_case": "Multimodal, vision and text",
+        "pipeline_tag": "image-text-to-text", "architecture": "qwen2_vl",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "Qwen/Qwen3-14B",
+        "provider": "Alibaba", "parameter_count": "14.8B",
+        "parameters_raw": 14770000000,
+        "min_ram_gb": 8.2, "recommended_ram_gb": 13.7, "min_vram_gb": 7.6,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "General purpose text generation",
+        "pipeline_tag": "text-generation", "architecture": "qwen3",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    # Grok-1 ships a raw JAX checkpoint (ckpt-0/), with no safetensors
+    # header or config.json to size it from. Figures from xAI's release:
+    # 314B parameters, 8 experts with 2 active per token.
+    {
+        "name": "xai-org/grok-1",
+        "provider": "xAI", "parameter_count": "314B",
+        "parameters_raw": 314000000000,
+        "min_ram_gb": 175.5, "recommended_ram_gb": 292.4, "min_vram_gb": 160.8,
+        "quantization": "Q4_K_M", "context_length": 8192,
+        "use_case": "General purpose text generation, MoE architecture",
+        "pipeline_tag": "text-generation", "architecture": "grok",
+        "is_moe": True, "num_experts": 8, "active_experts": 2,
+        "active_parameters": 86000000000,
+        "license": "apache-2.0",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2024-03-17",
+    },
+    # --- New fallbacks added Feb 2026 ---
+    {
+        "name": "deepseek-ai/DeepSeek-V3.2",
+        "provider": "DeepSeek", "parameter_count": "685B",
+        "parameters_raw": 685000000000,
+        "min_ram_gb": 383.2, "recommended_ram_gb": 638.7, "min_vram_gb": 351.3,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "State-of-the-art, MoE architecture",
+        "pipeline_tag": "text-generation", "architecture": "deepseek_v3",
+        "is_moe": True, "num_experts": 256, "active_experts": 8,
+        "active_parameters": 37000000000,
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-12-01",
+    },
+    {
+        "name": "deepseek-ai/DeepSeek-V3.2-Speciale",
+        "provider": "DeepSeek", "parameter_count": "685B",
+        "parameters_raw": 685000000000,
+        "min_ram_gb": 383.2, "recommended_ram_gb": 638.7, "min_vram_gb": 351.3,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "Advanced reasoning, chain-of-thought",
+        "pipeline_tag": "text-generation", "architecture": "deepseek_v3",
+        "is_moe": True, "num_experts": 256, "active_experts": 8,
+        "active_parameters": 37000000000,
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-12-01",
+    },
+    {
+        "name": "zai-org/GLM-5",
+        "provider": "Zhipu AI", "parameter_count": "744B",
+        "parameters_raw": 744000000000,
+        "min_ram_gb": 416.2, "recommended_ram_gb": 693.6, "min_vram_gb": 381.4,
+        "quantization": "Q4_K_M", "context_length": 200000,
+        "use_case": "State-of-the-art, MoE architecture",
+        "pipeline_tag": "text-generation", "architecture": "glm",
+        "is_moe": True, "num_experts": 256, "active_experts": 8,
+        "active_parameters": 40000000000,
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2026-02-11",
+    },
+    {
+        "name": "moonshotai/Kimi-K2.5",
+        "provider": "Moonshot", "parameter_count": "171B",
+        "parameters_raw": 171000000000,
+        "min_ram_gb": 95.6, "recommended_ram_gb": 159.4, "min_vram_gb": 87.7,
+        "quantization": "Q4_K_M", "context_length": 262144,
+        "use_case": "Multimodal, vision and text",
+        "pipeline_tag": "image-text-to-text", "architecture": "kimi",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2026-01-26",
+    },
+    {
+        "name": "MiniMaxAI/MiniMax-M3",
+        "provider": "MiniMax", "parameter_count": "230B",
+        "parameters_raw": 230000000000,
+        "min_ram_gb": 128.6, "recommended_ram_gb": 214.4, "min_vram_gb": 117.9,
+        "quantization": "Q4_K_M", "context_length": 1000000,
+        "use_case": "Latest flagship: multimodal (text + image input), 1M context, 128K max output",
+        "pipeline_tag": "text-generation", "architecture": "minimax",
+        "is_moe": True, "num_experts": 32, "active_experts": 2,
+        "active_parameters": 10000000000,
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2026-06-03",
+    },
+    {
+        "name": "MiniMaxAI/MiniMax-M2.7",
+        "provider": "MiniMax", "parameter_count": "230B",
+        "parameters_raw": 230000000000,
+        "min_ram_gb": 128.6, "recommended_ram_gb": 214.4, "min_vram_gb": 117.9,
+        "quantization": "Q4_K_M", "context_length": 204800,
+        "use_case": "Previous flagship with enhanced reasoning and coding",
+        "pipeline_tag": "text-generation", "architecture": "minimax",
+        "is_moe": True, "num_experts": 32, "active_experts": 2,
+        "active_parameters": 10000000000,
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2026-03-18",
+    },
+    {
+        "name": "XiaomiMiMo/MiMo-V2-Flash",
+        "provider": "Xiaomi", "parameter_count": "309B",
+        "parameters_raw": 309000000000,
+        "min_ram_gb": 172.8, "recommended_ram_gb": 288.0, "min_vram_gb": 158.4,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "Efficient reasoning, coding",
+        "pipeline_tag": "text-generation", "architecture": "mimo",
+        "is_moe": True, "num_experts": 128, "active_experts": 8,
+        "active_parameters": 15000000000,
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-12-01",
+    },
+    {
+        "name": "XiaomiMiMo/MiMo-7B-RL",
+        "provider": "Xiaomi", "parameter_count": "7.0B",
+        "parameters_raw": 7000000000,
+        "min_ram_gb": 3.9, "recommended_ram_gb": 6.5, "min_vram_gb": 3.6,
+        "quantization": "Q4_K_M", "context_length": 32768,
+        "use_case": "Advanced reasoning, math and code",
+        "pipeline_tag": "text-generation", "architecture": "mimo",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-05-01",
+    },
+    {
+        "name": "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
+        "provider": "NVIDIA", "parameter_count": "30B",
+        "parameters_raw": 30000000000,
+        "min_ram_gb": 16.8, "recommended_ram_gb": 28.0, "min_vram_gb": 15.4,
+        "quantization": "Q4_K_M", "context_length": 1048576,
+        "use_case": "Efficient MoE, agentic tasks",
+        "pipeline_tag": "text-generation", "architecture": "nemotron",
+        "is_moe": True, "num_experts": 128, "active_experts": 6,
+        "active_parameters": 3000000000,
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-06-01",
+    },
+    {
+        "name": "nvidia/NVIDIA-Nemotron-Nano-9B-v2",
+        "provider": "NVIDIA", "parameter_count": "9B",
+        "parameters_raw": 9000000000,
+        "min_ram_gb": 5.0, "recommended_ram_gb": 8.4, "min_vram_gb": 4.6,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "Hybrid Mamba2, reasoning",
+        "pipeline_tag": "text-generation", "architecture": "nemotron",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-06-01",
+    },
+    {
+        "name": "microsoft/Phi-4-reasoning",
+        "provider": "Microsoft", "parameter_count": "14B",
+        "parameters_raw": 14000000000,
+        "min_ram_gb": 7.8, "recommended_ram_gb": 13.0, "min_vram_gb": 7.2,
+        "quantization": "Q4_K_M", "context_length": 32768,
+        "use_case": "Advanced reasoning, math and code",
+        "pipeline_tag": "text-generation", "architecture": "phi4",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-04-01",
+    },
+    {
+        "name": "microsoft/Phi-4-mini-reasoning",
+        "provider": "Microsoft", "parameter_count": "3.8B",
+        "parameters_raw": 3800000000,
+        "min_ram_gb": 2.1, "recommended_ram_gb": 3.5, "min_vram_gb": 1.9,
+        "quantization": "Q4_K_M", "context_length": 16384,
+        "use_case": "Lightweight reasoning",
+        "pipeline_tag": "text-generation", "architecture": "phi4",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-04-01",
+    },
+    {
+        "name": "microsoft/Phi-4-multimodal-instruct",
+        "provider": "Microsoft", "parameter_count": "14B",
+        "parameters_raw": 14000000000,
+        "min_ram_gb": 7.8, "recommended_ram_gb": 13.0, "min_vram_gb": 7.2,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "Multimodal, vision and audio",
+        "pipeline_tag": "image-text-to-text", "architecture": "phi4",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-04-01",
+    },
+    {
+        "name": "LGAI-EXAONE/EXAONE-4.0-32B",
+        "provider": "LG AI", "parameter_count": "32B",
+        "parameters_raw": 32000000000,
+        "min_ram_gb": 17.9, "recommended_ram_gb": 29.8, "min_vram_gb": 16.4,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "Hybrid reasoning, multilingual",
+        "pipeline_tag": "text-generation", "architecture": "exaone",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-07-15",
+    },
+    {
+        "name": "LGAI-EXAONE/EXAONE-4.0-1.2B",
+        "provider": "LG AI", "parameter_count": "1.2B",
+        "parameters_raw": 1200000000,
+        "min_ram_gb": 0.7, "recommended_ram_gb": 1.1, "min_vram_gb": 0.6,
+        "quantization": "Q4_K_M", "context_length": 32768,
+        "use_case": "Lightweight, on-device",
+        "pipeline_tag": "text-generation", "architecture": "exaone",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-07-15",
+    },
+    {
+        "name": "HuggingFaceTB/SmolLM3-3B",
+        "provider": "HuggingFace", "parameter_count": "3B",
+        "parameters_raw": 3000000000,
+        "min_ram_gb": 1.7, "recommended_ram_gb": 2.8, "min_vram_gb": 1.5,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "Lightweight, multilingual reasoning",
+        "pipeline_tag": "text-generation", "architecture": "smollm",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-07-08",
+    },
+    {
+        "name": "google/gemma-3n-E4B-it",
+        "provider": "Google", "parameter_count": "8B",
+        "parameters_raw": 8000000000,
+        "min_ram_gb": 4.5, "recommended_ram_gb": 7.5, "min_vram_gb": 4.1,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "Multimodal, on-device (effective 4B)",
+        "pipeline_tag": "image-text-to-text", "architecture": "gemma3n",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-06-25",
+    },
+    {
+        "name": "google/gemma-3n-E2B-it",
+        "provider": "Google", "parameter_count": "4B",
+        "parameters_raw": 4000000000,
+        "min_ram_gb": 2.2, "recommended_ram_gb": 3.7, "min_vram_gb": 2.1,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "Multimodal, on-device (effective 2B)",
+        "pipeline_tag": "image-text-to-text", "architecture": "gemma3n",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-06-25",
+    },
+    # Google Gemma 4 family
+    {
+        "name": "google/gemma-4-E2B-it",
+        "provider": "Google", "parameter_count": "5.1B",
+        "parameters_raw": 5100000000,
+        "min_ram_gb": 2.9, "recommended_ram_gb": 4.8, "min_vram_gb": 2.6,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "Multimodal, on-device (effective 2B)",
+        "pipeline_tag": "image-text-to-text", "architecture": "gemma4",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-07-30",
+    },
+    {
+        "name": "google/gemma-4-E4B-it",
+        "provider": "Google", "parameter_count": "8B",
+        "parameters_raw": 8000000000,
+        "min_ram_gb": 4.5, "recommended_ram_gb": 7.5, "min_vram_gb": 4.1,
+        "quantization": "Q4_K_M", "context_length": 131072,
+        "use_case": "Multimodal, on-device (effective 4B)",
+        "pipeline_tag": "image-text-to-text", "architecture": "gemma4",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-07-30",
+    },
+    {
+        "name": "google/gemma-4-31B-it",
+        "provider": "Google", "parameter_count": "31B",
+        "parameters_raw": 31000000000,
+        "min_ram_gb": 17.3, "recommended_ram_gb": 28.9, "min_vram_gb": 15.9,
+        "quantization": "Q4_K_M", "context_length": 262144,
+        "use_case": "Multimodal, vision and text",
+        "pipeline_tag": "image-text-to-text", "architecture": "gemma4",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-07-30",
+    },
+    {
+        "name": "google/gemma-4-26B-A4B-it",
+        "provider": "Google", "parameter_count": "26B",
+        "parameters_raw": 26000000000,
+        "min_ram_gb": 14.5, "recommended_ram_gb": 24.2, "min_vram_gb": 13.3,
+        "quantization": "Q4_K_M", "context_length": 262144,
+        "use_case": "Multimodal, vision and text",
+        "pipeline_tag": "image-text-to-text", "architecture": "gemma4",
+        "is_moe": True, "num_experts": 128, "active_experts": 8,
+        "active_parameters": 4_000_000_000,
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-07-30",
+    },
+    # Qwen3-Coder-Next (80B MoE, 3B active, Jan 2026)
+    {
+        "name": "Qwen/Qwen3-Coder-Next",
+        "provider": "Alibaba", "parameter_count": "80B",
+        "parameters_raw": 80000000000,
+        "min_ram_gb": 44.8, "recommended_ram_gb": 74.6, "min_vram_gb": 41.0,
+        "quantization": "Q4_K_M", "context_length": 262144,
+        "use_case": "Code generation, agentic coding",
+        "pipeline_tag": "text-generation", "architecture": "qwen3_next",
+        "is_moe": True, "num_experts": 64, "active_experts": 4,
+        "active_parameters": 3000000000,
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2026-01-30",
+    },
+    {
+        "name": "Qwen/Qwen3.5-27B",
+        "provider": "Alibaba", "parameter_count": "27.8B",
+        "parameters_raw": 27781427952,
+        "min_ram_gb": 15.5, "recommended_ram_gb": 25.9, "min_vram_gb": 14.2,
+        "quantization": "Q4_K_M", "context_length": 262144,
+        "use_case": "Multimodal, vision and text",
+        "pipeline_tag": "image-text-to-text", "architecture": "qwen3_5",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "Qwen/Qwen3.5-35B-A3B",
+        "provider": "Alibaba", "parameter_count": "36.0B",
+        "parameters_raw": 35951822704,
+        "min_ram_gb": 20.1, "recommended_ram_gb": 33.5, "min_vram_gb": 18.4,
+        "quantization": "Q4_K_M", "context_length": 262144,
+        "use_case": "Multimodal, vision and text",
+        "pipeline_tag": "image-text-to-text", "architecture": "qwen3_5_moe",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+        "is_moe": True, "num_experts": 256, "active_experts": 8,
+        "active_parameters": 3_000_000_000,
+    },
+    {
+        "name": "Qwen/Qwen3.5-122B-A10B",
+        "provider": "Alibaba", "parameter_count": "125.1B",
+        "parameters_raw": 125086497008,
+        "min_ram_gb": 69.9, "recommended_ram_gb": 116.5, "min_vram_gb": 64.1,
+        "quantization": "Q4_K_M", "context_length": 262144,
+        "use_case": "Multimodal, vision and text",
+        "pipeline_tag": "image-text-to-text", "architecture": "qwen3_5_moe",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+        "is_moe": True, "num_experts": 256, "active_experts": 8,
+        "active_parameters": 10_000_000_000,
+    },
+    {
+        "name": "Qwen/Qwen3.5-397B-A17B",
+        "provider": "Alibaba", "parameter_count": "403.4B",
+        "parameters_raw": 403397928944,
+        "min_ram_gb": 225.4, "recommended_ram_gb": 375.7, "min_vram_gb": 206.6,
+        "quantization": "Q4_K_M", "context_length": 262144,
+        "use_case": "Multimodal, vision and text",
+        "pipeline_tag": "image-text-to-text", "architecture": "qwen3_5_moe",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+        "is_moe": True, "num_experts": 256, "active_experts": 8,
+        "active_parameters": 17_000_000_000,
+    },
+    # Liquid AI LFM2 dense models
+    {
+        "name": "LiquidAI/LFM2-350M",
+        "provider": "Liquid AI", "parameter_count": "354M",
+        "parameters_raw": 354483968,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "Lightweight, edge deployment",
+        "pipeline_tag": "text-generation", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2-700M",
+        "provider": "Liquid AI", "parameter_count": "742M",
+        "parameters_raw": 742489344,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "Lightweight, edge deployment",
+        "pipeline_tag": "text-generation", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2-1.2B",
+        "provider": "Liquid AI", "parameter_count": "1.2B",
+        "parameters_raw": 1170340608,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.6,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "General purpose text generation",
+        "pipeline_tag": "text-generation", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2-2.6B",
+        "provider": "Liquid AI", "parameter_count": "2.6B",
+        "parameters_raw": 2569272320,
+        "min_ram_gb": 1.4, "recommended_ram_gb": 2.4, "min_vram_gb": 1.3,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "General purpose text generation",
+        "pipeline_tag": "text-generation", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2-2.6B-Exp",
+        "provider": "Liquid AI", "parameter_count": "2.6B",
+        "parameters_raw": 2569272320,
+        "min_ram_gb": 1.4, "recommended_ram_gb": 2.4, "min_vram_gb": 1.3,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "Instruction following, math, knowledge",
+        "pipeline_tag": "text-generation", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    # Liquid AI LFM2 MoE models
+    {
+        "name": "LiquidAI/LFM2-8B-A1B",
+        "provider": "Liquid AI", "parameter_count": "8.3B",
+        "parameters_raw": 8300000000,
+        "min_ram_gb": 4.6, "recommended_ram_gb": 7.7, "min_vram_gb": 4.3,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "General purpose, edge MoE",
+        "pipeline_tag": "text-generation", "architecture": "lfm2",
+        "is_moe": True, "num_experts": 32, "active_experts": 4,
+        "active_parameters": 1500000000,
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2-24B-A2B",
+        "provider": "Liquid AI", "parameter_count": "23.8B",
+        "parameters_raw": 23_843_661_440,
+        "min_ram_gb": 13.3, "recommended_ram_gb": 22.2, "min_vram_gb": 12.2,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "Agentic tasks, RAG, summarization",
+        "pipeline_tag": "text-generation", "architecture": "lfm2",
+        "is_moe": True, "num_experts": 32, "active_experts": 4,
+        "active_parameters": 2300000000,
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    # Liquid AI LFM2.5 models
+    {
+        "name": "LiquidAI/LFM2.5-1.2B-Base",
+        "provider": "Liquid AI", "parameter_count": "1.2B",
+        "parameters_raw": 1170340608,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.6,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "General purpose text generation",
+        "pipeline_tag": "text-generation", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2.5-1.2B-Instruct",
+        "provider": "Liquid AI", "parameter_count": "1.2B",
+        "parameters_raw": 1170340608,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.6,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "Instruction following, chat",
+        "pipeline_tag": "text-generation", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2.5-1.2B-Thinking",
+        "provider": "Liquid AI", "parameter_count": "1.2B",
+        "parameters_raw": 1170340608,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.6,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "Advanced reasoning, chain-of-thought",
+        "pipeline_tag": "text-generation", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2.5-1.2B-JP",
+        "provider": "Liquid AI", "parameter_count": "1.2B",
+        "parameters_raw": 1170340608,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.6,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "Japanese language, multilingual chat",
+        "pipeline_tag": "text-generation", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    # Liquid AI LFM2 Vision-Language models
+    {
+        "name": "LiquidAI/LFM2-VL-450M",
+        "provider": "Liquid AI", "parameter_count": "451M",
+        "parameters_raw": 450822656,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
+        "quantization": "Q4_K_M", "context_length": 32768,
+        "use_case": "Multimodal, vision and text",
+        "pipeline_tag": "image-text-to-text", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2-VL-1.6B",
+        "provider": "Liquid AI", "parameter_count": "1.6B",
+        "parameters_raw": 1584804000,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.8,
+        "quantization": "Q4_K_M", "context_length": 32768,
+        "use_case": "Multimodal, vision and text",
+        "pipeline_tag": "image-text-to-text", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2-VL-3B",
+        "provider": "Liquid AI", "parameter_count": "3.0B",
+        "parameters_raw": 2998975216,
+        "min_ram_gb": 1.7, "recommended_ram_gb": 2.8, "min_vram_gb": 1.5,
+        "quantization": "Q4_K_M", "context_length": 32768,
+        "use_case": "Multimodal, vision and text",
+        "pipeline_tag": "image-text-to-text", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2.5-VL-1.6B",
+        "provider": "Liquid AI", "parameter_count": "1.6B",
+        "parameters_raw": 1596625904,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.8,
+        "quantization": "Q4_K_M", "context_length": 32768,
+        "use_case": "Multimodal, vision and text",
+        "pipeline_tag": "image-text-to-text", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    # Liquid AI LFM2 Audio models
+    {
+        "name": "LiquidAI/LFM2-Audio-1.5B",
+        "provider": "Liquid AI", "parameter_count": "1.5B",
+        "parameters_raw": 1500000000,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.8,
+        "quantization": "Q4_K_M", "context_length": 32768,
+        "use_case": "Speech-to-speech, ASR, TTS",
+        "pipeline_tag": "audio-to-audio", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2.5-Audio-1.5B",
+        "provider": "Liquid AI", "parameter_count": "1.5B",
+        "parameters_raw": 1500000000,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.8,
+        "quantization": "Q4_K_M", "context_length": 32768,
+        "use_case": "Speech-to-speech, ASR, TTS",
+        "pipeline_tag": "audio-to-audio", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    # Liquid AI Liquid Nanos (task-specific fine-tunes)
+    {
+        "name": "LiquidAI/LFM2-1.2B-Tool",
+        "provider": "Liquid AI", "parameter_count": "1.2B",
+        "parameters_raw": 1170340608,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.6,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "Tool calling, function calling",
+        "pipeline_tag": "text-generation", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2-1.2B-RAG",
+        "provider": "Liquid AI", "parameter_count": "1.2B",
+        "parameters_raw": 1170340608,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.6,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "Retrieval-augmented generation",
+        "pipeline_tag": "text-generation", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2-1.2B-Extract",
+        "provider": "Liquid AI", "parameter_count": "1.2B",
+        "parameters_raw": 1170340608,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.6,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "Data extraction, structured output",
+        "pipeline_tag": "text-generation", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2-350M-Extract",
+        "provider": "Liquid AI", "parameter_count": "354M",
+        "parameters_raw": 354483968,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "Data extraction, structured output",
+        "pipeline_tag": "text-generation", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2-350M-Math",
+        "provider": "Liquid AI", "parameter_count": "354M",
+        "parameters_raw": 354483968,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "Math reasoning, chain-of-thought",
+        "pipeline_tag": "text-generation", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2-350M-ENJP-MT",
+        "provider": "Liquid AI", "parameter_count": "354M",
+        "parameters_raw": 354483968,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "English-Japanese translation",
+        "pipeline_tag": "translation", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2-350M-PII-Extract-JP",
+        "provider": "Liquid AI", "parameter_count": "354M",
+        "parameters_raw": 354483968,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "PII extraction, Japanese",
+        "pipeline_tag": "text-generation", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2-ColBERT-350M",
+        "provider": "Liquid AI", "parameter_count": "353M",
+        "parameters_raw": 353322752,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "Semantic search, sentence similarity",
+        "pipeline_tag": "sentence-similarity", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "LiquidAI/LFM2-2.6B-Transcript",
+        "provider": "Liquid AI", "parameter_count": "2.6B",
+        "parameters_raw": 2569272320,
+        "min_ram_gb": 1.4, "recommended_ram_gb": 2.4, "min_vram_gb": 1.3,
+        "quantization": "Q4_K_M", "context_length": 128000,
+        "use_case": "Meeting transcription, summarization",
+        "pipeline_tag": "text-generation", "architecture": "lfm2",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "hexgrad/Kokoro-82M",
+        "provider": "hexgrad", "parameter_count": "82M",
+        "parameters_raw": 82_000_000,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
+        "quantization": "F16", "format": "safetensors", "context_length": 4096,
+        "use_case": "Text-to-speech",
+        "capabilities": ["audio", "tts"], "languages": [],
+        "pipeline_tag": "text-to-speech", "architecture": "unknown",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "microsoft/speecht5_tts",
+        "provider": "Microsoft", "parameter_count": "144M",
+        "parameters_raw": 144_000_000,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
+        "quantization": "F16", "format": "safetensors", "context_length": 4096,
+        "use_case": "Text-to-speech",
+        "capabilities": ["audio", "tts"], "languages": [],
+        "pipeline_tag": "text-to-speech", "architecture": "speecht5",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "facebook/mms-tts-eng",
+        "provider": "Meta", "parameter_count": "36M",
+        "parameters_raw": 36_000_000,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
+        "quantization": "F16", "format": "safetensors", "context_length": 4096,
+        "use_case": "Text-to-speech",
+        "capabilities": ["audio", "tts"], "languages": [],
+        "pipeline_tag": "text-to-speech", "architecture": "vits",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    # Mistral consolidated-format repos: params.json only, no config.json
+    # or safetensors metadata, so the scrape finds no parameter count.
+    {
+        "name": "mistralai/Mistral-Large-3-675B-Instruct-2512",
+        "provider": "Mistral AI", "parameter_count": "675B",
+        "parameters_raw": 675_000_000_000,
+        "min_ram_gb": 377.2, "recommended_ram_gb": 628.6, "min_vram_gb": 345.8,
+        "quantization": "Q4_K_M", "context_length": 294912,
+        "use_case": "Flagship multimodal granular MoE",
+        "pipeline_tag": "image-text-to-text", "architecture": "mistral3",
+        "is_moe": True, "num_experts": 128, "active_experts": 4,
+        "active_parameters": 41_000_000_000,
+        "num_hidden_layers": 61, "hidden_size": 7168,
+        "num_attention_heads": 128, "num_key_value_heads": 128,
+        "head_dim": 192, "vocab_size": 131072,
+        "moe_intermediate_size": 4096,
+        "license": "apache-2.0",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
+    },
+    {
+        "name": "mistralai/Leanstral-1.5-119B-A6B",
+        "provider": "Mistral AI", "parameter_count": "119B",
+        "parameters_raw": 119_000_000_000,
+        "min_ram_gb": 66.5, "recommended_ram_gb": 110.8, "min_vram_gb": 61.0,
+        "quantization": "Q4_K_M", "context_length": 1048576,
+        "use_case": "Lean 4 theorem proving and formal reasoning, MoE",
+        "pipeline_tag": "text-generation", "architecture": "mistral4",
+        "is_moe": True, "num_experts": 128, "active_experts": 4,
+        "active_parameters": 6_500_000_000,
+        "num_hidden_layers": 36, "hidden_size": 4096,
+        "num_attention_heads": 32, "num_key_value_heads": 32,
+        "head_dim": 128, "vocab_size": 131072,
+        "moe_intermediate_size": 2048,
+        "license": "apache-2.0",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": "2026-07-01",
+    },
+    # RWKV v7 G1f: GGUF-native repos — no safetensors metadata, fallback required
+    {
+        "name": "shoumenchougou/RWKV7-G1f-1.5B-GGUF",
+        "provider": "RWKV", "parameter_count": "1.5B",
+        "parameters_raw": 1_500_000_000,
+        "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.8,
+        "quantization": "Q4_K_M", "format": "gguf", "context_length": 8192,
+        "use_case": "General purpose text generation",
+        "capabilities": [],
+        "pipeline_tag": "text-generation", "architecture": "rwkv",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "shoumenchougou/RWKV7-G1f-2.9B-GGUF",
+        "provider": "RWKV", "parameter_count": "2.9B",
+        "parameters_raw": 2_900_000_000,
+        "min_ram_gb": 1.6, "recommended_ram_gb": 2.7, "min_vram_gb": 1.5,
+        "quantization": "Q4_K_M", "format": "gguf", "context_length": 8192,
+        "use_case": "General purpose text generation",
+        "capabilities": [],
+        "pipeline_tag": "text-generation", "architecture": "rwkv",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "shoumenchougou/RWKV7-G1f-7.2B-GGUF",
+        "provider": "RWKV", "parameter_count": "7.2B",
+        "parameters_raw": 7_200_000_000,
+        "min_ram_gb": 4.0, "recommended_ram_gb": 6.7, "min_vram_gb": 3.7,
+        "quantization": "Q4_K_M", "format": "gguf", "context_length": 8192,
+        "use_case": "General purpose text generation",
+        "capabilities": [],
+        "pipeline_tag": "text-generation", "architecture": "rwkv",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+    {
+        "name": "shoumenchougou/RWKV7-G1f-13.3B-GGUF",
+        "provider": "RWKV", "parameter_count": "13.3B",
+        "parameters_raw": 13_300_000_000,
+        "min_ram_gb": 7.4, "recommended_ram_gb": 12.4, "min_vram_gb": 6.8,
+        "quantization": "Q4_K_M", "format": "gguf", "context_length": 8192,
+        "use_case": "General purpose text generation",
+        "capabilities": [],
+        "pipeline_tag": "text-generation", "architecture": "rwkv",
+        "hf_downloads": 0, "hf_likes": 0, "release_date": None,
+    },
+]
 
 
 def main():
@@ -3215,1120 +4540,6 @@ def main():
     else:
         print("ℹ  No HF token set. Gated models will use fallback data.")
         print("   Set HF_TOKEN env var or pass --token to access gated models.\n")
-
-    # Fallback entries for gated/auth-required models where the API
-    # doesn't return safetensors metadata without a token.
-    FALLBACKS = [
-        {
-            "name": "meta-llama/Llama-3.3-70B-Instruct",
-            "provider": "Meta", "parameter_count": "70.6B",
-            "parameters_raw": 70_553_706_496,
-            "min_ram_gb": 39.4, "recommended_ram_gb": 65.7, "min_vram_gb": 36.1,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "Instruction following, chat",
-            "pipeline_tag": "text-generation", "architecture": "llama",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "mistralai/Mistral-Small-24B-Instruct-2501",
-            "provider": "Mistral AI", "parameter_count": "24B",
-            "parameters_raw": 24_000_000_000,
-            "min_ram_gb": 13.4, "recommended_ram_gb": 22.4, "min_vram_gb": 12.3,
-            "quantization": "Q4_K_M", "context_length": 32768,
-            "use_case": "Instruction following, chat",
-            "pipeline_tag": "text-generation", "architecture": "mistral",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "Qwen/Qwen2.5-14B-Instruct",
-            "provider": "Alibaba", "parameter_count": "14.8B",
-            "parameters_raw": 14_770_000_000,
-            "min_ram_gb": 8.2, "recommended_ram_gb": 13.7, "min_vram_gb": 7.6,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "Instruction following, chat",
-            "pipeline_tag": "text-generation", "architecture": "qwen2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "Qwen/Qwen2.5-32B-Instruct",
-            "provider": "Alibaba", "parameter_count": "32.5B",
-            "parameters_raw": 32_510_000_000,
-            "min_ram_gb": 18.2, "recommended_ram_gb": 30.3, "min_vram_gb": 16.7,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "Instruction following, chat",
-            "pipeline_tag": "text-generation", "architecture": "qwen2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "microsoft/phi-3-mini-4k-instruct",
-            "provider": "Microsoft", "parameter_count": "3.8B",
-            "parameters_raw": 3_821_000_000,
-            "min_ram_gb": 2.1, "recommended_ram_gb": 3.6, "min_vram_gb": 2.0,
-            "quantization": "Q4_K_M", "context_length": 4096,
-            "use_case": "Lightweight, edge deployment",
-            "pipeline_tag": "text-generation", "architecture": "phi3",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "microsoft/phi-4",
-            "provider": "Microsoft", "parameter_count": "14B",
-            "parameters_raw": 14_000_000_000,
-            "min_ram_gb": 7.8, "recommended_ram_gb": 13.0, "min_vram_gb": 7.2,
-            "quantization": "Q4_K_M", "context_length": 16384,
-            "use_case": "Reasoning, STEM, code generation",
-            "pipeline_tag": "text-generation", "architecture": "phi",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "google/gemma-3-12b-it",
-            "provider": "Google", "parameter_count": "12B",
-            "parameters_raw": 12_000_000_000,
-            "min_ram_gb": 6.7, "recommended_ram_gb": 11.2, "min_vram_gb": 6.1,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "Multimodal, vision and text",
-            "capabilities": ["vision", "tool_use"],
-            "pipeline_tag": "image-text-to-text", "architecture": "gemma3",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "deepseek-ai/DeepSeek-V3",
-            "provider": "DeepSeek", "parameter_count": "685B",
-            "parameters_raw": 685_000_000_000,
-            "min_ram_gb": 382.8, "recommended_ram_gb": 638.0, "min_vram_gb": 351.3,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "State-of-the-art, MoE architecture",
-            "pipeline_tag": "text-generation", "architecture": "deepseek_v3",
-            "is_moe": True, "num_experts": 256, "active_experts": 8,
-            "active_parameters": 37_000_000_000,
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "CohereForAI/c4ai-command-r-v01",
-            "provider": "Cohere", "parameter_count": "35B",
-            "parameters_raw": 35_000_000_000,
-            "min_ram_gb": 19.5, "recommended_ram_gb": 32.6, "min_vram_gb": 17.9,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "RAG, tool use, agents",
-            "pipeline_tag": "text-generation", "architecture": "cohere",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "bigcode/starcoder2-15b",
-            "provider": "BigCode", "parameter_count": "15.7B",
-            "parameters_raw": 15_700_000_000,
-            "min_ram_gb": 8.8, "recommended_ram_gb": 14.6, "min_vram_gb": 8.0,
-            "quantization": "Q4_K_M", "context_length": 16384,
-            "use_case": "Code generation and completion",
-            "pipeline_tag": "text-generation", "architecture": "starcoder2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "nomic-ai/nomic-embed-text-v1.5",
-            "provider": "Nomic", "parameter_count": "137M",
-            "parameters_raw": 137_000_000,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
-            "quantization": "F16", "context_length": 8192,
-            "use_case": "Text embeddings for RAG",
-            "pipeline_tag": "feature-extraction", "architecture": "nomic_bert",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct",
-            "provider": "DeepSeek", "parameter_count": "16B",
-            "parameters_raw": 15_700_000_000,
-            "min_ram_gb": 8.8, "recommended_ram_gb": 14.6, "min_vram_gb": 8.0,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "Code generation and completion",
-            "pipeline_tag": "text-generation", "architecture": "deepseek_v2",
-            "is_moe": True, "num_experts": 64, "active_experts": 6,
-            "active_parameters": 2_400_000_000,
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "microsoft/Phi-3-medium-14b-instruct",
-            "provider": "Microsoft", "parameter_count": "14B",
-            "parameters_raw": 14_000_000_000,
-            "min_ram_gb": 7.8, "recommended_ram_gb": 13.0, "min_vram_gb": 7.2,
-            "quantization": "Q4_K_M", "context_length": 4096,
-            "use_case": "Balanced performance and size",
-            "pipeline_tag": "text-generation", "architecture": "phi3",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        # NEW FALLBACKS for popular models
-        {
-            "name": "google/gemma-2-2b-it",
-            "provider": "Google", "parameter_count": "2.6B",
-            "parameters_raw": 2614341376,
-            "min_ram_gb": 1.5, "recommended_ram_gb": 2.4, "min_vram_gb": 1.3,
-            "quantization": "Q4_K_M", "context_length": 8192,
-            "use_case": "Lightweight, edge deployment",
-            "pipeline_tag": "text-generation", "architecture": "gemma2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "meta-llama/CodeLlama-7b-Instruct-hf",
-            "provider": "Meta", "parameter_count": "7.0B",
-            "parameters_raw": 7016400896,
-            "min_ram_gb": 3.9, "recommended_ram_gb": 6.5, "min_vram_gb": 3.6,
-            "quantization": "Q4_K_M", "context_length": 16384,
-            "use_case": "Code generation and completion",
-            "pipeline_tag": "text-generation", "architecture": "llama",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "meta-llama/CodeLlama-13b-Instruct-hf",
-            "provider": "Meta", "parameter_count": "13.0B",
-            "parameters_raw": 13015864320,
-            "min_ram_gb": 7.3, "recommended_ram_gb": 12.1, "min_vram_gb": 6.7,
-            "quantization": "Q4_K_M", "context_length": 16384,
-            "use_case": "Code generation and completion",
-            "pipeline_tag": "text-generation", "architecture": "llama",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "meta-llama/CodeLlama-34b-Instruct-hf",
-            "provider": "Meta", "parameter_count": "34.0B",
-            "parameters_raw": 34018971648,
-            "min_ram_gb": 19.0, "recommended_ram_gb": 31.7, "min_vram_gb": 17.4,
-            "quantization": "Q4_K_M", "context_length": 16384,
-            "use_case": "Code generation and completion",
-            "pipeline_tag": "text-generation", "architecture": "llama",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "meta-llama/Llama-3.2-11B-Vision-Instruct",
-            "provider": "Meta", "parameter_count": "11.0B",
-            "parameters_raw": 10665463808,
-            "min_ram_gb": 6.0, "recommended_ram_gb": 9.9, "min_vram_gb": 5.5,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "Multimodal, vision and text",
-            "pipeline_tag": "image-text-to-text", "architecture": "llama",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "mistralai/Ministral-8B-Instruct-2410",
-            "provider": "Mistral AI", "parameter_count": "8.0B",
-            "parameters_raw": 8030261248,
-            "min_ram_gb": 4.5, "recommended_ram_gb": 7.5, "min_vram_gb": 4.1,
-            "quantization": "Q4_K_M", "context_length": 32768,
-            "use_case": "Instruction following, chat",
-            "pipeline_tag": "text-generation", "architecture": "mistral",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "mistralai/Mistral-Nemo-Instruct-2407",
-            "provider": "Mistral AI", "parameter_count": "12.2B",
-            "parameters_raw": 12247076864,
-            "min_ram_gb": 6.8, "recommended_ram_gb": 11.4, "min_vram_gb": 6.3,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "Instruction following, chat",
-            "pipeline_tag": "text-generation", "architecture": "mistral",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "microsoft/Phi-3.5-mini-instruct",
-            "provider": "Microsoft", "parameter_count": "3.8B",
-            "parameters_raw": 3821000000,
-            "min_ram_gb": 2.1, "recommended_ram_gb": 3.6, "min_vram_gb": 2.0,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "Lightweight, long context",
-            "pipeline_tag": "text-generation", "architecture": "phi3",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "microsoft/Orca-2-7b",
-            "provider": "Microsoft", "parameter_count": "7.0B",
-            "parameters_raw": 7016400896,
-            "min_ram_gb": 3.9, "recommended_ram_gb": 6.5, "min_vram_gb": 3.6,
-            "quantization": "Q4_K_M", "context_length": 4096,
-            "use_case": "Reasoning, step-by-step solutions",
-            "pipeline_tag": "text-generation", "architecture": "llama",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "microsoft/Orca-2-13b",
-            "provider": "Microsoft", "parameter_count": "13.0B",
-            "parameters_raw": 13015864320,
-            "min_ram_gb": 7.3, "recommended_ram_gb": 12.1, "min_vram_gb": 6.7,
-            "quantization": "Q4_K_M", "context_length": 4096,
-            "use_case": "Reasoning, step-by-step solutions",
-            "pipeline_tag": "text-generation", "architecture": "llama",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "01-ai/Yi-6B-Chat",
-            "provider": "01.ai", "parameter_count": "6.1B",
-            "parameters_raw": 6061356032,
-            "min_ram_gb": 3.4, "recommended_ram_gb": 5.6, "min_vram_gb": 3.1,
-            "quantization": "Q4_K_M", "context_length": 4096,
-            "use_case": "Multilingual, Chinese/English chat",
-            "pipeline_tag": "text-generation", "architecture": "yi",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "01-ai/Yi-34B-Chat",
-            "provider": "01.ai", "parameter_count": "34.4B",
-            "parameters_raw": 34386780160,
-            "min_ram_gb": 19.2, "recommended_ram_gb": 32.0, "min_vram_gb": 17.6,
-            "quantization": "Q4_K_M", "context_length": 4096,
-            "use_case": "Multilingual, Chinese/English chat",
-            "pipeline_tag": "text-generation", "architecture": "yi",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "upstage/SOLAR-10.7B-Instruct-v1.0",
-            "provider": "Upstage", "parameter_count": "10.7B",
-            "parameters_raw": 10700000000,
-            "min_ram_gb": 6.0, "recommended_ram_gb": 10.0, "min_vram_gb": 5.5,
-            "quantization": "Q4_K_M", "context_length": 4096,
-            "use_case": "High-performance instruction following",
-            "pipeline_tag": "text-generation", "architecture": "llama",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "tiiuae/falcon-7b-instruct",
-            "provider": "TII", "parameter_count": "7.0B",
-            "parameters_raw": 7000000000,
-            "min_ram_gb": 3.9, "recommended_ram_gb": 6.5, "min_vram_gb": 3.6,
-            "quantization": "Q4_K_M", "context_length": 2048,
-            "use_case": "Instruction following, chat",
-            "pipeline_tag": "text-generation", "architecture": "falcon",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "tiiuae/falcon-40b-instruct",
-            "provider": "TII", "parameter_count": "40.0B",
-            "parameters_raw": 40000000000,
-            "min_ram_gb": 22.4, "recommended_ram_gb": 37.3, "min_vram_gb": 20.5,
-            "quantization": "Q4_K_M", "context_length": 2048,
-            "use_case": "Instruction following, chat",
-            "pipeline_tag": "text-generation", "architecture": "falcon",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "HuggingFaceH4/zephyr-7b-beta",
-            "provider": "HuggingFace", "parameter_count": "7.2B",
-            "parameters_raw": 7241732096,
-            "min_ram_gb": 4.0, "recommended_ram_gb": 6.7, "min_vram_gb": 3.7,
-            "quantization": "Q4_K_M", "context_length": 32768,
-            "use_case": "Instruction following, chat",
-            "pipeline_tag": "text-generation", "architecture": "mistral",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "openchat/openchat-3.5-0106",
-            "provider": "OpenChat", "parameter_count": "7.0B",
-            "parameters_raw": 7000000000,
-            "min_ram_gb": 3.9, "recommended_ram_gb": 6.5, "min_vram_gb": 3.6,
-            "quantization": "Q4_K_M", "context_length": 8192,
-            "use_case": "Instruction following, chat",
-            "pipeline_tag": "text-generation", "architecture": "mistral",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "lmsys/vicuna-7b-v1.5",
-            "provider": "LMSYS", "parameter_count": "7.0B",
-            "parameters_raw": 6738415616,
-            "min_ram_gb": 3.8, "recommended_ram_gb": 6.3, "min_vram_gb": 3.4,
-            "quantization": "Q4_K_M", "context_length": 4096,
-            "use_case": "Instruction following, chat",
-            "pipeline_tag": "text-generation", "architecture": "llama",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "lmsys/vicuna-13b-v1.5",
-            "provider": "LMSYS", "parameter_count": "13.0B",
-            "parameters_raw": 13015864320,
-            "min_ram_gb": 7.3, "recommended_ram_gb": 12.1, "min_vram_gb": 6.7,
-            "quantization": "Q4_K_M", "context_length": 4096,
-            "use_case": "Instruction following, chat",
-            "pipeline_tag": "text-generation", "architecture": "llama",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "NousResearch/Nous-Hermes-2-Mixtral-8x7B-DPO",
-            "provider": "NousResearch", "parameter_count": "46.7B",
-            "parameters_raw": 46702792704,
-            "min_ram_gb": 26.1, "recommended_ram_gb": 43.5, "min_vram_gb": 23.9,
-            "quantization": "Q4_K_M", "context_length": 32768,
-            "use_case": "Instruction following, chat",
-            "pipeline_tag": "text-generation", "architecture": "mixtral",
-            "is_moe": True, "num_experts": 8, "active_experts": 2,
-            "active_parameters": 12900000000,
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "WizardLMTeam/WizardLM-13B-V1.2",
-            "provider": "WizardLM", "parameter_count": "13.0B",
-            "parameters_raw": 13015864320,
-            "min_ram_gb": 7.3, "recommended_ram_gb": 12.1, "min_vram_gb": 6.7,
-            "quantization": "Q4_K_M", "context_length": 4096,
-            "use_case": "Instruction following, chat",
-            "pipeline_tag": "text-generation", "architecture": "llama",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "WizardLMTeam/WizardCoder-15B-V1.0",
-            "provider": "WizardLM", "parameter_count": "15.5B",
-            "parameters_raw": 15515334656,
-            "min_ram_gb": 8.7, "recommended_ram_gb": 14.5, "min_vram_gb": 7.9,
-            "quantization": "Q4_K_M", "context_length": 8192,
-            "use_case": "Code generation and completion",
-            "pipeline_tag": "text-generation", "architecture": "starcoder",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "Qwen/Qwen2.5-Coder-1.5B-Instruct",
-            "provider": "Alibaba", "parameter_count": "1.5B",
-            "parameters_raw": 1539938304,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.8,
-            "quantization": "Q4_K_M", "context_length": 32768,
-            "use_case": "Code generation and completion",
-            "pipeline_tag": "text-generation", "architecture": "qwen2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "Qwen/Qwen2.5-Coder-7B-Instruct",
-            "provider": "Alibaba", "parameter_count": "7.6B",
-            "parameters_raw": 7615616000,
-            "min_ram_gb": 4.3, "recommended_ram_gb": 7.1, "min_vram_gb": 3.9,
-            "quantization": "Q4_K_M", "context_length": 32768,
-            "use_case": "Code generation and completion",
-            "pipeline_tag": "text-generation", "architecture": "qwen2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "Qwen/Qwen2.5-Coder-14B-Instruct",
-            "provider": "Alibaba", "parameter_count": "14.7B",
-            "parameters_raw": 14770000000,
-            "min_ram_gb": 8.2, "recommended_ram_gb": 13.7, "min_vram_gb": 7.6,
-            "quantization": "Q4_K_M", "context_length": 32768,
-            "use_case": "Code generation and completion",
-            "pipeline_tag": "text-generation", "architecture": "qwen2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "Qwen/Qwen2.5-Coder-32B-Instruct",
-            "provider": "Alibaba", "parameter_count": "32.5B",
-            "parameters_raw": 32510000000,
-            "min_ram_gb": 18.2, "recommended_ram_gb": 30.3, "min_vram_gb": 16.7,
-            "quantization": "Q4_K_M", "context_length": 32768,
-            "use_case": "Code generation and completion",
-            "pipeline_tag": "text-generation", "architecture": "qwen2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "Qwen/Qwen2.5-VL-3B-Instruct",
-            "provider": "Alibaba", "parameter_count": "3.8B",
-            "parameters_raw": 3821000000,
-            "min_ram_gb": 2.1, "recommended_ram_gb": 3.6, "min_vram_gb": 2.0,
-            "quantization": "Q4_K_M", "context_length": 32768,
-            "use_case": "Multimodal, vision and text",
-            "pipeline_tag": "image-text-to-text", "architecture": "qwen2_vl",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "Qwen/Qwen2.5-VL-7B-Instruct",
-            "provider": "Alibaba", "parameter_count": "8.3B",
-            "parameters_raw": 8290000000,
-            "min_ram_gb": 4.6, "recommended_ram_gb": 7.7, "min_vram_gb": 4.2,
-            "quantization": "Q4_K_M", "context_length": 32768,
-            "use_case": "Multimodal, vision and text",
-            "pipeline_tag": "image-text-to-text", "architecture": "qwen2_vl",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "Qwen/Qwen3-14B",
-            "provider": "Alibaba", "parameter_count": "14.8B",
-            "parameters_raw": 14770000000,
-            "min_ram_gb": 8.2, "recommended_ram_gb": 13.7, "min_vram_gb": 7.6,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "General purpose text generation",
-            "pipeline_tag": "text-generation", "architecture": "qwen3",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        # --- New fallbacks added Feb 2026 ---
-        {
-            "name": "deepseek-ai/DeepSeek-V3.2",
-            "provider": "DeepSeek", "parameter_count": "685B",
-            "parameters_raw": 685000000000,
-            "min_ram_gb": 383.2, "recommended_ram_gb": 638.7, "min_vram_gb": 351.3,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "State-of-the-art, MoE architecture",
-            "pipeline_tag": "text-generation", "architecture": "deepseek_v3",
-            "is_moe": True, "num_experts": 256, "active_experts": 8,
-            "active_parameters": 37000000000,
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-12-01",
-        },
-        {
-            "name": "deepseek-ai/DeepSeek-V3.2-Speciale",
-            "provider": "DeepSeek", "parameter_count": "685B",
-            "parameters_raw": 685000000000,
-            "min_ram_gb": 383.2, "recommended_ram_gb": 638.7, "min_vram_gb": 351.3,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "Advanced reasoning, chain-of-thought",
-            "pipeline_tag": "text-generation", "architecture": "deepseek_v3",
-            "is_moe": True, "num_experts": 256, "active_experts": 8,
-            "active_parameters": 37000000000,
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-12-01",
-        },
-        {
-            "name": "zai-org/GLM-5",
-            "provider": "Zhipu AI", "parameter_count": "744B",
-            "parameters_raw": 744000000000,
-            "min_ram_gb": 416.2, "recommended_ram_gb": 693.6, "min_vram_gb": 381.4,
-            "quantization": "Q4_K_M", "context_length": 200000,
-            "use_case": "State-of-the-art, MoE architecture",
-            "pipeline_tag": "text-generation", "architecture": "glm",
-            "is_moe": True, "num_experts": 256, "active_experts": 8,
-            "active_parameters": 40000000000,
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2026-02-11",
-        },
-        {
-            "name": "moonshotai/Kimi-K2.5",
-            "provider": "Moonshot", "parameter_count": "171B",
-            "parameters_raw": 171000000000,
-            "min_ram_gb": 95.6, "recommended_ram_gb": 159.4, "min_vram_gb": 87.7,
-            "quantization": "Q4_K_M", "context_length": 262144,
-            "use_case": "Multimodal, vision and text",
-            "pipeline_tag": "image-text-to-text", "architecture": "kimi",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2026-01-26",
-        },
-        {
-            "name": "MiniMaxAI/MiniMax-M3",
-            "provider": "MiniMax", "parameter_count": "230B",
-            "parameters_raw": 230000000000,
-            "min_ram_gb": 128.6, "recommended_ram_gb": 214.4, "min_vram_gb": 117.9,
-            "quantization": "Q4_K_M", "context_length": 1000000,
-            "use_case": "Latest flagship: multimodal (text + image input), 1M context, 128K max output",
-            "pipeline_tag": "text-generation", "architecture": "minimax",
-            "is_moe": True, "num_experts": 32, "active_experts": 2,
-            "active_parameters": 10000000000,
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2026-06-03",
-        },
-        {
-            "name": "MiniMaxAI/MiniMax-M2.7",
-            "provider": "MiniMax", "parameter_count": "230B",
-            "parameters_raw": 230000000000,
-            "min_ram_gb": 128.6, "recommended_ram_gb": 214.4, "min_vram_gb": 117.9,
-            "quantization": "Q4_K_M", "context_length": 204800,
-            "use_case": "Previous flagship with enhanced reasoning and coding",
-            "pipeline_tag": "text-generation", "architecture": "minimax",
-            "is_moe": True, "num_experts": 32, "active_experts": 2,
-            "active_parameters": 10000000000,
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2026-03-18",
-        },
-        {
-            "name": "XiaomiMiMo/MiMo-V2-Flash",
-            "provider": "Xiaomi", "parameter_count": "309B",
-            "parameters_raw": 309000000000,
-            "min_ram_gb": 172.8, "recommended_ram_gb": 288.0, "min_vram_gb": 158.4,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "Efficient reasoning, coding",
-            "pipeline_tag": "text-generation", "architecture": "mimo",
-            "is_moe": True, "num_experts": 128, "active_experts": 8,
-            "active_parameters": 15000000000,
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-12-01",
-        },
-        {
-            "name": "XiaomiMiMo/MiMo-7B-RL",
-            "provider": "Xiaomi", "parameter_count": "7.0B",
-            "parameters_raw": 7000000000,
-            "min_ram_gb": 3.9, "recommended_ram_gb": 6.5, "min_vram_gb": 3.6,
-            "quantization": "Q4_K_M", "context_length": 32768,
-            "use_case": "Advanced reasoning, math and code",
-            "pipeline_tag": "text-generation", "architecture": "mimo",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-05-01",
-        },
-        {
-            "name": "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
-            "provider": "NVIDIA", "parameter_count": "30B",
-            "parameters_raw": 30000000000,
-            "min_ram_gb": 16.8, "recommended_ram_gb": 28.0, "min_vram_gb": 15.4,
-            "quantization": "Q4_K_M", "context_length": 1048576,
-            "use_case": "Efficient MoE, agentic tasks",
-            "pipeline_tag": "text-generation", "architecture": "nemotron",
-            "is_moe": True, "num_experts": 128, "active_experts": 6,
-            "active_parameters": 3000000000,
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-06-01",
-        },
-        {
-            "name": "nvidia/NVIDIA-Nemotron-Nano-9B-v2",
-            "provider": "NVIDIA", "parameter_count": "9B",
-            "parameters_raw": 9000000000,
-            "min_ram_gb": 5.0, "recommended_ram_gb": 8.4, "min_vram_gb": 4.6,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "Hybrid Mamba2, reasoning",
-            "pipeline_tag": "text-generation", "architecture": "nemotron",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-06-01",
-        },
-        {
-            "name": "microsoft/Phi-4-reasoning",
-            "provider": "Microsoft", "parameter_count": "14B",
-            "parameters_raw": 14000000000,
-            "min_ram_gb": 7.8, "recommended_ram_gb": 13.0, "min_vram_gb": 7.2,
-            "quantization": "Q4_K_M", "context_length": 32768,
-            "use_case": "Advanced reasoning, math and code",
-            "pipeline_tag": "text-generation", "architecture": "phi4",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-04-01",
-        },
-        {
-            "name": "microsoft/Phi-4-mini-reasoning",
-            "provider": "Microsoft", "parameter_count": "3.8B",
-            "parameters_raw": 3800000000,
-            "min_ram_gb": 2.1, "recommended_ram_gb": 3.5, "min_vram_gb": 1.9,
-            "quantization": "Q4_K_M", "context_length": 16384,
-            "use_case": "Lightweight reasoning",
-            "pipeline_tag": "text-generation", "architecture": "phi4",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-04-01",
-        },
-        {
-            "name": "microsoft/Phi-4-multimodal-instruct",
-            "provider": "Microsoft", "parameter_count": "14B",
-            "parameters_raw": 14000000000,
-            "min_ram_gb": 7.8, "recommended_ram_gb": 13.0, "min_vram_gb": 7.2,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "Multimodal, vision and audio",
-            "pipeline_tag": "image-text-to-text", "architecture": "phi4",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-04-01",
-        },
-        {
-            "name": "LGAI-EXAONE/EXAONE-4.0-32B",
-            "provider": "LG AI", "parameter_count": "32B",
-            "parameters_raw": 32000000000,
-            "min_ram_gb": 17.9, "recommended_ram_gb": 29.8, "min_vram_gb": 16.4,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "Hybrid reasoning, multilingual",
-            "pipeline_tag": "text-generation", "architecture": "exaone",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-07-15",
-        },
-        {
-            "name": "LGAI-EXAONE/EXAONE-4.0-1.2B",
-            "provider": "LG AI", "parameter_count": "1.2B",
-            "parameters_raw": 1200000000,
-            "min_ram_gb": 0.7, "recommended_ram_gb": 1.1, "min_vram_gb": 0.6,
-            "quantization": "Q4_K_M", "context_length": 32768,
-            "use_case": "Lightweight, on-device",
-            "pipeline_tag": "text-generation", "architecture": "exaone",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-07-15",
-        },
-        {
-            "name": "HuggingFaceTB/SmolLM3-3B",
-            "provider": "HuggingFace", "parameter_count": "3B",
-            "parameters_raw": 3000000000,
-            "min_ram_gb": 1.7, "recommended_ram_gb": 2.8, "min_vram_gb": 1.5,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "Lightweight, multilingual reasoning",
-            "pipeline_tag": "text-generation", "architecture": "smollm",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-07-08",
-        },
-        {
-            "name": "google/gemma-3n-E4B-it",
-            "provider": "Google", "parameter_count": "8B",
-            "parameters_raw": 8000000000,
-            "min_ram_gb": 4.5, "recommended_ram_gb": 7.5, "min_vram_gb": 4.1,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "Multimodal, on-device (effective 4B)",
-            "pipeline_tag": "image-text-to-text", "architecture": "gemma3n",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-06-25",
-        },
-        {
-            "name": "google/gemma-3n-E2B-it",
-            "provider": "Google", "parameter_count": "4B",
-            "parameters_raw": 4000000000,
-            "min_ram_gb": 2.2, "recommended_ram_gb": 3.7, "min_vram_gb": 2.1,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "Multimodal, on-device (effective 2B)",
-            "pipeline_tag": "image-text-to-text", "architecture": "gemma3n",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-06-25",
-        },
-        # Google Gemma 4 family
-        {
-            "name": "google/gemma-4-E2B-it",
-            "provider": "Google", "parameter_count": "5.1B",
-            "parameters_raw": 5100000000,
-            "min_ram_gb": 2.9, "recommended_ram_gb": 4.8, "min_vram_gb": 2.6,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "Multimodal, on-device (effective 2B)",
-            "pipeline_tag": "image-text-to-text", "architecture": "gemma4",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-07-30",
-        },
-        {
-            "name": "google/gemma-4-E4B-it",
-            "provider": "Google", "parameter_count": "8B",
-            "parameters_raw": 8000000000,
-            "min_ram_gb": 4.5, "recommended_ram_gb": 7.5, "min_vram_gb": 4.1,
-            "quantization": "Q4_K_M", "context_length": 131072,
-            "use_case": "Multimodal, on-device (effective 4B)",
-            "pipeline_tag": "image-text-to-text", "architecture": "gemma4",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-07-30",
-        },
-        {
-            "name": "google/gemma-4-31B-it",
-            "provider": "Google", "parameter_count": "31B",
-            "parameters_raw": 31000000000,
-            "min_ram_gb": 17.3, "recommended_ram_gb": 28.9, "min_vram_gb": 15.9,
-            "quantization": "Q4_K_M", "context_length": 262144,
-            "use_case": "Multimodal, vision and text",
-            "pipeline_tag": "image-text-to-text", "architecture": "gemma4",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-07-30",
-        },
-        {
-            "name": "google/gemma-4-26B-A4B-it",
-            "provider": "Google", "parameter_count": "26B",
-            "parameters_raw": 26000000000,
-            "min_ram_gb": 14.5, "recommended_ram_gb": 24.2, "min_vram_gb": 13.3,
-            "quantization": "Q4_K_M", "context_length": 262144,
-            "use_case": "Multimodal, vision and text",
-            "pipeline_tag": "image-text-to-text", "architecture": "gemma4",
-            "is_moe": True, "num_experts": 128, "active_experts": 8,
-            "active_parameters": 4_000_000_000,
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-07-30",
-        },
-        # Qwen3-Coder-Next (80B MoE, 3B active, Jan 2026)
-        {
-            "name": "Qwen/Qwen3-Coder-Next",
-            "provider": "Alibaba", "parameter_count": "80B",
-            "parameters_raw": 80000000000,
-            "min_ram_gb": 44.8, "recommended_ram_gb": 74.6, "min_vram_gb": 41.0,
-            "quantization": "Q4_K_M", "context_length": 262144,
-            "use_case": "Code generation, agentic coding",
-            "pipeline_tag": "text-generation", "architecture": "qwen3_next",
-            "is_moe": True, "num_experts": 64, "active_experts": 4,
-            "active_parameters": 3000000000,
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2026-01-30",
-        },
-        {
-            "name": "Qwen/Qwen3.5-27B",
-            "provider": "Alibaba", "parameter_count": "27.8B",
-            "parameters_raw": 27781427952,
-            "min_ram_gb": 15.5, "recommended_ram_gb": 25.9, "min_vram_gb": 14.2,
-            "quantization": "Q4_K_M", "context_length": 262144,
-            "use_case": "Multimodal, vision and text",
-            "pipeline_tag": "image-text-to-text", "architecture": "qwen3_5",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "Qwen/Qwen3.5-35B-A3B",
-            "provider": "Alibaba", "parameter_count": "36.0B",
-            "parameters_raw": 35951822704,
-            "min_ram_gb": 20.1, "recommended_ram_gb": 33.5, "min_vram_gb": 18.4,
-            "quantization": "Q4_K_M", "context_length": 262144,
-            "use_case": "Multimodal, vision and text",
-            "pipeline_tag": "image-text-to-text", "architecture": "qwen3_5_moe",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-            "is_moe": True, "num_experts": 256, "active_experts": 8,
-            "active_parameters": 3_000_000_000,
-        },
-        {
-            "name": "Qwen/Qwen3.5-122B-A10B",
-            "provider": "Alibaba", "parameter_count": "125.1B",
-            "parameters_raw": 125086497008,
-            "min_ram_gb": 69.9, "recommended_ram_gb": 116.5, "min_vram_gb": 64.1,
-            "quantization": "Q4_K_M", "context_length": 262144,
-            "use_case": "Multimodal, vision and text",
-            "pipeline_tag": "image-text-to-text", "architecture": "qwen3_5_moe",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-            "is_moe": True, "num_experts": 256, "active_experts": 8,
-            "active_parameters": 10_000_000_000,
-        },
-        {
-            "name": "Qwen/Qwen3.5-397B-A17B",
-            "provider": "Alibaba", "parameter_count": "403.4B",
-            "parameters_raw": 403397928944,
-            "min_ram_gb": 225.4, "recommended_ram_gb": 375.7, "min_vram_gb": 206.6,
-            "quantization": "Q4_K_M", "context_length": 262144,
-            "use_case": "Multimodal, vision and text",
-            "pipeline_tag": "image-text-to-text", "architecture": "qwen3_5_moe",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-            "is_moe": True, "num_experts": 256, "active_experts": 8,
-            "active_parameters": 17_000_000_000,
-        },
-        # Liquid AI LFM2 dense models
-        {
-            "name": "LiquidAI/LFM2-350M",
-            "provider": "Liquid AI", "parameter_count": "354M",
-            "parameters_raw": 354483968,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "Lightweight, edge deployment",
-            "pipeline_tag": "text-generation", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2-700M",
-            "provider": "Liquid AI", "parameter_count": "742M",
-            "parameters_raw": 742489344,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "Lightweight, edge deployment",
-            "pipeline_tag": "text-generation", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2-1.2B",
-            "provider": "Liquid AI", "parameter_count": "1.2B",
-            "parameters_raw": 1170340608,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.6,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "General purpose text generation",
-            "pipeline_tag": "text-generation", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2-2.6B",
-            "provider": "Liquid AI", "parameter_count": "2.6B",
-            "parameters_raw": 2569272320,
-            "min_ram_gb": 1.4, "recommended_ram_gb": 2.4, "min_vram_gb": 1.3,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "General purpose text generation",
-            "pipeline_tag": "text-generation", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2-2.6B-Exp",
-            "provider": "Liquid AI", "parameter_count": "2.6B",
-            "parameters_raw": 2569272320,
-            "min_ram_gb": 1.4, "recommended_ram_gb": 2.4, "min_vram_gb": 1.3,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "Instruction following, math, knowledge",
-            "pipeline_tag": "text-generation", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        # Liquid AI LFM2 MoE models
-        {
-            "name": "LiquidAI/LFM2-8B-A1B",
-            "provider": "Liquid AI", "parameter_count": "8.3B",
-            "parameters_raw": 8300000000,
-            "min_ram_gb": 4.6, "recommended_ram_gb": 7.7, "min_vram_gb": 4.3,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "General purpose, edge MoE",
-            "pipeline_tag": "text-generation", "architecture": "lfm2",
-            "is_moe": True, "num_experts": 32, "active_experts": 4,
-            "active_parameters": 1500000000,
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2-24B-A2B",
-            "provider": "Liquid AI", "parameter_count": "23.8B",
-            "parameters_raw": 23_843_661_440,
-            "min_ram_gb": 13.3, "recommended_ram_gb": 22.2, "min_vram_gb": 12.2,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "Agentic tasks, RAG, summarization",
-            "pipeline_tag": "text-generation", "architecture": "lfm2",
-            "is_moe": True, "num_experts": 32, "active_experts": 4,
-            "active_parameters": 2300000000,
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        # Liquid AI LFM2.5 models
-        {
-            "name": "LiquidAI/LFM2.5-1.2B-Base",
-            "provider": "Liquid AI", "parameter_count": "1.2B",
-            "parameters_raw": 1170340608,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.6,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "General purpose text generation",
-            "pipeline_tag": "text-generation", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2.5-1.2B-Instruct",
-            "provider": "Liquid AI", "parameter_count": "1.2B",
-            "parameters_raw": 1170340608,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.6,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "Instruction following, chat",
-            "pipeline_tag": "text-generation", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2.5-1.2B-Thinking",
-            "provider": "Liquid AI", "parameter_count": "1.2B",
-            "parameters_raw": 1170340608,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.6,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "Advanced reasoning, chain-of-thought",
-            "pipeline_tag": "text-generation", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2.5-1.2B-JP",
-            "provider": "Liquid AI", "parameter_count": "1.2B",
-            "parameters_raw": 1170340608,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.6,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "Japanese language, multilingual chat",
-            "pipeline_tag": "text-generation", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        # Liquid AI LFM2 Vision-Language models
-        {
-            "name": "LiquidAI/LFM2-VL-450M",
-            "provider": "Liquid AI", "parameter_count": "451M",
-            "parameters_raw": 450822656,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
-            "quantization": "Q4_K_M", "context_length": 32768,
-            "use_case": "Multimodal, vision and text",
-            "pipeline_tag": "image-text-to-text", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2-VL-1.6B",
-            "provider": "Liquid AI", "parameter_count": "1.6B",
-            "parameters_raw": 1584804000,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.8,
-            "quantization": "Q4_K_M", "context_length": 32768,
-            "use_case": "Multimodal, vision and text",
-            "pipeline_tag": "image-text-to-text", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2-VL-3B",
-            "provider": "Liquid AI", "parameter_count": "3.0B",
-            "parameters_raw": 2998975216,
-            "min_ram_gb": 1.7, "recommended_ram_gb": 2.8, "min_vram_gb": 1.5,
-            "quantization": "Q4_K_M", "context_length": 32768,
-            "use_case": "Multimodal, vision and text",
-            "pipeline_tag": "image-text-to-text", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2.5-VL-1.6B",
-            "provider": "Liquid AI", "parameter_count": "1.6B",
-            "parameters_raw": 1596625904,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.8,
-            "quantization": "Q4_K_M", "context_length": 32768,
-            "use_case": "Multimodal, vision and text",
-            "pipeline_tag": "image-text-to-text", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        # Liquid AI LFM2 Audio models
-        {
-            "name": "LiquidAI/LFM2-Audio-1.5B",
-            "provider": "Liquid AI", "parameter_count": "1.5B",
-            "parameters_raw": 1500000000,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.8,
-            "quantization": "Q4_K_M", "context_length": 32768,
-            "use_case": "Speech-to-speech, ASR, TTS",
-            "pipeline_tag": "audio-to-audio", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2.5-Audio-1.5B",
-            "provider": "Liquid AI", "parameter_count": "1.5B",
-            "parameters_raw": 1500000000,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.8,
-            "quantization": "Q4_K_M", "context_length": 32768,
-            "use_case": "Speech-to-speech, ASR, TTS",
-            "pipeline_tag": "audio-to-audio", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        # Liquid AI Liquid Nanos (task-specific fine-tunes)
-        {
-            "name": "LiquidAI/LFM2-1.2B-Tool",
-            "provider": "Liquid AI", "parameter_count": "1.2B",
-            "parameters_raw": 1170340608,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.6,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "Tool calling, function calling",
-            "pipeline_tag": "text-generation", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2-1.2B-RAG",
-            "provider": "Liquid AI", "parameter_count": "1.2B",
-            "parameters_raw": 1170340608,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.6,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "Retrieval-augmented generation",
-            "pipeline_tag": "text-generation", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2-1.2B-Extract",
-            "provider": "Liquid AI", "parameter_count": "1.2B",
-            "parameters_raw": 1170340608,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.6,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "Data extraction, structured output",
-            "pipeline_tag": "text-generation", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2-350M-Extract",
-            "provider": "Liquid AI", "parameter_count": "354M",
-            "parameters_raw": 354483968,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "Data extraction, structured output",
-            "pipeline_tag": "text-generation", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2-350M-Math",
-            "provider": "Liquid AI", "parameter_count": "354M",
-            "parameters_raw": 354483968,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "Math reasoning, chain-of-thought",
-            "pipeline_tag": "text-generation", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2-350M-ENJP-MT",
-            "provider": "Liquid AI", "parameter_count": "354M",
-            "parameters_raw": 354483968,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "English-Japanese translation",
-            "pipeline_tag": "translation", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2-350M-PII-Extract-JP",
-            "provider": "Liquid AI", "parameter_count": "354M",
-            "parameters_raw": 354483968,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "PII extraction, Japanese",
-            "pipeline_tag": "text-generation", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2-ColBERT-350M",
-            "provider": "Liquid AI", "parameter_count": "353M",
-            "parameters_raw": 353322752,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "Semantic search, sentence similarity",
-            "pipeline_tag": "sentence-similarity", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "LiquidAI/LFM2-2.6B-Transcript",
-            "provider": "Liquid AI", "parameter_count": "2.6B",
-            "parameters_raw": 2569272320,
-            "min_ram_gb": 1.4, "recommended_ram_gb": 2.4, "min_vram_gb": 1.3,
-            "quantization": "Q4_K_M", "context_length": 128000,
-            "use_case": "Meeting transcription, summarization",
-            "pipeline_tag": "text-generation", "architecture": "lfm2",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "hexgrad/Kokoro-82M",
-            "provider": "hexgrad", "parameter_count": "82M",
-            "parameters_raw": 82_000_000,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
-            "quantization": "F16", "format": "safetensors", "context_length": 4096,
-            "use_case": "Text-to-speech",
-            "capabilities": ["audio", "tts"], "languages": [],
-            "pipeline_tag": "text-to-speech", "architecture": "unknown",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "microsoft/speecht5_tts",
-            "provider": "Microsoft", "parameter_count": "144M",
-            "parameters_raw": 144_000_000,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
-            "quantization": "F16", "format": "safetensors", "context_length": 4096,
-            "use_case": "Text-to-speech",
-            "capabilities": ["audio", "tts"], "languages": [],
-            "pipeline_tag": "text-to-speech", "architecture": "speecht5",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "facebook/mms-tts-eng",
-            "provider": "Meta", "parameter_count": "36M",
-            "parameters_raw": 36_000_000,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.5,
-            "quantization": "F16", "format": "safetensors", "context_length": 4096,
-            "use_case": "Text-to-speech",
-            "capabilities": ["audio", "tts"], "languages": [],
-            "pipeline_tag": "text-to-speech", "architecture": "vits",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        # Mistral consolidated-format repos: params.json only, no config.json
-        # or safetensors metadata, so the scrape finds no parameter count.
-        {
-            "name": "mistralai/Mistral-Large-3-675B-Instruct-2512",
-            "provider": "Mistral AI", "parameter_count": "675B",
-            "parameters_raw": 675_000_000_000,
-            "min_ram_gb": 377.2, "recommended_ram_gb": 628.6, "min_vram_gb": 345.8,
-            "quantization": "Q4_K_M", "context_length": 294912,
-            "use_case": "Flagship multimodal granular MoE",
-            "pipeline_tag": "image-text-to-text", "architecture": "mistral3",
-            "is_moe": True, "num_experts": 128, "active_experts": 4,
-            "active_parameters": 41_000_000_000,
-            "num_hidden_layers": 61, "hidden_size": 7168,
-            "num_attention_heads": 128, "num_key_value_heads": 128,
-            "head_dim": 192, "vocab_size": 131072,
-            "moe_intermediate_size": 4096,
-            "license": "apache-2.0",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2025-11-28",
-        },
-        {
-            "name": "mistralai/Leanstral-1.5-119B-A6B",
-            "provider": "Mistral AI", "parameter_count": "119B",
-            "parameters_raw": 119_000_000_000,
-            "min_ram_gb": 66.5, "recommended_ram_gb": 110.8, "min_vram_gb": 61.0,
-            "quantization": "Q4_K_M", "context_length": 1048576,
-            "use_case": "Lean 4 theorem proving and formal reasoning, MoE",
-            "pipeline_tag": "text-generation", "architecture": "mistral4",
-            "is_moe": True, "num_experts": 128, "active_experts": 4,
-            "active_parameters": 6_500_000_000,
-            "num_hidden_layers": 36, "hidden_size": 4096,
-            "num_attention_heads": 32, "num_key_value_heads": 32,
-            "head_dim": 128, "vocab_size": 131072,
-            "moe_intermediate_size": 2048,
-            "license": "apache-2.0",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": "2026-07-01",
-        },
-        # RWKV v7 G1f: GGUF-native repos — no safetensors metadata, fallback required
-        {
-            "name": "shoumenchougou/RWKV7-G1f-1.5B-GGUF",
-            "provider": "RWKV", "parameter_count": "1.5B",
-            "parameters_raw": 1_500_000_000,
-            "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 0.8,
-            "quantization": "Q4_K_M", "format": "gguf", "context_length": 8192,
-            "use_case": "General purpose text generation",
-            "capabilities": [],
-            "pipeline_tag": "text-generation", "architecture": "rwkv",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "shoumenchougou/RWKV7-G1f-2.9B-GGUF",
-            "provider": "RWKV", "parameter_count": "2.9B",
-            "parameters_raw": 2_900_000_000,
-            "min_ram_gb": 1.6, "recommended_ram_gb": 2.7, "min_vram_gb": 1.5,
-            "quantization": "Q4_K_M", "format": "gguf", "context_length": 8192,
-            "use_case": "General purpose text generation",
-            "capabilities": [],
-            "pipeline_tag": "text-generation", "architecture": "rwkv",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "shoumenchougou/RWKV7-G1f-7.2B-GGUF",
-            "provider": "RWKV", "parameter_count": "7.2B",
-            "parameters_raw": 7_200_000_000,
-            "min_ram_gb": 4.0, "recommended_ram_gb": 6.7, "min_vram_gb": 3.7,
-            "quantization": "Q4_K_M", "format": "gguf", "context_length": 8192,
-            "use_case": "General purpose text generation",
-            "capabilities": [],
-            "pipeline_tag": "text-generation", "architecture": "rwkv",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-        {
-            "name": "shoumenchougou/RWKV7-G1f-13.3B-GGUF",
-            "provider": "RWKV", "parameter_count": "13.3B",
-            "parameters_raw": 13_300_000_000,
-            "min_ram_gb": 7.4, "recommended_ram_gb": 12.4, "min_vram_gb": 6.8,
-            "quantization": "Q4_K_M", "format": "gguf", "context_length": 8192,
-            "use_case": "General purpose text generation",
-            "capabilities": [],
-            "pipeline_tag": "text-generation", "architecture": "rwkv",
-            "hf_downloads": 0, "hf_likes": 0, "release_date": None,
-        },
-    ]
 
     print(f"Scraping {len(TARGET_MODELS)} curated models from HuggingFace...\n")
 
@@ -4555,6 +4766,9 @@ def main():
     for redacted_name in dropped:
         print(f"  ⚠ Dropped entry containing a credential-shaped string: "
               f"{redacted_name}", file=sys.stderr)
+
+    for model in results:
+        model.pop("_config_missing", None)
 
     # Write to llmfit-core/data (compiled into the binary via include_str!)
     for output_path in output_paths:

@@ -41,6 +41,7 @@ const RUN_MODES: [&str; 5] = [
 ];
 
 const MAX_RAM_GB: f64 = 16_384.0;
+const MAX_GPU_COUNT: u32 = 1_024;
 const MAX_BANDWIDTH_GBPS: f64 = 100_000.0;
 const MAX_TFLOPS: f64 = 100_000.0;
 const MAX_TPS: f64 = 100_000.0;
@@ -83,6 +84,22 @@ pub struct ProfileMatch {
 pub struct ProfileHardware {
     pub total_ram_gb: f64,
     pub unified_memory: bool,
+    /// The CPU name llmfit reports on the profiled machine. Measured runs are
+    /// matched by CPU and GPU name, so only an exact name brings in runs from
+    /// that machine; unset, the profile's name stands in and none match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_name: Option<String>,
+    /// The GPU name llmfit reports on the profiled machine. Also used to look
+    /// up bandwidth when `gpu_memory_bandwidth_gbps` is unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_name: Option<String>,
+    /// VRAM of one discrete card. Unified profiles size VRAM from
+    /// `total_ram_gb` instead and must leave this unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_vram_gb: Option<f64>,
+    /// Identical discrete cards, each with `gpu_vram_gb`. Defaults to 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_memory_bandwidth_gbps: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,6 +219,32 @@ impl HardwareProfile {
         let hw = &self.hardware;
         check_range("hardware.total_ram_gb", hw.total_ram_gb, MAX_RAM_GB)?;
         for (label, value) in [
+            ("hardware.cpu_name", &hw.cpu_name),
+            ("hardware.gpu_name", &hw.gpu_name),
+        ] {
+            if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
+                return Err(format!("{label} must not be empty"));
+            }
+        }
+        if let Some(vram) = hw.gpu_vram_gb {
+            if hw.unified_memory {
+                return Err("hardware.gpu_vram_gb is for discrete GPUs; \
+                     a unified profile's VRAM is total_ram_gb"
+                    .to_string());
+            }
+            check_range("hardware.gpu_vram_gb", vram, MAX_RAM_GB)?;
+        }
+        if let Some(count) = hw.gpu_count {
+            if hw.gpu_vram_gb.is_none() {
+                return Err("hardware.gpu_count needs hardware.gpu_vram_gb".to_string());
+            }
+            if count == 0 || count > MAX_GPU_COUNT {
+                return Err(format!(
+                    "hardware.gpu_count must be between 1 and {MAX_GPU_COUNT}; got {count}"
+                ));
+            }
+        }
+        for (label, value) in [
             (
                 "hardware.gpu_memory_bandwidth_gbps",
                 hw.gpu_memory_bandwidth_gbps,
@@ -317,9 +360,26 @@ impl HardwareProfile {
         Ok(())
     }
 
-    /// Apply the profile's capacity and unified-memory topology.
+    /// Apply the profile's capacity, topology and identity.
+    ///
+    /// The CPU and GPU take the profile's names (or the profile's own name
+    /// when unset), so benchmarks measured on the host never calibrate a
+    /// machine the host is only simulating.
     pub fn apply_to_specs(&self, specs: SystemSpecs) -> SystemSpecs {
-        specs.with_profile_capacity(self.hardware.total_ram_gb, self.hardware.unified_memory)
+        let hw = &self.hardware;
+        let mut specs = specs.with_profile_capacity(hw.total_ram_gb, hw.unified_memory);
+        if let Some(vram) = hw.gpu_vram_gb {
+            specs = specs.with_profile_discrete_gpus(
+                vram,
+                hw.gpu_count.unwrap_or(1),
+                hw.gpu_name.as_deref(),
+            );
+        }
+        let stand_in = format!("{} (profile)", self.name);
+        specs.with_profile_identity(
+            hw.cpu_name.as_deref().unwrap_or(&stand_in),
+            hw.gpu_name.as_deref().unwrap_or(&stand_in),
+        )
     }
 
     /// Apply the profile's estimator inputs, leaving unset fields untouched so
@@ -813,7 +873,7 @@ mod tests {
     }
 
     #[test]
-    fn discrete_profile_sets_ram_and_leaves_detected_vram() {
+    fn discrete_profile_without_vram_keeps_detected_vram() {
         let profile = HardwareProfile::parse(MINIMAL).expect("parses");
         let specs = profile.apply_to_specs(specs_with_gpu());
 
@@ -822,8 +882,108 @@ mod tests {
         assert_eq!(
             specs.gpu_vram_gb,
             Some(8.0),
-            "profiles carry no VRAM figure, so detection stands"
+            "a profile that sets no VRAM leaves detection alone"
         );
+    }
+
+    fn discrete_profile(extra: &str) -> HardwareProfile {
+        HardwareProfile::parse(&format!(
+            r#"{{
+                "schema_version": 1,
+                "name": "two-cards",
+                "hardware": {{ "total_ram_gb": 64.0, "unified_memory": false{extra} }}
+            }}"#
+        ))
+        .expect("parses")
+    }
+
+    #[test]
+    fn discrete_profile_replaces_detected_gpus_with_its_own() {
+        let profile = discrete_profile(
+            r#", "gpu_name": "NVIDIA GeForce RTX 3090", "gpu_vram_gb": 24.0, "gpu_count": 2"#,
+        );
+        assert!(profile.validate_strict().is_ok());
+        let specs = profile.apply_to_specs(specs_with_gpu());
+
+        assert_eq!(specs.gpu_vram_gb, Some(24.0));
+        assert_eq!(specs.total_gpu_vram_gb, Some(48.0));
+        assert_eq!(specs.gpu_count, 2);
+        assert_eq!(specs.gpus.len(), 1);
+        assert_eq!(specs.gpus[0].count, 2);
+        assert_eq!(specs.gpu_name.as_deref(), Some("NVIDIA GeForce RTX 3090"));
+        assert_eq!(specs.backend, GpuBackend::Cuda);
+        assert_eq!(specs.gpu_available_gb, None);
+    }
+
+    #[test]
+    fn discrete_profile_gives_a_gpu_less_host_its_cards() {
+        let specs = discrete_profile(r#", "gpu_vram_gb": 16.0"#).apply_to_specs(specs_no_gpu());
+
+        assert!(specs.has_gpu);
+        assert_eq!(specs.gpu_count, 1);
+        assert_eq!(specs.total_gpu_vram_gb, Some(16.0));
+    }
+
+    #[test]
+    fn profile_replaces_the_host_cpu_and_gpu_names() {
+        let named = discrete_profile(
+            r#", "cpu_name": "AMD Ryzen 9 7950X", "gpu_name": "NVIDIA GeForce RTX 4090", "gpu_vram_gb": 24.0"#,
+        )
+        .apply_to_specs(specs_with_gpu());
+        assert_eq!(named.cpu_name, "AMD Ryzen 9 7950X");
+        assert_eq!(named.gpu_name.as_deref(), Some("NVIDIA GeForce RTX 4090"));
+
+        // Unnamed, the profile's own name stands in, so nothing measured on
+        // the host (a "Test CPU" with an RTX 3070) matches it.
+        let unnamed = full_profile().apply_to_specs(specs_with_gpu());
+        assert_eq!(unnamed.cpu_name, "test-box (profile)");
+        assert_eq!(unnamed.gpu_name.as_deref(), Some("test-box (profile)"));
+        assert!(
+            unnamed
+                .gpus
+                .iter()
+                .all(|gpu| gpu.name == "test-box (profile)")
+        );
+    }
+
+    #[test]
+    fn profile_keeps_host_benchmarks_from_matching() {
+        let host = specs_with_gpu();
+        let run = serde_json::json!({
+            "cpu": "Test CPU",
+            "hardwareName": "NVIDIA RTX 3070",
+            "gpuCount": 1
+        });
+        assert!(crate::benchmarks::hardware_payload_match_grade(&run, &host).is_some());
+
+        let simulated = full_profile().apply_to_specs(host);
+        assert!(
+            crate::benchmarks::hardware_payload_match_grade(&run, &simulated).is_none(),
+            "a run from the host must not calibrate the profiled machine"
+        );
+    }
+
+    #[test]
+    fn gpu_fields_are_validated() {
+        for (extra, needle) in [
+            (r#", "gpu_vram_gb": 0.0"#, "gpu_vram_gb"),
+            (r#", "gpu_count": 2"#, "needs hardware.gpu_vram_gb"),
+            (r#", "gpu_vram_gb": 8.0, "gpu_count": 0"#, "gpu_count"),
+            (r#", "gpu_name": " ""#, "gpu_name must not be empty"),
+            (r#", "cpu_name": """#, "cpu_name must not be empty"),
+        ] {
+            let err = discrete_profile(extra)
+                .validate()
+                .expect_err("invalid GPU field is rejected");
+            assert!(err.contains(needle), "{extra}: {err}");
+        }
+
+        let mut unified = full_profile();
+        unified.hardware.gpu_vram_gb = Some(24.0);
+        let err = unified
+            .validate()
+            .expect_err("unified VRAM is total_ram_gb");
+        assert!(err.contains("discrete GPUs"), "{err}");
     }
 
     #[test]

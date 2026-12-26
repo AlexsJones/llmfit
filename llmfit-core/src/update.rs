@@ -201,6 +201,33 @@ impl HfApiModel {
 struct SafetensorsInfo {
     #[serde(default)]
     total: Option<u64>,
+    /// Stored element count per dtype. Untyped so that a value that is not
+    /// a count does not fail the whole listing parse.
+    #[serde(default)]
+    parameters: Option<serde_json::Value>,
+}
+
+/// The dtype tags the catalog schema and `scripts/scrape_hf_models.py`
+/// (`WEIGHT_DTYPE_TAGS`) accept.
+const WEIGHT_DTYPE_TAGS: &[&str] = &[
+    "F64", "F32", "F16", "BF16", "F8_E4M3", "F8_E5M2", "I64", "I32", "I16", "I8", "U64", "U32",
+    "U16", "U8", "BOOL",
+];
+
+/// Stored element count per dtype from safetensors metadata, as the scraper
+/// records it: known tags with a positive count, else `None`.
+fn weight_dtypes(
+    safetensors: Option<&SafetensorsInfo>,
+) -> Option<std::collections::BTreeMap<String, u64>> {
+    let dtypes: std::collections::BTreeMap<String, u64> = safetensors?
+        .parameters
+        .as_ref()?
+        .as_object()?
+        .iter()
+        .filter(|(tag, _)| WEIGHT_DTYPE_TAGS.contains(&tag.as_str()))
+        .filter_map(|(tag, count)| Some((tag.clone(), count.as_u64().filter(|n| *n > 0)?)))
+        .collect();
+    (!dtypes.is_empty()).then_some(dtypes)
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -525,9 +552,20 @@ struct HfConfig {
     // fail the whole config parse.
     #[serde(default)]
     tie_word_embeddings: Option<serde_json::Value>,
+    // Multi-head Latent Attention. Untyped: configs ship `null` here
+    // (DeepSeek-OCR), and a value that is not a count must not fail the parse.
+    #[serde(default)]
+    kv_lora_rank: Option<serde_json::Value>,
+    #[serde(default)]
+    qk_rope_head_dim: Option<serde_json::Value>,
+    #[serde(default)]
+    use_mla: Option<serde_json::Value>,
     // Nested config (Qwen3.5 vision+text models store LLM params under text_config)
     #[serde(default)]
     text_config: Option<Box<HfConfig>>,
+    // DeepSeek-VL2 keeps its language model here.
+    #[serde(default)]
+    language_config: Option<Box<HfConfig>>,
 }
 
 /// Fetch a model's `config.json` from the HuggingFace resolve endpoint.
@@ -594,6 +632,33 @@ fn resolve_context_length(cfg: &HfConfig) -> Option<u32> {
 /// `extract_arch_metadata()` in `scripts/scrape_hf_models.py`: a `true` at the
 /// top level or in `text_config` counts as tied, the side that keeps the
 /// table in the GPU estimate. `None` when neither level says.
+/// `(kv_lora_rank, qk_rope_head_dim)` of an MLA config, as the scraper's
+/// `extract_latent_attention` reads it: the top level, then `text_config`,
+/// then `language_config`. A null or zero rank, or `use_mla: false`, is not
+/// MLA. A missing or unusable `qk_rope_head_dim` counts as 0.
+fn resolve_latent_attention(cfg: &HfConfig) -> Option<(u32, u32)> {
+    let count = |value: &Option<serde_json::Value>| {
+        value
+            .as_ref()
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+    };
+    [
+        Some(cfg),
+        cfg.text_config.as_deref(),
+        cfg.language_config.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|src| {
+        let rank = count(&src.kv_lora_rank).filter(|rank| *rank > 0)?;
+        if src.use_mla.as_ref().and_then(serde_json::Value::as_bool) == Some(false) {
+            return None;
+        }
+        Some((rank, count(&src.qk_rope_head_dim).unwrap_or(0)))
+    })
+}
+
 fn resolve_tie_word_embeddings(cfg: &HfConfig) -> Option<bool> {
     let sources = [Some(cfg), cfg.text_config.as_deref()];
     sources
@@ -968,6 +1033,7 @@ fn catalog_model_from_hf_with(
         params_raw,
     );
 
+    let latent_attention = cfg.as_ref().and_then(resolve_latent_attention);
     let model = LlmModel {
         name: hf.id.clone(),
         provider,
@@ -1006,6 +1072,9 @@ fn catalog_model_from_hf_with(
         moe_intermediate_size,
         vocab_size,
         tie_word_embeddings: cfg.as_ref().and_then(resolve_tie_word_embeddings),
+        kv_lora_rank: latent_attention.map(|(rank, _)| rank),
+        qk_rope_head_dim: latent_attention.map(|(_, rope)| rope),
+        weight_dtypes: weight_dtypes(hf.safetensors.as_ref()),
         shared_expert_intermediate_size,
         architecture,
     };
@@ -1671,6 +1740,67 @@ mod tests {
         assert_eq!(tc.vocab_size, Some(248320));
         assert_eq!(tc.num_hidden_layers, Some(40));
         assert_eq!(tc.num_key_value_heads, Some(2));
+    }
+
+    #[test]
+    fn latent_attention_is_read_from_the_level_that_states_it() {
+        let latent =
+            |json: &str| resolve_latent_attention(&serde_json::from_str::<HfConfig>(json).unwrap());
+        // deepseek-ai/DeepSeek-V3.2: top level.
+        assert_eq!(
+            latent(r#"{"kv_lora_rank":512,"qk_rope_head_dim":64}"#),
+            Some((512, 64))
+        );
+        // moonshotai/Kimi-K3: under text_config.
+        assert_eq!(
+            latent(
+                r#"{"model_type":"kimi_k3","text_config":{"kv_lora_rank":512,"qk_rope_head_dim":64}}"#
+            ),
+            Some((512, 64))
+        );
+        // zai-org/GLM-5.3-Flash: a rope width of 0.
+        assert_eq!(
+            latent(r#"{"text_config":{"kv_lora_rank":512,"qk_rope_head_dim":0}}"#),
+            Some((512, 0))
+        );
+        assert_eq!(latent(r#"{"kv_lora_rank":512}"#), Some((512, 0)));
+        // deepseek-ai/DeepSeek-OCR: null rank, use_mla false, at both levels.
+        assert_eq!(
+            latent(
+                r#"{"kv_lora_rank":null,"qk_rope_head_dim":0,"use_mla":false,
+                    "language_config":{"kv_lora_rank":null,"use_mla":false}}"#
+            ),
+            None
+        );
+        assert_eq!(latent(r#"{"kv_lora_rank":512,"use_mla":false}"#), None);
+        assert_eq!(latent(r#"{"kv_lora_rank":0}"#), None);
+        assert_eq!(latent(r#"{"kv_lora_rank":"512"}"#), None);
+        assert_eq!(latent(r#"{"num_attention_heads":64}"#), None);
+    }
+
+    #[test]
+    fn weight_dtypes_keep_known_tags_with_a_count() {
+        let dtypes = |json: &str| {
+            weight_dtypes(Some(
+                &serde_json::from_str::<SafetensorsInfo>(json).unwrap(),
+            ))
+        };
+        let glm = dtypes(
+            r#"{"parameters":{"BF16":6926096640,"F8_E4M3":314396639232,"F32":295518},"total":321323031390}"#,
+        )
+        .expect("dtypes");
+        assert_eq!(glm.get("F8_E4M3"), Some(&314_396_639_232));
+        assert_eq!(glm.len(), 3);
+        // Unknown tags, zero and non-numeric counts are dropped.
+        let kept = dtypes(r#"{"parameters":{"BF16":5,"Q4":9,"F32":0,"U8":"x"}}"#).expect("dtypes");
+        assert_eq!(
+            kept.into_iter().collect::<Vec<_>>(),
+            [("BF16".to_string(), 5)]
+        );
+        assert_eq!(dtypes(r#"{"total":5}"#), None);
+        assert_eq!(dtypes(r#"{"parameters":{}}"#), None);
+        assert_eq!(dtypes(r#"{"parameters":[1,2]}"#), None);
+        assert_eq!(weight_dtypes(None), None);
     }
 
     #[test]

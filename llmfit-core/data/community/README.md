@@ -58,6 +58,26 @@ sanity checks (tps ordering, plausible hardware bounds, submission
 timestamps). Hand-crafted submissions are welcome as long as they pass the
 same checks the generated ones do.
 
+A second job, **Compare with earlier runs**, puts each new result next to
+what the repo already knows and flags anything a reviewer should look at:
+
+- a result more than 2× away from the median of earlier runs on the same
+  hardware (GPU name and count, and for a cluster its node and serving
+  layout) for the same model tag;
+- a result faster than the hardware's memory bandwidth allows: generating a
+  token reads every active weight once, so tok/s cannot exceed bandwidth ÷
+  GB read per token;
+- a discrete card whose VRAM is implausible (under 1 GB) or far from what
+  that card usually has.
+
+The table appears in the job summary, and flagged files are annotated in the
+PR's diff. Flags never fail the check: a new model can be faster than its tag
+suggests, and a card can come in variants. Run it locally with:
+
+```sh
+cargo run -p llmfit-core --example review_community_benchmarks -- FILE...
+```
+
 ## Format
 
 Each file conforms to [`schema.json`](./schema.json). Example:
@@ -72,6 +92,20 @@ Old records remain valid under schema version 1.
 The result marks exact PCIe matches and CPU/GPU fallback matches separately.
 The index prefers exact PCIe runs for each model when both grades exist.
 Mixed GPU models keep the old matching rule until the payload identifies each GPU.
+
+A run recorded with `llmfit --cluster bench` describes a cluster, not one
+machine. `hardware.cluster` carries `nodeCount`, `gpusPerNode` (one count per
+node), and optionally `interconnect` (free text, e.g. `"400GbE RoCE"`) and
+`discovery`. Each of its results carries `serving`: `tpSize`, `ppSize` and
+`layoutSource`, which is `declared` when the user passed `--tp`/`--pp` and
+`planned` when llmfit recorded the layout it plans for the model. All of
+these are absent on single-machine runs.
+A cluster result is used only for a cluster with the same GPUs per node and
+a plan with the same `tpSize` and `ppSize`.
+Cluster results and single-machine results never stand in for each other.
+A cluster result with no `serving`, or one that cannot be read, is used for
+nothing.
+Ollama serves from one machine, so `--cluster bench` does not record it.
 
 ```json
 {

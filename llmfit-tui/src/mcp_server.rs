@@ -51,6 +51,8 @@ pub struct PlanHardwareParams {
     pub quant: Option<String>,
     /// Target tokens per second
     pub target_tps: Option<f64>,
+    /// KV cache quantization: fp16, fp8, q8_0, q4_0, tq (default: fp16)
+    pub kv_quant: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -268,18 +270,28 @@ impl LlmfitMcpServer {
             .to_string());
         };
 
+        let kv_quant = match params.kv_quant.as_deref() {
+            Some(s) => Some(KvQuant::parse(s).ok_or_else(|| {
+                serde_json::json!({
+                    "error": format!("Unsupported kv_quant '{s}'. Valid: fp16, fp8, q8_0, q4_0, tq")
+                })
+                .to_string()
+            })?),
+            None => None,
+        };
+
         let request = PlanRequest {
             context: params.context.unwrap_or(8192),
             quant: params.quant,
             target_tps: params.target_tps,
-            kv_quant: None,
+            kv_quant,
         };
 
         let config = self.calc_config.clone().unwrap_or_default();
         match estimate_model_plan_with_config(model, &request, &self.specs, &config) {
-            Ok(estimate) => {
-                Ok(serde_json::to_string_pretty(&serde_json::json!(estimate)).unwrap_or_default())
-            }
+            Ok(estimate) => serve_shared::plan_to_json(&estimate)
+                .and_then(|plan| serde_json::to_string_pretty(&plan))
+                .map_err(|e| serde_json::json!({ "error": e.to_string() }).to_string()),
             Err(e) => Err(serde_json::json!({ "error": e }).to_string()),
         }
     }
@@ -381,10 +393,11 @@ impl LlmfitMcpServer {
             None => {}
         }
         let estimate = llmfit_core::storage::estimate_storage(fits, &request).map_err(error)?;
+        let storage = serve_shared::storage_to_json(&estimate).map_err(|e| error(e.to_string()))?;
 
         let result = serde_json::json!({
             "system": serve_shared::system_json(&self.specs),
-            "storage": estimate,
+            "storage": storage,
         });
         Ok(serde_json::to_string_pretty(&result).unwrap_or_default())
     }
@@ -689,6 +702,7 @@ mod tests {
             context: Some(8192),
             quant: Some("q8_0".to_string()),
             target_tps: None,
+            kv_quant: None,
         })));
         let json: Value = serde_json::from_str(&output.expect("plan")).expect("plan JSON");
         assert_eq!(json["quantization"], "Q8_0");
@@ -716,6 +730,7 @@ mod tests {
                 context,
                 quant: quant.map(str::to_string),
                 target_tps: None,
+                kv_quant: None,
             })))
         };
         for result in [
@@ -729,6 +744,61 @@ mod tests {
             let call = result.into_call_tool_result().expect("tool result");
             assert!(matches!(call, CallToolResponse::Complete(r) if r.is_error == Some(true)));
         }
+    }
+
+    #[test]
+    fn plan_hardware_accepts_kv_quant_and_reports_tool_errors() {
+        let server = server_with(unified_specs(), None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let plan = |kv_quant: Option<&str>| {
+            runtime.block_on(server.plan_hardware(Parameters(PlanHardwareParams {
+                model: "openai/gpt-oss-120b".to_string(),
+                context: Some(8192),
+                quant: Some("q8_0".to_string()),
+                target_tps: None,
+                kv_quant: kv_quant.map(str::to_string),
+            })))
+        };
+
+        let default_json: Value =
+            serde_json::from_str(&plan(None).expect("default plan")).expect("plan JSON");
+        let q8_json: Value =
+            serde_json::from_str(&plan(Some("q8_0")).expect("q8_0 plan")).expect("plan JSON");
+        assert_eq!(q8_json["kv_quant"], "q8_0");
+        assert_eq!(q8_json["current"]["run_mode"], "gpu");
+        assert_eq!(q8_json["current"]["run_mode_label"], "GPU");
+        let cpu_path = &q8_json["run_paths"][2];
+        assert_eq!(cpu_path["path"], "cpu_only");
+        // The verdict sits near a threshold, so accept either side of it.
+        let verdict = (&cpu_path["fit_level"], &cpu_path["fit_label"]);
+        assert!(
+            verdict == (&"marginal".into(), &"Marginal".into())
+                || verdict == (&"too_tight".into(), &"Too Tight".into()),
+            "{cpu_path}"
+        );
+        let default_ram = default_json["minimum"]["ram_gb"]
+            .as_f64()
+            .expect("numeric default ram");
+        let q8_ram = q8_json["minimum"]["ram_gb"]
+            .as_f64()
+            .expect("numeric q8_0 ram");
+        assert!(
+            q8_ram < default_ram,
+            "q8_0 ram {q8_ram} should be smaller than fp16 ram {default_ram}"
+        );
+
+        let result = plan(Some("bogus"));
+        let err = result.clone().expect_err("bogus kv_quant should fail");
+        let json: Value = serde_json::from_str(&err).expect("error JSON");
+        assert!(
+            json["error"].as_str().is_some_and(|e| e.contains("bogus")),
+            "{json}"
+        );
+        let call = result.into_call_tool_result().expect("tool result");
+        assert!(matches!(call, CallToolResponse::Complete(r) if r.is_error == Some(true)));
     }
 
     #[test]
@@ -812,7 +882,9 @@ mod tests {
         let expected =
             llmfit_core::storage::estimate_storage(server.analyze_all(), &request).expect("core");
         // Parse both sides so floats take the same JSON round trip.
-        let expected_json = serde_json::to_string(&expected).expect("core JSON");
+        let expected_json = serve_shared::storage_to_json(&expected)
+            .expect("storage JSON")
+            .to_string();
         let expected: Value = serde_json::from_str(&expected_json).expect("core JSON");
         assert_eq!(json["storage"], expected);
         assert_eq!(json["storage"]["keep_requested"], 2);
@@ -962,6 +1034,39 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].runtime, "ramalama");
         assert_eq!(models[0].name, "model-x");
+    }
+
+    #[tokio::test]
+    async fn cluster_concurrency_includes_kv_copies_in_the_user_limit() {
+        let specs = SystemSpecs {
+            cluster_mode: true,
+            cluster_node_count: 1,
+            cluster_node_gpu_counts: vec![4],
+            gpu_count: 4,
+            gpu_vram_gb: Some(24.0),
+            total_gpu_vram_gb: Some(96.0),
+            unified_memory: false,
+            ..unified_specs()
+        };
+        let output = server_with(specs, None)
+            .estimate_concurrency(Parameters(EstimateConcurrencyParams {
+                model: "Qwen/Qwen3.5-35B-A3B-GPTQ-Int4".to_string(),
+                quant: None,
+                kv_quant: None,
+                context: None,
+                users: Some(40),
+            }))
+            .await
+            .expect("estimate");
+        let json: Value = serde_json::from_str(&output).unwrap();
+        // Two KV heads on four ranks cost 2.5 GiB per session, not 1.25.
+        let ladder = json["estimate"]["ladder"].as_array().unwrap();
+        let slot = ladder
+            .iter()
+            .find(|s| s["requested_context"] == 65536)
+            .unwrap();
+        assert_eq!(slot["per_session_kv_gb"], 2.5);
+        assert_eq!(json["max_context_for_target"], 32768);
     }
 
     #[test]

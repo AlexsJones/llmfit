@@ -86,22 +86,36 @@ fn ollama_url_from(raw: Option<&str>) -> String {
     explicit_ollama_host(raw).unwrap_or_else(|| "http://localhost:11434".to_string())
 }
 
+static OLLAMA_HOST_WARNING: std::sync::Once = std::sync::Once::new();
+static LMSTUDIO_HOST_WARNING: std::sync::Once = std::sync::Once::new();
+
+/// Print a configuration warning the first time only. The TUI resolves these
+/// URLs again each time its bench view looks for models, and a line on stderr
+/// then lands on top of the screen.
+fn warn_once(once: &std::sync::Once, message: &str) {
+    once.call_once(|| eprintln!("{message}"));
+}
+
 /// `OLLAMA_HOST` as a client base URL: the scheme added when missing. `None`
 /// (with a warning) when it cannot be used: an unsupported scheme, or a
 /// wildcard bind address such as `0.0.0.0`.
 fn explicit_ollama_host(raw: Option<&str>) -> Option<String> {
     let raw = raw?;
     let Some(normalized) = normalize_ollama_host(raw) else {
-        eprintln!(
-            "Warning: could not parse OLLAMA_HOST='{}'. Expected host:port or http(s)://host:port",
-            raw
+        warn_once(
+            &OLLAMA_HOST_WARNING,
+            &format!(
+                "Warning: could not parse OLLAMA_HOST='{raw}'. Expected host:port or http(s)://host:port"
+            ),
         );
         return None;
     };
     if is_wildcard_bind_address(&normalized) {
-        eprintln!(
-            "Warning: OLLAMA_HOST='{}' is a wildcard bind address; falling back to localhost.",
-            raw
+        warn_once(
+            &OLLAMA_HOST_WARNING,
+            &format!(
+                "Warning: OLLAMA_HOST='{raw}' is a wildcard bind address; falling back to localhost."
+            ),
         );
         return None;
     }
@@ -323,12 +337,17 @@ pub struct OllamaInstalledSnapshot {
 
 impl OllamaModel {
     /// Whether this entry is a cloud-hosted model rather than a local install.
-    /// Ollama surfaces cloud models with a `-cloud` tag suffix (e.g.
-    /// `qwen3-coder:480b-cloud`) and a zero on-disk size.
     fn is_cloud(&self) -> bool {
-        let tag = self.name.rsplit(':').next().unwrap_or("");
-        tag.ends_with("-cloud") || self.size == 0
+        is_ollama_cloud_model(&self.name, self.size)
     }
+}
+
+/// Whether an `/api/tags` entry is a cloud-hosted model. Ollama surfaces
+/// cloud models with a `-cloud` tag suffix (e.g. `qwen3-coder:480b-cloud`)
+/// and a zero on-disk size.
+pub(crate) fn is_ollama_cloud_model(name: &str, size: u64) -> bool {
+    let tag = name.rsplit(':').next().unwrap_or("");
+    tag.ends_with("-cloud") || size == 0
 }
 
 /// The tag Ollama resolves when a model is pulled without one.
@@ -1531,6 +1550,15 @@ impl LlamaCppProvider {
             .collect();
         fitting.sort_by_key(|(_, s)| *s);
         fitting.last().map(|(f, s)| (f.clone(), *s))
+    }
+
+    /// Pick the smallest model for the CLI's over-budget fallback.
+    /// As in `select_best_gguf`, size zero means unknown.
+    pub fn select_smallest_gguf(files: &[(String, u64)]) -> Option<(String, u64)> {
+        build_gguf_candidates(files)
+            .into_iter()
+            .filter(|(_, size)| *size > 0)
+            .min_by_key(|(_, size)| *size)
     }
 
     /// Native-ternary GGUF quant tags (i2_s / TQ1_0 / TQ2_0), in bitnet.cpp
@@ -2807,10 +2835,12 @@ pub fn lmstudio_url() -> String {
         .and_then(|raw| {
             let normalized = normalize_lmstudio_host(&raw);
             if normalized.is_none() {
-                eprintln!(
-                    "Warning: could not parse LMSTUDIO_HOST='{}'. \
-                     Expected host:port or http(s)://host:port",
-                    raw
+                warn_once(
+                    &LMSTUDIO_HOST_WARNING,
+                    &format!(
+                        "Warning: could not parse LMSTUDIO_HOST='{raw}'. \
+                         Expected host:port or http(s)://host:port"
+                    ),
                 );
             }
             normalized
@@ -4170,21 +4200,27 @@ pub fn strip_gguf_quant_suffix(stem: &str) -> Option<String> {
     // variants instead left whole publishers unmatched — bartowski `_L` files
     // and Unsloth Dynamic `_XL`/`IQ4_NL` files never reached the catalog id,
     // so they read as neither installed nor served.
-    let quant_patterns = [
-        "-q8_0", "-q8_k", "-q6_k", "-q5_k", "-q4_k", "-q4_0", "-q3_k", "-q2_k", "-iq4_", "-iq3_",
-        "-iq2_", "-iq1_", "-f16", "-f32", "-bf16", ".q8_0", ".q6_k", ".q5_k", ".q4_k", ".q4_0",
-        ".q3_k", ".q2_k",
+    // Most publishers put a dash before the quant, mradermacher a dot.
+    let quants = [
+        "q8_0", "q8_k", "q6_k", "q5_k", "q4_k", "q4_0", "q3_k", "q2_k", "iq4_", "iq3_", "iq2_",
+        "iq1_", "f16", "f32", "bf16", "mxfp4",
     ];
-    for pat in &quant_patterns {
-        if let Some(pos) = stem.rfind(pat) {
-            let base = &stem[..pos];
-            // Unsloth "Dynamic" GGUFs embed a `-ud` marker between the model
-            // name and the quant (e.g. `qwen3.6-35b-a3b-ud-q4_k_m`). It is not
-            // part of the canonical model name, so strip it too — otherwise the
-            // stem never reduces to the catalog id and the file reads as neither
-            // installed nor served.
-            let base = base.strip_suffix("-ud").unwrap_or(base);
-            return Some(base.to_string());
+    for sep in ['-', '.'] {
+        for quant in &quants {
+            if let Some(pos) = stem.rfind(&format!("{sep}{quant}")) {
+                let base = &stem[..pos];
+                // Unsloth "Dynamic" GGUFs embed a `-ud` marker between the model
+                // name and the quant (e.g. `qwen3.6-35b-a3b-ud-q4_k_m`), and
+                // mradermacher's imatrix files a `.i1` one. Neither is part of
+                // the canonical model name, so strip it too — otherwise the
+                // stem never reduces to the catalog id and the file reads as
+                // neither installed nor served.
+                let base = base
+                    .strip_suffix("-ud")
+                    .or_else(|| base.strip_suffix(".i1"))
+                    .unwrap_or(base);
+                return Some(base.to_string());
+            }
         }
     }
     None
@@ -6546,6 +6582,47 @@ mod tests {
     }
 
     #[test]
+    fn test_select_smallest_gguf_compares_total_sizes() {
+        let files = vec![
+            ("model-Q5_K_M-00001-of-00002.gguf".to_string(), 40),
+            ("model-Q5_K_M-00002-of-00002.gguf".to_string(), 2),
+            ("model-Q4_K_M.gguf".to_string(), 35),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_smallest_gguf(&files),
+            Some(files[2].clone())
+        );
+    }
+
+    #[test]
+    fn test_select_smallest_gguf_returns_first_shard_and_total() {
+        let files = vec![
+            ("model-Q8_0.gguf".to_string(), 60),
+            ("model-Q5_K_M-00002-of-00002.gguf".to_string(), 2),
+            ("model-Q5_K_M-00001-of-00002.gguf".to_string(), 40),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_smallest_gguf(&files),
+            Some((files[2].0.clone(), 42))
+        );
+    }
+
+    #[test]
+    fn test_select_smallest_gguf_skips_projectors_and_unknown_sizes() {
+        let files = vec![
+            ("mmproj-F16.gguf".to_string(), 1),
+            ("model-F16.gguf".to_string(), 0),
+            ("model-Q4_K_M.gguf".to_string(), 35),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_smallest_gguf(&files),
+            Some(files[2].clone())
+        );
+        assert!(LlamaCppProvider::select_smallest_gguf(&files[..2]).is_none());
+        assert!(LlamaCppProvider::select_smallest_gguf(&files[..1]).is_none());
+    }
+
+    #[test]
     fn test_select_best_gguf_prefers_shard_group_over_lower_quant() {
         // A complete Q4_K_M shard set should beat a non-shard Q2_K when both
         // fit in the budget (Q4 > Q2 in the preference order).
@@ -6828,6 +6905,34 @@ mod tests {
                 "failed to strip quant from {stem}"
             );
         }
+    }
+
+    #[test]
+    fn test_strip_gguf_quant_suffix_covers_publisher_file_names() {
+        // mradermacher, the publisher of most `gguf_sources` in the catalog,
+        // puts a dot before the quant, and `.i1-` in its imatrix repos.
+        // `-mxfp4` is the native gpt-oss file.
+        for stem in [
+            "mymodel.q4_k_s",
+            "mymodel.q8_0",
+            "mymodel.iq4_xs",
+            "mymodel.f16",
+            "mymodel.i1-q4_k_m",
+            "mymodel.i1-iq3_xxs",
+            "mymodel-mxfp4",
+        ] {
+            assert_eq!(
+                strip_gguf_quant_suffix(stem).as_deref(),
+                Some("mymodel"),
+                "failed to strip quant from {stem}"
+            );
+        }
+        assert!(tag_matches_model(
+            "Qwen3-4B-abliterated.i1-Q4_K_M.gguf",
+            "mlabonne/Qwen3-4B-abliterated"
+        ));
+        // A version that only looks like the start of a quant stays.
+        assert_eq!(strip_gguf_quant_suffix("mymodel-v1.1"), None);
     }
 
     #[test]

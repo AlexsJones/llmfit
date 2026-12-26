@@ -1412,10 +1412,300 @@ fn concurrency_json_codes_flag_matches_the_fit_envelope() {
 }
 
 #[test]
+fn plan_json_codes_flag_recodes_all_enum_fields_with_labels() {
+    let fit_map = [
+        ("Perfect", "perfect", "Perfect"),
+        ("Good", "good", "Good"),
+        ("Marginal", "marginal", "Marginal"),
+        ("TooTight", "too_tight", "Too Tight"),
+    ];
+    let mode_map = [
+        ("Gpu", "gpu", "GPU"),
+        ("TensorParallel", "tensor_parallel", "TP"),
+        ("MoeOffload", "moe_offload", "MoE"),
+        ("CpuOffload", "cpu_offload", "CPU+GPU"),
+        ("CpuOnly", "cpu_only", "CPU"),
+    ];
+    let map_fit = |variant: &str| {
+        fit_map
+            .iter()
+            .find(|(v, _, _)| *v == variant)
+            .map(|(_, code, label)| (*code, *label))
+            .unwrap_or_else(|| panic!("unexpected FitLevel variant: {variant}"))
+    };
+    let map_mode = |variant: &str| {
+        mode_map
+            .iter()
+            .find(|(v, _, _)| *v == variant)
+            .map(|(_, code, label)| (*code, *label))
+            .unwrap_or_else(|| panic!("unexpected RunMode variant: {variant}"))
+    };
+
+    // Case 1: TooTight current + cpu_cores upgrade delta (target_fit == null).
+    let tight_base = [
+        "--no-dashboard",
+        "--memory",
+        "4G",
+        "--ram",
+        "8G",
+        "--cpu-cores",
+        "2",
+        "plan",
+        "Qwen/Qwen3-32B",
+        "--context",
+        "4096",
+        "--json",
+    ];
+    let tight_display = run_json_command(&tight_base);
+    let tight_codes = run_json_command(&[&tight_base[..], &["--codes"]].concat());
+
+    // Default keeps Rust variant names and no companion *_label keys (#1444).
+    assert_eq!(tight_display["current"]["fit_level"], "TooTight");
+    assert!(tight_display["current"].get("fit_label").is_none());
+    assert!(tight_display["current"].get("run_mode_label").is_none());
+
+    // With --codes: current recodes fit_level and run_mode with *_label.
+    let (expected_mode_code, expected_mode_label) = map_mode(
+        tight_display["current"]["run_mode"]
+            .as_str()
+            .expect("current.run_mode variant"),
+    );
+    assert_eq!(tight_codes["current"]["fit_level"], "too_tight");
+    assert_eq!(tight_codes["current"]["fit_label"], "Too Tight");
+    assert_eq!(tight_codes["current"]["run_mode"], expected_mode_code);
+    assert_eq!(
+        tight_codes["current"]["run_mode_label"],
+        expected_mode_label
+    );
+    assert_eq!(
+        tight_codes["current"]["estimated_tps"],
+        tight_display["current"]["estimated_tps"]
+    );
+
+    // Every upgrade_deltas[] row has target_fit and target_fit_label (including null).
+    let display_deltas = tight_display["upgrade_deltas"]
+        .as_array()
+        .expect("display upgrade_deltas");
+    let codes_deltas = tight_codes["upgrade_deltas"]
+        .as_array()
+        .expect("codes upgrade_deltas");
+    assert_eq!(display_deltas.len(), codes_deltas.len());
+    assert!(
+        display_deltas.iter().any(|d| d["target_fit"].is_null()),
+        "expected a null target_fit (cpu_cores) delta: {display_deltas:?}"
+    );
+    assert!(
+        display_deltas.iter().any(|d| d["target_fit"].is_string()),
+        "expected a non-null target_fit delta: {display_deltas:?}"
+    );
+    for (d_row, c_row) in display_deltas.iter().zip(codes_deltas) {
+        assert!(d_row.get("target_fit_label").is_none());
+        assert!(c_row.get("target_fit_label").is_some());
+        match d_row["target_fit"].as_str() {
+            Some(variant) => {
+                let (code, label) = map_fit(variant);
+                assert_eq!(c_row["target_fit"], code);
+                assert_eq!(c_row["target_fit_label"], label);
+            }
+            None => {
+                assert!(c_row["target_fit"].is_null());
+                assert!(c_row["target_fit_label"].is_null());
+            }
+        }
+        assert_eq!(c_row["resource"], d_row["resource"]);
+        assert_eq!(c_row["path"], d_row["path"]);
+        assert_eq!(c_row["description"], d_row["description"]);
+    }
+
+    // Non-recoded fields stay identical.
+    for key in [
+        "model_name",
+        "provider",
+        "context",
+        "quantization",
+        "disk_size_gb",
+        "kv_quant",
+        "target_tps",
+        "minimum",
+        "recommended",
+        "kv_alternatives",
+        "estimate_notice",
+    ] {
+        assert_eq!(tight_codes[key], tight_display[key], "{key}");
+    }
+
+    // Case 2: Unified-memory profile guarantees a null run_paths[].fit_level
+    // (cpu_offload is infeasible on unified memory) across all OSes.
+    let unified_base = [
+        "--no-dashboard",
+        "--profile",
+        "ryzen-ai-max-plus-395",
+        "plan",
+        "Qwen/Qwen3-32B",
+        "--context",
+        "4096",
+        "--json",
+    ];
+    let unified_display = run_json_command(&unified_base);
+    let unified_codes = run_json_command(&[&unified_base[..], &["--codes"]].concat());
+
+    let display_paths = unified_display["run_paths"]
+        .as_array()
+        .expect("display run_paths");
+    let codes_paths = unified_codes["run_paths"]
+        .as_array()
+        .expect("codes run_paths");
+    assert_eq!(display_paths.len(), codes_paths.len());
+    assert!(
+        display_paths.iter().any(|p| p["fit_level"].is_null()),
+        "expected a null run_paths[].fit_level on unified memory: {display_paths:?}"
+    );
+    assert!(
+        display_paths.iter().any(|p| p["fit_level"].is_string()),
+        "expected a non-null run_paths[].fit_level: {display_paths:?}"
+    );
+    for (d_row, c_row) in display_paths.iter().zip(codes_paths) {
+        assert!(d_row.get("fit_label").is_none());
+        assert!(c_row.get("fit_label").is_some());
+        match d_row["fit_level"].as_str() {
+            Some(variant) => {
+                let (code, label) = map_fit(variant);
+                assert_eq!(c_row["fit_level"], code);
+                assert_eq!(c_row["fit_label"], label);
+            }
+            None => {
+                assert!(c_row["fit_level"].is_null());
+                assert!(c_row["fit_label"].is_null());
+            }
+        }
+        assert_eq!(c_row["path"], d_row["path"]);
+        assert_eq!(c_row["feasible"], d_row["feasible"]);
+    }
+}
+
+#[test]
+fn storage_json_codes_flag_recodes_models_with_labels() {
+    let fit_map = [
+        ("Perfect", "perfect", "Perfect"),
+        ("Good", "good", "Good"),
+        ("Marginal", "marginal", "Marginal"),
+        ("TooTight", "too_tight", "Too Tight"),
+    ];
+    let runtime_map = [
+        ("LlamaCpp", "llamacpp", "llama.cpp"),
+        ("Mlx", "mlx", "MLX"),
+        ("Vllm", "vllm", "vLLM"),
+        ("BitNet", "bitnetcpp", "bitnet.cpp"),
+        ("Unsupported", "unsupported", "unsupported"),
+    ];
+    let base = [
+        "--no-dashboard",
+        "--profile",
+        "nvidia-rtx-4090",
+        "storage",
+        "--keep",
+        "3",
+        "--json",
+    ];
+    let display = run_json_command(&base);
+    let codes = run_json_command(&[&base[..], &["--codes"]].concat());
+
+    // `--profile nvidia-rtx-4090` is non-unified and leaves detected per-GPU
+    // `free_vram_gb` intact, so exclude that live reading when comparing two
+    // separate runs.
+    let without_live_vram = |mut system: Value| -> Value {
+        if let Some(gpus) = system.get_mut("gpus").and_then(Value::as_array_mut) {
+            for gpu in gpus {
+                if let Some(slot) = gpu.get_mut("free_vram_gb") {
+                    *slot = Value::Null;
+                }
+            }
+        }
+        system
+    };
+    assert_eq!(
+        without_live_vram(codes["system"].clone()),
+        without_live_vram(display["system"].clone())
+    );
+    let d_models = display["storage"]["models"]
+        .as_array()
+        .expect("display storage.models");
+    let c_models = codes["storage"]["models"]
+        .as_array()
+        .expect("codes storage.models");
+    assert!(!d_models.is_empty());
+    assert_eq!(d_models.len(), c_models.len());
+
+    for (d_row, c_row) in d_models.iter().zip(c_models) {
+        assert!(d_row.get("fit_label").is_none());
+        assert!(d_row.get("runtime_label").is_none());
+
+        let fit_variant = d_row["fit_level"].as_str().expect("fit_level variant");
+        let (fit_code, fit_label) = fit_map
+            .iter()
+            .find(|(v, _, _)| *v == fit_variant)
+            .map(|(_, c, l)| (*c, *l))
+            .unwrap_or_else(|| panic!("unexpected FitLevel variant: {fit_variant}"));
+        assert_eq!(c_row["fit_level"], fit_code);
+        assert_eq!(c_row["fit_label"], fit_label);
+
+        let rt_variant = d_row["runtime"].as_str().expect("runtime variant");
+        let (rt_code, rt_label) = runtime_map
+            .iter()
+            .find(|(v, _, _)| *v == rt_variant)
+            .map(|(_, c, l)| (*c, *l))
+            .unwrap_or_else(|| panic!("unexpected InferenceRuntime variant: {rt_variant}"));
+        assert_eq!(c_row["runtime"], rt_code);
+        assert_eq!(c_row["runtime_label"], rt_label);
+
+        for key in [
+            "name",
+            "best_quant",
+            "score",
+            "disk_size_gb",
+            "effective_context_length",
+        ] {
+            assert_eq!(c_row[key], d_row[key], "{key}");
+        }
+    }
+
+    for key in [
+        "selection",
+        "keep_requested",
+        "selected_count",
+        "eligible_count",
+        "perfect",
+        "library_gb",
+        "os_reserve_gb",
+        "scratch_policy",
+        "download_scratch_gb",
+        "headroom_percent",
+        "need_gb",
+        "target_capacity_gb",
+        "minimum_ssd_gb",
+        "suggested_ssd_gb",
+        "estimate_notice",
+        "warnings",
+    ] {
+        assert_eq!(codes["storage"][key], display["storage"][key], "{key}");
+    }
+}
+
+#[test]
 fn codes_flag_is_refused_where_it_would_do_nothing() {
     for args in [
         vec!["--no-dashboard", "fit", "--codes"],
         vec!["--no-dashboard", "concurrency", "some-model", "--codes"],
+        vec![
+            "--no-dashboard",
+            "plan",
+            "some-model",
+            "--context",
+            "4096",
+            "--codes",
+        ],
+        vec!["--no-dashboard", "storage", "--codes"],
+        vec!["--no-dashboard", "storage", "--csv", "--codes"],
         // The instances document has no fit_level or run_mode (#542).
         vec![
             "--no-dashboard",
@@ -1938,6 +2228,24 @@ fn cluster_plan_unknown_family_suggests_close_names() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn cluster_concurrency_counts_replicated_kv_heads() {
+    let (home, kubectl) = saved_b200_cluster("concurrency-tp");
+    let result = json_stdout(llmfit_with_home(&home, &kubectl).args([
+        "--json",
+        "--cluster",
+        "concurrency",
+        "Qwen/Qwen3-32B",
+        "--context",
+        "4096",
+    ]));
+    let _ = fs::remove_dir_all(&home);
+
+    // TP=64 gives each rank one of 8 KV heads: 8 copies of the 1 GiB cache.
+    assert_eq!(result["estimate"]["ladder"][0]["per_session_kv_gb"], 8.0);
+}
+
 /// `--nodes` narrows the pool but it is still the saved cluster: the JSON
 /// keeps its name and Ray port.
 #[cfg(unix)]
@@ -2254,6 +2562,113 @@ fn concurrency_instances_honors_global_context_cap() {
     assert_eq!(est["clamped"], true);
 }
 
+/// `--tp`, `--pp` and `--interconnect` describe how a cluster serves a model,
+/// so `bench` refuses them without `--cluster` instead of dropping them.
+#[test]
+fn bench_refuses_cluster_layout_flags_without_cluster() {
+    for flags in [&["--tp", "4"][..], &["--interconnect", "400GbE RoCE"][..]] {
+        let output = Command::cargo_bin("llmfit")
+            .expect("failed to locate llmfit test binary")
+            .args(["bench", "some-model"])
+            .args(flags)
+            .output()
+            .expect("failed to run llmfit");
+        assert_eq!(output.status.code(), Some(1), "{flags:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("llmfit --cluster bench"), "{stderr}");
+    }
+    // With no model the flags must not fall through to the bench TUI.
+    let output = Command::cargo_bin("llmfit")
+        .expect("failed to locate llmfit test binary")
+        .args(["bench", "--tp", "4"])
+        .output()
+        .expect("failed to run llmfit");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("llmfit --cluster bench"));
+    // --pp says nothing without --tp, a layout is per model, and neither
+    // the layout does not apply to the quality or tool-call modes.
+    for args in [
+        &["bench", "m", "--pp", "2"][..],
+        &["bench", "--all", "--tp", "4"][..],
+        &["bench", "m", "--quality", "--tp", "4"][..],
+        &["bench", "m", "--tool-calls", "--tp", "4"][..],
+    ] {
+        let output = Command::cargo_bin("llmfit")
+            .expect("failed to locate llmfit test binary")
+            .args(args)
+            .output()
+            .expect("failed to run llmfit");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+}
+
+/// Ported from #1240 (Michael J. Jabbour). Ollama serves from one machine,
+/// so `--cluster bench` refuses it, and does so before `--share` starts
+/// GitHub authentication or any endpoint is contacted.
+#[cfg(unix)]
+#[test]
+fn cluster_bench_refuses_ollama_before_share_auth() {
+    let (home, kubectl) = saved_b200_cluster("bench-ollama");
+    for extra in [&[][..], &["--share"][..]] {
+        let output = llmfit_with_home(&home, &kubectl)
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_TOKEN")
+            .args(["--cluster", "bench", "some-model", "--provider", "ollama"])
+            .args(extra)
+            .output()
+            .expect("failed to run llmfit");
+        assert_eq!(output.status.code(), Some(1), "{extra:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Ollama serves from one machine"),
+            "{extra:?}: {stderr}"
+        );
+        assert!(!stderr.contains("--share:"), "{extra:?}: {stderr}");
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// Ported from #1240 (Michael J. Jabbour). A layout or interconnect the
+/// community validator would refuse stops the run before any endpoint is
+/// contacted, instead of being cut short or rejected after sharing.
+#[cfg(unix)]
+#[test]
+fn cluster_bench_refuses_bad_layout_flags_before_it_runs() {
+    // Eight nodes of eight GPUs: 64 GPUs.
+    let (home, kubectl) = saved_b200_cluster("bench-layout-flags");
+    let overlong = "x".repeat(81);
+    for (flags, expected) in [
+        (
+            &["--interconnect", "  "][..],
+            "--interconnect must not be empty",
+        ),
+        (
+            &["--interconnect", overlong.as_str()][..],
+            "--interconnect must be at most 80 characters",
+        ),
+        (
+            &["--tp", "128"][..],
+            "needs 128 GPUs but the cluster has 64",
+        ),
+        (
+            &["--tp", "8", "--pp", "9"][..],
+            "needs 72 GPUs but the cluster has 64",
+        ),
+    ] {
+        let output = llmfit_with_home(&home, &kubectl)
+            // Nothing listens here: reaching the endpoint would fail differently.
+            .args(["--cluster", "bench", "some-model", "--provider", "vllm"])
+            .args(["--url", "http://127.0.0.1:9"])
+            .args(flags)
+            .output()
+            .expect("failed to run llmfit");
+        assert_eq!(output.status.code(), Some(1), "{flags:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{flags:?}: {stderr}");
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
 /// A fixed profile small enough that the first catalogue model is too tight
 /// for it, so the TooTight path can be asserted on any machine.
 const TIGHT_PROFILE: &str = r#"{
@@ -2400,11 +2815,16 @@ fn recommend_models_rejects_a_list_with_no_names() {
 
 #[test]
 fn recommend_models_shows_a_too_tight_model_unless_min_fit_is_given() {
-    let baseline = recommend_on_rtx_4090(&["recommend", "-n", "1"]);
+    // A GGUF model, because the tight profile below runs on the host's
+    // backend: the RTX 4090 profile ranks CUDA-only formats (AWQ, GPTQ) first,
+    // and Metal on a macOS runner cannot run those at all.
+    let baseline = recommend_on_rtx_4090(&["recommend", "-n", "30"]);
     let baseline: Value = serde_json::from_slice(&baseline).expect("recommend did not emit JSON");
-    let known = models_array(&baseline)[0]["name"]
-        .as_str()
-        .expect("recommend output missing a model name")
+    let known = models_array(&baseline)
+        .iter()
+        .find(|m| m["format"] == "gguf")
+        .and_then(|m| m["name"].as_str())
+        .expect("recommend on an RTX 4090 found no GGUF model in its top 30")
         .to_string();
 
     let profiles = unique_temp_dir("tight-profile");

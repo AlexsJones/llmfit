@@ -198,11 +198,11 @@ One object per recommendation, best rank first. `name` is the catalog id
 | `llamacpp_command` | string, optional | Present only with `--output-llamacpp`, and only when the runtime is llama.cpp, a GGUF source exists, and the run mode is not tensor-parallel. Absent otherwise. Not `null`. |
 
 When a quantization fits, `GPU`, `CPU+GPU`, `CPU`, and `TP` set
-`memory_required_gb` from `estimate_memory_gb`: the same decimal-GB weight
-product as `disk_size_gb`, plus KV cache, plus 0.5. The precise KV term is
-bytes/1024³. `MoE` does not. Its `memory_required_gb` is active-expert
-bytes / 1024³, times 1.1, and at least 0.5: no full-model decimal weight
-product, no KV cache, and no added 0.5. Inactive experts are
+`memory_required_gb` from `estimate_memory_gb`: the weight product of
+`disk_size_gb` converted to GiB (times 10^9 / 1024³), plus KV cache, plus 0.5.
+The precise KV term is bytes/1024³. `MoE` does not. Its `memory_required_gb`
+is active-expert bytes / 1024³, times 1.1, and at least 0.5: no full-model
+weight product, no KV cache, and no added 0.5. Inactive experts are
 `moe_offloaded_gb`. A MoE model that cannot offload is reported as
 `CPU+GPU` or `GPU` with the catalog `min_ram_gb` or `min_vram_gb`. A MoE
 model with no GPU is `CPU` and uses `min_ram_gb`.
@@ -244,7 +244,8 @@ REST API and MCP tools use the machine codes instead, and keep the display
 text under `fit_label`, `run_mode_label`, and `runtime_label`.
 
 Add `--codes` to `fit`, `recommend`, or `info` with JSON output to get the
-machine codes on this document too (and to `concurrency`, see below). With `--codes`, the shared keys use the
+machine codes on this document too (and to `concurrency`, `plan`, and
+`storage`, see below). With `--codes`, the shared keys use the
 REST/MCP vocabulary, and `capabilities` carries the codes, the same as
 `capability_ids`. The CLI-only keys (`runnable`, `llamacpp_command`) stay.
 `--codes` with any other command, or without JSON output, is a usage error
@@ -300,6 +301,38 @@ cache, instead of sessions sharing one copy
 | `pools_gb` | Size of each pool in GB |
 | `pooled_fallback` | Whether a row may count an instance against the pools' sum, split across GPUs: true on one machine with several cards, false in cluster mode (a split there must be a tensor-parallel layout) |
 | `rows[]` | One per quantization: `quant`, `per_instance_gb`, `instances`, `per_pool` (instances on each pool, empty when `pooled`), `pooled` (no single card holds one instance, so it is split across the cards), `left_over_gb` |
+
+#### `plan --json`
+
+`llmfit plan --json` prints `current.fit_level`, `current.run_mode`,
+`run_paths[].fit_level`, and `upgrade_deltas[].target_fit` as Rust variant
+names. These values are deprecated on the same schedule. Add `--codes` to get
+the machine codes above, with a companion `*_label` key on every recoded
+object (nested rows included). When `run_paths[].fit_level` or
+`upgrade_deltas[].target_fit` is `null`, the companion `fit_label` or
+`target_fit_label` is also `null`. See
+[#1444](https://github.com/AlexsJones/llmfit/issues/1444).
+
+| Key | Default value | With `--codes` | Companion label with `--codes` |
+| --- | --- | --- | --- |
+| `current.fit_level` | `Perfect`, `Good`, `Marginal`, `TooTight` | `perfect`, `good`, `marginal`, `too_tight` | `current.fit_label` (`Perfect`, `Good`, `Marginal`, `Too Tight`) |
+| `current.run_mode` | `Gpu`, `TensorParallel`, `MoeOffload`, `CpuOffload`, `CpuOnly` | `gpu`, `tensor_parallel`, `moe_offload`, `cpu_offload`, `cpu_only` | `current.run_mode_label` (`GPU`, `TP`, `MoE`, `CPU+GPU`, `CPU`) |
+| `run_paths[].fit_level` | `Perfect`, `Good`, `Marginal`, `TooTight`, or `null` | `perfect`, `good`, `marginal`, `too_tight`, or `null` | `run_paths[].fit_label` (`Perfect`, `Good`, `Marginal`, `Too Tight`, or `null`) |
+| `upgrade_deltas[].target_fit` | `Perfect`, `Good`, `Marginal`, `TooTight`, or `null` | `perfect`, `good`, `marginal`, `too_tight`, or `null` | `upgrade_deltas[].target_fit_label` (`Perfect`, `Good`, `Marginal`, `Too Tight`, or `null`) |
+
+#### `storage --json`
+
+`llmfit storage --json` prints `storage.models[].fit_level` and
+`storage.models[].runtime` as Rust variant names. These values are deprecated
+on the same schedule. Add `--codes` to get the machine codes above, with the
+display text under `storage.models[].fit_label` and
+`storage.models[].runtime_label`. See
+[#1444](https://github.com/AlexsJones/llmfit/issues/1444).
+
+| Key | Default value | With `--codes` | Companion label with `--codes` |
+| --- | --- | --- | --- |
+| `storage.models[].fit_level` | `Perfect`, `Good`, `Marginal`, `TooTight` | `perfect`, `good`, `marginal`, `too_tight` | `storage.models[].fit_label` (`Perfect`, `Good`, `Marginal`, `Too Tight`) |
+| `storage.models[].runtime` | `LlamaCpp`, `Mlx`, `Vllm`, `BitNet`, `Unsupported` | `llamacpp`, `mlx`, `vllm`, `bitnetcpp`, `unsupported` | `storage.models[].runtime_label` (`llama.cpp`, `MLX`, `vLLM`, `bitnet.cpp`, `unsupported`) |
 
 ### Exit codes
 

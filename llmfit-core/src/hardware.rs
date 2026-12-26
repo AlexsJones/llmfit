@@ -97,6 +97,9 @@ pub(crate) struct AmdSysfsCard {
     /// `mem_info_vram_total - mem_info_vram_used`, `None` when either is
     /// unreadable.
     pub free_vram_gb: Option<f64>,
+    /// `mem_info_gtt_total`, the system RAM amdgpu lets the GPU map, `None`
+    /// when unreadable.
+    pub gtt_gb: Option<f64>,
     /// PCIe lane widths of the card's slot from sysfs (see
     /// `SystemSpecs::sysfs_pcie_link`), `None` when either width is missing,
     /// malformed, zero, or outside the positive `u8` range.
@@ -407,6 +410,16 @@ impl SystemSpecs {
             );
         }
 
+        // An AMD integrated GPU on Linux maps system RAM through the GTT, so
+        // the carveout amdgpu reports as VRAM is not its limit (issue #1471).
+        if cfg!(target_os = "linux") && Self::lone_amd_igpu_index(&gpus).is_some() {
+            let cards =
+                Self::scan_amd_sysfs_cards(std::path::Path::new("/sys/class/drm"), |_, hints| {
+                    Self::get_amd_gpu_name_lspci(hints)
+                });
+            Self::apply_amd_gtt_pool(&mut gpus, &cards, total_ram_gb);
+        }
+
         // Sort by VRAM descending so the best GPU is primary
         gpus.sort_by(|a, b| {
             let va = a.vram_gb.unwrap_or(0.0);
@@ -454,6 +467,50 @@ impl SystemSpecs {
                 pcie_links: Vec::new(),
             });
         }
+    }
+
+    /// Index of the AMD integrated GPU that still carries its carveout as
+    /// dedicated VRAM. `None` beside a discrete GPU, when two entries qualify,
+    /// or when an earlier step already gave the GPU a unified pool. An entry
+    /// without a memory size is the Vulkan name of the same device.
+    fn lone_amd_igpu_index(gpus: &[GpuInfo]) -> Option<usize> {
+        if !gpus.iter().all(|g| Self::is_integrated_gpu_name(&g.name)) {
+            return None;
+        }
+        let mut sized = gpus.iter().enumerate().filter(|(_, g)| g.vram_gb.is_some());
+        let (idx, gpu) = sized.next()?;
+        let is_amd = gpu.name.to_lowercase().contains("radeon");
+        (sized.next().is_none() && is_amd && gpu.count == 1 && !gpu.unified_memory).then_some(idx)
+    }
+
+    /// Report an AMD integrated GPU on Linux as unified memory, sized as its
+    /// carveout plus the GTT. RADV splits the same sum over its two heaps. The
+    /// GTT defaults to half of RAM and can be raised with `ttm.pages_limit`,
+    /// so the pool is capped at `total_ram_gb`, not set to it. The free figure
+    /// describes only the carveout and is dropped.
+    fn apply_amd_gtt_pool(gpus: &mut [GpuInfo], cards: &[AmdSysfsCard], total_ram_gb: f64) {
+        let Some(idx) = Self::lone_amd_igpu_index(gpus) else {
+            return;
+        };
+        let [card] = cards else {
+            return;
+        };
+        let (true, Some(carveout), Some(gtt)) = (
+            Self::is_integrated_gpu_name(&card.name),
+            card.vram_gb,
+            card.gtt_gb,
+        ) else {
+            return;
+        };
+        let pool_gb = (carveout + gtt).min(total_ram_gb);
+        let gpu = &mut gpus[idx];
+        if pool_gb <= gpu.vram_gb.unwrap_or(0.0) {
+            return;
+        }
+        gpu.unified_memory = true;
+        gpu.vram_gb = Some(pool_gb);
+        gpu.free_vram_gb = None;
+        gpu.free_vram_per_card_gb = Vec::new();
     }
 
     /// Detect NVIDIA GPUs via nvidia-smi. Returns one GpuInfo per unique model,
@@ -1172,6 +1229,12 @@ impl SystemSpecs {
                 }
             }
 
+            let gtt_gb = std::fs::read_to_string(device_path.join("mem_info_gtt_total"))
+                .ok()
+                .and_then(|text| text.trim().parse::<u64>().ok())
+                .filter(|bytes| *bytes > 0)
+                .map(|bytes| bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+
             let pcie_link = Self::sysfs_pcie_link(&device_path);
 
             // Resolve this card's PCI slot so lspci yields a per-card name.
@@ -1191,6 +1254,7 @@ impl SystemSpecs {
                 name,
                 vram_gb,
                 free_vram_gb,
+                gtt_gb,
                 pcie_link,
             });
         }
@@ -1963,8 +2027,10 @@ impl SystemSpecs {
     /// True for a discrete Intel Arc product code: the A/B series token of
     /// "Arc A770", "Arc B580" or "Arc Pro B60". Windows inserts "(TM)" between
     /// the family and the code, so the code is matched on its own shape rather
-    /// than its position. No iGPU name carries one, which is what makes the
-    /// absence of a code conclusive rather than merely suggestive.
+    /// than its position. The only iGPU names with this shape are Panther
+    /// Lake's (see `is_xe3_igpu_code`), so those are left out, and for every
+    /// other Intel name the absence of a code is conclusive rather than merely
+    /// suggestive.
     ///
     /// Mobile discrete parts append an `m` to the same shape — "Arc A370M",
     /// "Arc Pro A60M" — so an optional trailing `m` is stripped before the
@@ -1978,7 +2044,16 @@ impl SystemSpecs {
                 matches!(code.as_bytes()[0], b'a' | b'b')
                     && code.as_bytes()[1].is_ascii_digit()
                     && code.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+                    && !Self::is_xe3_igpu_code(tok)
             })
+    }
+
+    /// True for the Xe3 iGPU code of Panther Lake: `b3` and two more digits,
+    /// as in "Intel(R) Arc(TM) B390 GPU", "Arc B370" and their "Arc Pro"
+    /// forms. No discrete Battlemage card uses a 3xx number (B570, B580,
+    /// Pro B50 to B70). Only the bare token counts, not one with an `m`.
+    fn is_xe3_igpu_code(tok: &str) -> bool {
+        tok.len() == 4 && tok.starts_with("b3") && tok[2..].bytes().all(|b| b.is_ascii_digit())
     }
 
     /// True for AMD's mobile-iGPU naming: "Radeon" plus a bare three-digit
@@ -2561,6 +2636,14 @@ impl SystemSpecs {
             if !e_nums.is_empty() && e_nums.iter().any(|n| c_nums.contains(n)) {
                 return true;
             }
+            // An APU has one integrated GPU, so an integrated entry is the
+            // same device as a RADV one that names only an APU chip.
+            if (Self::is_integrated_gpu_name(existing_name) && Self::is_unnamed_radv_igpu(&c_lower))
+                || (Self::is_integrated_gpu_name(candidate_name)
+                    && Self::is_unnamed_radv_igpu(&e_lower))
+            {
+                return true;
+            }
         }
 
         // Intel: lspci reports platform names ("Intel Arc Graphics 130V/140V
@@ -2586,15 +2669,36 @@ impl SystemSpecs {
             }
             // An integrated entry matches a Vulkan Intel device only when the
             // latter has no model identifier at all — a two-digit Arc Pro
-            // model ("B70") is a dGPU, not the platform iGPU.
-            if (e_lower.contains("(integrated)") && c_nums.is_empty() && c_toks.is_empty())
-                || (c_lower.contains("(integrated)") && e_nums.is_empty() && e_toks.is_empty())
+            // model ("B70") is a dGPU, not the platform iGPU. Panther Lake's
+            // "Arc B390 (PTL)" names the iGPU itself, so its Xe3 code counts
+            // as no identifier when lspci only says "Device".
+            let no_model = |nums: &[String], toks: &[String]| {
+                (nums.is_empty() && toks.is_empty())
+                    || (!toks.is_empty() && toks.iter().all(|t| Self::is_xe3_igpu_code(t)))
+            };
+            if (e_lower.contains("(integrated)") && no_model(&c_nums, &c_toks))
+                || (c_lower.contains("(integrated)") && no_model(&e_nums, &e_toks))
             {
                 return true;
             }
         }
 
         false
+    }
+
+    /// True for the RADV name of an AMD integrated GPU that libdrm has no
+    /// marketing name for: "AMD Radeon Graphics (RADV GFX1150)", lowercased.
+    /// A discrete card too new for libdrm reads the same up to its chip name
+    /// ("RADV NAVI48", or "RADV GFX1201" for RDNA4 on some Mesa versions), so
+    /// those chips are left out.
+    fn is_unnamed_radv_igpu(lower: &str) -> bool {
+        lower
+            .strip_prefix("amd radeon graphics (radv ")
+            .is_some_and(|chip| {
+                !["navi", "vega", "polaris", "gfx12"]
+                    .iter()
+                    .any(|discrete| chip.starts_with(discrete))
+            })
     }
 
     /// Extract Intel Arc model tokens — a series letter (A/B/C/D) followed by
@@ -3078,8 +3182,9 @@ impl SystemSpecs {
     /// A unified profile applied to a host with no detected GPU synthesizes
     /// one, exactly as `--memory` does: without it every model would fall to
     /// the CPU-only path and the profile could never reproduce the machine it
-    /// names. Profiles carry no VRAM figure of their own, so a non-unified
-    /// profile leaves the detected VRAM alone.
+    /// names. Discrete VRAM is applied separately by
+    /// [`Self::with_profile_discrete_gpus`]; a non-unified profile that sets
+    /// none leaves the detected VRAM alone.
     pub fn with_profile_capacity(mut self, total_ram_gb: f64, unified_memory: bool) -> Self {
         if unified_memory && self.gpus.is_empty() {
             self = self.with_gpu_memory_override(total_ram_gb);
@@ -3089,6 +3194,60 @@ impl SystemSpecs {
             gpu.unified_memory = unified_memory;
         }
         self.with_ram_override(total_ram_gb)
+    }
+
+    /// Replace the detected GPUs with a profile's discrete cards: `count`
+    /// identical cards of `vram_per_card_gb` each. Nothing is resident on
+    /// simulated hardware, so free-VRAM and PCIe readings are dropped.
+    ///
+    /// The backend follows the profile's GPU name when it names a vendor,
+    /// then the detected GPU, then CUDA.
+    pub fn with_profile_discrete_gpus(
+        mut self,
+        vram_per_card_gb: f64,
+        count: u32,
+        gpu_name: Option<&str>,
+    ) -> Self {
+        let count = count.max(1);
+        let backend = gpu_name
+            .map(Self::infer_gpu_backend)
+            .or_else(|| self.gpus.first().map(|gpu| gpu.backend))
+            .unwrap_or(GpuBackend::Cuda);
+        self.gpus = vec![GpuInfo {
+            name: gpu_name.unwrap_or("Profile GPU").to_string(),
+            vram_gb: Some(vram_per_card_gb),
+            backend,
+            count,
+            unified_memory: false,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
+        }];
+        self.has_gpu = true;
+        self.unified_memory = false;
+        self.gpu_vram_gb = Some(vram_per_card_gb);
+        self.total_gpu_vram_gb = Some(vram_per_card_gb * count as f64);
+        self.gpu_available_gb = None;
+        self.gpu_name = Some(self.gpus[0].name.clone());
+        self.gpu_count = count;
+        self.backend = backend;
+        self
+    }
+
+    /// Name the machine after a profile. Measured throughput is matched by
+    /// CPU and GPU name, so this is what keeps benchmarks taken on the host
+    /// from being applied to a machine it is only simulating, and what lets
+    /// runs from the profiled machine apply when the names are exact.
+    pub fn with_profile_identity(mut self, cpu_name: &str, gpu_name: &str) -> Self {
+        self.cpu_name = cpu_name.to_string();
+        if self.has_gpu {
+            self.gpu_name = Some(gpu_name.to_string());
+            for gpu in &mut self.gpus {
+                gpu.name = gpu_name.to_string();
+                gpu.pcie_links.clear();
+            }
+        }
+        self
     }
 
     pub fn display(&self) {
@@ -3732,7 +3891,7 @@ pub fn gpu_memory_bandwidth_gbps(name: &str) -> Option<f64> {
         return Some(448.0);
     }
     if lower.contains("5060") {
-        return Some(256.0);
+        return Some(448.0);
     }
 
     // RTX 40 series (Ada Lovelace)
@@ -3855,6 +4014,11 @@ pub fn gpu_memory_bandwidth_gbps(name: &str) -> Option<f64> {
     if lower.contains("h200") {
         return Some(4800.0);
     }
+    // The RTX A1000 is a small workstation card, not the A100 or A10 its name
+    // contains.
+    if lower.contains("a1000") {
+        return None;
+    }
     if lower.contains("a100 sxm") {
         return Some(2039.0);
     }
@@ -3911,10 +4075,10 @@ pub fn gpu_memory_bandwidth_gbps(name: &str) -> Option<f64> {
     // ── AMD Discrete (RDNA) ────────────────────────────────────────
     // RX 9000 series (RDNA 4)
     if lower.contains("9070 xt") {
-        return Some(624.0);
+        return Some(640.0);
     }
     if lower.contains("9070") {
-        return Some(488.0);
+        return Some(640.0);
     }
 
     // RX 7000 series (RDNA 3)
@@ -4128,6 +4292,11 @@ pub fn gpu_compute_capability(name: &str) -> Option<(u8, u8)> {
     None
 }
 
+/// Minimum NVIDIA compute capability supported by vLLM's CUDA backend.
+/// vLLM's GPU installation guide lists compute capability 7.5 or higher:
+/// <https://docs.vllm.ai/en/latest/getting_started/installation/gpu.html>.
+pub(crate) const VLLM_MIN_COMPUTE_CAPABILITY: (u8, u8) = (7, 5);
+
 /// Minimum NVIDIA compute capability required by a quantization format
 /// when running under vLLM. Based on vLLM's documented hardware support:
 /// <https://docs.vllm.ai/en/latest/features/quantization/#supported-hardware>
@@ -4137,13 +4306,13 @@ pub fn gpu_compute_capability(name: &str) -> Option<(u8, u8)> {
 pub fn quant_min_compute_capability(quantization: &str) -> Option<(u8, u8)> {
     match quantization {
         // AWQ requires Turing+ (int4 tensor-core kernels)
-        "AWQ-4bit" | "AWQ-8bit" => Some((7, 5)),
+        "AWQ-4bit" | "AWQ-8bit" => Some(VLLM_MIN_COMPUTE_CAPABILITY),
         // GPTQ Marlin kernels require Turing+
-        "GPTQ-Int4" | "GPTQ-Int8" => Some((7, 5)),
+        "GPTQ-Int4" | "GPTQ-Int8" => Some(VLLM_MIN_COMPUTE_CAPABILITY),
         // NVFP4 weights load on any part the Marlin FP4 kernel supports
         // (Turing+). Native FP4 tensor cores need Blackwell; see
         // `quant_native_min_compute_capability`.
-        "NVFP4" => Some((7, 5)),
+        "NVFP4" => Some(VLLM_MIN_COMPUTE_CAPABILITY),
         // Marlin MXFP4 excludes Turing ("Turing does not support Marlin
         // MXFP4" in the vLLM table), so Ampere is the floor.
         "MXFP4" => Some((8, 0)),
@@ -4279,217 +4448,252 @@ fn is_nvidia_unified_memory_gpu(name: &str) -> bool {
 /// Used when nvidia-smi or other tools report 0 VRAM.
 fn estimate_vram_from_name(name: &str) -> f64 {
     let lower = name.to_lowercase();
+    if is_mobile_gpu_name(&lower) {
+        return estimate_vram_generic(&lower);
+    }
+    known_vram_from_name(name)
+        .or_else(|| estimate_vram_amd_apu(&lower))
+        .unwrap_or_else(|| estimate_vram_generic(&lower))
+}
+
+/// VRAM of a card the name table recognizes, per card. `None` for mobile
+/// parts, integrated GPUs and names the table does not know, where
+/// [`estimate_vram_from_name`] falls back to a guess.
+pub(crate) fn known_vram_from_name(name: &str) -> Option<f64> {
+    let lower = name.to_lowercase();
     // Same trap as in `gpu_memory_bandwidth_gbps`: the table below is keyed
     // on the model number, which a mobile part shares with a desktop card
     // that has a different memory configuration (RTX 5070: 12 GB desktop,
     // 8 GB laptop). Skip it and take the generic per-family estimate (#919).
     if is_mobile_gpu_name(&lower) {
-        return estimate_vram_generic(&lower);
+        return None;
     }
     // NVIDIA RTX 50 series
     if lower.contains("5090") {
-        return 32.0;
+        return Some(32.0);
     }
     if lower.contains("5080") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("5070 ti") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("5070") {
-        return 12.0;
+        return Some(12.0);
     }
     if lower.contains("5060 ti") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("5060") {
-        return 8.0;
+        return Some(8.0);
     }
     // NVIDIA RTX 40 series
     if lower.contains("4090") {
-        return 24.0;
+        return Some(24.0);
     }
     if lower.contains("4080") {
-        return 16.0;
+        return Some(16.0);
+    }
+    if lower.contains("4070 ti super") {
+        return Some(16.0);
     }
     if lower.contains("4070 ti") {
-        return 12.0;
+        return Some(12.0);
     }
     if lower.contains("4070") {
-        return 12.0;
+        return Some(12.0);
     }
     if lower.contains("4060 ti") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("4060") {
-        return 8.0;
+        return Some(8.0);
     }
     // NVIDIA RTX 30 series
     if lower.contains("3090") {
-        return 24.0;
+        return Some(24.0);
     }
     if lower.contains("3080 ti") {
-        return 12.0;
+        return Some(12.0);
     }
     if lower.contains("3080") {
-        return 10.0;
+        return Some(10.0);
     }
     if lower.contains("3070") {
-        return 8.0;
+        return Some(8.0);
     }
     if lower.contains("3060 ti") {
-        return 8.0;
+        return Some(8.0);
     }
     if lower.contains("3060") {
-        return 12.0;
+        return Some(12.0);
+    }
+    // The RTX A1000 is a small workstation card, not the A100 or A10 its name
+    // contains.
+    if lower.contains("a1000") {
+        return None;
     }
     // Data center / professional
     if lower.contains("h100") {
-        return 80.0;
+        return Some(80.0);
     }
     if lower.contains("a100") {
-        return 80.0;
+        return Some(80.0);
     }
     if lower.contains("l40") {
-        return 48.0;
+        return Some(48.0);
     }
     // NVIDIA RTX professional (Ampere) — must be checked before the broad "a10" match
     if lower.contains("a6000") {
-        return 48.0;
+        return Some(48.0);
     }
     if lower.contains("a5500") {
-        return 24.0;
+        return Some(24.0);
     }
     if lower.contains("a5000") {
-        return 24.0;
+        return Some(24.0);
     }
     if lower.contains("a4500") {
-        return 20.0;
+        return Some(20.0);
     }
     if lower.contains("a4000") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("a2000") {
-        return 12.0;
+        return Some(12.0);
     }
     if lower.contains("a10") {
-        return 24.0;
+        return Some(24.0);
     }
     if lower.contains("t4") {
-        return 16.0;
+        return Some(16.0);
     }
     // NVIDIA Grace / DGX Spark unified memory SoCs.
     // Also match PCI device ID 2e12 (GB10) for Docker/container environments
     // where lspci shows "Device [10de:2e12]" instead of the friendly name.
     if lower.contains("gb10") || lower.contains("2e12") {
-        return 128.0;
+        return Some(128.0);
     }
     if lower.contains("gb20") {
-        return 128.0;
+        return Some(128.0);
     }
     // AMD Radeon AI PRO (RDNA 4 workstation). Checked before the RX 9000
     // series: without an entry here "R9700" misses every model check and
     // lands on the generic 8 GB Radeon fallback (issue #830).
     if lower.contains("r9700") {
-        return 32.0;
+        return Some(32.0);
     }
     // AMD RX 9000 series (RDNA 4)
     if lower.contains("9070 xt") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("9070") {
-        return 12.0;
+        return Some(16.0);
     }
     if lower.contains("9060 xt") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("9060") {
-        return 8.0;
+        return Some(8.0);
+    }
+    // AMD Radeon PRO W series. Before the RX cards, whose numbers they share.
+    if lower.contains("w7900") {
+        return Some(48.0);
+    }
+    if lower.contains("w7800") || lower.contains("w6800") {
+        return Some(32.0);
     }
     // AMD RX 7000 series
     if lower.contains("7900 xtx") {
-        return 24.0;
+        return Some(24.0);
     }
     if lower.contains("7900") {
-        return 20.0;
+        return Some(20.0);
     }
     if lower.contains("7800") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("7700") {
-        return 12.0;
+        return Some(12.0);
     }
     if lower.contains("7600") {
-        return 8.0;
+        return Some(8.0);
     }
     // AMD RX 6000 series
     if lower.contains("6950") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("6900") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("6800") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("6750") {
-        return 12.0;
+        return Some(12.0);
     }
     if lower.contains("6700") {
-        return 12.0;
+        return Some(12.0);
     }
     if lower.contains("6650") {
-        return 8.0;
+        return Some(8.0);
     }
     if lower.contains("6600") {
-        return 8.0;
+        return Some(8.0);
     }
     if lower.contains("6500") {
-        return 4.0;
+        return Some(4.0);
     }
     // AMD RX 5000 series
     if lower.contains("5700 xt") {
-        return 8.0;
+        return Some(8.0);
     }
     if lower.contains("5700") {
-        return 8.0;
+        return Some(8.0);
     }
     if lower.contains("5600") {
-        return 6.0;
+        return Some(6.0);
     }
     if lower.contains("5500") {
-        return 4.0;
+        return Some(4.0);
     }
+
+    None
+}
+
+/// VRAM guess for an integrated AMD GPU. Its real carve-out is a firmware
+/// setting, so unlike [`known_vram_from_name`] this is no fact about the part.
+fn estimate_vram_amd_apu(lower: &str) -> Option<f64> {
     // AMD Radeon 8000 series (Ryzen AI MAX / Strix Halo integrated)
     // These are unified memory APUs; VRAM = system RAM in practice,
     // but this fallback gives a reasonable discrete estimate for name-only detection.
     if lower.contains("8060s") {
-        return 32.0;
+        return Some(32.0);
     }
     if lower.contains("8050s") {
-        return 24.0;
+        return Some(24.0);
     }
     if lower.contains("8060") && !lower.contains("8060s") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("8050") && !lower.contains("8050s") {
-        return 12.0;
+        return Some(12.0);
     }
     // AMD Radeon 800M series (Ryzen AI 9 / Strix Point integrated)
     if lower.contains("890m") {
-        return 16.0;
+        return Some(16.0);
     }
     if lower.contains("880m") {
-        return 12.0;
+        return Some(12.0);
     }
     if lower.contains("870m") {
-        return 8.0;
+        return Some(8.0);
     }
     if lower.contains("860m") {
-        return 8.0;
+        return Some(8.0);
     }
 
-    estimate_vram_generic(&lower)
+    None
 }
 
 /// VRAM estimate that does not depend on the model number: the integrated-GPU
@@ -4547,6 +4751,7 @@ mod tests {
             name: name.to_string(),
             vram_gb,
             free_vram_gb: None,
+            gtt_gb: None,
             pcie_link: None,
         }
     }
@@ -4722,6 +4927,7 @@ mod tests {
             name: "AMD Radeon AI PRO R9700".to_string(),
             vram_gb: Some(32.0),
             free_vram_gb: free,
+            gtt_gb: None,
             pcie_link: None,
         };
         let both =
@@ -5813,6 +6019,48 @@ GPU id = 1 (Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU))
         ));
     }
 
+    // Issue #1471: libdrm has no marketing name for the Ryzen AI 9 HX 470's
+    // iGPU, so RADV lists the lspci "Radeon 880M / 890M" without a model
+    // number and `llmfit doctor` counted two GPUs on a one-GPU machine.
+    #[test]
+    fn test_amd_igpu_is_not_counted_again_under_its_radv_name() {
+        let lspci = |name: &str| GpuInfo {
+            name: name.to_string(),
+            vram_gb: Some(0.5),
+            backend: GpuBackend::Vulkan,
+            count: 1,
+            unified_memory: false,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
+        };
+        let vulkan = "GPU0:\n\tdeviceName         = AMD Radeon Graphics (RADV GFX1150)\n\
+                      GPU1:\n\tdeviceName         = llvmpipe (LLVM 19.1.7, 256 bits)\n";
+        let gpus = SystemSpecs::merge_gpu_sources(
+            vec![lspci("Radeon 880M / 890M")],
+            SystemSpecs::parse_vulkan_gpus(vulkan),
+        );
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        assert_eq!(gpus[0].name, "Radeon 880M / 890M");
+        assert_eq!(gpus[0].vram_gb, Some(0.5));
+
+        // The nameless device is a card of its own when its chip is a discrete
+        // one, or when the entry already listed is a discrete card.
+        for (listed, radv) in [
+            ("Radeon 880M / 890M", "AMD Radeon Graphics (RADV NAVI48)"),
+            ("Radeon 880M / 890M", "AMD Radeon Graphics (RADV GFX1200)"),
+            ("Radeon 880M / 890M", "AMD Radeon Graphics (RADV GFX1201)"),
+            ("Radeon RX 7600", "AMD Radeon Graphics (RADV GFX1150)"),
+        ] {
+            let vulkan = format!("GPU0:\n\tdeviceName = {radv}\n");
+            let gpus = SystemSpecs::merge_gpu_sources(
+                vec![lspci(listed)],
+                SystemSpecs::parse_vulkan_gpus(&vulkan),
+            );
+            assert_eq!(gpus.len(), 2, "{gpus:?}");
+        }
+    }
+
     #[test]
     fn test_extract_gpu_model_numbers() {
         assert_eq!(
@@ -6570,6 +6818,7 @@ deviceName         = Apple M1 Max (G13C C0)
             name: name.to_string(),
             vram_gb: vram,
             free_vram_gb: None,
+            gtt_gb: None,
             pcie_link: None,
         };
 
@@ -6615,6 +6864,56 @@ deviceName         = Apple M1 Max (G13C C0)
         assert!((126.9..=128.0).contains(&total), "{total}");
     }
 
+    // Issue #1471: Ryzen AI 9 HX 470 with a 0.5 GiB carveout and the GTT raised
+    // to 24 GiB, plus the RADV entry the Vulkan probe adds for the same device.
+    #[test]
+    fn amd_sysfs_fixture_strix_point_igpu_gets_gtt_pool() {
+        let name = "Radeon 880M / 890M";
+        let root = sysfs_fixture("strix-point");
+        let detect = || {
+            let mut gpus = SystemSpecs::detect_amd_gpu_sysfs_info_from_root(&root, |_, _| {
+                Some(name.to_string())
+            });
+            assert_eq!(gpus[0].vram_gb, Some(0.5));
+            gpus.push(GpuInfo {
+                name: "AMD Radeon Graphics (RADV GFX1150)".to_string(),
+                vram_gb: None,
+                ..gpus[0].clone()
+            });
+            gpus
+        };
+        let cards = SystemSpecs::scan_amd_sysfs_cards(&root, |_, _| Some(name.to_string()));
+
+        let mut gpus = detect();
+        SystemSpecs::apply_amd_gtt_pool(&mut gpus, &cards, 31.49);
+        assert_eq!(gpus[0].vram_gb, Some(24.5));
+        assert!(gpus[0].unified_memory);
+        assert_eq!(gpus[0].free_vram_gb, None);
+
+        // Never more than the machine has.
+        let mut gpus = detect();
+        SystemSpecs::apply_amd_gtt_pool(&mut gpus, &cards, 16.0);
+        assert_eq!(gpus[0].vram_gb, Some(16.0));
+
+        // A discrete card has a GTT too, and keeps its own VRAM.
+        let mut gpus = detect();
+        gpus.truncate(1);
+        gpus[0].name = "Radeon RX 7600".to_string();
+        gpus[0].vram_gb = Some(8.0);
+        let mut discrete = cards.clone();
+        discrete[0].name = gpus[0].name.clone();
+        SystemSpecs::apply_amd_gtt_pool(&mut gpus, &discrete, 31.49);
+        assert_eq!(gpus[0].vram_gb, Some(8.0));
+        assert!(!gpus[0].unified_memory);
+
+        // Without a readable GTT the carveout stays, as before.
+        let mut unreadable = cards.clone();
+        unreadable[0].gtt_gb = None;
+        let mut gpus = detect();
+        SystemSpecs::apply_amd_gtt_pool(&mut gpus, &unreadable, 31.49);
+        assert_eq!(gpus[0].vram_gb, Some(0.5));
+    }
+
     // The measured scan must not fall back to the name-based VRAM estimate:
     // a 8060S without a readable carveout would otherwise "measure" 32 GB.
     #[test]
@@ -6629,6 +6928,7 @@ deviceName         = Apple M1 Max (G13C C0)
                 name: "AMD Radeon 8060S Graphics".to_string(),
                 vram_gb: None,
                 free_vram_gb: None,
+                gtt_gb: None,
                 pcie_link: None,
             }]
         );
@@ -6727,7 +7027,7 @@ deviceName         = Apple M1 Max (G13C C0)
         );
         assert_eq!(
             super::gpu_memory_bandwidth_gbps("NVIDIA GeForce RTX 5060"),
-            Some(256.0)
+            Some(448.0)
         );
     }
 
@@ -6803,6 +7103,20 @@ deviceName         = Apple M1 Max (G13C C0)
             super::estimate_vram_from_name("NVIDIA GeForce RTX 4090"),
             24.0
         );
+    }
+
+    #[test]
+    fn the_rtx_a1000_is_not_read_as_an_a100() {
+        let name = "NVIDIA RTX A1000";
+        assert_eq!(super::gpu_memory_bandwidth_gbps(name), None);
+        assert_eq!(super::estimate_vram_from_name(name), 8.0);
+    }
+
+    #[test]
+    fn integrated_amd_gpus_keep_their_vram_guess() {
+        let name = "AMD Radeon 890M Graphics";
+        assert_eq!(super::known_vram_from_name(name), None);
+        assert_eq!(super::estimate_vram_from_name(name), 16.0);
     }
 
     // ── bandwidth: AMD RX 6000 series ────────────────────────────────
@@ -6922,11 +7236,11 @@ deviceName         = Apple M1 Max (G13C C0)
     fn test_bandwidth_amd_rdna4() {
         assert_eq!(
             super::gpu_memory_bandwidth_gbps("AMD Radeon RX 9070 XT"),
-            Some(624.0)
+            Some(640.0)
         );
         assert_eq!(
             super::gpu_memory_bandwidth_gbps("AMD Radeon RX 9070"),
-            Some(488.0)
+            Some(640.0)
         );
     }
 
@@ -7101,6 +7415,41 @@ deviceName         = Apple M1 Max (G13C C0)
         assert!(!SystemSpecs::has_intel_arc_product_code(
             "intel(r) arc(tm) graphics"
         ));
+    }
+
+    // Issue #1449: Panther Lake's Xe3 iGPU is named like a discrete card,
+    // "Arc B390" or "Arc B370", also with "Pro". A `b3` code with two more
+    // digits is that iGPU. Every Battlemage card is still discrete, and so is
+    // an Alchemist card with a 3xx number.
+    #[test]
+    fn test_intel_arc_b3xx_code_is_the_panther_lake_igpu() {
+        // The name WMI gives on a Core Ultra X7 358H, lowercased by the caller.
+        assert!(!SystemSpecs::has_intel_arc_product_code(
+            "intel(r) arc(tm) b390 gpu"
+        ));
+        assert!(SystemSpecs::has_intel_arc_product_code("arc b580"));
+        assert!(SystemSpecs::has_intel_arc_product_code("arc pro b70"));
+        // Only the bare token: with an `m` it is still read as a mobile dGPU.
+        assert!(SystemSpecs::has_intel_arc_product_code("arc b370m"));
+
+        for name in [
+            "Intel(R) Arc(TM) B390 GPU",
+            "Intel(R) Arc(TM) B370 GPU",
+            "Intel(R) Arc(TM) Pro B390 GPU",
+            "Intel(R) Arc(TM) Pro B370 GPU",
+        ] {
+            assert!(SystemSpecs::is_integrated_gpu_name(name), "{name}");
+        }
+        for name in [
+            "Intel(R) Arc(TM) B570 Graphics",
+            "Intel(R) Arc(TM) B580 Graphics",
+            "Intel(R) Arc(TM) Pro B50 Graphics",
+            "Intel(R) Arc(TM) Pro B60 Graphics",
+            "Intel(R) Arc(TM) Pro B70 Graphics",
+            "Intel(R) Arc(TM) A380 Graphics",
+        ] {
+            assert!(!SystemSpecs::is_integrated_gpu_name(name), "{name}");
+        }
     }
 
     #[test]
@@ -8195,6 +8544,38 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
         ));
     }
 
+    // Issue #1449 on Linux: where lspci has no name for the Panther Lake iGPU
+    // it is "Intel Device (integrated)", and Vulkan calls the same chip
+    // "Intel(R) Arc(tm) B390 (PTL)" (Mesa's name). That is one GPU, while a
+    // discrete Battlemage card beside it is not.
+    #[test]
+    fn test_is_same_gpu_name_panther_lake_igpu() {
+        assert!(SystemSpecs::is_same_gpu_name(
+            "Intel Device (integrated)",
+            "Intel(R) Arc(tm) B390 (PTL)"
+        ));
+        assert!(!SystemSpecs::is_same_gpu_name(
+            "Intel Device (integrated)",
+            "Intel(R) Arc(tm) B580 Graphics (BMG G21)"
+        ));
+
+        let lspci = "0000:00:02.0 VGA compatible controller [0300]: \
+                     Intel Corporation Device [8086:b080]";
+        let vulkan = "GPU0:\n\tdeviceName         = Intel(R) Arc(tm) B390 (PTL)\n";
+        let gpus = SystemSpecs::finish_detected_gpus(
+            SystemSpecs::merge_gpu_sources(
+                SystemSpecs::parse_intel_gpus_from_lspci(lspci, 31.5, |_| None, |_| None),
+                SystemSpecs::parse_vulkan_gpus(vulkan),
+            ),
+            &[],
+            31.5,
+            None,
+        );
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        assert!(gpus[0].unified_memory, "{gpus:?}");
+        assert_eq!(gpus[0].vram_gb, Some(31.5));
+    }
+
     #[test]
     fn test_prefer_discrete_gpus_drops_small_generic_radeon_keeps_large() {
         use super::GpuBackend;
@@ -8842,6 +9223,32 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
         assert_eq!(gpus[0].name, "NVIDIA GeForce RTX 5070 Laptop GPU");
         assert!(!gpus[0].unified_memory, "{gpus:?}");
         assert_eq!(gpus[0].vram_gb, Some(7.96));
+    }
+
+    // Issue #1449: the Panther Lake iGPU is "Intel(R) Arc(TM) B390 GPU" in
+    // WMI. Alone it gets the shared pool, like the 140V. Beside a discrete
+    // card it is dropped like any iGPU, and no pool is added.
+    #[test]
+    fn test_windows_panther_lake_igpu_gets_the_shared_pool() {
+        let total_ram_gb = 33_873_780_736.0 / GIB;
+        let igpu = "Intel(R) Arc(TM) B390 GPU|2147479552\n";
+        let registry = format!("{igpu}SystemPartitionCommitLimitPercentage=57\n");
+        let gpus = windows_gpus_from_doctor_text(igpu, &registry, &[], total_ram_gb);
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        assert!(gpus[0].unified_memory, "{gpus:?}");
+        assert_gb(gpus[0].vram_gb, total_ram_gb * 0.57);
+
+        let rtx = "NVIDIA GeForce RTX 5070 Laptop GPU";
+        let gpus = windows_gpus_from_doctor_text(
+            &format!("{rtx}|4293918720\n{igpu}"),
+            &format!("{rtx}|8585740288\n{registry}"),
+            &[],
+            total_ram_gb,
+        );
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        assert_eq!(gpus[0].name, rtx);
+        assert!(!gpus[0].unified_memory, "{gpus:?}");
+        assert_eq!(gpus[0].vram_gb, Some(8585740288.0 / GIB));
     }
 
     // A generic "Radeon Graphics" adapter is integrated by name, but once it

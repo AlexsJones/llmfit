@@ -1,5 +1,55 @@
 # Changelog
 
+## [1.1.27](https://github.com/AlexsJones/llmfit/compare/v1.1.26...v1.1.27) (2026-12-21)
+
+
+### Features
+
+* add uncensored model filter to fit and the TUI Filter popup ([#1390](https://github.com/AlexsJones/llmfit/issues/1390)) ([230a223](https://github.com/AlexsJones/llmfit/commit/230a2237ba1c0779884d9ba005f9b84ee94a20e4))
+* **bench:** cluster context and layout-aware matching for benchmarks ([#1367](https://github.com/AlexsJones/llmfit/issues/1367)) ([3637068](https://github.com/AlexsJones/llmfit/commit/36370682325245e12b76f0c875f04b87fed13430))
+* **cluster:** leave out MIG and shared GPUs in Kubernetes discovery ([#1404](https://github.com/AlexsJones/llmfit/issues/1404)) ([4539878](https://github.com/AlexsJones/llmfit/commit/4539878c10fb26acde2e3fd0ed883dd1c07e4341))
+* **data:** add Whisper Tiny, Base and Small to the weekly refresh ([#1412](https://github.com/AlexsJones/llmfit/issues/1412)) ([ce21234](https://github.com/AlexsJones/llmfit/commit/ce2123427f2ac9081a04ffdae25d77109fdc9f95))
+* **doctor:** show the latest release and the upgrade command ([#1440](https://github.com/AlexsJones/llmfit/issues/1440)) ([656c9a8](https://github.com/AlexsJones/llmfit/commit/656c9a8607265622b95d7158daf1da0f063023c1))
+* **fit:** size memory for an agent loop with --agent-turns and --agent-turn-tokens ([#1251](https://github.com/AlexsJones/llmfit/issues/1251)) ([dc9cc6b](https://github.com/AlexsJones/llmfit/commit/dc9cc6b4a34cf28a6e8e48f81dbb854557780e11))
+* **mcp:** expose kv_quant on plan_hardware ([#1445](https://github.com/AlexsJones/llmfit/issues/1445)) ([9fbcfdf](https://github.com/AlexsJones/llmfit/commit/9fbcfdfcb67557e9703fdeeef45a99831eb59e8f))
+* **models:** expose vision projector availability per GGUF source ([#1408](https://github.com/AlexsJones/llmfit/issues/1408)) ([7db2777](https://github.com/AlexsJones/llmfit/commit/7db2777e2bce20d3bd5d953a4ac42d7990599043))
+* **providers:** detect Rapid-MLX as an MLX runtime ([#1427](https://github.com/AlexsJones/llmfit/issues/1427)) ([1ccbe61](https://github.com/AlexsJones/llmfit/commit/1ccbe61be41e7d1df3e78b49001e38c945468b30))
+* **recommend:** rank only the models a caller lists ([#1399](https://github.com/AlexsJones/llmfit/issues/1399)) ([3c73c4f](https://github.com/AlexsJones/llmfit/commit/3c73c4f8152e522850e5758372ac412332ca29b0))
+* **tui:** bench models of every running provider in Inference Bench ([#1426](https://github.com/AlexsJones/llmfit/issues/1426)) ([1b4560a](https://github.com/AlexsJones/llmfit/commit/1b4560a565da49770ab65f15cb2832ae2647a0f6))
+* **tui:** best trade-off marker, Trade-off filter and ranking presets ([#1458](https://github.com/AlexsJones/llmfit/issues/1458)) ([c13fe3d](https://github.com/AlexsJones/llmfit/commit/c13fe3d631ec5d31566cba3bcf4e50e968ae8627))
+* **tui:** make search and filter controls responsive to terminal width ([#1421](https://github.com/AlexsJones/llmfit/issues/1421)) ([3417a62](https://github.com/AlexsJones/llmfit/commit/3417a62aede4dcb306fae97ccdf1acb1b6acd068))
+* **tui:** say that cluster planning counts in entire GPUs ([#1402](https://github.com/AlexsJones/llmfit/issues/1402)) ([222f581](https://github.com/AlexsJones/llmfit/commit/222f5819736ad9b96071193e16b2b65bc7c40fb8))
+* **tui:** wrap the system header to the terminal width ([#1400](https://github.com/AlexsJones/llmfit/issues/1400)) ([6b5dde2](https://github.com/AlexsJones/llmfit/commit/6b5dde2fa9f1e8fe31b6b5655e58a0f61b305377)), closes [#1379](https://github.com/AlexsJones/llmfit/issues/1379)
+
+
+### Bug Fixes
+
+* **bench:** honor explicitly supplied CLI benchmark options ([#1446](https://github.com/AlexsJones/llmfit/issues/1446)) ([e9630d6](https://github.com/AlexsJones/llmfit/commit/e9630d62420c2e54bb90d21d00ae187654f9e225))
+* **bench:** request non-thinking answers for llama.cpp quality tests ([#1438](https://github.com/AlexsJones/llmfit/issues/1438)) ([63f5d1c](https://github.com/AlexsJones/llmfit/commit/63f5d1cc6a273c6b4a7453ccbc4513692c8c8fe8))
+* **cli:** end the classic table quietly on a closed pipe ([#1389](https://github.com/AlexsJones/llmfit/issues/1389)) ([16cb09a](https://github.com/AlexsJones/llmfit/commit/16cb09aa6fcede08e36ad1bc1bd09ffcc1c9d175))
+* **cli:** refuse --csv and --json on commands that cannot print them ([#1388](https://github.com/AlexsJones/llmfit/issues/1388)) ([c1baa5a](https://github.com/AlexsJones/llmfit/commit/c1baa5a3d17776ae63228c3fbda710e4658dd01d))
+* **concurrency:** use the selected TP and PP layout for session estimates ([#1431](https://github.com/AlexsJones/llmfit/issues/1431)) ([1c92021](https://github.com/AlexsJones/llmfit/commit/1c9202138ac26ec4ca579ae86721b336e4687c6b))
+* **dashboard:** try every resolved address when checking reachability ([#1223](https://github.com/AlexsJones/llmfit/issues/1223)) ([3d5dd0a](https://github.com/AlexsJones/llmfit/commit/3d5dd0a1433574eeb03aca57a030213dcea972ee))
+* **download:** choose the smallest GGUF model when none fits ([#1441](https://github.com/AlexsJones/llmfit/issues/1441)) ([2be0380](https://github.com/AlexsJones/llmfit/commit/2be03802da7dab81fff0deacee893fb2b89a34be))
+* **fit:** do not ask for a GPU in the MoE CPU note when there is one ([#1401](https://github.com/AlexsJones/llmfit/issues/1401)) ([ada2cc9](https://github.com/AlexsJones/llmfit/commit/ada2cc925193e6ed9afeb903cdcdf9adcea0cda8))
+* **fit:** keep untied input embeddings out of the llama.cpp GPU budget ([#1428](https://github.com/AlexsJones/llmfit/issues/1428)) ([1dcdf83](https://github.com/AlexsJones/llmfit/commit/1dcdf837a3be56f122b3e16284fb50088a94f654))
+* **mcp:** reject unknown recommend_models filters as tool errors ([#1397](https://github.com/AlexsJones/llmfit/issues/1397)) ([7cf4577](https://github.com/AlexsJones/llmfit/commit/7cf4577f142b071a35a489be54553e1d226b3340))
+* **models:** correct Whisper Medium parameter count and F16 estimates ([#1409](https://github.com/AlexsJones/llmfit/issues/1409)) ([4f1b6ae](https://github.com/AlexsJones/llmfit/commit/4f1b6aedc903bda7033b2f30eaf351dde50cc45d))
+* **models:** keep language codes declared on Hugging Face model cards ([#1410](https://github.com/AlexsJones/llmfit/issues/1410)) ([7bee58a](https://github.com/AlexsJones/llmfit/commit/7bee58a778fd5d897d64232c5eb69b337ecd787b))
+* **models:** preserve catalog identity parameter count and release date ([#1350](https://github.com/AlexsJones/llmfit/issues/1350)) ([0a0524f](https://github.com/AlexsJones/llmfit/commit/0a0524f5eeef1126034054e4d272d035dd9f21a0))
+* **models:** size dense weights in GiB; some verdicts move up a grade (TooTight to Marginal, Marginal to Good) ([#1450](https://github.com/AlexsJones/llmfit/issues/1450)) ([4988d50](https://github.com/AlexsJones/llmfit/commit/4988d5030241b228c66c26bf249d10d8a23659f8)), closes [#1339](https://github.com/AlexsJones/llmfit/issues/1339)
+* **nix:** update flake inputs for the current Rust toolchain ([#1340](https://github.com/AlexsJones/llmfit/issues/1340)) ([6009653](https://github.com/AlexsJones/llmfit/commit/60096533dbc07f7688556cdb421bf39f19e094b8))
+* **plan:** accept the quantization labels the estimator sizes ([#1418](https://github.com/AlexsJones/llmfit/issues/1418)) ([b355b4f](https://github.com/AlexsJones/llmfit/commit/b355b4f82f1c47392f836b75f33463d0898895e6))
+* **plan:** check --target-tps against the speed the path reports ([#1254](https://github.com/AlexsJones/llmfit/issues/1254)) ([87cd727](https://github.com/AlexsJones/llmfit/commit/87cd7272ac508b3fbcbdaca27aadfd84bae31a45)), closes [#1253](https://github.com/AlexsJones/llmfit/issues/1253)
+* **plan:** leave an untied model's input embedding out of GPU-path VRAM ([#1343](https://github.com/AlexsJones/llmfit/issues/1343)) ([bb52faa](https://github.com/AlexsJones/llmfit/commit/bb52faabb8d77af8ff503715562676bb86014579)), closes [#1339](https://github.com/AlexsJones/llmfit/issues/1339)
+* **plan:** reject non-finite target TPS ([#1358](https://github.com/AlexsJones/llmfit/issues/1358)) ([cab727c](https://github.com/AlexsJones/llmfit/commit/cab727ceb8b81e62c4e8d21610504af0f239f0b5))
+* **python:** locate the binary from installed package metadata ([#1386](https://github.com/AlexsJones/llmfit/issues/1386)) ([8bf9d15](https://github.com/AlexsJones/llmfit/commit/8bf9d15d8fb820e846628faf8571ddac68107ed4))
+* **scraper:** keep published checkpoints free of GGUF sources ([3144e86](https://github.com/AlexsJones/llmfit/commit/3144e86c36c59e24c4c74284c240490912baab09))
+* **scraper:** prevent incomplete curated catalog refreshes (carries [#1070](https://github.com/AlexsJones/llmfit/issues/1070)) ([#1248](https://github.com/AlexsJones/llmfit/issues/1248)) ([31c7231](https://github.com/AlexsJones/llmfit/commit/31c7231bd59cfe00fe6a8565e509048b2ef34765))
+* **tui:** advance the animation tick on elapsed time, not event bursts ([#1407](https://github.com/AlexsJones/llmfit/issues/1407)) ([9c15fac](https://github.com/AlexsJones/llmfit/commit/9c15fac7996baafdc6471a5024e7a6ffb6209d15))
+* **tui:** bench only installed Ollama tags ([#1321](https://github.com/AlexsJones/llmfit/issues/1321)) ([7a316a9](https://github.com/AlexsJones/llmfit/commit/7a316a9a56440246b1e9d384d466c2071a81b0f1))
+* **tui:** use the GPU footprint in VRAM by Context ([#1429](https://github.com/AlexsJones/llmfit/issues/1429)) ([02c2866](https://github.com/AlexsJones/llmfit/commit/02c2866d474a8dc59ffc007eef70b612f57021cf))
+
 ## [1.1.26](https://github.com/AlexsJones/llmfit/compare/v1.1.25...v1.1.26) (2026-12-14)
 
 

@@ -255,7 +255,7 @@ pub fn display_model_detail(fit: &ModelFit) {
     let quants: &[&str] = if fit.best_quant.starts_with("mlx") {
         &["mlx-8bit", "mlx-4bit"]
     } else {
-        &["Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "Q3_K_M", "Q2_K"]
+        llmfit_core::models::QUANT_HIERARCHY
     };
     let breakdown: Vec<String> = quants
         .iter()
@@ -1065,23 +1065,39 @@ pub fn display_model_plan(plan: &PlanEstimate) {
     }
 }
 
-pub fn display_json_plan(plan: &PlanEstimate) {
-    println!(
-        "{}",
+pub fn display_json_plan(plan: &PlanEstimate, codes: bool) {
+    let output = if codes {
+        let value = crate::serve_shared::plan_to_json(plan).expect("JSON serialization failed");
+        serde_json::to_string_pretty(&value).expect("JSON serialization failed")
+    } else {
         serde_json::to_string_pretty(plan).expect("JSON serialization failed")
-    );
+    };
+    println!("{output}");
 }
 
-pub fn display_json_storage(specs: &SystemSpecs, storage: &StorageEstimate) -> Result<(), String> {
+pub fn display_json_storage(
+    specs: &SystemSpecs,
+    storage: &StorageEstimate,
+    codes: bool,
+) -> Result<(), String> {
     #[derive(serde::Serialize)]
-    struct Output<'a> {
+    struct Output<T: serde::Serialize> {
         system: serde_json::Value,
-        storage: &'a StorageEstimate,
+        storage: T,
     }
-    let output = serde_json::to_string_pretty(&Output {
-        system: system_json(specs),
-        storage,
-    })
+    let output = if codes {
+        let storage_value = crate::serve_shared::storage_to_json(storage)
+            .map_err(|err| format!("Could not serialize storage estimate: {err}"))?;
+        serde_json::to_string_pretty(&Output {
+            system: system_json(specs),
+            storage: storage_value,
+        })
+    } else {
+        serde_json::to_string_pretty(&Output {
+            system: system_json(specs),
+            storage,
+        })
+    }
     .map_err(|err| format!("Could not serialize storage estimate: {err}"))?;
     println!("{output}");
     Ok(())
@@ -1311,6 +1327,9 @@ mod tests {
                 moe_intermediate_size: None,
                 vocab_size: None,
                 tie_word_embeddings: None,
+                kv_lora_rank: None,
+                qk_rope_head_dim: None,
+                weight_dtypes: None,
                 shared_expert_intermediate_size: None,
                 architecture: None,
             },
