@@ -7864,12 +7864,12 @@ mod tests {
             GgufSource {
                 repo: "unsloth/Qwen3-4B-GGUF".to_string(),
                 provider: "unsloth".to_string(),
-                has_mmproj: None,
+                ..Default::default()
             },
             GgufSource {
                 repo: "bartowski/Qwen3-4B-GGUF".to_string(),
                 provider: "bartowski".to_string(),
-                has_mmproj: None,
+                ..Default::default()
             },
         ];
         model
@@ -8966,7 +8966,7 @@ mod tests {
         fit_a.model.gguf_sources = vec![GgufSource {
             repo: "bartowski/model-a-GGUF".to_string(),
             provider: "HuggingFace".to_string(),
-            has_mmproj: None,
+            ..Default::default()
         }];
 
         let mut fit_b = test_fit("generic-model-b", FitLevel::Good, 80.0);
@@ -9019,12 +9019,12 @@ mod tests {
                 llmfit_core::models::GgufSource {
                     repo: format!("TheBloke/Model-{}-GGUF", i),
                     provider: "HuggingFace".to_string(),
-                    has_mmproj: None,
+                    ..Default::default()
                 },
                 llmfit_core::models::GgufSource {
                     repo: format!("bartowski/Model-{}-GGUF", i),
                     provider: "HuggingFace".to_string(),
-                    has_mmproj: None,
+                    ..Default::default()
                 },
             ];
             fits.push(fit);
