@@ -2978,18 +2978,15 @@ impl App {
             "Ollama" => self
                 .ollama
                 .delete_model(&Self::ollama_delete_tag(&model_name)),
-            "llama.cpp" => {
-                // Delete through the provider so it removes a shard set whole.
-                let stem = file_path
-                    .as_deref()
-                    .and_then(|path| {
-                        std::path::Path::new(path)
-                            .file_stem()
-                            .and_then(|stem| stem.to_str())
-                    })
-                    .unwrap_or(model_name.as_str());
-                self.llamacpp.delete_model(stem)
-            }
+            "llama.cpp" => match file_path.as_deref() {
+                // Newer history entries record the path that was pulled:
+                // delete that file (and its sibling shards), not a name match.
+                Some(path) => self
+                    .llamacpp
+                    .delete_model_by_path(std::path::Path::new(path)),
+                // Older entries have no recorded path; fall back to the stem match.
+                None => self.llamacpp.delete_model(&model_name),
+            },
             _ => Err(format!("Deletion not supported for {}", provider_name)),
         };
 
@@ -11658,6 +11655,52 @@ mod tests {
         assert!(!second.exists(), "sibling shard removed");
         assert!(app.download_history.records.is_empty());
         assert!(app.pull_status.as_deref() == Some("Deleted Qwen/Qwen2.5-7B-Instruct"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn llamacpp_delete_targets_the_recorded_file_not_a_same_named_copy() {
+        let mut app = test_app();
+        let dir = temp_models_dir("llamacpp-same-name");
+        let recorded = dir.join("Qwen2.5-7B-Instruct-Q4_K_M.gguf");
+        let nested = dir.join("sub").join("Qwen2.5-7B-Instruct-Q4_K_M.gguf");
+        std::fs::create_dir_all(nested.parent().expect("nested parent")).expect("create subdir");
+        std::fs::write(&recorded, b"gguf").expect("write recorded gguf");
+        std::fs::write(&nested, b"gguf").expect("write nested gguf");
+        app.llamacpp.set_models_dir(dir.clone());
+        start_llamacpp_done_pull(
+            &mut app,
+            "Qwen/Qwen2.5-7B-Instruct-GGUF/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        );
+        app.delete_selected_download();
+        assert!(!recorded.exists(), "the recorded file is removed");
+        assert!(nested.exists(), "the same-named copy in a subfolder stays");
+        assert!(app.download_history.records.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn llamacpp_delete_reports_not_found_instead_of_deleting_a_same_named_copy() {
+        let mut app = test_app();
+        let dir = temp_models_dir("llamacpp-same-name-missing");
+        let nested = dir.join("sub").join("Qwen2.5-7B-Instruct-Q4_K_M.gguf");
+        std::fs::create_dir_all(nested.parent().expect("nested parent")).expect("create subdir");
+        std::fs::write(&nested, b"gguf").expect("write nested gguf");
+        app.llamacpp.set_models_dir(dir.clone());
+        start_llamacpp_done_pull(
+            &mut app,
+            "Qwen/Qwen2.5-7B-Instruct-GGUF/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        );
+        app.delete_selected_download();
+        assert!(nested.exists(), "the same-named copy in a subfolder stays");
+        assert_eq!(app.download_history.records.len(), 1);
+        assert!(
+            app.pull_status
+                .as_deref()
+                .is_some_and(|status| status.starts_with("Delete failed:")),
+            "status: {:?}",
+            app.pull_status
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
