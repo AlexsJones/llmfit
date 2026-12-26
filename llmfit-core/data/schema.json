@@ -75,6 +75,12 @@
           "type": "boolean",
           "description": "Whether this repo lists a vision projector GGUF. Omitted when unknown."
         },
+        "quantizations": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true,
+          "description": "Available GGUF weight quantizations, excluding projectors. Omitted when unknown."
+        },
         "repo": {
           "type": "string",
           "minLength": 1
