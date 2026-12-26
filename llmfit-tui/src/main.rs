@@ -904,7 +904,8 @@ AGENT USAGE:
         #[arg(long)]
         min_fit: Option<String>,
 
-        /// Filter by inference runtime: mlx, llamacpp, vllm, bitnetcpp, any
+        /// Filter by inference runtime: mlx, llamacpp, vllm, bitnetcpp, any.
+        /// On Apple Silicon, llamacpp returns GGUF models estimated for llama.cpp
         #[arg(long, default_value = "any")]
         runtime: String,
 
@@ -2768,6 +2769,27 @@ fn split_model_list(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Parse `recommend --runtime`: `Ok(None)` is `any`.
+fn parse_recommend_runtime_filter(
+    raw: &str,
+) -> Result<Option<llmfit_core::fit::InferenceRuntime>, String> {
+    match raw.to_lowercase().as_str() {
+        "mlx" => Ok(Some(llmfit_core::fit::InferenceRuntime::Mlx)),
+        "llamacpp" | "llama.cpp" | "llama_cpp" => {
+            Ok(Some(llmfit_core::fit::InferenceRuntime::LlamaCpp))
+        }
+        "vllm" => Ok(Some(llmfit_core::fit::InferenceRuntime::Vllm)),
+        "bitnetcpp" | "bitnet.cpp" | "bitnet" => {
+            Ok(Some(llmfit_core::fit::InferenceRuntime::BitNet))
+        }
+        "any" => Ok(None),
+        other => Err(format!(
+            "Unknown --runtime '{}'. Valid options: mlx, llamacpp, vllm, bitnetcpp, any",
+            other
+        )),
+    }
+}
+
 fn run_recommend(
     limit: Option<usize>,
     use_case: Option<String>,
@@ -2871,30 +2893,55 @@ fn run_recommend(
             }
         });
 
+    let runtime_filter = match parse_recommend_runtime_filter(&runtime_filter) {
+        Ok(filter) => filter,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
+    };
+
     let installed = llmfit_core::analysis::InstalledIndex::detect_all();
 
-    // A forced runtime and a profile's `CalcConfig` cannot both reach
-    // `ModelFit` today, so refuse the combination rather than silently
-    // dropping one of them (see `build_model_fits_with_config`).
+    // Keep refusing an explicit --force-runtime together with --profile
+    // (issue #969). The implicit pin from --runtime reaches the profile's
+    // CalcConfig through the combined analysis entry point below.
     if config.is_some() && forced_rt.is_some() {
         eprintln!("Error: --profile cannot be combined with --force-runtime yet");
         std::process::exit(1);
     }
 
+    // A runtime filter asks for that runtime's estimates. On Apple Silicon
+    // automatic selection is MLX, so `--runtime llamacpp` would match no
+    // rows; pin llama.cpp for the sweep (#1342). An explicit --force-runtime
+    // still wins.
+    let pinned_rt = llmfit_core::fit::runtime_for_filter(&specs, runtime_filter);
+    let effective_forced_rt = forced_rt.or(pinned_rt);
+
     let mut fits = match config {
-        Some(config) => llmfit_core::analysis::build_model_fits_with_config(
-            &db,
-            &specs,
-            &installed,
-            context_limit,
-            config,
-        ),
+        Some(config) => match pinned_rt {
+            Some(runtime) => llmfit_core::analysis::build_model_fits_with_config_and_runtime(
+                &db,
+                &specs,
+                &installed,
+                context_limit,
+                config,
+                Some(runtime),
+            ),
+            None => llmfit_core::analysis::build_model_fits_with_config(
+                &db,
+                &specs,
+                &installed,
+                context_limit,
+                config,
+            ),
+        },
         None => llmfit_core::analysis::build_model_fits(
             &db,
             &specs,
             &installed,
             context_limit,
-            forced_rt,
+            effective_forced_rt,
         ),
     };
 
@@ -2938,22 +2985,12 @@ fn run_recommend(
     }
 
     // Filter by runtime
-    match runtime_filter.to_lowercase().as_str() {
-        "mlx" => fits.retain(|f| f.runtime == llmfit_core::fit::InferenceRuntime::Mlx),
-        "llamacpp" | "llama.cpp" | "llama_cpp" => {
-            fits.retain(|f| f.runtime == llmfit_core::fit::InferenceRuntime::LlamaCpp)
-        }
-        "vllm" => fits.retain(|f| f.runtime == llmfit_core::fit::InferenceRuntime::Vllm),
-        "bitnetcpp" | "bitnet.cpp" | "bitnet" => {
-            fits.retain(|f| f.runtime == llmfit_core::fit::InferenceRuntime::BitNet)
-        }
-        "any" => {}
-        other => {
-            eprintln!(
-                "Unknown --runtime '{}'. Valid options: mlx, llamacpp, vllm, bitnetcpp, any",
-                other
-            );
-            std::process::exit(1);
+    if let Some(rt) = runtime_filter {
+        fits.retain(|f| f.runtime == rt);
+        // Only GGUF rows run on llama.cpp. MLX rows never match; safetensors
+        // entries must not be relabelled into the filter by the pin.
+        if pinned_rt.is_some() && forced_rt.is_none() {
+            fits.retain(|f| f.model.format == llmfit_core::models::ModelFormat::Gguf);
         }
     }
 
@@ -6703,5 +6740,35 @@ mod tests {
     fn any_address_reachable_is_false_when_nothing_listens() {
         assert!(!any_address_reachable([refused_addr()]));
         assert!(!any_address_reachable(Vec::new()));
+    }
+
+    #[test]
+    fn recommend_runtime_filter_parses_aliases_and_rejects_unknown() {
+        use llmfit_core::fit::InferenceRuntime;
+
+        assert_eq!(parse_recommend_runtime_filter("any"), Ok(None));
+        for alias in ["llamacpp", "llama.cpp", "llama_cpp", "LLAMACPP"] {
+            assert_eq!(
+                parse_recommend_runtime_filter(alias),
+                Ok(Some(InferenceRuntime::LlamaCpp)),
+                "{alias}"
+            );
+        }
+        assert_eq!(
+            parse_recommend_runtime_filter("mlx"),
+            Ok(Some(InferenceRuntime::Mlx))
+        );
+        assert_eq!(
+            parse_recommend_runtime_filter("vllm"),
+            Ok(Some(InferenceRuntime::Vllm))
+        );
+        assert_eq!(
+            parse_recommend_runtime_filter("bitnet.cpp"),
+            Ok(Some(InferenceRuntime::BitNet))
+        );
+        assert!(
+            parse_recommend_runtime_filter("ollama")
+                .is_err_and(|message| message.contains("Unknown --runtime 'ollama'"))
+        );
     }
 }

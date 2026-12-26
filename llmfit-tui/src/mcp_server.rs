@@ -173,7 +173,11 @@ impl LlmfitMcpServer {
         let runtime_filter = parse_runtime(params.runtime.as_deref()).map_err(error)?;
         let use_case_filter = parse_use_case(params.use_case.as_deref()).map_err(error)?;
 
-        let mut fits = self.analyze_all();
+        // On Apple Silicon automatic selection is MLX, so a llama.cpp runtime
+        // filter would match nothing. Pin llama.cpp for that filter so its
+        // rows carry llama.cpp's own estimates (#1342).
+        let pinned_rt = llmfit_core::fit::runtime_for_filter(&self.specs, runtime_filter);
+        let mut fits = self.analyze_all_with(pinned_rt);
 
         if let Some(min) = min_fit {
             fits.retain(|f| fit_at_least(f.fit_level, min));
@@ -183,6 +187,9 @@ impl LlmfitMcpServer {
 
         if let Some(rt) = runtime_filter {
             fits.retain(|f| f.runtime == rt);
+            if pinned_rt.is_some() {
+                fits.retain(|f| f.model.format == llmfit_core::models::ModelFormat::Gguf);
+            }
         }
 
         if let Some(uc) = use_case_filter {
@@ -526,15 +533,20 @@ impl LlmfitMcpServer {
 
 impl LlmfitMcpServer {
     fn analyze_all(&self) -> Vec<ModelFit> {
+        self.analyze_all_with(None)
+    }
+
+    fn analyze_all_with(&self, forced_runtime: Option<InferenceRuntime>) -> Vec<ModelFit> {
         let is_apple_silicon = self.specs.backend == GpuBackend::Metal && self.specs.unified_memory;
         let mut fits: Vec<ModelFit> =
             llmfit_core::analysis::rankable_models(&self.models, &self.specs)
                 .map(|m| {
-                    llmfit_core::analysis::analyze_with_optional_config(
+                    llmfit_core::analysis::analyze_with_optional_config_and_runtime(
                         m,
                         &self.specs,
                         self.context_limit,
                         self.calc_config.as_ref(),
+                        forced_runtime,
                     )
                 })
                 .collect();
@@ -933,6 +945,61 @@ mod tests {
             cluster_node_count: 0,
             cluster_node_gpu_counts: Vec::new(),
         }
+    }
+
+    /// The M2 Max / 32 GB from #1342, so the Apple Silicon runtime filter can
+    /// be exercised without a Mac.
+    fn apple_silicon_specs() -> SystemSpecs {
+        SystemSpecs {
+            total_ram_gb: 32.0,
+            available_ram_gb: 28.32,
+            total_cpu_cores: 12,
+            cpu_name: "Apple M2 Max".to_string(),
+            gpu_vram_gb: Some(32.0),
+            total_gpu_vram_gb: Some(32.0),
+            gpu_available_gb: Some(24.96),
+            gpu_name: Some("Apple M2 Max".to_string()),
+            unified_memory: true,
+            backend: GpuBackend::Metal,
+            ..unified_specs()
+        }
+    }
+
+    /// On Apple Silicon, `recommend_models` with runtime=llamacpp must return
+    /// GGUF rows estimated for llama.cpp instead of an empty list (#1342).
+    #[test]
+    fn recommend_models_llamacpp_runtime_filter_works_on_apple_silicon() {
+        let server = server_with(apple_silicon_specs(), None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let output = runtime
+            .block_on(server.recommend_models(Parameters(RecommendModelsParams {
+                limit: Some(100000),
+                use_case: None,
+                min_fit: None,
+                runtime: Some("llamacpp".to_string()),
+                license: None,
+                sort: None,
+            })))
+            .expect("recommend");
+        let json: Value = serde_json::from_str(&output).expect("recommend JSON");
+        let models = json["models"].as_array().expect("models");
+        assert!(
+            !models.is_empty(),
+            "runtime=llamacpp returned no models on Apple Silicon"
+        );
+        for model in models {
+            assert_eq!(model["runtime"], "llamacpp", "{model}");
+            assert_eq!(model["format"], "gguf", "{model}");
+            let quant = model["best_quant"].as_str().unwrap_or_default();
+            assert!(!quant.starts_with("mlx-"), "{model}");
+        }
+        assert!(
+            models.iter().any(|m| m["name"] == "Qwen/Qwen3-8B"),
+            "Qwen/Qwen3-8B missing from the llama.cpp recommendations"
+        );
     }
 
     /// MCP clients rank from `analyze_all`, so the sanitization gate has to
