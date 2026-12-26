@@ -89,6 +89,46 @@ fn the_quality_bench_and_the_probe_ask_for_a_model() {
 }
 
 #[test]
+fn a_quality_rule_that_does_not_compile_warns_on_stderr_only() {
+    let path = std::env::temp_dir().join(format!("llmfit-quality-{}.yaml", std::process::id()));
+    std::fs::write(
+        &path,
+        r#"
+roles:
+  general:
+    description: Greeting
+    tests:
+      - name: greet
+        prompt: "Say hello"
+        rules: [{ pattern: "hello(?!.*bye)", weight: 4 }]
+"#,
+    )
+    .expect("write quality config");
+
+    let out = Command::cargo_bin("llmfit")
+        .expect("failed to locate llmfit test binary")
+        .args(["--no-dashboard", "bench", "--quality", "--json"])
+        .args(["--provider", "ollama", "--url", DEAD, "--quality-config"])
+        .arg(&path)
+        .arg("some-model")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    std::fs::remove_file(&path).expect("remove quality config");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let warnings: Vec<_> = stderr.lines().filter(|l| l.contains("Warning")).collect();
+    assert_eq!(warnings.len(), 1, "{stderr}");
+    assert!(
+        warnings[0].contains(r#"role 'general', test 'greet', pattern "hello(?!.*bye)""#),
+        "{stderr}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON on stdout");
+    assert_eq!(json["quality_results"][0]["model"], "some-model");
+}
+
+#[test]
 fn a_provider_only_speed_bench_does_not_start_the_tui() {
     let stderr = bench_fails(&["--provider", "ollama"]);
     assert!(
