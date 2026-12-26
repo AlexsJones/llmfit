@@ -176,6 +176,14 @@ impl OllamaProvider {
         Self::default()
     }
 
+    /// Point this provider at an explicit base URL, with no fallback.
+    pub fn with_base_url(url: &str) -> Self {
+        Self {
+            base_url: url.to_string(),
+            fallback_url: None,
+        }
+    }
+
     /// Build the full API URL for a given endpoint path.
     fn api_url(&self, path: &str) -> String {
         format!("{}/api/{}", self.base_url.trim_end_matches('/'), path)
@@ -1404,18 +1412,51 @@ impl LlamaCppProvider {
         self.models_dir = dir;
     }
 
-    /// Delete a GGUF model file by tag (file stem match).
+    /// Delete a GGUF model by tag (file stem match). A multi-part shard set
+    /// is deleted as a whole so no unusable sibling shards remain.
     pub fn delete_model(&self, model_tag: &str) -> Result<(), String> {
         let tag_lower = model_tag.to_lowercase();
-        for path in self.list_gguf_files() {
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                && stem.to_lowercase() == tag_lower
-            {
-                return std::fs::remove_file(&path)
-                    .map_err(|e| format!("Failed to delete {}: {}", path.display(), e));
+        let matched = self
+            .list_gguf_files()
+            .into_iter()
+            .find(|p| {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| stem.to_lowercase() == tag_lower)
+            })
+            .ok_or_else(|| format!("Model file not found for '{}'", model_tag))?;
+        self.delete_model_by_path(&matched)
+    }
+
+    /// Delete a GGUF model by the path recorded on its download. Only that
+    /// file and its sibling shards are removed; a missing path is reported
+    /// as not found instead of falling back to a name match, so a same-named
+    /// file elsewhere in the tree cannot be deleted in its place.
+    pub fn delete_model_by_path(&self, path: &Path) -> Result<(), String> {
+        if !path.is_file() {
+            return Err(format!("Model file not found for '{}'", path.display()));
+        }
+        let mut targets = vec![path.to_path_buf()];
+        // `shard_group` keys on the full path prefix, so siblings share the
+        // directory as well as the `-NNNNN-of-MMMMM.gguf` naming rule.
+        if let (Some(group), Some(dir)) = (path.to_str().and_then(shard_group), path.parent())
+            && let Ok(entries) = std::fs::read_dir(dir)
+        {
+            for entry in entries.flatten() {
+                let sibling = entry.path();
+                if sibling.as_path() != path
+                    && sibling.is_file()
+                    && sibling.to_str().and_then(shard_group) == Some(group)
+                {
+                    targets.push(sibling);
+                }
             }
         }
-        Err(format!("Model file not found for '{}'", model_tag))
+        for target in targets {
+            std::fs::remove_file(&target)
+                .map_err(|e| format!("Failed to delete {}: {}", target.display(), e))?;
+        }
+        Ok(())
     }
 
     /// Path to the binary used for CLI mode (`llama-cli`, or `llama` for
@@ -6819,6 +6860,66 @@ mod tests {
         // 4GB budget: shard group (8GB) doesn't fit, Q2_K does.
         let (path, _) = LlamaCppProvider::select_best_gguf(&files, 4.0).unwrap();
         assert!(path.contains("Q2_K") && !path.contains("-of-"));
+    }
+
+    #[test]
+    fn test_llamacpp_delete_model_removes_whole_shard_set_or_single_file() {
+        let tree = TempTree::new("llamacpp-delete");
+        tree.touch("m-00001-of-00002.gguf");
+        tree.touch("m-00002-of-00002.gguf");
+        tree.touch("single-Q4_K_M.gguf");
+        let mut provider = LlamaCppProvider::new();
+        provider.set_models_dir(tree.path().to_path_buf());
+        provider.delete_model("m-00001-of-00002").expect("delete");
+        provider.delete_model("single-q4_k_m").expect("delete");
+        assert!(provider.list_gguf_files().is_empty());
+        assert_eq!(
+            provider.delete_model("missing").unwrap_err(),
+            "Model file not found for 'missing'"
+        );
+    }
+
+    #[test]
+    fn test_llamacpp_delete_model_by_path_only_touches_the_recorded_file() {
+        let tree = TempTree::new("llamacpp-delete-by-path");
+        tree.touch("model-Q4_K_M.gguf");
+        tree.touch("sub/model-Q4_K_M.gguf");
+        let mut provider = LlamaCppProvider::new();
+        provider.set_models_dir(tree.path().to_path_buf());
+        let recorded = tree.path().join("model-Q4_K_M.gguf");
+
+        provider.delete_model_by_path(&recorded).expect("delete");
+        assert!(!recorded.exists());
+        assert!(
+            tree.path().join("sub/model-Q4_K_M.gguf").exists(),
+            "the same-named copy in a subfolder is left alone"
+        );
+        // Once the recorded file is gone, a same-named copy elsewhere must
+        // not be deleted in its place.
+        assert_eq!(
+            provider.delete_model_by_path(&recorded).unwrap_err(),
+            format!("Model file not found for '{}'", recorded.display())
+        );
+        assert!(tree.path().join("sub/model-Q4_K_M.gguf").exists());
+    }
+
+    #[test]
+    fn test_llamacpp_delete_model_by_path_removes_sibling_shards_only() {
+        let tree = TempTree::new("llamacpp-delete-by-path-shards");
+        tree.touch("m-00001-of-00002.gguf");
+        tree.touch("m-00002-of-00002.gguf");
+        tree.touch("sub/m-00001-of-00002.gguf");
+        tree.touch("sub/m-00002-of-00002.gguf");
+        let mut provider = LlamaCppProvider::new();
+        provider.set_models_dir(tree.path().to_path_buf());
+
+        provider
+            .delete_model_by_path(&tree.path().join("m-00001-of-00002.gguf"))
+            .expect("delete recorded shard");
+        assert!(!tree.path().join("m-00001-of-00002.gguf").exists());
+        assert!(!tree.path().join("m-00002-of-00002.gguf").exists());
+        assert!(tree.path().join("sub/m-00001-of-00002.gguf").exists());
+        assert!(tree.path().join("sub/m-00002-of-00002.gguf").exists());
     }
 
     // ── urlencoding ──────────────────────────────────────────────────
