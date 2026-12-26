@@ -309,18 +309,22 @@ fn is_modified_in_family(name: &str, family_lower: &str) -> bool {
 }
 
 /// True when a repo name says its refusal behaviour was removed: abliterated,
-/// Heretic, derestricted or otherwise "uncensored" builds.
+/// Heretic, derestricted or otherwise "uncensored" builds, or when the
+/// embedded catalog marks the repo as uncensored.
 pub fn is_uncensored(name: &str) -> bool {
     has_uncensored_marker(&basename(name).to_lowercase())
+        || crate::models::catalog_marks_uncensored(name)
 }
 
 fn has_uncensored_marker(repo: &str) -> bool {
     [
-        "abliterat",
+        "ablit",
+        "obliterat",
         "uncensored",
         "derestricted",
         "derisked",
         "heretic",
+        "heresy",
     ]
     .iter()
     .any(|marker| repo.contains(marker))
@@ -1398,6 +1402,10 @@ mod tests {
             "heretic-org/Qwen3-4B-Instruct-2507-heretic",
             "lab/GLM-5.3-ABLITERATED-FP8",
             "lab/Model-Derestricted",
+            "OBLITERATUS/Gemma-4-12B-OBLITERATED",
+            "sci4ai/Qwen2.5-VL-7B-Instruct-Ablit",
+            "Hikari07jp/MiMo-V2.6-Distill-Qwen-9B-Ablitrated",
+            "MuXodious/Maginum-Cydoms-24B-absolute-heresy",
         ] {
             assert!(is_uncensored(name), "{name} should be uncensored");
         }

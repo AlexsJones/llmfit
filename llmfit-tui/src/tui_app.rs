@@ -945,7 +945,7 @@ impl AvailabilityFilter {
 }
 
 /// Filter by whether a model's refusals were removed (abliterated, Heretic,
-/// "uncensored" builds), as its repo name declares.
+/// "uncensored" builds), as its repo name or its Hugging Face tags declare.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UncensoredFilter {
     All,

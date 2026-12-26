@@ -306,6 +306,10 @@
             }
           ]
         },
+        "uncensored": {
+          "description": "True when Hugging Face tags the repo as uncensored or abliterated.",
+          "type": "boolean"
+        },
         "attention_layout": {
           "oneOf": [
             {

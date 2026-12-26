@@ -241,6 +241,11 @@ def rate_limit_summary() -> str:
     )
 
 
+# HuggingFace tags that mark uncensored (refusal-removal) models. The weekly
+# sweep flags catalog entries carrying any of them `uncensored: true`; it never
+# adds models to the catalog.
+UNCENSORED_TAGS = ("uncensored", "abliterated", "heretic", "obliterated")
+
 # Top text-generation models to scrape (owner/repo)
 TARGET_MODELS = [
     # Meta Llama family
@@ -1010,6 +1015,9 @@ def preserve_existing_metadata(old_model: dict, fresh_model: dict) -> list[str]:
     if old_model.get("gguf_sources") and not fresh_model.get("gguf_sources"):
         fresh_model["gguf_sources"] = old_model["gguf_sources"]
         restored.append("gguf_sources")
+    if old_model.get("uncensored") and not fresh_model.get("uncensored"):
+        fresh_model["uncensored"] = old_model["uncensored"]
+        restored.append("uncensored")
     for key in ("hf_downloads", "hf_likes", "release_date", "languages"):
         if old_model.get(key) and not fresh_model.get(key):
             fresh_model[key] = old_model[key]
@@ -2784,6 +2792,54 @@ def _build_first_page_url(pipeline: str, sort: str, page_size: int) -> str:
     )
 
 
+def fetch_uncensored_tagged_ids(max_pages_per_tag: int = 20) -> set[str]:
+    """Fetch repo IDs of models HuggingFace tags as uncensored/refusal-removal.
+
+    One pass per tag in [`UNCENSORED_TAGS`], across all pipelines, paginating
+    the listing API and collecting model IDs. A per-tag exception warns on
+    stderr and continues with the next tag so a single bad tag cannot wipe the
+    sweep. Returned IDs are lowercased for case-insensitive matching.
+    """
+    tagged_ids: set[str] = set()
+    for tag in UNCENSORED_TAGS:
+        # The list API filters by tag with `filter=`; `tag=` is silently ignored.
+        url = f"{HF_API}?filter={tag}&sort=downloads&direction=-1&limit=1000"
+        pages = 0
+        try:
+            while url and pages < max_pages_per_tag:
+                pages += 1
+                models, next_url = _fetch_models_page(url)
+                for m in models:
+                    repo_id = m.get("id", "")
+                    if repo_id and "/" in repo_id:
+                        tagged_ids.add(repo_id.lower())
+                url = next_url
+        except Exception as e:  # noqa: BLE001 - one tag must not abort the sweep
+            print(
+                f"  ⚠ uncensored tag sweep ({tag}): {e}", file=sys.stderr
+            )
+            continue
+    return tagged_ids
+
+
+def mark_uncensored(models: list[dict], tagged_ids: set[str]) -> int:
+    """Flag models as uncensored when their name is in `tagged_ids`.
+
+    Sets ``model["uncensored"] = True`` for every model whose lowercased name
+    is in ``tagged_ids`` and never removes an existing flag. Returns the number
+    of models newly flagged in this call.
+    """
+    newly_flagged = 0
+    for model in models:
+        name = model.get("name", "")
+        if not name or model.get("uncensored"):
+            continue
+        if name.lower() in tagged_ids:
+            model["uncensored"] = True
+            newly_flagged += 1
+    return newly_flagged
+
+
 def _explicit_config_params(config: dict | None) -> int | None:
     """Return an explicit parameter count declared directly in config.json."""
     if not isinstance(config, dict):
@@ -4460,6 +4516,11 @@ def main():
              "disables). Results are cached in data/release_date_cache.json "
              "so a killed run resumes."
     )
+    parser.add_argument(
+        "--no-uncensored-sweep", action="store_true", default=False,
+        help="Skip the uncensored-tag sweep that flags catalog entries "
+             "uncensored based on HuggingFace tags (default: off, sweep runs)."
+    )
     args = parser.parse_args()
 
     if args.threads < 1:
@@ -4627,6 +4688,20 @@ def main():
                 pass
             break  # Only need to load from one path
 
+    # Uncensored-tag sweep: flag catalog entries whose repo carries an
+    # uncensored/refusal-removal HuggingFace tag. Skipped with
+    # --no-uncensored-sweep. Runs after the additive merge so both freshly
+    # scraped and retained entries are considered.
+    uncensored_flagged = 0
+    if not args.no_uncensored_sweep:
+        tagged_ids = fetch_uncensored_tagged_ids()
+        uncensored_flagged = mark_uncensored(results, tagged_ids)
+        if uncensored_flagged:
+            print(
+                f"\nUncensored sweep: flagged {uncensored_flagged} models "
+                f"uncensored from HuggingFace tags"
+            )
+
     if existing_count:
         print(f"\nMerged with existing database ({existing_count} models):")
         print(f"  Updated: {updated_count}, Retained historical: {retained_count}")
@@ -4704,7 +4779,7 @@ def main():
     print(f"\n✅ Wrote {len(results)} models to {', '.join(output_paths)}")
     print(f"   Curated: {len(TARGET_MODELS)}, Fallbacks: {fallback_count}, "
           f"Discovered: {discovered_count}, Retained: {retained_count}, "
-          f"GGUF-sourced: {gguf_enriched}")
+          f"GGUF-sourced: {gguf_enriched}, Uncensored-flagged: {uncensored_flagged}")
     print(f"   {rate_limit_summary()}")
 
     # Print summary table
