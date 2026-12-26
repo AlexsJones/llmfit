@@ -2874,3 +2874,44 @@ fn recommend_models_shows_a_too_tight_model_unless_min_fit_is_given() {
         "an explicit --min-fit still drops the too-tight model: {filtered}"
     );
 }
+
+#[test]
+fn image_subcommand_returns_valid_json() {
+    let output = Command::cargo_bin("llmfit")
+        .expect("llmfit binary")
+        .args([
+            "--no-dashboard",
+            "--json",
+            "image",
+            "--arch",
+            "flux",
+            "--resolution",
+            "1024x1024",
+            "-n",
+            "2",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let json: Value =
+        serde_json::from_slice(&output).expect("image --json did not emit valid JSON");
+    assert_eq!(json.get("domain").and_then(Value::as_str), Some("image"));
+    let models = json
+        .get("models")
+        .and_then(Value::as_array)
+        .expect("models array missing");
+    assert!(!models.is_empty());
+    assert!(models.len() <= 2);
+}
+
+#[test]
+fn image_subcommand_rejects_invalid_resolution() {
+    Command::cargo_bin("llmfit")
+        .expect("llmfit binary")
+        .args(["--no-dashboard", "image", "--resolution", "not-a-res"])
+        .assert()
+        .failure();
+}

@@ -580,6 +580,33 @@ AGENT USAGE:
         concurrency: bool,
     },
 
+    /// Analyze image generation models (Flux, SD3.5, SDXL, SD1.5, DiT) against local hardware
+    Image {
+        /// Target generation resolution (e.g., 1024x1024, 512x512, 1536x1536)
+        #[arg(long, value_name = "WxH")]
+        resolution: Option<String>,
+
+        /// Show only models that perfectly fit in VRAM
+        #[arg(short, long)]
+        perfect: bool,
+
+        /// Filter by architecture (e.g., Flux, SDXL, SD3.5, SD1.5, DiT)
+        #[arg(long)]
+        arch: Option<String>,
+
+        /// Filter by supported runtime provider (e.g., ComfyUI, Automatic1111, Forge, Diffusers)
+        #[arg(long)]
+        provider: Option<String>,
+
+        /// Search image models by name, architecture, or use case
+        #[arg(long)]
+        search: Option<String>,
+
+        /// Limit number of results
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+    },
+
     /// Search for specific models
     #[command(long_about = "\
 Search for specific models.
@@ -1817,6 +1844,7 @@ fn is_readonly_subcommand(command: &Commands) -> bool {
             | Commands::Storage(..)
             | Commands::Recommend { .. }
             | Commands::Fit { .. }
+            | Commands::Image { .. }
             | Commands::Concurrency { .. }
             | Commands::Search { .. }
             | Commands::HfSearch { .. }
@@ -5505,6 +5533,66 @@ fn main() {
                     context_limit,
                     concurrency,
                 );
+            }
+
+            Commands::Image {
+                resolution,
+                perfect,
+                arch,
+                provider,
+                search,
+                limit,
+            } => {
+                use llmfit_core::image::{
+                    ImageDatabase, ImageFitOptions, ImageResolution, build_image_fits,
+                };
+                use llmfit_core::providers::detect_installed_image_providers;
+
+                let parsed_res = match resolution {
+                    Some(raw) => match ImageResolution::parse(&raw) {
+                        Ok(r) => Some(r),
+                        Err(err) => {
+                            if cli.json {
+                                display::display_json_error("invalid_resolution", &err);
+                            } else {
+                                eprintln!("Error: {}", err);
+                            }
+                            std::process::exit(1);
+                        }
+                    },
+                    None => None,
+                };
+
+                let (specs, config) = detect_specs_and_config(&overrides);
+                let db = ImageDatabase::new();
+                let options = ImageFitOptions {
+                    resolution: parsed_res,
+                    gpu_tflops_override: config.and_then(|c| c.gpu_compute_tflops_fp16),
+                    architecture: arch,
+                    provider,
+                    search,
+                };
+                let mut fits = build_image_fits(&db, &specs, &options);
+                if perfect {
+                    fits.retain(|f| f.fit_level == llmfit_core::fit::FitLevel::Perfect);
+                }
+                if let Some(n) = limit {
+                    fits.truncate(n);
+                }
+
+                let installed = detect_installed_image_providers();
+                if cli.json {
+                    display::display_json_image_fits(&specs, &fits, &installed);
+                } else {
+                    println!(
+                        "\nSystem: {} | VRAM: {:.1} GB | RAM: {:.1} GB | Backend: {}",
+                        specs.gpu_name.as_deref().unwrap_or("CPU only"),
+                        specs.gpu_fit_pool_gb(),
+                        specs.available_ram_gb,
+                        specs.backend.label(),
+                    );
+                    display::display_image_fits(&fits, &installed);
+                }
             }
 
             Commands::Search { query } => {

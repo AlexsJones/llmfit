@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 use colored::*;
 use llmfit_core::fit::{FitLevel, InferenceRuntime, ModelFit, RunMode, SortColumn};
 use llmfit_core::hardware::SystemSpecs;
+use llmfit_core::image::ImageModelFit;
 use llmfit_core::models::LlmModel;
 use llmfit_core::plan::PlanEstimate;
 use llmfit_core::providers::LlamaCppBinaryStyle;
@@ -1231,6 +1232,102 @@ pub fn display_csv_fits(fits: &[ModelFit]) {
     }
 
     writer.flush().expect("CSV flush failed");
+}
+
+#[derive(Tabled)]
+struct ImageFitRow {
+    #[tabled(rename = "Fit")]
+    fit: String,
+    #[tabled(rename = "Model")]
+    name: String,
+    #[tabled(rename = "Arch")]
+    arch: String,
+    #[tabled(rename = "Score")]
+    score: String,
+    #[tabled(rename = "Precision")]
+    precision: String,
+    #[tabled(rename = "Mode")]
+    mode: String,
+    #[tabled(rename = "Res")]
+    resolution: String,
+    #[tabled(rename = "VRAM")]
+    vram: String,
+    #[tabled(rename = "Est. Time")]
+    est_time: String,
+    #[tabled(rename = "Providers")]
+    providers: String,
+}
+
+/// Render image generation model fits as a CLI table.
+pub fn display_image_fits(fits: &[ImageModelFit], installed_providers: &[&str]) {
+    if fits.is_empty() {
+        println!("\nNo image generation models matched your criteria.");
+        return;
+    }
+
+    println!("\n{}", "=== Image Generation Models ===".bold().cyan());
+    if !installed_providers.is_empty() {
+        println!(
+            "Detected local image runtimes: {}",
+            installed_providers.join(", ").green()
+        );
+    }
+
+    let rows: Vec<ImageFitRow> = fits
+        .iter()
+        .map(|f| {
+            let fit_str = match f.fit_level {
+                FitLevel::Perfect => "Perfect".green().to_string(),
+                FitLevel::Good => "Good".cyan().to_string(),
+                FitLevel::Marginal => "Marginal".yellow().to_string(),
+                FitLevel::TooTight => "Too Tight".red().to_string(),
+            };
+            let est_time = match f.estimated_sec_per_image {
+                Some(sec) if sec < 60.0 => format!("{:.1}s/img", sec),
+                Some(sec) => format!("{:.1}m/img", sec / 60.0),
+                None => "-".to_string(),
+            };
+            ImageFitRow {
+                fit: fit_str,
+                name: f.model.name.clone(),
+                arch: f.model.architecture.clone(),
+                score: format!("{:.0}", f.score),
+                precision: f.precision.label().to_string(),
+                mode: f.run_mode.label().to_string(),
+                resolution: f.resolution.to_string(),
+                vram: format!("{:.1}G", f.vram_required_gb),
+                est_time,
+                providers: f.model.providers.join(", "),
+            }
+        })
+        .collect();
+
+    let table = Table::new(rows).with(Style::rounded()).to_string();
+    println!("{}", table);
+}
+
+/// Serialize image generation model fits as JSON to stdout.
+pub fn display_json_image_fits(
+    specs: &SystemSpecs,
+    fits: &[ImageModelFit],
+    installed_providers: &[&str],
+) {
+    let payload = serde_json::json!({
+        "domain": "image",
+        "system": {
+            "gpu_name": specs.gpu_name,
+            "gpu_vram_gb": specs.gpu_fit_pool_gb(),
+            "ram_available_gb": specs.available_ram_gb,
+            "unified_memory": specs.unified_memory,
+            "backend": specs.backend.label(),
+        },
+        "installed_providers": installed_providers,
+        "models": fits,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&payload).expect("JSON serialization failed")
+    );
 }
 
 #[cfg(test)]
