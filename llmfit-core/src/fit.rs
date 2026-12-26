@@ -1030,6 +1030,15 @@ impl ModelFit {
                     ));
                     None
                 }
+                Some(rt @ (InferenceRuntime::LlamaCpp | InferenceRuntime::Mlx))
+                    if model.is_native_fp4_safetensors() =>
+                {
+                    notes.push(format!(
+                        "Ignoring force_runtime={}: llmfit uses vLLM for native FP4 safetensors",
+                        rt.label()
+                    ));
+                    None
+                }
                 // llama.cpp and vLLM cannot load MLX weights. Pre-quantized
                 // MLX repos already default to vLLM, so forcing it changes
                 // nothing there.
@@ -6810,6 +6819,19 @@ mod tests {
             fit.best_quant
         );
         assert_eq!(fit.best_quant, "NVFP4");
+        for rt in [InferenceRuntime::Vllm, InferenceRuntime::Unsupported] {
+            let forced = ModelFit::analyze_with_forced_runtime(&model, &blackwell, None, Some(rt));
+            assert_eq!(forced.runtime, rt);
+            assert!(!forced.notes.iter().any(|n| n.contains("native FP4")));
+        }
+
+        for rt in [InferenceRuntime::LlamaCpp, InferenceRuntime::Mlx] {
+            let forced = ModelFit::analyze_with_forced_runtime(&model, &blackwell, None, Some(rt));
+            assert_eq!(forced.runtime, InferenceRuntime::Vllm);
+            assert_eq!(forced.best_quant, fit.best_quant);
+            assert!(forced.notes.iter().any(|n| n.contains("native FP4")));
+        }
+
         // Only the reported format changes: nothing was chosen, so no
         // "best quantization" note, and sizing/speed/score match the same
         // weights filed as any other pre-quantized repo.
@@ -6856,6 +6878,11 @@ mod tests {
             has_mmproj: None,
         }];
         assert!(!sourced.is_prequantized());
+
+        let rt = InferenceRuntime::LlamaCpp;
+        let fit = ModelFit::analyze_with_forced_runtime(&sourced, &strix, None, Some(rt));
+        assert_eq!(fit.runtime, rt);
+        assert!(!fit.notes.iter().any(|n| n.contains("native FP4")));
 
         // gpt-oss fine-tunes named MXFP4 keep OpenAI's checkpoint format,
         // which llama.cpp converts natively, like openai/gpt-oss-20b itself.
