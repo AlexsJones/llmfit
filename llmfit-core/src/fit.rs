@@ -5577,7 +5577,14 @@ mod tests {
         model.head_dim = Some(128);
         let system = test_system_with_gpu(128.0, 8.0, "NVIDIA GeForce RTX 4090");
         let analyze = |context| {
-            ModelFit::analyze_inner(&model, &system, Some(context), None, Some(test_config()))
+            ModelFit::analyze_inner(
+                &model,
+                &system,
+                Some(context),
+                None,
+                Some(test_config()),
+                None,
+            )
         };
 
         let at_8k = analyze(8192);
