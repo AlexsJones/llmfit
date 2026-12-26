@@ -627,7 +627,8 @@ fn bench_offer_worker(
             | BenchTarget::Ferrum { model, .. }
             | BenchTarget::Mlx { model, .. }
             | BenchTarget::LlamaCpp { model, .. }
-            | BenchTarget::LmStudio { model, .. } => model,
+            | BenchTarget::LmStudio { model, .. }
+            | BenchTarget::OpenAiCompat { model, .. } => model,
         };
         bench_target_matches(model, model_name)
     });
@@ -647,6 +648,7 @@ fn bench_offer_worker(
         BenchTarget::Mlx { url, model } => ("mlx", url, model),
         BenchTarget::LlamaCpp { url, model } => ("llamacpp", url, model),
         BenchTarget::LmStudio { url, model } => ("lmstudio", url, model),
+        BenchTarget::OpenAiCompat { url, model, .. } => (bench::OPENAI_COMPAT_PROVIDER, url, model),
     };
 
     // llama-server reports file paths as model ids — display just the stem.
@@ -3347,7 +3349,7 @@ impl App {
                 format!("community:{i}"),
                 "llmfit community",
                 &r.model,
-                &r.provider,
+                &r.label,
                 Some(r.avg_tps),
                 r.ttft_ms,
             ));
@@ -7450,7 +7452,7 @@ fn local_pinned_rows(
                     format!("local:{}:{i}", s.path.display()),
                     who,
                     r["model"].as_str().unwrap_or("?"),
-                    r["provider"].as_str().unwrap_or(""),
+                    &llmfit_core::bench::result_label(r),
                     r["avgTps"].as_f64(),
                     r["avgTtftMs"].as_f64(),
                 ));
