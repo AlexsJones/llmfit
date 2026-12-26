@@ -705,8 +705,8 @@ fn display_estimate_basis(fit: &ModelFit) {
         "unified_ram_bandwidth_roofline" => {
             let ddr = basis.ddr_bandwidth_gbps.unwrap_or(0.0);
             println!(
-                "  Method: unified-memory RAM bandwidth roofline — ~{:.0} GB/s system RAM",
-                ddr
+                "  Method: unified-memory RAM bandwidth roofline — ~{:.0} GB/s system RAM x {:.2} efficiency",
+                ddr, basis.efficiency
             );
         }
         "cpu_constant" => {

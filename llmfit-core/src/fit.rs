@@ -54,6 +54,11 @@ pub struct CalcConfig {
     /// back on.
     #[serde(default)]
     pub gpu_compute_tflops_fp16: Option<f64>,
+    /// Skip automatic host RAM bandwidth probing (`measured_ram_bandwidth_gbps`).
+    /// Set by `HardwareProfile::apply_to_config` so a simulated `--profile`
+    /// with explicit CPU/GPU names does not inherit the host's RAM speed.
+    #[serde(skip)]
+    pub skip_host_ram_bandwidth_probe: bool,
 }
 
 impl Default for CalcConfig {
@@ -66,6 +71,7 @@ impl Default for CalcConfig {
             ddr_bandwidth_gbps: None,
             gpu_bandwidth_gbps_override: None,
             gpu_compute_tflops_fp16: None,
+            skip_host_ram_bandwidth_probe: false,
         }
     }
 }
@@ -640,7 +646,9 @@ pub struct EstimateBasis {
     /// unrecognized unified-memory GPU using host RAM bandwidth.
     /// Unset when the estimate does not consult DDR.
     pub ddr_bandwidth_gbps: Option<f64>,
-    /// Efficiency factor applied to raw bandwidth (default 0.55).
+    /// Efficiency factor applied to raw bandwidth (default 0.55; for
+    /// `"unified_ram_bandwidth_roofline"`, the converted multiplier applied
+    /// to achievable system RAM bandwidth).
     pub efficiency: f64,
     /// The estimate models single-request *generation* throughput at this
     /// context length. Prompt processing (prefill/TTFT) is not estimated.
@@ -1645,12 +1653,17 @@ impl ModelFit {
                 "backend_constant"
             };
             let reads_ddr = run_mode == RunMode::MoeOffload || dense_ddr_offload;
+            let efficiency = if method == "unified_ram_bandwidth_roofline" {
+                unified_ram_effective_efficiency(config.efficiency)
+            } else {
+                config.efficiency
+            };
             EstimateBasis {
                 method: method.to_string(),
                 gpu_bandwidth_gbps: (run_mode != RunMode::CpuOnly).then_some(gpu_bw).flatten(),
                 ddr_bandwidth_gbps: unified_ram_bw
                     .or_else(|| reads_ddr.then(|| ddr_bandwidth_gbps(&config))),
-                efficiency: config.efficiency,
+                efficiency,
                 assumed_context: estimation_ctx,
                 local_calibration: None,
             }
@@ -2672,6 +2685,16 @@ fn estimate_prefill(
 /// exceed the physical `ram_bw / active_gb` ceiling (issue #1483).
 const MEASURED_RAM_PEAK_FRACTION: f64 = 0.70;
 
+/// Effective bandwidth multiplier applied to achievable system RAM bandwidth
+/// on the `unified_ram_bandwidth_roofline` path (shared by `estimate_tps` and
+/// `EstimateBasis` so JSON outputs reproduce the estimate directly).
+pub(crate) fn unified_ram_effective_efficiency(efficiency: f64) -> f64 {
+    if efficiency.is_nan() {
+        return 0.0;
+    }
+    (efficiency / MEASURED_RAM_PEAK_FRACTION).clamp(0.0, 1.0)
+}
+
 /// Achievable system RAM bandwidth (GB/s) for a unified-memory GPU that is
 /// absent from `hardware::gpu_memory_bandwidth_gbps` (for example consumer
 /// AMD Radeon 890M/780M or Intel Arc/Iris Xe iGPUs whose memory speed depends
@@ -2681,8 +2704,9 @@ const MEASURED_RAM_PEAK_FRACTION: f64 = 0.70;
 /// - the system is not single-host unified memory with a non-Metal GPU,
 /// - `resolve_gpu_bandwidth` already resolved an override or table entry
 ///   (preserving calibrated entries and the Asahi Vulkan path in #1267),
-/// - no configured or measured RAM bandwidth is available (unlike
-///   [`ddr_bandwidth_gbps`], never invents a 50 GB/s fallback).
+/// - no configured or measured RAM bandwidth is available, or host probing
+///   is suppressed for a simulated `--profile` (unlike [`ddr_bandwidth_gbps`],
+///   never invents a 50 GB/s fallback).
 pub(crate) fn unified_ram_bandwidth_gbps(system: &SystemSpecs, config: &CalcConfig) -> Option<f64> {
     if !system.unified_memory
         || system.cluster_mode
@@ -2707,12 +2731,15 @@ pub(crate) fn unified_ram_bandwidth_gbps(system: &SystemSpecs, config: &CalcConf
     {
         return Some(bw);
     }
-    // Never leak the host's measured RAM bandwidth onto an anonymous simulated
-    // `--profile` whose identity was replaced.
-    if system
-        .gpu_name
-        .as_deref()
-        .is_some_and(|n| n.ends_with(" (profile)"))
+    // Never leak the host's measured RAM bandwidth onto a simulated
+    // `--profile`, whether it sets explicit CPU/GPU names or uses the
+    // `<name> (profile)` stand-in.
+    if config.skip_host_ram_bandwidth_probe
+        || system.cpu_name.ends_with(" (profile)")
+        || system
+            .gpu_name
+            .as_deref()
+            .is_some_and(|n| n.ends_with(" (profile)"))
     {
         return None;
     }
@@ -3145,7 +3172,7 @@ fn estimate_tps_with_bandwidth(
         && let Some(ram_bw) = unified_ram_bandwidth_gbps(system, config)
     {
         let active_gb = params * models::quant_bytes_per_param(quant);
-        let ram_efficiency = (config.efficiency / MEASURED_RAM_PEAK_FRACTION).min(1.0);
+        let ram_efficiency = unified_ram_effective_efficiency(config.efficiency);
         let raw_tps = (ram_bw / active_gb) * ram_efficiency;
         let mode_factor = config.run_mode_factors.for_run_mode(run_mode);
         return (raw_tps * mode_factor).max(0.1);
@@ -7888,6 +7915,20 @@ mod tests {
         assert_eq!(fit.estimate_basis.method, "unified_ram_bandwidth_roofline");
         assert_eq!(fit.estimate_basis.gpu_bandwidth_gbps, None);
         assert_eq!(fit.estimate_basis.ddr_bandwidth_gbps, Some(64.0));
+        let expected_eff = unified_ram_effective_efficiency(config.efficiency);
+        assert!(
+            (fit.estimate_basis.efficiency - expected_eff).abs() < 1e-12,
+            "expected effective efficiency {expected_eff}, got {}",
+            fit.estimate_basis.efficiency
+        );
+        let recomputed_tps = (fit.estimate_basis.ddr_bandwidth_gbps.unwrap() / active_gb)
+            * fit.estimate_basis.efficiency;
+        assert!(
+            (fit.estimated_tps - recomputed_tps).abs() < 1e-9,
+            "basis must reproduce estimated_tps ({:.6} vs {:.6})",
+            fit.estimated_tps,
+            recomputed_tps
+        );
         assert!(
             fit.estimated_tps < physical_ceiling,
             "estimate {:.1} tok/s must stay below physical ceiling {:.1} tok/s",
@@ -7900,23 +7941,26 @@ mod tests {
             fit.estimated_tps
         );
 
-        // Even with high user efficiency, the estimate cannot exceed the RAM ceiling.
+        // Even with high user efficiency, the estimate cannot exceed the RAM ceiling,
+        // and the reported basis efficiency caps at 1.0 to match.
         let high_eff = CalcConfig {
             efficiency: 0.95,
             ..config.clone()
         };
-        let capped = estimate_tps(
-            &model,
-            "MXFP4",
-            &system,
-            RunMode::Gpu,
-            InferenceRuntime::LlamaCpp,
-            &high_eff,
+        let high_fit = ModelFit::analyze_with_config(&model, &system, high_eff);
+        assert_eq!(high_fit.estimate_basis.efficiency, 1.0);
+        assert!(
+            high_fit.estimated_tps <= physical_ceiling + 1e-9,
+            "capped={:.2} exceeded ceiling={physical_ceiling:.2}",
+            high_fit.estimated_tps
         );
         assert!(
-            capped <= physical_ceiling + 1e-9,
-            "capped={capped:.2} exceeded ceiling={physical_ceiling:.2}"
+            (high_fit.estimated_tps - physical_ceiling).abs() < 1e-9,
+            "capped={:.6} should equal physical ceiling {physical_ceiling:.6}",
+            high_fit.estimated_tps
         );
+        assert_eq!(unified_ram_effective_efficiency(-0.1), 0.0);
+        assert_eq!(unified_ram_effective_efficiency(f64::NAN), 0.0);
 
         // An explicit GPU bandwidth override still takes precedence over RAM bandwidth.
         let override_cfg = CalcConfig {
@@ -7953,6 +7997,101 @@ mod tests {
             ..CalcConfig::default()
         };
         assert_eq!(unified_ram_bandwidth_gbps(&profile, &cfg), Some(80.0));
+    }
+
+    #[test]
+    fn unified_ram_bandwidth_skips_host_probe_for_named_profiles() {
+        let mut host = test_system(32.0, true, Some(32.0));
+        host.unified_memory = true;
+        host.backend = GpuBackend::Vulkan;
+        host.gpus = vec![crate::hardware::GpuInfo {
+            name: "Host GPU".to_string(),
+            vram_gb: Some(32.0),
+            backend: GpuBackend::Vulkan,
+            count: 1,
+            unified_memory: true,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
+        }];
+
+        // A named unified profile setting explicit CPU and GPU names (no
+        // "(profile)" suffix) and no bandwidth fields must not inherit this
+        // host's measured RAM bandwidth.
+        let named = crate::hwprofile::HardwareProfile::parse(
+            r#"{
+                "schema_version": 1,
+                "name": "mini-780m",
+                "hardware": {
+                    "total_ram_gb": 32.0,
+                    "unified_memory": true,
+                    "cpu_name": "AMD Ryzen 7 8840U",
+                    "gpu_name": "Radeon 780M"
+                }
+            }"#,
+        )
+        .expect("named profile parses");
+        let mut named_cfg = CalcConfig::default();
+        let named_specs = named.apply(host.clone(), &mut named_cfg);
+        assert_eq!(named_specs.backend, GpuBackend::Vulkan);
+        assert!(named_cfg.skip_host_ram_bandwidth_probe);
+        if std::env::var_os("LLMFIT_DDR_BANDWIDTH").is_none() {
+            assert_eq!(
+                unified_ram_bandwidth_gbps(&named_specs, &CalcConfig::default()),
+                crate::hardware::measured_ram_bandwidth_gbps(),
+                "fixture must reach the host probe when the profile flag is unset"
+            );
+        }
+        assert_eq!(
+            unified_ram_bandwidth_gbps(&named_specs, &named_cfg),
+            None,
+            "named unified profile without bandwidth fields must not probe host RAM"
+        );
+
+        // Even when only `apply_to_specs` is called on a partial profile that
+        // sets `gpu_name` without `cpu_name`, the stand-in CPU name blocks the
+        // host probe.
+        let partial = crate::hwprofile::HardwareProfile::parse(
+            r#"{
+                "schema_version": 1,
+                "name": "mini-780m-partial",
+                "hardware": {
+                    "total_ram_gb": 32.0,
+                    "unified_memory": true,
+                    "gpu_name": "Radeon 780M"
+                }
+            }"#,
+        )
+        .expect("partial profile parses");
+        let partial_specs = partial.apply_to_specs(host.clone());
+        assert_eq!(
+            unified_ram_bandwidth_gbps(&partial_specs, &CalcConfig::default()),
+            None,
+            "partial unified profile with explicit gpu_name must not probe host RAM"
+        );
+
+        // A named profile that sets its own `ddr_bandwidth_gbps` still uses it.
+        let explicit = crate::hwprofile::HardwareProfile::parse(
+            r#"{
+                "schema_version": 1,
+                "name": "mini-780m-bw",
+                "hardware": {
+                    "total_ram_gb": 32.0,
+                    "unified_memory": true,
+                    "cpu_name": "AMD Ryzen 7 8840U",
+                    "gpu_name": "Radeon 780M",
+                    "ddr_bandwidth_gbps": 64.0
+                }
+            }"#,
+        )
+        .expect("explicit profile parses");
+        let mut explicit_cfg = CalcConfig::default();
+        let explicit_specs = explicit.apply(host, &mut explicit_cfg);
+        assert!(explicit_cfg.skip_host_ram_bandwidth_probe);
+        assert_eq!(
+            unified_ram_bandwidth_gbps(&explicit_specs, &explicit_cfg),
+            Some(64.0)
+        );
     }
 
     // ────────────────────────────────────────────────────────────────────
