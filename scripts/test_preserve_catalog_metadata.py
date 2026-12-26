@@ -852,6 +852,77 @@ def test_estimate_is_capped_by_the_size_the_name_declares():
         {"text_config": _QWEN38_27B_TEXT}) == 400_000_000
 
 
+_QWEN4_35B = {
+    "model_type": "qwen4_moe",
+    "text_config": {
+        "model_type": "qwen4_moe_text", "hidden_size": 2048, "num_hidden_layers": 40,
+        "vocab_size": 248320, "num_attention_heads": 16, "num_key_value_heads": 2,
+        "head_dim": 256, "num_experts": 256, "num_experts_per_tok": 8,
+        "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
+        "heads_per_ngram": 8, "ngram_size": 3, "ngram_vocab_size_base": 10_000_000,
+        "ple_embed_dim": 2048, "ple_layer_ids": [2],
+    },
+}
+
+
+def test_ngram_table_is_not_counted_as_parameters():
+    # #1482: the safetensors headers hold a 20,480,458,752 element table.
+    table = shm.ngram_table_params(_QWEN4_35B)
+    assert table == 20_480_000_000
+    full = 56_823_261_843
+    assert correct_packed_param_count("Qwen/Qwen4-35B-A3B", full, _QWEN4_35B) == full - table
+    # wolledotai/Qwen4-35B-A3B-TableFree keeps the config but not the table.
+    assert correct_packed_param_count(
+        "org/Qwen4-35B-A3B-TableFree", 36_343_000_000, _QWEN4_35B) == 36_343_000_000
+    # Packed experts next to a table stored whole (26.2B reported), and both
+    # packed: only the architecture says how large the model is.
+    estimate = estimate_params_from_arch(_QWEN4_35B)
+    for packed in (26_200_000_000, 7_100_000_000):
+        assert correct_packed_param_count(
+            "org/Qwen4-35B-A3B-4bit", packed, _QWEN4_35B) == estimate, packed
+    # A draft head keeps its own count.
+    assert correct_packed_param_count(
+        "org/Qwen4-35B-A3B-DFlash2", 395_158_784, _QWEN4_35B) == 395_158_784
+    # Configs without a usable table.
+    text = _QWEN4_35B["text_config"]
+    for unset in (None, 0, "2048", True):
+        assert shm.ngram_table_params({"text_config": {**text, "ple_embed_dim": unset}}) == 0
+    for cfg in (None, {}, {"text_config": None}, {"text_config": _QWEN38_27B_TEXT},
+                {**text, "ple_layer_ids": None}, {**text, "ple_layer_ids": []}):
+        assert shm.ngram_table_params(cfg) == 0
+
+
+def test_retained_entries_that_count_an_ngram_table_are_refetched():
+    stale = {"name": "org/Qwen4-35B-A3B-Tune", "format": "gguf", "hidden_size": 2048,
+             "architecture": "qwen4_moe", "parameters_raw": 56_823_261_843}
+    assert revalidation_priority(stale) == 2
+    fresh = {**stale, "parameters_raw": 36_343_261_843,
+             "weight_dtypes": {"BF16": 56_823_261_808, "I64": 35}}
+    # The lower count is a correction, and is not fetched again.
+    assert not revalidation_lost_parameters(stale, fresh)
+    assert revalidation_priority(fresh) is None
+    # A packed count is still rejected.
+    assert revalidation_lost_parameters(
+        stale, {"parameters_raw": 7_100_000_000, "weight_dtypes": {"U32": 7_100_000_000}})
+
+
+def test_mirror_check_compares_stored_counts():
+    model = {"name": "org/Qwen4-35B-A3B", "format": "gguf", "parameters_raw": 36_343_261_843,
+             "weight_dtypes": {"BF16": 56_823_261_808, "I64": 35}}
+    asked = []
+
+    def resolve(repo_id, source_params=None):
+        asked.append(source_params)
+        return [], [("mirror/x-GGUF", None)]
+
+    with patch.object(shm, "_load_gguf_cache", return_value={}), \
+            patch.object(shm, "_save_gguf_cache"), \
+            patch.object(shm, "_resolve_gguf_sources", side_effect=resolve), \
+            contextlib.redirect_stdout(io.StringIO()):
+        shm.enrich_gguf_sources([model, {"name": "org/plain", "parameters_raw": 7_000}])
+    assert asked == [56_823_261_843, 7_000], asked
+
+
 def test_name_declared_params():
     cases = {
         "Qwen/Qwen3-235B-A22B": 235e9,
@@ -1765,6 +1836,9 @@ if __name__ == "__main__":
         test_packed_count_is_rescued_by_the_architecture_estimate,
         test_hybrid_ssm_models_are_never_sized_by_the_estimator,
         test_estimate_is_capped_by_the_size_the_name_declares,
+        test_ngram_table_is_not_counted_as_parameters,
+        test_retained_entries_that_count_an_ngram_table_are_refetched,
+        test_mirror_check_compares_stored_counts,
         test_name_declared_params,
         test_revalidation_keeps_the_retained_entry_on_a_sharp_parameter_drop,
         test_revalidation_cooldown_stops_failures_holding_the_budget,
