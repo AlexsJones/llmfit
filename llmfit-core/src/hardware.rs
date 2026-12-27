@@ -293,17 +293,7 @@ impl SystemSpecs {
         // Windows WMI (catches GPUs not found by vendor-specific tools)
         let (wmi_gpus, windows_commit_limit_percent) = Self::detect_gpu_windows_info();
         let windows_adapters: Vec<String> = wmi_gpus.iter().map(|gpu| gpu.name.clone()).collect();
-        for wmi_gpu in wmi_gpus {
-            // Skip if we already found a GPU with the same name from a vendor tool
-            let dominated = gpus.iter().any(|existing| {
-                let existing_lower = existing.name.to_lowercase();
-                let wmi_lower = wmi_gpu.name.to_lowercase();
-                existing_lower.contains(&wmi_lower) || wmi_lower.contains(&existing_lower)
-            });
-            if !dominated {
-                gpus.push(wmi_gpu);
-            }
-        }
+        Self::add_windows_adapters(&mut gpus, wmi_gpus);
 
         // AMD unified memory APUs (e.g. Ryzen AI MAX series) share the full
         // system RAM between CPU and GPU, like Apple Silicon. Per-card probes
@@ -428,6 +418,33 @@ impl SystemSpecs {
         });
 
         gpus
+    }
+
+    /// Add the adapters of the Windows probe to what the vendor tools found.
+    ///
+    /// An adapter is skipped when a vendor tool already reported its name. The
+    /// adapters are not compared with each other that way: Windows lists one
+    /// row per card, so rows with the same name are identical cards and are
+    /// grouped with a `count`, like the NVIDIA and AMD paths do. A repeated
+    /// integrated GPU is not counted, since each would be given the one pool.
+    fn add_windows_adapters(gpus: &mut Vec<GpuInfo>, wmi_gpus: Vec<GpuInfo>) {
+        let vendor_count = gpus.len();
+        for wmi_gpu in wmi_gpus {
+            let (vendor_gpus, adapters) = gpus.split_at_mut(vendor_count);
+            let wmi_lower = wmi_gpu.name.to_lowercase();
+            let dominated = vendor_gpus.iter().any(|existing| {
+                let existing_lower = existing.name.to_lowercase();
+                existing_lower.contains(&wmi_lower) || wmi_lower.contains(&existing_lower)
+            });
+            if dominated {
+                continue;
+            }
+            match adapters.iter_mut().find(|gpu| gpu.name == wmi_gpu.name) {
+                Some(_) if Self::is_integrated_gpu_name(&wmi_gpu.name) => {}
+                Some(same_model) => same_model.count += 1,
+                None => gpus.push(wmi_gpu),
+            }
+        }
     }
 
     /// Pure half of the Ryzen AI MAX unified-memory override: mark the APU's
@@ -8997,16 +9014,7 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
         let windows_adapters: Vec<String> = wmi_gpus.iter().map(|gpu| gpu.name.clone()).collect();
 
         let mut gpus = vendor_gpus.to_vec();
-        for wmi_gpu in wmi_gpus {
-            let wmi_lower = wmi_gpu.name.to_lowercase();
-            let dominated = gpus.iter().any(|existing| {
-                let existing_lower = existing.name.to_lowercase();
-                existing_lower.contains(&wmi_lower) || wmi_lower.contains(&existing_lower)
-            });
-            if !dominated {
-                gpus.push(wmi_gpu);
-            }
-        }
+        SystemSpecs::add_windows_adapters(&mut gpus, wmi_gpus);
         SystemSpecs::apply_amd_unified_apu_override(&mut gpus, cpu_name, total_ram_gb);
         let gpus = SystemSpecs::merge_gpu_sources(gpus, SystemSpecs::parse_vulkan_gpus(vulkaninfo));
         let mut gpus = SystemSpecs::finish_detected_gpus(
@@ -9423,6 +9431,56 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
             assert!(!after.unified_memory, "{after:?}");
             assert_eq!(after.vram_gb, before.vram_gb);
         }
+    }
+
+    // Windows lists identical cards as rows with the same name. The adapter
+    // rows are from a rig with three R9 380s (NiceHashMiner-Archived#672).
+    #[test]
+    fn test_windows_identical_cards_are_counted() {
+        let wmi = "AMD Radeon (TM) R9 380 Series|4293918720\n\
+                   AMD Radeon (TM) R9 380 Series|4293918720\n\
+                   AMD Radeon (TM) R9 380 Series|4293918720\n";
+        let registry = "AMD Radeon (TM) R9 380 Series|4294967296\n";
+        let gpus = windows_gpus_from_doctor_text(wmi, registry, &[], 16.0);
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        assert_eq!(gpus[0].count, 3);
+        assert_eq!(gpus[0].vram_gb, Some(4.0));
+
+        // Cards that nvidia-smi already counted are not added again.
+        let mut nvidia = nvidia_smi_gpu("NVIDIA GeForce RTX 3090", 24.0);
+        nvidia.count = 2;
+        let wmi = "NVIDIA GeForce RTX 3090|4293918720\n\
+                   NVIDIA GeForce RTX 3090|4293918720\n";
+        let gpus = windows_gpus_from_doctor_text(wmi, "", &[nvidia], 64.0);
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        assert_eq!(gpus[0].count, 2);
+    }
+
+    // "RX 7900 XT" is part of the name "RX 7900 XTX", but they are two cards.
+    #[test]
+    fn test_windows_card_named_like_another_is_kept() {
+        let gpus = windows_gpus_from_doctor_text(
+            "AMD Radeon RX 7900 XTX|4293918720\nAMD Radeon RX 7900 XT|4293918720\n",
+            "AMD Radeon RX 7900 XTX|25753026560\nAMD Radeon RX 7900 XT|21458059264\n",
+            &[],
+            64.0,
+        );
+        let names: Vec<&str> = gpus.iter().map(|gpu| gpu.name.as_str()).collect();
+        assert_eq!(names, ["AMD Radeon RX 7900 XTX", "AMD Radeon RX 7900 XT"]);
+    }
+
+    // One integrated GPU listed twice must not double the shared pool.
+    #[test]
+    fn test_windows_repeated_integrated_adapter_is_counted_once() {
+        let gpus = windows_gpus_from_doctor_text(
+            "AMD Radeon(TM) Graphics|536870912\nAMD Radeon(TM) Graphics|536870912\n",
+            "",
+            &[],
+            32.0,
+        );
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        assert_eq!(gpus[0].count, 1);
+        assert_eq!(gpus[0].vram_gb, Some(16.0));
     }
 
     // Issue #840: legacy Intel HD / UHD Graphics is dropped on Windows. The
