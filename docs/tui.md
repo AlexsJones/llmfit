@@ -51,7 +51,7 @@ The search and filter bar uses compact labels in narrow terminals. When only sea
 
 ### Mouse navigation
 
-Click a model row to select it; double-click to open details. Use the mouse wheel or scrollbar to scroll without changing selection. Keyboard navigation brings the selected row back into view. Click a column header to sort; click again to reverse direction. Search/filter boxes, hotkey hints, checkbox options and editable fields also accept clicks. Clicking outside a filter popup dismisses it; clicking another filter box closes the current popup first, and a second click opens the new one.
+Click a model row to select it; double-click to open details. Use the mouse wheel or scrollbar to scroll without changing selection. Keyboard navigation brings the selected row back into view. Click a column header to sort; click again to reverse direction. Search/filter boxes, hotkey hints, checkbox options and editable fields also accept clicks. Click a different visible filter box (Providers, Use Case, or Caps) to switch lists in one click. Click the same box or the table outside the list to dismiss it without changing your selection. Footer shortcuts remain active.
 
 ### Vim-like modes
 

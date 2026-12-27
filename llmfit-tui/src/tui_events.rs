@@ -215,7 +215,7 @@ fn handle_mouse_at(app: &mut App, mouse: MouseEvent, terminal_area: Rect, now: I
     if let Some((popup, count, cursor)) =
         crate::tui_ui::selection_popup(app, app.input_mode, terminal_area)
     {
-        return handle_selection_popup_mouse(app, mouse, popup, count, cursor);
+        return handle_selection_popup_mouse(app, mouse, popup, count, cursor, layout[1]);
     }
     if !matches!(
         app.input_mode,
@@ -570,18 +570,26 @@ fn handle_selection_popup_mouse(
     popup: Rect,
     count: usize,
     cursor: usize,
+    filter_row: Rect,
 ) -> bool {
     let position = Position::new(mouse.column, mouse.row);
     let click = mouse.kind == MouseEventKind::Down(MouseButton::Left);
     if !popup.contains(position) {
-        // A filter popup is modal: a click on the backdrop dismisses it. The
-        // click only dismisses the popup; it does not also switch to whatever
-        // filter box is under the pointer. That remains a second click.
-        if click {
-            app.close_selection_popup();
-            return true;
+        if !click {
+            return false;
         }
-        return false;
+        let previous = app.input_mode;
+        app.close_selection_popup();
+        // Only switch lists. A backdrop click must not cycle a setting or sort the table.
+        if filter_row.contains(position) {
+            match crate::tui_ui::search_and_filter_layout(app, filter_row).key_at(position) {
+                Some('P') if previous != InputMode::ProviderPopup => app.open_provider_popup(),
+                Some('U') if previous != InputMode::UseCasePopup => app.open_use_case_popup(),
+                Some('C') if previous != InputMode::CapabilityPopup => app.open_capability_popup(),
+                _ => {}
+            }
+        }
+        return true;
     }
     if let Some(key) = wheel_key(mouse.kind) {
         handle_key(app, key);
@@ -2263,39 +2271,49 @@ mod tests {
     }
 
     #[test]
-    fn click_on_another_filter_box_only_closes_the_open_popup() {
-        let area = Rect::new(0, 0, 160, 24);
+    fn click_on_another_filter_box_switches_popups_in_one_step() {
+        let area = Rect::new(0, 0, 160, 40);
         let mut app = normal_mode_app();
-        app.input_mode = InputMode::ProviderPopup;
-        app.provider_search = "dep".to_string();
-        if let Some(first) = app.selected_providers.first_mut() {
-            *first = false;
+        app.providers = vec!["PUC".to_string(), "Other".to_string()];
+        app.selected_providers = vec![false, true];
+        app.open_provider_popup();
+        for key in ['P', 'U', 'C'] {
+            handle_key(&mut app, plain(key));
         }
+        assert_eq!(app.provider_search, "PUC");
         let before = app.selected_providers.clone();
         let filter_row = crate::tui_ui::app_layout(&app, area)[1];
         let filter_layout = crate::tui_ui::search_and_filter_layout(&app, filter_row);
-        let use_case = (filter_row.y..filter_row.bottom())
-            .flat_map(|row| {
-                (filter_row.x..filter_row.right()).map(move |column| Position::new(column, row))
-            })
-            .find(|&position| filter_layout.key_at(position) == Some('U'))
-            .expect("use case filter box should be visible");
-        let click = mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            use_case.x,
-            use_case.y,
-        );
-        let (popup, _, _) =
-            crate::tui_ui::selection_popup(&app, InputMode::ProviderPopup, area).expect("popup");
-        assert!(!popup.contains(Position::new(click.column, click.row)));
+        let click_box = |key| {
+            let target = (filter_row.y..filter_row.bottom())
+                .flat_map(|row| {
+                    (filter_row.x..filter_row.right()).map(move |column| Position::new(column, row))
+                })
+                .find(|&position| filter_layout.key_at(position) == Some(key))
+                .expect("filter box should be visible");
+            mouse(MouseEventKind::Down(MouseButton::Left), target.x, target.y)
+        };
 
-        assert!(handle_mouse(&mut app, click, area));
-        assert_eq!(app.input_mode, InputMode::Normal);
+        assert!(handle_mouse(&mut app, click_box('U'), area));
+        assert_eq!(app.input_mode, InputMode::UseCasePopup);
         assert_eq!(app.selected_providers, before);
         assert!(
             app.provider_search.is_empty(),
             "closing the provider popup clears its search"
         );
+
+        assert!(handle_mouse(&mut app, click_box('C'), area));
+        assert_eq!(app.input_mode, InputMode::CapabilityPopup);
+        assert!(handle_mouse(&mut app, click_box('P'), area));
+        assert_eq!(app.input_mode, InputMode::ProviderPopup);
+        assert!(handle_mouse(&mut app, click_box('P'), area));
+        assert_eq!(app.input_mode, InputMode::Normal);
+
+        app.open_provider_popup();
+        let fit = app.fit_filter;
+        assert!(handle_mouse(&mut app, click_box('f'), area));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.fit_filter, fit);
     }
 
     fn rendered_position(app: &mut App, area: Rect, label: &str) -> Position {
