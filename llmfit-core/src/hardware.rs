@@ -3065,9 +3065,17 @@ impl SystemSpecs {
             self.gpus[0].free_vram_gb = None;
             self.gpus[0].free_vram_per_card_gb.clear();
             self.gpu_vram_gb = Some(vram_gb);
-            // Update total VRAM: per-card VRAM * count.
-            let count = self.gpus[0].count;
-            self.total_gpu_vram_gb = Some(vram_gb * count as f64);
+            // Only the primary group changed. Other discrete cards still
+            // contribute capacity, while a unified host has one shared pool.
+            self.total_gpu_vram_gb = Some(if self.unified_memory {
+                vram_gb * self.unified_pool_gpus()
+            } else {
+                self.gpus
+                    .iter()
+                    .filter(|gpu| !gpu.unified_memory)
+                    .filter_map(|gpu| gpu.vram_gb.map(|gb| gb * gpu.count as f64))
+                    .sum()
+            });
             self.has_gpu = true;
         }
         // The detected GPU-available cap describes the real host, not the
@@ -6231,6 +6239,36 @@ GPU id = 1 (Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU))
         let specs = specs.with_gpu_memory_override(24.0);
         assert_eq!(specs.gpu_vram_gb, Some(24.0));
         assert_eq!(specs.total_gpu_vram_gb, Some(48.0));
+    }
+
+    #[test]
+    fn test_gpu_override_keeps_other_groups_in_the_fit_pool() {
+        let mut specs = make_specs_with_gpu();
+        specs.gpus[0].count = 2;
+        specs.gpus[0].free_vram_gb = Some(8.0);
+        specs.gpus.push(super::GpuInfo {
+            count: 2,
+            free_vram_gb: Some(3.0),
+            ..nvidia_smi_gpu("NVIDIA RTX 2060", 6.0)
+        });
+        specs.gpu_count = 4;
+        specs.total_gpu_vram_gb = Some(28.0);
+        specs.gpu_available_gb = Some(11.0);
+
+        let specs = specs.with_gpu_memory_override(12.0);
+        assert_eq!(specs.gpus[1].vram_gb, Some(6.0));
+        assert_eq!(specs.gpus[1].free_vram_gb, Some(3.0));
+        assert_eq!(specs.gpu_available_gb, None);
+        assert_eq!(specs.gpu_fit_pool_gb(), 36.0);
+    }
+
+    #[test]
+    fn test_gpu_override_counts_a_unified_profile_once() {
+        let specs = make_specs_with_gpu()
+            .with_profile_discrete_gpus(16.0, 2, None)
+            .with_profile_capacity(64.0, true)
+            .with_gpu_memory_override(32.0);
+        assert_eq!(specs.gpu_fit_pool_gb(), 32.0);
     }
 
     #[test]
