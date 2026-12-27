@@ -52,6 +52,9 @@ llmfit recommend --json --models 'Qwen/Qwen3-8B,meta-llama/Llama-3.1-8B'
 llmfit recommend --force-runtime llamacpp
 llmfit recommend --force-runtime llamacpp --use-case coding --limit 3
 
+# On Apple Silicon, filter to GGUF models estimated for llama.cpp
+llmfit recommend --runtime llamacpp
+
 # Plan required hardware for a specific model configuration
 llmfit plan "Qwen/Qwen3-4B-MLX-4bit" --context 8192
 llmfit plan "Qwen/Qwen3-4B-MLX-4bit" --context 8192 --quant mlx-4bit
@@ -91,7 +94,9 @@ Supported query params for `models`/`models/top`:
 - `limit` (or `n`): max number of rows returned
 - `perfect`: `true|false` (forces perfect-only when `true`)
 - `min_fit`: `perfect|good|marginal|too_tight`
-- `runtime`: `any|mlx|llamacpp|vllm|bitnetcpp`
+- `runtime`: `any|mlx|llamacpp|vllm|bitnetcpp`. On Apple Silicon, `llamacpp`
+  returns GGUF rows estimated for llama.cpp (llama.cpp quantization, memory and
+  throughput), not the MLX defaults
 - `use_case`: `general|coding|reasoning|chat|multimodal|embedding`
 - `provider`: provider text filter (substring)
 - `search`: free-text filter across name/provider/size/use-case

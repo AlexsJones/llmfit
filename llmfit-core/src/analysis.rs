@@ -221,13 +221,40 @@ pub fn analyze_with_optional_config(
     context_limit: Option<u32>,
     config: Option<&CalcConfig>,
 ) -> ModelFit {
-    match config {
-        Some(config) => {
+    analyze_with_optional_config_and_runtime(model, specs, context_limit, config, None)
+}
+
+/// Analyze one model with an optional forced runtime on top of an optional
+/// profile [`CalcConfig`].
+///
+/// The two `ModelFit` entry points cover one axis each; a server started
+/// under `--profile` needs both when a runtime filter pins the runtime, so
+/// neither the profile's estimator inputs nor the picked runtime are dropped
+/// (issue #1342, see also #969).
+pub fn analyze_with_optional_config_and_runtime(
+    model: &LlmModel,
+    specs: &SystemSpecs,
+    context_limit: Option<u32>,
+    config: Option<&CalcConfig>,
+    forced_runtime: Option<InferenceRuntime>,
+) -> ModelFit {
+    match (config, forced_runtime) {
+        (Some(config), Some(runtime)) => ModelFit::analyze_with_forced_runtime_and_config(
+            model,
+            specs,
+            context_limit,
+            runtime,
+            config.clone(),
+        ),
+        (Some(config), None) => {
             let mut config = config.clone();
             config.context_cap = context_limit.or(config.context_cap);
             ModelFit::analyze_with_config(model, specs, config)
         }
-        None => ModelFit::analyze_with_context_limit(model, specs, context_limit),
+        (None, Some(runtime)) => {
+            ModelFit::analyze_with_forced_runtime(model, specs, context_limit, Some(runtime))
+        }
+        (None, None) => ModelFit::analyze_with_context_limit(model, specs, context_limit),
     }
 }
 
@@ -235,8 +262,12 @@ pub fn analyze_with_optional_config(
 enum FitMode {
     /// Automatic runtime selection, optionally forced to one runtime.
     Runtime(Option<InferenceRuntime>),
-    /// Custom calculation parameters (e.g. from a hardware profile).
-    Config(Box<CalcConfig>),
+    /// Custom calculation parameters (e.g. from a hardware profile),
+    /// optionally with a forced runtime on top.
+    Config {
+        config: Box<CalcConfig>,
+        forced_runtime: Option<InferenceRuntime>,
+    },
 }
 
 /// Build a complete `Vec<ModelFit>` with installed markers populated.
@@ -273,12 +304,28 @@ pub fn build_model_fits_with_config(
     context_limit: Option<u32>,
     config: CalcConfig,
 ) -> Vec<ModelFit> {
+    build_model_fits_with_config_and_runtime(db, specs, installed, context_limit, config, None)
+}
+
+/// [`build_model_fits_with_config`] with a forced runtime, for a runtime
+/// filter on hardware whose automatic pick is a different runtime (#1342).
+pub fn build_model_fits_with_config_and_runtime(
+    db: &ModelDatabase,
+    specs: &SystemSpecs,
+    installed: &InstalledIndex,
+    context_limit: Option<u32>,
+    config: CalcConfig,
+    forced_runtime: Option<InferenceRuntime>,
+) -> Vec<ModelFit> {
     build_fits(
         db,
         specs,
         installed,
         context_limit,
-        FitMode::Config(Box::new(config)),
+        FitMode::Config {
+            config: Box::new(config),
+            forced_runtime,
+        },
     )
 }
 
@@ -295,9 +342,16 @@ fn build_fits(
                 FitMode::Runtime(forced_runtime) => {
                     ModelFit::analyze_with_forced_runtime(m, specs, context_limit, *forced_runtime)
                 }
-                FitMode::Config(config) => {
-                    analyze_with_optional_config(m, specs, context_limit, Some(config.as_ref()))
-                }
+                FitMode::Config {
+                    config,
+                    forced_runtime,
+                } => analyze_with_optional_config_and_runtime(
+                    m,
+                    specs,
+                    context_limit,
+                    Some(config.as_ref()),
+                    *forced_runtime,
+                ),
             };
             fit.installed = installed.is_installed(m);
             fit

@@ -1166,16 +1166,22 @@ fn filtered_fits(
     let use_case_filter = parse_use_case(query.use_case.as_deref())?;
 
     let context_limit = query.max_context.or(state.context_limit);
-    let forced_rt = parse_force_runtime(query.force_runtime.as_deref())?;
-    // Same restriction the CLI applies: `ModelFit` has no entry point that
-    // takes both a forced runtime and a `CalcConfig`, so a server started
-    // under `--profile` refuses `force_runtime` rather than dropping one of
-    // them (issue #969).
-    if state.calc_config.is_some() && forced_rt.is_some() {
+    let explicit_forced_rt = parse_force_runtime(query.force_runtime.as_deref())?;
+    // Same restriction the CLI applies: a server started under `--profile`
+    // keeps refusing an explicit `force_runtime` rather than dropping the
+    // profile (issue #969). The implicit runtime pin below is allowed to
+    // reach the same analysis together with the profile's `CalcConfig`.
+    if state.calc_config.is_some() && explicit_forced_rt.is_some() {
         return Err(ApiError::bad_request(
             "force_runtime is not supported while this server is running under --profile",
         ));
     }
+    // On Apple Silicon automatic selection is MLX, so a llama.cpp runtime
+    // filter would match nothing. Pin llama.cpp for that filter so its rows
+    // carry llama.cpp's own quantization, memory and throughput (#1342). An
+    // explicit force_runtime still wins.
+    let pinned_rt = llmfit_core::fit::runtime_for_filter(specs, runtime_filter.runtime());
+    let forced_rt = explicit_forced_rt.or(pinned_rt);
     let mut fits = analyze_sweep(state, specs, context_limit, forced_rt, cancel)
         .ok_or_else(|| ApiError::internal(CANCELLED))?;
 
@@ -1194,16 +1200,14 @@ fn filtered_fits(
         fits.retain(|f| fit_at_least(f.fit_level, min_fit));
     }
 
-    match runtime_filter {
-        RuntimeFilter::Any => {}
-        RuntimeFilter::Mlx => fits.retain(|f| f.runtime == InferenceRuntime::Mlx),
-        RuntimeFilter::Vllm => fits.retain(|f| f.runtime == InferenceRuntime::Vllm),
-        RuntimeFilter::LlamaCpp => {
-            fits.retain(|f| f.runtime == InferenceRuntime::LlamaCpp);
-        }
-        RuntimeFilter::BitNet => {
-            fits.retain(|f| f.runtime == InferenceRuntime::BitNet);
-        }
+    if let Some(rt) = runtime_filter.runtime() {
+        fits.retain(|f| f.runtime == rt);
+    }
+    // Only GGUF rows run on llama.cpp; the sweep's MLX rows never reach this
+    // filter, and safetensors entries that automatic selection labels MLX must
+    // not be relabelled into it either.
+    if pinned_rt.is_some() && explicit_forced_rt.is_none() {
+        fits.retain(|f| f.model.format == llmfit_core::models::ModelFormat::Gguf);
     }
 
     if let Some(use_case) = use_case_filter {
@@ -1236,15 +1240,13 @@ fn analyze_sweep(
     let mut fits: Vec<ModelFit> = llmfit_core::analysis::rankable_models(&state.models, specs)
         .take_while(|_| !cancel.is_cancelled())
         .map(|m| {
-            let mut fit = match state.calc_config.as_ref() {
-                Some(config) => llmfit_core::analysis::analyze_with_optional_config(
-                    m,
-                    specs,
-                    context_limit,
-                    Some(config),
-                ),
-                None => ModelFit::analyze_with_forced_runtime(m, specs, context_limit, forced_rt),
-            };
+            let mut fit = llmfit_core::analysis::analyze_with_optional_config_and_runtime(
+                m,
+                specs,
+                context_limit,
+                state.calc_config.as_ref(),
+                forced_rt,
+            );
             fit.installed = installed.is_installed(m);
             fit
         })
@@ -1325,6 +1327,19 @@ enum RuntimeFilter {
     LlamaCpp,
     Vllm,
     BitNet,
+}
+
+impl RuntimeFilter {
+    /// The runtime rows are filtered to; `Any` keeps every runtime.
+    fn runtime(self) -> Option<InferenceRuntime> {
+        match self {
+            RuntimeFilter::Any => None,
+            RuntimeFilter::Mlx => Some(InferenceRuntime::Mlx),
+            RuntimeFilter::LlamaCpp => Some(InferenceRuntime::LlamaCpp),
+            RuntimeFilter::Vllm => Some(InferenceRuntime::Vllm),
+            RuntimeFilter::BitNet => Some(InferenceRuntime::BitNet),
+        }
+    }
 }
 
 fn parse_sort(raw: Option<&str>) -> Result<SortColumn, ApiError> {
@@ -2315,6 +2330,169 @@ mod tests {
                 let levels = fit_levels(uri).await;
                 assert!(!levels.is_empty(), "GET {uri} returned no rows");
                 assert_eq!(count_too_tight(&levels), 0, "GET {uri}");
+            }
+        });
+    }
+
+    /// An M2 Max / 32 GB as reported in #1342, so Apple Silicon behavior can
+    /// be tested without a Mac.
+    fn apple_silicon_specs() -> SystemSpecs {
+        SystemSpecs {
+            total_ram_gb: 32.0,
+            available_ram_gb: 28.32,
+            total_cpu_cores: 12,
+            cpu_name: "Apple M2 Max".to_string(),
+            gpu_vram_gb: Some(32.0),
+            total_gpu_vram_gb: Some(32.0),
+            gpu_available_gb: Some(24.96),
+            gpu_name: Some("Apple M2 Max".to_string()),
+            unified_memory: true,
+            backend: GpuBackend::Metal,
+            ..unified_specs()
+        }
+    }
+
+    async fn models_json(specs: SystemSpecs, uri: &str) -> serde_json::Value {
+        let (status, value) = get_json(build_router(state_with(specs, None)), uri).await;
+        assert_eq!(status, StatusCode::OK, "GET {uri}: {value}");
+        value
+    }
+
+    /// On Apple Silicon the automatic runtime is MLX, which left
+    /// `runtime=llamacpp` with no rows at all (#1342). Option 1 is that the
+    /// filter returns the GGUF rows estimated for llama.cpp instead: llama.cpp
+    /// quant, memory and throughput in each row, with MLX-only rows absent.
+    #[test]
+    fn apple_silicon_llamacpp_filter_returns_llamacpp_estimates() {
+        run_async(async {
+            let specs = apple_silicon_specs();
+            let page = "limit=100000&min_fit=too_tight&include_too_tight=true";
+
+            let default = models_json(specs.clone(), &format!("/api/v1/models?{page}")).await;
+            let default_models = default["models"].as_array().expect("default models");
+            let target_name = "Qwen/Qwen3-8B";
+            let default_target = default_models
+                .iter()
+                .find(|m| m["name"] == target_name)
+                .unwrap_or_else(|| panic!("{target_name} missing from the Apple Silicon sweep"));
+            assert_eq!(default_target["format"], "gguf");
+            assert_eq!(
+                default_target["runtime"], "mlx",
+                "without a filter Apple Silicon still defaults to MLX: {default_target}"
+            );
+            assert!(
+                default_target["best_quant"]
+                    .as_str()
+                    .is_some_and(|q| q.starts_with("mlx-")),
+                "{default_target}"
+            );
+
+            let filtered = models_json(
+                specs.clone(),
+                &format!("/api/v1/models?runtime=llamacpp&{page}"),
+            )
+            .await;
+            let rows = filtered["models"].as_array().expect("filtered models");
+            assert!(
+                !rows.is_empty(),
+                "runtime=llamacpp returned no models on Apple Silicon (#1342)"
+            );
+            for row in rows {
+                assert_eq!(row["runtime"], "llamacpp", "{row}");
+                assert_eq!(row["runtime_label"], "llama.cpp", "{row}");
+                assert_eq!(
+                    row["format"], "gguf",
+                    "only GGUF rows can run on llama.cpp: {row}"
+                );
+                let quant = row["best_quant"].as_str().unwrap_or_default();
+                assert!(
+                    !quant.starts_with("mlx-"),
+                    "MLX quant under the llama.cpp filter: {row}"
+                );
+            }
+            assert!(
+                !rows
+                    .iter()
+                    .any(|m| m["name"] == "lmstudio-community/DeepSeek-R1-0528-Qwen3-8B-MLX-8bit"),
+                "MLX-only rows must not appear under the llama.cpp filter"
+            );
+
+            let target = rows
+                .iter()
+                .find(|m| m["name"] == target_name)
+                .unwrap_or_else(|| panic!("{target_name} missing from runtime=llamacpp"));
+            assert_ne!(target["best_quant"], default_target["best_quant"]);
+
+            // The llama.cpp filter returns exactly the estimates that asking
+            // for the runtime directly produces (force_runtime=llamacpp).
+            let forced = models_json(
+                specs.clone(),
+                &format!("/api/v1/models?force_runtime=llamacpp&{page}"),
+            )
+            .await;
+            let forced_target = forced["models"]
+                .as_array()
+                .expect("forced models")
+                .iter()
+                .find(|m| m["name"] == target_name)
+                .unwrap_or_else(|| panic!("{target_name} missing from force_runtime=llamacpp"));
+            assert_eq!(target["runtime"], forced_target["runtime"]);
+            assert_eq!(target["best_quant"], forced_target["best_quant"]);
+            assert_eq!(
+                target["memory_required_gb"],
+                forced_target["memory_required_gb"]
+            );
+            assert_eq!(target["estimated_tps"], forced_target["estimated_tps"]);
+
+            // MLX-only rows still carry their own runtime instead of being
+            // relabelled as llama.cpp.
+            let mlx = models_json(specs, &format!("/api/v1/models?runtime=mlx&{page}")).await;
+            let mlx_rows = mlx["models"].as_array().expect("mlx models");
+            assert!(!mlx_rows.is_empty());
+            assert!(
+                mlx_rows.iter().all(|m| m["runtime"] == "mlx"),
+                "runtime=mlx must stay MLX"
+            );
+        });
+    }
+
+    /// A profile-backed server on Apple Silicon still honors the llama.cpp
+    /// filter: llama.cpp estimates with the profile's bandwidth reaching them.
+    #[test]
+    fn apple_silicon_llamacpp_filter_keeps_profile_calc_config() {
+        run_async(async {
+            let config = CalcConfig {
+                gpu_bandwidth_gbps_override: Some(777.0),
+                ..CalcConfig::default()
+            };
+            let state = state_with(apple_silicon_specs(), Some(config));
+            let (status, value) = get_json(
+                build_router(state),
+                "/api/v1/models?runtime=llamacpp&limit=100000&min_fit=too_tight&include_too_tight=true",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{value}");
+            let rows = value["models"].as_array().expect("models");
+            assert!(
+                !rows.is_empty(),
+                "runtime=llamacpp returned no models under --profile"
+            );
+            let bandwidths: Vec<f64> = rows
+                .iter()
+                .filter_map(|m| m.pointer("/estimate_basis/gpu_bandwidth_gbps"))
+                .filter_map(serde_json::Value::as_f64)
+                .collect();
+            assert!(
+                !bandwidths.is_empty(),
+                "expected GPU-path llama.cpp rows: {value}"
+            );
+            assert!(
+                bandwidths.iter().all(|bw| *bw == 777.0),
+                "expected the profile bandwidth, got {bandwidths:?}"
+            );
+            for row in rows {
+                assert_eq!(row["runtime"], "llamacpp", "{row}");
+                assert_eq!(row["format"], "gguf", "{row}");
             }
         });
     }
