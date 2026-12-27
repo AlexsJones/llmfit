@@ -37,7 +37,7 @@
 
 use serde::Serialize;
 
-use crate::fit::{InferenceRuntime, ModelFit, RunMode, uses_llama_cpp_gguf};
+use crate::fit::{InferenceRuntime, ModelFit, RunMode, moe_memory_for_quant, uses_llama_cpp_gguf};
 use crate::hardware::SystemSpecs;
 use crate::models::{KvQuant, LlmModel};
 
@@ -220,7 +220,17 @@ pub fn estimate_fit_concurrency(
     } else {
         fit
     };
-    let (model, pool_gb) = (&fit.model, fit.memory_available_gb);
+    let model = &fit.model;
+    // A quant override can leave the active experts fitting in VRAM but the
+    // inactive experts too large for host RAM. No context can serve that split.
+    let pool_gb = if fit.run_mode == RunMode::MoeOffload
+        && moe_memory_for_quant(model, quant)
+            .is_some_and(|(_, inactive_gb)| inactive_gb > system.available_ram_gb)
+    {
+        0.0
+    } else {
+        fit.memory_available_gb
+    };
     if fit.run_mode == RunMode::Gpu && uses_llama_cpp_gguf(model, fit.runtime) {
         let full_gb = model.estimate_memory_gb(quant, 0);
         let weights_gb = crate::plan::gpu_path_memory_gb(model, quant, full_gb, system);
@@ -838,6 +848,39 @@ mod tests {
         // ...active-expert charge leaves budget for real sessions.
         assert!(off.kv_budget_gb > 0.0);
         assert!(off.ladder[0].max_sessions > 0);
+    }
+
+    #[test]
+    fn moe_offload_checks_host_ram_at_the_requested_quant() {
+        let mut model = moe_offload_model();
+        model.quantization = "Q8_0".to_string();
+        let inactive = model.moe_offloaded_ram_gb().unwrap();
+        let mut specs = test_specs(vec![test_gpu(8.0, 1, &[])], false);
+        let estimate = |specs: &SystemSpecs, quant: Option<&str>| {
+            let fit = ModelFit::analyze_with_context_limit(&model, specs, Some(4096));
+            assert_eq!(fit.run_mode, RunMode::MoeOffload);
+            estimate_fit_concurrency(
+                &fit,
+                specs,
+                quant.unwrap_or(&fit.best_quant),
+                KvQuant::Fp8,
+                &[512, 4096],
+                None,
+            )
+        };
+
+        // Active experts fit in VRAM either way. Only a smaller quant fits in RAM.
+        specs.available_ram_gb = inactive - 1.0;
+        assert_eq!(estimate(&specs, None).max_context_for(1), Some(4096));
+        let blocked = estimate(&specs, Some("Q8_0"));
+        assert!(blocked.ladder.iter().all(|slot| slot.max_sessions == 0));
+        assert_eq!(blocked.max_context_for(1), None);
+
+        // Inactive experts are shared by all sessions and do not consume VRAM.
+        specs.available_ram_gb = inactive;
+        let fits = estimate(&specs, Some("Q8_0"));
+        assert_eq!(fits.max_context_for(2), Some(4096));
+        assert_eq!(fits.weights_resident_gb, blocked.weights_resident_gb);
     }
 
     #[test]
