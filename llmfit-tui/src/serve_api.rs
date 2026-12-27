@@ -1897,6 +1897,27 @@ mod tests {
     }
 
     #[test]
+    fn concurrency_endpoint_keeps_other_cards_when_overriding_primary_vram() {
+        run_async(async {
+            let mut specs =
+                discrete_specs().with_profile_discrete_gpus(16.0, 1, Some("NVIDIA RTX 4080"));
+            let mut second = specs.gpus[0].clone();
+            second.name = "NVIDIA RTX 3070".into();
+            second.vram_gb = Some(8.0);
+            specs.gpus.push(second);
+            specs.gpu_count = 2;
+            specs.total_gpu_vram_gb = Some(24.0);
+            let router = build_router(state_with(specs, None));
+            let uri = "/api/v1/concurrency?model=Qwen/Qwen3-32B&quant=Q5_K_M&context=4096";
+            for (suffix, pool) in [("&vram_gb=16", 24.0), ("&vram_gb=24", 32.0), ("", 24.0)] {
+                let (status, value) = get_json(router.clone(), &format!("{uri}{suffix}")).await;
+                assert_eq!(status, StatusCode::OK, "{value}");
+                assert_eq!(value["estimate"]["pool_gb"], pool);
+            }
+        });
+    }
+
+    #[test]
     fn cluster_concurrency_sizes_pipeline_stages_separately() {
         run_async(async {
             // The model spans three stages. Its weights cannot fit on one card.
