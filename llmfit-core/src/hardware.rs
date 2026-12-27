@@ -3869,6 +3869,20 @@ fn is_mobile_gpu_name(lower: &str) -> bool {
     lower.contains("laptop") || lower.contains("mobile") || lower.contains("max-q")
 }
 
+/// Whether `lower` names the chip as a word of its own. Names this short are
+/// also the start of longer ones: a Quadro M4000 is not an Apple M4, and a T400
+/// is not a T4.
+fn names_chip(lower: &str, chip: &str) -> bool {
+    lower.match_indices(chip).any(|(start, _)| {
+        let before = lower[..start].chars().next_back();
+        let after = lower[start + chip.len()..].chars().next();
+        ![before, after]
+            .into_iter()
+            .flatten()
+            .any(char::is_alphanumeric)
+    })
+}
+
 /// Estimate GPU memory bandwidth in GB/s from the GPU model name.
 ///
 /// Token generation in LLM inference is memory-bandwidth-bound (each token
@@ -4056,7 +4070,7 @@ pub fn gpu_memory_bandwidth_gbps(name: &str) -> Option<f64> {
     if lower.contains("l40") {
         return Some(864.0);
     }
-    if lower.contains("l4") {
+    if names_chip(&lower, "l4") {
         return Some(300.0);
     }
     if lower.contains("a10g") {
@@ -4065,7 +4079,7 @@ pub fn gpu_memory_bandwidth_gbps(name: &str) -> Option<f64> {
     if lower.contains("a10") {
         return Some(600.0);
     }
-    if lower.contains("t4") {
+    if names_chip(&lower, "t4") || names_chip(&lower, "t4g") {
         return Some(320.0);
     }
     if lower.contains("v100 sxm") {
@@ -4170,61 +4184,61 @@ pub fn gpu_memory_bandwidth_gbps(name: &str) -> Option<f64> {
     }
 
     // ── Apple Silicon (unified memory bandwidth) ───────────────────
-    if lower.contains("m5 max") {
+    if names_chip(&lower, "m5 max") {
         return Some(614.0);
     }
-    if lower.contains("m5 pro") {
+    if names_chip(&lower, "m5 pro") {
         return Some(307.0);
     }
-    if lower.contains("m5") {
+    if names_chip(&lower, "m5") {
         return Some(153.6);
     }
-    if lower.contains("m4 ultra") {
+    if names_chip(&lower, "m4 ultra") {
         return Some(819.0);
     }
-    if lower.contains("m4 max") {
+    if names_chip(&lower, "m4 max") {
         return Some(546.0);
     }
-    if lower.contains("m4 pro") {
+    if names_chip(&lower, "m4 pro") {
         return Some(273.0);
     }
-    if lower.contains("m4") {
+    if names_chip(&lower, "m4") {
         return Some(120.0);
     }
-    if lower.contains("m3 ultra") {
+    if names_chip(&lower, "m3 ultra") {
         return Some(800.0);
     }
-    if lower.contains("m3 max") {
+    if names_chip(&lower, "m3 max") {
         return Some(400.0);
     }
-    if lower.contains("m3 pro") {
+    if names_chip(&lower, "m3 pro") {
         return Some(150.0);
     }
-    if lower.contains("m3") {
+    if names_chip(&lower, "m3") {
         return Some(100.0);
     }
-    if lower.contains("m2 ultra") {
+    if names_chip(&lower, "m2 ultra") {
         return Some(800.0);
     }
-    if lower.contains("m2 max") {
+    if names_chip(&lower, "m2 max") {
         return Some(400.0);
     }
-    if lower.contains("m2 pro") {
+    if names_chip(&lower, "m2 pro") {
         return Some(200.0);
     }
-    if lower.contains("m2") {
+    if names_chip(&lower, "m2") {
         return Some(100.0);
     }
-    if lower.contains("m1 ultra") {
+    if names_chip(&lower, "m1 ultra") {
         return Some(800.0);
     }
-    if lower.contains("m1 max") {
+    if names_chip(&lower, "m1 max") {
         return Some(400.0);
     }
-    if lower.contains("m1 pro") {
+    if names_chip(&lower, "m1 pro") {
         return Some(200.0);
     }
-    if lower.contains("m1") {
+    if names_chip(&lower, "m1") {
         return Some(68.0);
     }
 
@@ -7172,6 +7186,32 @@ deviceName         = Apple M1 Max (G13C C0)
         let name = "AMD Radeon 890M Graphics";
         assert_eq!(super::known_vram_from_name(name), None);
         assert_eq!(super::estimate_vram_from_name(name), 16.0);
+    }
+
+    #[test]
+    fn workstation_cards_are_not_read_as_a_shorter_chip_name() {
+        for name in [
+            "NVIDIA T400 4GB",
+            "Quadro M4000",
+            "Quadro M2000",
+            "Quadro M1200",
+            "AMD FirePro M4000",
+            "AMD Radeon R9 M390X",
+        ] {
+            assert_eq!(super::gpu_memory_bandwidth_gbps(name), None, "{name}");
+        }
+        for (name, gbps) in [
+            ("Tesla T4", 320.0),
+            ("Tesla-T4-SHARED", 320.0),
+            ("GRID T4-16Q", 320.0),
+            ("TU104GL [Tesla T4]", 320.0),
+            ("NVIDIA T4G", 320.0),
+            ("NVIDIA L4", 300.0),
+            ("Apple M4", 120.0),
+            ("Apple M4 Max (40 cores)", 546.0),
+        ] {
+            assert_eq!(super::gpu_memory_bandwidth_gbps(name), Some(gbps), "{name}");
+        }
     }
 
     // ── bandwidth: AMD RX 6000 series ────────────────────────────────
