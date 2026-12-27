@@ -2721,6 +2721,7 @@ name = "llmfit-core"
 version = "1.1.27"
 dependencies = [
  "base64 0.23.1",
+ "clap",
  "dirs",
  "http",
  "jsonschema",

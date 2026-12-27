@@ -255,7 +255,7 @@ pub fn display_model_detail(fit: &ModelFit) {
     let quants: &[&str] = if fit.best_quant.starts_with("mlx") {
         &["mlx-8bit", "mlx-4bit"]
     } else {
-        &["Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "Q3_K_M", "Q2_K"]
+        llmfit_core::models::QUANT_HIERARCHY
     };
     let breakdown: Vec<String> = quants
         .iter()

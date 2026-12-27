@@ -4200,21 +4200,27 @@ pub fn strip_gguf_quant_suffix(stem: &str) -> Option<String> {
     // variants instead left whole publishers unmatched — bartowski `_L` files
     // and Unsloth Dynamic `_XL`/`IQ4_NL` files never reached the catalog id,
     // so they read as neither installed nor served.
-    let quant_patterns = [
-        "-q8_0", "-q8_k", "-q6_k", "-q5_k", "-q4_k", "-q4_0", "-q3_k", "-q2_k", "-iq4_", "-iq3_",
-        "-iq2_", "-iq1_", "-f16", "-f32", "-bf16", ".q8_0", ".q6_k", ".q5_k", ".q4_k", ".q4_0",
-        ".q3_k", ".q2_k",
+    // Most publishers put a dash before the quant, mradermacher a dot.
+    let quants = [
+        "q8_0", "q8_k", "q6_k", "q5_k", "q4_k", "q4_0", "q3_k", "q2_k", "iq4_", "iq3_", "iq2_",
+        "iq1_", "f16", "f32", "bf16", "mxfp4",
     ];
-    for pat in &quant_patterns {
-        if let Some(pos) = stem.rfind(pat) {
-            let base = &stem[..pos];
-            // Unsloth "Dynamic" GGUFs embed a `-ud` marker between the model
-            // name and the quant (e.g. `qwen3.6-35b-a3b-ud-q4_k_m`). It is not
-            // part of the canonical model name, so strip it too — otherwise the
-            // stem never reduces to the catalog id and the file reads as neither
-            // installed nor served.
-            let base = base.strip_suffix("-ud").unwrap_or(base);
-            return Some(base.to_string());
+    for sep in ['-', '.'] {
+        for quant in &quants {
+            if let Some(pos) = stem.rfind(&format!("{sep}{quant}")) {
+                let base = &stem[..pos];
+                // Unsloth "Dynamic" GGUFs embed a `-ud` marker between the model
+                // name and the quant (e.g. `qwen3.6-35b-a3b-ud-q4_k_m`), and
+                // mradermacher's imatrix files a `.i1` one. Neither is part of
+                // the canonical model name, so strip it too — otherwise the
+                // stem never reduces to the catalog id and the file reads as
+                // neither installed nor served.
+                let base = base
+                    .strip_suffix("-ud")
+                    .or_else(|| base.strip_suffix(".i1"))
+                    .unwrap_or(base);
+                return Some(base.to_string());
+            }
         }
     }
     None
@@ -6899,6 +6905,34 @@ mod tests {
                 "failed to strip quant from {stem}"
             );
         }
+    }
+
+    #[test]
+    fn test_strip_gguf_quant_suffix_covers_publisher_file_names() {
+        // mradermacher, the publisher of most `gguf_sources` in the catalog,
+        // puts a dot before the quant, and `.i1-` in its imatrix repos.
+        // `-mxfp4` is the native gpt-oss file.
+        for stem in [
+            "mymodel.q4_k_s",
+            "mymodel.q8_0",
+            "mymodel.iq4_xs",
+            "mymodel.f16",
+            "mymodel.i1-q4_k_m",
+            "mymodel.i1-iq3_xxs",
+            "mymodel-mxfp4",
+        ] {
+            assert_eq!(
+                strip_gguf_quant_suffix(stem).as_deref(),
+                Some("mymodel"),
+                "failed to strip quant from {stem}"
+            );
+        }
+        assert!(tag_matches_model(
+            "Qwen3-4B-abliterated.i1-Q4_K_M.gguf",
+            "mlabonne/Qwen3-4B-abliterated"
+        ));
+        // A version that only looks like the start of a quant stays.
+        assert_eq!(strip_gguf_quant_suffix("mymodel-v1.1"), None);
     }
 
     #[test]

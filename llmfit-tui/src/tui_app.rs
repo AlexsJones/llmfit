@@ -627,7 +627,8 @@ fn bench_offer_worker(
             | BenchTarget::Ferrum { model, .. }
             | BenchTarget::Mlx { model, .. }
             | BenchTarget::LlamaCpp { model, .. }
-            | BenchTarget::LmStudio { model, .. } => model,
+            | BenchTarget::LmStudio { model, .. }
+            | BenchTarget::OpenAiCompat { model, .. } => model,
         };
         bench_target_matches(model, model_name)
     });
@@ -647,6 +648,7 @@ fn bench_offer_worker(
         BenchTarget::Mlx { url, model } => ("mlx", url, model),
         BenchTarget::LlamaCpp { url, model } => ("llamacpp", url, model),
         BenchTarget::LmStudio { url, model } => ("lmstudio", url, model),
+        BenchTarget::OpenAiCompat { url, model, .. } => (bench::OPENAI_COMPAT_PROVIDER, url, model),
     };
 
     // llama-server reports file paths as model ids — display just the stem.
@@ -3347,7 +3349,7 @@ impl App {
                 format!("community:{i}"),
                 "llmfit community",
                 &r.model,
-                &r.provider,
+                &r.label,
                 Some(r.avg_tps),
                 r.ttft_ms,
             ));
@@ -5224,6 +5226,26 @@ impl App {
 
     pub fn close_runtime_popup(&mut self) {
         self.input_mode = InputMode::Normal;
+    }
+
+    /// Close the active filter popup, if one is open.
+    ///
+    /// Used when a click lands outside the popup: like any modal dialog, the
+    /// popup should dismiss without changing the filter it edits. Keyboard
+    /// handling is unchanged, so `P`/`U`/`C` remain provider-search characters
+    /// while the provider popup is open.
+    pub fn close_selection_popup(&mut self) {
+        match self.input_mode {
+            InputMode::ProviderPopup => self.close_provider_popup(),
+            InputMode::UseCasePopup => self.close_use_case_popup(),
+            InputMode::CapabilityPopup => self.close_capability_popup(),
+            InputMode::QuantPopup => self.close_quant_popup(),
+            InputMode::RunModePopup => self.close_run_mode_popup(),
+            InputMode::ParamsBucketPopup => self.close_params_bucket_popup(),
+            InputMode::LicensePopup => self.close_license_popup(),
+            InputMode::RuntimePopup => self.close_runtime_popup(),
+            _ => {}
+        }
     }
 
     pub fn runtime_popup_up(&mut self) {
@@ -7430,7 +7452,7 @@ fn local_pinned_rows(
                     format!("local:{}:{i}", s.path.display()),
                     who,
                     r["model"].as_str().unwrap_or("?"),
-                    r["provider"].as_str().unwrap_or(""),
+                    &llmfit_core::bench::result_label(r),
                     r["avgTps"].as_f64(),
                     r["avgTtftMs"].as_f64(),
                 ));

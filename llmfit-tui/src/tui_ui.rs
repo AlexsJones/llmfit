@@ -3053,7 +3053,7 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
     let quants: &[&str] = if fit.best_quant.starts_with("mlx") {
         &["mlx-8bit", "mlx-4bit"]
     } else {
-        &["Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "Q3_K_M", "Q2_K"]
+        llmfit_core::models::QUANT_HIERARCHY
     };
     let mut disk_spans: Vec<Span> = vec![Span::styled(
         "  Disk/quant:  ",
@@ -5799,11 +5799,20 @@ fn draw_benchmarks(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColor
             remaining -= growth;
         }
     }
+    let engine = if compact { 8 } else { 12 };
+    let engine_label = if compact {
+        engine
+    } else {
+        engine_column_width(visible.iter().map(|&i| app.bench_entries[i].engine_name()))
+    };
     for (index, preferred) in [
         (0, 8),
-        (1, if compact { 8 } else { 12 }),
+        (1, engine),
         (2, if area.width >= 100 { 10 } else { 6 }),
         (8, if compact { 10 } else { 14 }),
+        // A declared engine's `name version` once the model has room.
+        (0, 28),
+        (1, engine_label),
     ] {
         let growth = (preferred - widths[index]).min(remaining);
         widths[index] += growth;
@@ -5907,6 +5916,14 @@ fn draw_benchmarks(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColor
     if app.bench_hw_picker_open {
         draw_bench_hw_picker(frame, app, tc);
     }
+}
+
+/// Preferred width of the leaderboard's Engine column: its longest label,
+/// between the usual 12 columns and 24, so a declared engine's `name version`
+/// label keeps its version visible.
+fn engine_column_width<'a>(labels: impl Iterator<Item = &'a str>) -> u16 {
+    let widest = labels.map(UnicodeWidthStr::width).max().unwrap_or(0);
+    widest.clamp(12, 24) as u16
 }
 
 fn draw_bench_hw_picker(frame: &mut Frame, app: &App, tc: &ThemeColors) {
@@ -8206,6 +8223,20 @@ mod tests {
             };
             assert_eq!(column.width, full, "column {i}");
         }
+    }
+
+    #[test]
+    fn engine_column_fits_declared_engine_labels() {
+        assert_eq!(engine_column_width(["ollama", "llama.cpp"].into_iter()), 12);
+        assert_eq!(engine_column_width(std::iter::empty()), 12);
+        assert_eq!(
+            engine_column_width(["vllm", "capy-flash 0.16.0"].into_iter()),
+            17
+        );
+        assert_eq!(
+            engine_column_width(["x".repeat(40).as_str()].into_iter()),
+            24
+        );
     }
 
     #[test]

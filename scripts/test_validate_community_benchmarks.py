@@ -140,6 +140,25 @@ def test_unknown_cluster_fields_are_schema_errors():
     assert_rejected(changed(edit), "schema violation at hardware/cluster")
 
 
+def test_declared_engine_needs_its_own_name():
+    def declare(name):
+        def edit(p):
+            p["results"][0]["provider"] = "openai_compat"
+            p["results"][0]["engine"] = {"name": name, "version": "1.0"}
+
+        return changed(edit)
+
+    assert problems_for(declare("capy-flash")) == []
+    # A provider's name, or another spelling `--provider` accepts for one.
+    assert_rejected(declare("vLLM"), "is a known provider")
+    assert_rejected(declare("LLaMA.cpp"), "is a known provider")
+
+    def no_engine(p):
+        p["results"][0]["provider"] = "openai_compat"
+
+    assert_rejected(changed(no_engine), "schema violation at results/0")
+
+
 if __name__ == "__main__":
     tests = [
         test_cluster_submission_is_valid,
@@ -147,6 +166,7 @@ if __name__ == "__main__":
         test_gpus_per_node_must_add_up,
         test_serving_layout_needs_a_cluster_and_enough_gpus,
         test_unknown_cluster_fields_are_schema_errors,
+        test_declared_engine_needs_its_own_name,
     ]
     for fn in tests:
         fn()

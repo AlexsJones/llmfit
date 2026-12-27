@@ -357,7 +357,8 @@ pub fn quality_generate(
         BenchTarget::VLlm { url, model }
         | BenchTarget::Ferrum { url, model }
         | BenchTarget::Mlx { url, model }
-        | BenchTarget::LlamaCpp { url, model } => (url, model, None),
+        | BenchTarget::LlamaCpp { url, model }
+        | BenchTarget::OpenAiCompat { url, model, .. } => (url, model, None),
         BenchTarget::LmStudio { url, model } => (url, model, crate::providers::lmstudio_api_key()),
     };
     let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));

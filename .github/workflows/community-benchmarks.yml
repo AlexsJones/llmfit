@@ -50,7 +50,6 @@ jobs:
   # the flagged files; flags never fail the check.
   review:
     name: Compare with earlier runs
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -62,6 +61,8 @@ jobs:
           # The merge commit and its base, to list the submissions this PR adds.
           fetch-depth: 2
 
+      # A cache saved by a pull request is visible only to that pull request,
+      # so the job also builds on main, where every pull request can restore it.
       - name: Cache cargo registry and build
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -73,9 +74,15 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-community-review-
 
+      - name: Build the review
+        run: cargo build --release -p llmfit-core --example review_community_benchmarks
+
+      # --no-renames: a renamed submission can have changed too, so list it as
+      # an added file.
       - name: Review added and changed submissions
+        if: github.event_name == 'pull_request'
         run: |
-          mapfile -t files < <(git diff --name-only --diff-filter=AM HEAD^1 HEAD -- 'llmfit-core/data/community/**/*.json' | grep -v '/schema\.json$' || true)
+          mapfile -t files < <(git diff --no-renames --name-only --diff-filter=AM HEAD^1 HEAD -- 'llmfit-core/data/community/**/*.json' | grep -v '/schema\.json$' || true)
           if [ "${#files[@]}" -eq 0 ]; then
             echo "No submissions added or changed."
             exit 0

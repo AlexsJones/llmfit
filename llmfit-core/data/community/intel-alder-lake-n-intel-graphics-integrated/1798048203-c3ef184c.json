@@ -1,0 +1,33 @@
+{
+  "hardware": {
+    "cpu": "Intel(R) N150",
+    "cpuCores": 4,
+    "gpuCount": 1,
+    "hardwareName": "Intel Alder Lake-N [Intel Graphics] (integrated)",
+    "hwClass": "UNIFIED",
+    "memTierGb": 8,
+    "os": "linux",
+    "ramGb": 7.26,
+    "unifiedMemory": true,
+    "vramGb": 7.26
+  },
+  "results": [
+    {
+      "avgOutputTokens": 203.33,
+      "avgTotalMs": 18114.94,
+      "avgTps": 12.6,
+      "avgTtftMs": 613.78,
+      "maxTps": 15.43,
+      "minTps": 10.01,
+      "model": "qwen2.5-coder:1.5b",
+      "numRuns": 3,
+      "provider": "ollama"
+    }
+  ],
+  "schemaVersion": 1,
+  "submittedAtUnix": 1798048203,
+  "tool": {
+    "name": "llmfit",
+    "version": "1.1.27"
+  }
+}
