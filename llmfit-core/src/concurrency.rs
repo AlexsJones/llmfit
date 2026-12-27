@@ -192,6 +192,34 @@ pub fn estimate_fit_concurrency(
     contexts: &[u32],
     context_cap: Option<u32>,
 ) -> ConcurrencyEstimate {
+    // With no cluster layout, memory_available_gb is the aggregate VRAM,
+    // which may require a split the model cannot use. A shorter context or
+    // smaller KV cache can still fit. Place just the requested weights once
+    // and let the ladder below charge each session against that layout.
+    let resident;
+    let fit = if system.cluster_mode
+        && fit.run_mode == RunMode::TensorParallel
+        && fit.tp_size.is_none()
+    {
+        let mut model = fit.model.clone();
+        quant.clone_into(&mut model.quantization);
+        resident = ModelFit::analyze_with_context_limit(&model, system, Some(0));
+        if resident.tp_size.is_none() {
+            // Even the weights have no serving pool.
+            return estimate_concurrency(
+                &model,
+                0.0,
+                quant,
+                kv,
+                contexts,
+                fit.run_mode,
+                context_cap,
+            );
+        }
+        &resident
+    } else {
+        fit
+    };
     let (model, pool_gb) = (&fit.model, fit.memory_available_gb);
     if fit.run_mode == RunMode::Gpu && uses_llama_cpp_gguf(model, fit.runtime) {
         let full_gb = model.estimate_memory_gb(quant, 0);
@@ -1298,6 +1326,63 @@ mod tests {
             cluster_node_count: 0,
             cluster_node_gpu_counts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn cluster_without_a_layout_cannot_count_a_refused_split() {
+        let model = calibrated_model(32_768);
+        let weights = model.estimate_memory_gb(&model.quantization, 0);
+        // Three GPUs have room, but 32 heads cannot split three ways. One
+        // node rules out a pipeline. Vary what the valid TP=2 can hold.
+        for (two_cards, expected) in [(weights - 0.5, 0), (weights + 0.75, 1)] {
+            let specs = SystemSpecs {
+                cluster_mode: true,
+                cluster_node_count: 1,
+                cluster_node_gpu_counts: vec![3],
+                ..test_specs(vec![test_gpu(two_cards / 2.0, 3, &[])], false)
+            };
+            let fit = ModelFit::analyze(&model, &specs);
+            assert!(fit.layout_refusal.is_some());
+            let est = estimate_fit_concurrency(
+                &fit,
+                &specs,
+                &fit.best_quant,
+                KvQuant::Fp16,
+                &[4096, 8192],
+                None,
+            );
+            assert_eq!(est.ladder[0].max_sessions, expected);
+            assert_eq!(est.ladder[1].max_sessions, 0);
+            assert_eq!(est.max_context_for(1), (expected == 1).then_some(4096));
+        }
+    }
+
+    #[test]
+    fn cluster_without_a_layout_still_charges_kv_replication() {
+        let mut model = calibrated_model(32_768);
+        model.num_key_value_heads = Some(1);
+        let weights = model.estimate_memory_gb(&model.quantization, 0);
+        // One KV head on four ranks costs 0.5 GiB at 8K and 0.25 at 4K.
+        let specs = SystemSpecs {
+            cluster_mode: true,
+            cluster_node_count: 1,
+            cluster_node_gpu_counts: vec![4],
+            ..test_specs(vec![test_gpu((weights + 0.375) / 4.0, 4, &[])], false)
+        };
+        let fit = ModelFit::analyze(&model, &specs);
+        assert!(fit.tp_size.is_none());
+        assert!(!fit.tp_layout_invalid);
+        let est = estimate_fit_concurrency(
+            &fit,
+            &specs,
+            &fit.best_quant,
+            KvQuant::Fp16,
+            &[4096, 8192],
+            None,
+        );
+        assert_eq!(est.ladder[0].per_session_kv_gb, 0.25);
+        assert_eq!(est.ladder[0].max_sessions, 1);
+        assert_eq!(est.max_context_for(1), Some(4096));
     }
 
     #[test]
