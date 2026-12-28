@@ -199,7 +199,8 @@ fn estimate_tps_with_gpu(
     // subcommand that has no runtime concept of its own.
     if path != PlanRunPath::CpuOnly
         && let Some(specs) = system
-        && crate::fit::resolve_gpu_bandwidth(specs, config).is_some()
+        && (crate::fit::resolve_gpu_bandwidth(specs, config).is_some()
+            || crate::fit::unified_ram_bandwidth_gbps(specs, config).is_some())
     {
         return crate::fit::estimate_tps(
             model,
