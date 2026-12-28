@@ -216,9 +216,8 @@ impl ClusterConfig {
     /// every GPU across all nodes, while RAM and CPU cores are cluster-wide
     /// totals. Fit and tokens/second estimates do not model interconnect
     /// overhead between nodes, so simulated multi-node throughput is
-    /// optimistic. Confirming the simulation popup without edits applies the
-    /// simulation availability model (90% of total RAM) rather than this
-    /// aggregation's default 85% reservation.
+    /// optimistic. Only a RAM override changes the available share from the
+    /// cluster default of 85% to 90% of the simulated total.
     pub fn to_system_specs(&self) -> SystemSpecs {
         let total_ram: f64 = self.total_ram_gb();
         let total_cores: usize = self.total_cpu_cores();
