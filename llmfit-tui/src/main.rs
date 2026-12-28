@@ -701,8 +701,9 @@ INSTANCES MODE (--instances):
   Counts separate instances instead, each with its own weights, runtime
   overhead and KV cache, for setups that run one process per user or tenant.
   One row per quantization llmfit considers for the model, or only --quant,
-  at --context (4k when omitted). On discrete GPUs instances pack per card,
-  against each card's free VRAM when every card reports it and its capacity
+  at --context. Without --context, use the agent workload when supplied,
+  otherwise 4k. On discrete GPUs instances pack per card, against each
+  card's free VRAM when every card reports it and its capacity
   otherwise; an instance that fits no single card falls back to the pooled
   VRAM and is flagged. In cluster mode each instance stays on one GPU, with
   no pooled fallback. Unified memory is one pool per machine; without a GPU,
@@ -5640,6 +5641,12 @@ fn main() {
                 users,
                 instances,
             } => {
+                // A workload describes the KV cache each instance needs. A
+                // plain --max-context is only a ceiling on the 4k default.
+                let context = match (context, instances, agent) {
+                    (None, true, Some(workload)) => Some(workload.context_tokens()),
+                    _ => context,
+                };
                 if let Err(err) = run_concurrency(
                     &model,
                     quant,

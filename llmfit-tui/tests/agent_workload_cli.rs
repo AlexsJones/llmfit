@@ -154,6 +154,42 @@ fn an_explicit_context_cap_above_a_window_gets_the_same_note() {
     assert!(flagged, "a short window goes unflagged under --max-context");
 }
 
+fn instances(args: &[&str]) -> Value {
+    let result = llmfit(&["concurrency", "Qwen/Qwen3-8B", "--instances"])
+        .args(args)
+        .assert()
+        .success();
+    let json: Value = serde_json::from_slice(&result.get_output().stdout).expect("instances JSON");
+    json["instances"].clone()
+}
+
+#[test]
+fn separate_instances_budget_each_kv_cache_for_the_agent_loop() {
+    let agent = instances(&["--agent-turns", "10", "--agent-turn-tokens", "2048"]);
+    let explicit = instances(&["--context", AGENT_CONTEXT]);
+    assert_eq!(agent["requested_context"], AGENT_CONTEXT_TOKENS);
+    assert_eq!(agent["effective_context"], AGENT_CONTEXT_TOKENS);
+    // Compare the memory cost and packing at every quant, independent of
+    // how many cards the host has or whether it uses unified memory.
+    assert_eq!(agent["rows"], explicit["rows"]);
+
+    // A plain ceiling must not raise the 4k default.
+    let capped = instances(&["--max-context", AGENT_CONTEXT]);
+    assert_eq!(capped["requested_context"], 4096);
+    assert_ne!(agent["rows"], capped["rows"]);
+}
+
+#[test]
+fn separate_instances_keep_an_explicit_request_under_the_agent_ceiling() {
+    let agent = ["--agent-turns", "10", "--agent-turn-tokens", "2048"];
+    for (request, effective) in [(8192, 8192), (32768, AGENT_CONTEXT_TOKENS)] {
+        let est = instances(&[&agent[..], &["--context", &request.to_string()]].concat());
+        assert_eq!(est["requested_context"], request);
+        assert_eq!(est["effective_context"], effective);
+        assert_eq!(est["clamped"], request > effective);
+    }
+}
+
 #[test]
 fn the_assumptions_are_named_on_stderr() {
     let stderr = stderr_of(&["fit", "--agent-turns", "10", "--agent-turn-tokens", "2048"]);
