@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "submittedAtUnix": 1798478505,
+  "tool": {
+    "name": "llmfit",
+    "version": "1.1.28"
+  },
+  "hardware": {
+    "hwClass": "DISCRETE_GPU",
+    "hardwareName": "AMD Radeon RX 7900 XT",
+    "memTierGb": 80,
+    "vramGb": 79.94,
+    "gpuCount": 4,
+    "unifiedMemory": false,
+    "cpu": "Intel(R) Core(TM) i9-10900X CPU @ 3.70GHz",
+    "cpuCores": 20,
+    "ramGb": 62.49,
+    "os": "linux",
+    "pcieLinks": [
+      {
+        "index": null,
+        "generation": null,
+        "width": 8,
+        "max_generation": null,
+        "max_width": 16
+      },
+      {
+        "index": null,
+        "generation": null,
+        "width": 16,
+        "max_generation": null,
+        "max_width": 16
+      },
+      {
+        "index": null,
+        "generation": null,
+        "width": 16,
+        "max_generation": null,
+        "max_width": 16
+      },
+      {
+        "index": null,
+        "generation": null,
+        "width": 4,
+        "max_generation": null,
+        "max_width": 16
+      }
+    ]
+  },
+  "results": [
+    {
+      "model": "Qwen3VL-4B-Instruct-Q8_0.gguf",
+      "provider": "llamacpp",
+      "numRuns": 3,
+      "avgTps": 89.14,
+      "minTps": 88.19,
+      "maxTps": 89.66,
+      "avgTtftMs": null,
+      "avgTotalMs": 3365.66,
+      "avgOutputTokens": 300.0
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf",
+      "provider": "llamacpp",
+      "numRuns": 3,
+      "avgTps": 47.97,
+      "minTps": 47.72,
+      "maxTps": 48.15,
+      "avgTtftMs": null,
+      "avgTotalMs": 6254.07,
+      "avgOutputTokens": 300.0
+    }
+  ]
+}
