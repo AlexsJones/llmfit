@@ -3608,6 +3608,12 @@ impl App {
             );
             return;
         }
+        if let Err(message) =
+            llmfit_core::plan::validate_kv_backend(self.cluster_plan_kv, specs.backend)
+        {
+            self.cluster_plan_error = Some(message.to_string());
+            return;
+        }
         // Same calls as `run_cluster_plan`: `--context` both caps the fit and
         // narrows the ladder to that one length.
         let contexts: Vec<u32> = match self.cluster_plan_context {
@@ -11474,6 +11480,32 @@ mod tests {
         // With it the page plans as `cluster plan --memory` does.
         app.cluster_plan_gpu_memory_gb = Some(179.0);
         app.recompute_cluster_plan();
+        assert_eq!(app.cluster_plan_error, None);
+        assert!(!app.cluster_plan_variants().is_empty());
+    }
+
+    #[test]
+    fn cluster_plan_rejects_turboquant_on_rocm_and_recovers() {
+        let mut app = test_app();
+        let mut cluster = cluster_without_vram();
+        cluster.nodes[0].gpu_name = "AMD MI210".to_string();
+        cluster.nodes[0].gpu_vram_gb = 64.0;
+        cluster.nodes[0].backend = Some(llmfit_core::hardware::GpuBackend::Rocm);
+        app.cluster_plan_config = Some(cluster);
+        app.cluster_plan_family = "Qwen3-8B".to_string();
+        app.cluster_plan_kv = llmfit_core::models::KvQuant::Q4_0;
+        app.recompute_cluster_plan();
+        assert!(!app.cluster_plan_variants().is_empty());
+
+        app.cluster_plan_cycle_kv();
+        assert!(app.cluster_plan_variants().is_empty());
+        assert!(
+            app.cluster_plan_error
+                .as_deref()
+                .is_some_and(|e| e.contains("CUDA"))
+        );
+
+        app.cluster_plan_cycle_kv();
         assert_eq!(app.cluster_plan_error, None);
         assert!(!app.cluster_plan_variants().is_empty());
     }

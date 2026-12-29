@@ -587,6 +587,17 @@ fn build_path_estimate(
     }
 }
 
+/// Plans and concurrency estimates use the backend as a proxy for vLLM
+/// support because their requests do not select a runtime.
+pub fn validate_kv_backend(kv: KvQuant, backend: GpuBackend) -> Result<(), &'static str> {
+    if kv == KvQuant::TurboQuant && backend != GpuBackend::Cuda {
+        return Err("TurboQuant KV cache is only supported on vLLM + CUDA. \
+             It is not in upstream vLLM yet (see 0xSero/turboquant). \
+             Use --kv-quant fp8 / q8_0 / q4_0 for llama.cpp backends.");
+    }
+    Ok(())
+}
+
 /// Build a plan using the default calculation config.
 ///
 /// Kept for API compatibility. Callers holding a user-tuned [`CalcConfig`] —
@@ -641,19 +652,7 @@ pub fn estimate_model_plan_with_config(
     });
 
     let kv_quant = request.kv_quant.unwrap_or_default();
-
-    // TurboQuant gating: only valid on vLLM + CUDA. We don't have an
-    // explicit "runtime" field on PlanRequest yet, so use the system
-    // backend as a proxy. The CLI passes through `force_runtime`
-    // separately on `recommend`/`fit` but `plan` is single-model so we
-    // gate on backend == Cuda. If the user really wants to model TQ on
-    // a non-CUDA box for planning purposes they can override --memory.
-    if kv_quant == KvQuant::TurboQuant && system.backend != GpuBackend::Cuda {
-        return Err("TurboQuant KV cache is only supported on vLLM + CUDA. \
-             It is not in upstream vLLM yet (see 0xSero/turboquant). \
-             Use --kv-quant fp8 / q8_0 / q4_0 for llama.cpp backends."
-            .to_string());
-    }
+    validate_kv_backend(kv_quant, system.backend)?;
 
     let context = request.context;
     let mut run_paths = vec![
@@ -829,10 +828,7 @@ fn compute_kv_alternatives(
                 0.0
             };
 
-            let supported = match kv {
-                KvQuant::TurboQuant => system.backend == GpuBackend::Cuda,
-                _ => true,
-            };
+            let supported = validate_kv_backend(kv, system.backend).is_ok();
 
             let note = match kv {
                 KvQuant::TurboQuant => {

@@ -1079,6 +1079,7 @@ async fn concurrency_estimate(
         .find(|m| m.name.eq_ignore_ascii_case(&query.model))
         .ok_or_else(|| ApiError::bad_request(format!("model '{}' not found", query.model)))?;
     let specs = effective_specs(&state.specs, &query.hardware_overrides())?;
+    llmfit_core::plan::validate_kv_backend(kv, specs.backend).map_err(ApiError::bad_request)?;
 
     let fit = llmfit_core::analysis::analyze_with_optional_config(
         model,
@@ -1955,6 +1956,22 @@ mod tests {
             assert_eq!(value["estimate"]["pool_gb"], 48.0);
             assert_eq!(value["estimate"]["ladder"][0]["max_sessions"], 8);
             assert_eq!(value["max_context_for_target"], 4096);
+        });
+    }
+
+    #[test]
+    fn concurrency_endpoint_checks_turboquant_against_the_backend() {
+        run_async(async {
+            let uri = "/api/v1/concurrency?model=Qwen/Qwen3-8B&kv_quant=tq";
+            let (status, value) =
+                get_json(build_router(state_with(unified_specs(), None)), uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+            assert!(value["error"].as_str().unwrap().contains("CUDA"));
+
+            let (status, value) =
+                get_json(build_router(state_with(discrete_specs(), None)), uri).await;
+            assert_eq!(status, StatusCode::OK, "{value}");
+            assert_eq!(value["estimate"]["kv_quant"], "tq");
         });
     }
 
