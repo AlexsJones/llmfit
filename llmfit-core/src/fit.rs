@@ -2096,10 +2096,13 @@ fn moe_offload_path<'m>(
     } else {
         quant_hierarchy_for(model, runtime)
     };
+    // The verdict rates the active experts against VRAM, so a quant above its
+    // ceiling would be Too Tight where a smaller one still runs.
+    let vram_budget = quant_budget(system_vram);
 
     for &quant in hierarchy {
         if let Some((moe_vram, offloaded_gb)) = moe_memory_for_quant(model, quant)
-            && moe_vram <= system_vram
+            && moe_vram <= vram_budget
             && offloaded_gb <= system.available_ram_gb
         {
             notes.push(format!(
@@ -2126,7 +2129,7 @@ fn moe_offload_path<'m>(
     if runtime == InferenceRuntime::Mlx {
         for &quant in models::QUANT_HIERARCHY {
             if let Some((moe_vram, offloaded_gb)) = moe_memory_for_quant(model, quant)
-                && moe_vram <= system_vram
+                && moe_vram <= vram_budget
                 && offloaded_gb <= system.available_ram_gb
             {
                 notes.push(format!(
@@ -4631,6 +4634,43 @@ mod tests {
             "offloaded {offloaded:.1} GB exceeds {:.1} GB of RAM",
             system.available_ram_gb
         );
+    }
+
+    #[test]
+    fn moe_offload_picks_a_quant_the_verdict_accepts() {
+        // Shaped like the Mixtral-8x7B fine-tunes in the catalog: 46.7B total,
+        // 13.4B active. Q4_K_M keeps 7.98 GB of experts in VRAM, 99.8% of an
+        // 8 GB card, so these were Too Tight there while a 6 GB card ran them
+        // at Q2_K.
+        let mut model = test_model("46.7B", 26.1, Some(23.9));
+        model.is_moe = true;
+        model.num_experts = Some(8);
+        model.active_experts = Some(2);
+        model.parameters_raw = Some(46_702_809_088);
+        model.active_parameters = Some(13_427_057_612);
+
+        let fit = ModelFit::analyze(
+            &model,
+            &test_system_with_gpu(64.0, 8.0, "NVIDIA GeForce RTX 4060"),
+        );
+        assert_eq!(fit.run_mode, RunMode::MoeOffload);
+        assert_eq!(fit.best_quant, "IQ4_XS");
+        assert_eq!(fit.fit_level, FitLevel::Marginal);
+
+        // Offloading experts never ends in a Too Tight, whatever the card.
+        for tenths in 40..=240 {
+            let vram = f64::from(tenths) / 10.0;
+            let fit = ModelFit::analyze(
+                &model,
+                &test_system_with_gpu(64.0, vram, "NVIDIA GeForce RTX 4060"),
+            );
+            assert!(
+                fit.run_mode != RunMode::MoeOffload || fit.fit_level != FitLevel::TooTight,
+                "{vram} GB: {} needs {:.2} GB",
+                fit.best_quant,
+                fit.memory_required_gb
+            );
+        }
     }
 
     #[test]
