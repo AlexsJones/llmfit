@@ -20,9 +20,10 @@ const HF_API: &str = "https://huggingface.co/api/models";
 /// cached entries must be fetched again to pick up a metadata fix (5: MoE
 /// fields for GGUF-only repos, #1325; `llmfit update` skips cached names.
 /// 6: parameter counts rounded instead of truncated, so sizes such as
-/// "4.1B" are no longer cached as 4,099,999,999 and labelled "4B").
+/// "4.1B" are no longer cached as 4,099,999,999 and labelled "4B".
+/// 7: `custom_code` and `dataset:` tags no longer make a model a coding one).
 /// A cache written by an older version will be discarded and re-fetched.
-const CACHE_VERSION: u32 = 6;
+const CACHE_VERSION: u32 = 7;
 
 const ACCEPTED_PIPELINES: &[&str] = &[
     "text-generation",
@@ -345,12 +346,19 @@ fn extract_model_params(
 
 // ── Use-case inference ────────────────────────────────────────────────────────
 
+/// Tags that contain one of the words `infer_use_case` looks for but don't say
+/// what the model is for: `custom_code` means that the repo ships its own
+/// Python files, and `dataset:` names what the model was trained on.
+fn is_use_case_tag(tag: &str) -> bool {
+    tag != "custom_code" && !tag.starts_with("dataset:")
+}
+
 fn infer_use_case(model_id: &str, tags: &[String]) -> String {
-    let lower = format!(
-        "{} {}",
-        model_id.to_lowercase(),
-        tags.join(" ").to_lowercase()
-    );
+    let mut lower = model_id.to_lowercase();
+    for tag in tags.iter().filter(|tag| is_use_case_tag(tag)) {
+        lower.push(' ');
+        lower.push_str(&tag.to_lowercase());
+    }
     if lower.contains("text-to-speech") {
         "Text-to-speech".to_string()
     } else if lower.contains("embed") || lower.contains("bge") || lower.contains("-e5-") {
@@ -1363,6 +1371,36 @@ mod tests {
     fn test_infer_use_case_coding() {
         let uc = infer_use_case("deepseek-ai/DeepSeek-Coder-6.7B", &[]);
         assert!(uc.to_lowercase().contains("code"), "got: {}", uc);
+    }
+
+    #[test]
+    fn test_infer_use_case_ignores_tags_that_name_no_use() {
+        let infer = |id: &str, tags: &[&str]| {
+            infer_use_case(id, &tags.iter().map(|t| t.to_string()).collect::<Vec<_>>())
+        };
+        // Tags of these repos on Hugging Face, shortened.
+        assert_eq!(
+            infer(
+                "deepseek-ai/DeepSeek-R1",
+                &["deepseek_v3", "custom_code", "license:mit"]
+            ),
+            "Reasoning & chain-of-thought"
+        );
+        assert_eq!(
+            infer(
+                "openbmb/MiniCPM5-2B",
+                &["conversational", "dataset:openbmb/UltraData-Code"]
+            ),
+            "General text generation"
+        );
+        // Tags that do name the use still count.
+        for tag in ["code", "base_model:Qwen/Qwen2.5-Coder-14B"] {
+            assert_eq!(
+                infer("org/model-14b", &["custom_code", tag]),
+                "Code generation",
+                "{tag}"
+            );
+        }
     }
 
     #[test]
