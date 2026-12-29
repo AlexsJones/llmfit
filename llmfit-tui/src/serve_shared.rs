@@ -97,6 +97,10 @@ pub fn fit_to_json(fit: &ModelFit) -> serde_json::Value {
     value["tp_size"] = serde_json::json!(fit.tp_size);
     value["pp_size"] = serde_json::json!(fit.pp_size);
     value["layout_refusal"] = serde_json::json!(fit.layout_refusal);
+    // Absent outside cluster mode, so a single-machine fit does not grow a key.
+    if let Some(engine) = fit.cluster_engine {
+        value["cluster_engine"] = serde_json::json!(engine);
+    }
 
     // Inserted separately rather than folded into the json! call above: that
     // macro hits rustc's default recursion limit once the object grows this
@@ -472,6 +476,7 @@ mod tests {
             estimate_confidence: EstimateConfidence::Estimated,
             prefill_tps: None,
             ttft_ms: None,
+            cluster_engine: None,
         }
     }
 
@@ -526,6 +531,7 @@ mod tests {
         assert!(json["tp_size"].is_null());
         assert!(json["pp_size"].is_null());
         assert!(json["layout_refusal"].is_null());
+        assert!(json.get("cluster_engine").is_none());
 
         let mut fit = mock_fit("test/model-7b", "Q4_K_M");
         fit.tp_size = Some(2);

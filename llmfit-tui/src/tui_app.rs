@@ -7753,6 +7753,7 @@ mod tests {
             estimate_confidence: llmfit_core::EstimateConfidence::Estimated,
             prefill_tps: None,
             ttft_ms: None,
+            cluster_engine: None,
         }
     }
 

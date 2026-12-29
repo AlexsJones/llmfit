@@ -162,6 +162,39 @@ impl InferenceRuntime {
     }
 }
 
+/// Serving engine a cluster layout is planned for.
+///
+/// vLLM is the default. SGLang's distributed layer is adapted from vLLM's, so
+/// both engines use the same tensor-parallel head rule and the same even
+/// pipeline split. The engine names the plan. Layouts only one of them runs
+/// (SGLang expert parallelism, data-parallel attention, a prefill/decode
+/// split) are not modelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClusterEngine {
+    #[default]
+    Vllm,
+    Sglang,
+}
+
+impl ClusterEngine {
+    pub fn label(self) -> &'static str {
+        match self {
+            ClusterEngine::Vllm => "vLLM",
+            ClusterEngine::Sglang => "SGLang",
+        }
+    }
+
+    /// `vllm` or `sglang`, case-insensitive. Anything else is `None`.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "vllm" => Some(Self::Vllm),
+            "sglang" => Some(Self::Sglang),
+            _ => None,
+        }
+    }
+}
+
 /// Column to sort model fits by in the TUI/UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortColumn {
@@ -824,6 +857,10 @@ pub struct ModelFit {
     /// `prefill_tps`.
     #[serde(default)]
     pub ttft_ms: Option<f64>,
+    /// Cluster mode: the engine this layout is planned for. `None` outside
+    /// cluster mode, so a single-machine fit does not grow a field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_engine: Option<ClusterEngine>,
 }
 
 impl ModelFit {
@@ -856,7 +893,31 @@ impl ModelFit {
         system: &SystemSpecs,
         context_limit: Option<u32>,
     ) -> Self {
-        Self::analyze_inner(model, system, context_limit, None, None, None)
+        Self::analyze_inner(
+            model,
+            system,
+            context_limit,
+            None,
+            None,
+            None,
+            ClusterEngine::Vllm,
+        )
+    }
+
+    /// Analyze a cluster layout for `engine`.
+    ///
+    /// Outside cluster mode the engine is ignored: it names a cluster plan,
+    /// not a single-machine runtime. SGLang uses the tensor-parallel and
+    /// pipeline rules it inherited from vLLM, so the split and the memory
+    /// figures match a vLLM plan; the notes and [`ModelFit::cluster_engine`]
+    /// are what change.
+    pub fn analyze_for_engine(
+        model: &LlmModel,
+        system: &SystemSpecs,
+        context_limit: Option<u32>,
+        engine: ClusterEngine,
+    ) -> Self {
+        Self::analyze_inner(model, system, context_limit, None, None, None, engine)
     }
 
     /// Analyze with an optional runtime override. When `force_runtime` is
@@ -870,7 +931,34 @@ impl ModelFit {
         context_limit: Option<u32>,
         force_runtime: Option<InferenceRuntime>,
     ) -> Self {
-        Self::analyze_inner(model, system, context_limit, force_runtime, None, None)
+        Self::analyze_with_forced_runtime_for_engine(
+            model,
+            system,
+            context_limit,
+            force_runtime,
+            ClusterEngine::Vllm,
+        )
+    }
+
+    /// [`analyze_with_forced_runtime`] for `engine`. Outside cluster mode the
+    /// engine is ignored. A forced runtime other than vLLM is still ignored in
+    /// cluster mode; the note names `engine`.
+    pub fn analyze_with_forced_runtime_for_engine(
+        model: &LlmModel,
+        system: &SystemSpecs,
+        context_limit: Option<u32>,
+        force_runtime: Option<InferenceRuntime>,
+        engine: ClusterEngine,
+    ) -> Self {
+        Self::analyze_inner(
+            model,
+            system,
+            context_limit,
+            force_runtime,
+            None,
+            None,
+            engine,
+        )
     }
 
     /// Analyze with a custom calculation configuration.
@@ -880,7 +968,15 @@ impl ModelFit {
     pub fn analyze_with_config(model: &LlmModel, system: &SystemSpecs, config: CalcConfig) -> Self {
         // Merge config context_cap with a default if not set
         let context_limit = config.context_cap;
-        Self::analyze_inner(model, system, context_limit, None, Some(config), None)
+        Self::analyze_inner(
+            model,
+            system,
+            context_limit,
+            None,
+            Some(config),
+            None,
+            ClusterEngine::Vllm,
+        )
     }
 
     /// Analyze with both a runtime override and a custom calculation
@@ -906,6 +1002,7 @@ impl ModelFit {
             Some(force_runtime),
             Some(config),
             None,
+            ClusterEngine::Vllm,
         )
     }
 
@@ -922,6 +1019,19 @@ impl ModelFit {
         tp: u32,
         pp: u32,
     ) -> Self {
+        Self::analyze_for_pipeline_engine(model, system, context_limit, tp, pp, ClusterEngine::Vllm)
+    }
+
+    /// [`analyze_for_pipeline`] for `engine`. The split rules are the ones
+    /// SGLang inherited from vLLM, so only the name of the plan changes.
+    pub fn analyze_for_pipeline_engine(
+        model: &LlmModel,
+        system: &SystemSpecs,
+        context_limit: Option<u32>,
+        tp: u32,
+        pp: u32,
+        engine: ClusterEngine,
+    ) -> Self {
         Self::analyze_inner(
             model,
             system,
@@ -929,6 +1039,7 @@ impl ModelFit {
             Some(InferenceRuntime::Vllm),
             None,
             Some((tp, pp)),
+            engine,
         )
     }
 
@@ -940,6 +1051,7 @@ impl ModelFit {
         config: Option<CalcConfig>,
         // Cluster mode: size this pipeline layout (TP, PP) and nothing else.
         pipeline_pin: Option<(u32, u32)>,
+        engine: ClusterEngine,
     ) -> Self {
         let config = config.unwrap_or_default();
         let mut notes = Vec::new();
@@ -1022,6 +1134,7 @@ impl ModelFit {
                 estimate_confidence: EstimateConfidence::Unsupported,
                 prefill_tps: None,
                 ttft_ms: None,
+                cluster_engine: system.cluster_mode.then_some(engine),
             };
         }
 
@@ -1057,13 +1170,15 @@ impl ModelFit {
                     );
                     None
                 }
-                // Cluster mode plans vLLM tensor parallelism across every
-                // GPU, so another runtime's memory and quant choices would
-                // describe a layout that runtime cannot run.
+                // Cluster mode plans the selected engine's tensor parallelism
+                // across every GPU. Both engines share vLLM's memory and quant
+                // model, so another runtime's choices would describe a layout
+                // that engine cannot run.
                 Some(rt) if system.cluster_mode && rt != InferenceRuntime::Vllm => {
                     notes.push(format!(
-                        "Ignoring force_runtime={}: cluster mode plans vLLM tensor parallelism",
-                        rt.label()
+                        "Ignoring force_runtime={}: cluster mode plans {} tensor parallelism",
+                        rt.label(),
+                        engine.label()
                     ));
                     None
                 }
@@ -1258,7 +1373,8 @@ impl ModelFit {
                         // One GPU holds the whole model: no sharding, so it
                         // is a plain GPU run, without the TP speed factor.
                         notes.push(format!(
-                            "Cluster: runs on a single GPU via vLLM (no tensor parallelism), 1 of {} GPU{}{}",
+                            "Cluster: runs on a single GPU via {} (no tensor parallelism), 1 of {} GPU{}{}",
+                            engine.label(),
                             gpus,
                             plural(gpus),
                             why_fewer
@@ -1266,8 +1382,11 @@ impl ModelFit {
                         (RunMode::Gpu, best_mem, tp_pool)
                     } else {
                         notes.push(format!(
-                            "Cluster: tensor-parallel via vLLM (TP={}), one shard per GPU {}{}",
-                            tp, span, why_fewer
+                            "Cluster: tensor-parallel via {} (TP={}), one shard per GPU {}{}",
+                            engine.label(),
+                            tp,
+                            span,
+                            why_fewer
                         ));
                         if extra_kv > 0.0 {
                             notes.push(format!(
@@ -1305,7 +1424,8 @@ impl ModelFit {
                     };
                     let used = tp * pp;
                     notes.push(format!(
-                        "Cluster: pipeline-parallel via vLLM (TP={}, PP={}), one stage per node, {} GPU{} on {} nodes{}",
+                        "Cluster: pipeline-parallel via {} (TP={}, PP={}), one stage per node, {} GPU{} on {} nodes{}",
+                        engine.label(),
                         tp,
                         pp,
                         used,
@@ -1366,12 +1486,14 @@ impl ModelFit {
                 // the only option, and it cannot be checked.
                 (None, None, TpLayout::Unverified) => {
                     notes.push(format!(
-                        "TP={} layout unverified: attention-head counts unknown for this model, so vLLM may refuse this split",
-                        gpus
+                        "TP={} layout unverified: attention-head counts unknown for this model, so {} may refuse this split",
+                        gpus,
+                        engine.label()
                     ));
                     if let Some((_, best_mem)) = choose_full() {
                         notes.push(format!(
-                            "Cluster: tensor-parallel via vLLM (TP={}), one shard per GPU across {} GPU{} on {} node{}",
+                            "Cluster: tensor-parallel via {} (TP={}), one shard per GPU across {} GPU{} on {} node{}",
+                            engine.label(),
                             gpus,
                             gpus,
                             plural(gpus),
@@ -1864,6 +1986,7 @@ impl ModelFit {
             estimate_confidence,
             prefill_tps,
             ttft_ms,
+            cluster_engine: system.cluster_mode.then_some(engine),
         }
     }
 
@@ -3821,6 +3944,54 @@ mod tests {
             fit.notes
         );
         assert!(!fit.notes.iter().any(|n| n.contains("TP=2")));
+    }
+
+    #[test]
+    fn cluster_engine_names_the_plan_without_changing_the_split() {
+        // 48 heads and 6 KV heads split 3 ways, so both engines take TP=3.
+        // SGLang inherited that rule from vLLM: the name changes, the split
+        // and the memory figures do not.
+        let mut model = test_model("7B", 16.0, Some(8.0));
+        model.num_attention_heads = Some(48);
+        model.num_key_value_heads = Some(6);
+        let system = cluster_system(3, 3, 80.0);
+        let vllm = ModelFit::analyze(&model, &system);
+        let sglang = ModelFit::analyze_for_engine(&model, &system, None, ClusterEngine::Sglang);
+        assert_eq!(vllm.cluster_engine, Some(ClusterEngine::Vllm));
+        assert_eq!(sglang.cluster_engine, Some(ClusterEngine::Sglang));
+        assert_eq!(vllm.tp_size, sglang.tp_size);
+        assert_eq!(vllm.pp_size, sglang.pp_size);
+        assert_eq!(vllm.tp_size, Some(3));
+        assert_eq!(vllm.run_mode, sglang.run_mode);
+        assert_eq!(vllm.memory_required_gb, sglang.memory_required_gb);
+        assert!(
+            vllm.notes.iter().any(|n| n.contains("via vLLM (TP=3)")),
+            "notes: {:?}",
+            vllm.notes
+        );
+        assert!(
+            sglang.notes.iter().any(|n| n.contains("via SGLang (TP=3)")),
+            "notes: {:?}",
+            sglang.notes
+        );
+        assert!(!sglang.notes.iter().any(|n| n.contains("via vLLM")));
+
+        // A single machine is not a cluster plan, whatever engine was asked for.
+        let local = ModelFit::analyze_for_engine(
+            &model,
+            &test_system(32.0, true, Some(24.0)),
+            None,
+            ClusterEngine::Sglang,
+        );
+        assert_eq!(local.cluster_engine, None);
+        assert!(!local.notes.iter().any(|n| n.contains("SGLang")));
+    }
+
+    #[test]
+    fn cluster_engine_parse_accepts_the_two_names() {
+        assert_eq!(ClusterEngine::parse("vllm"), Some(ClusterEngine::Vllm));
+        assert_eq!(ClusterEngine::parse("SGLang"), Some(ClusterEngine::Sglang));
+        assert_eq!(ClusterEngine::parse("tensorrt"), None);
     }
 
     #[test]

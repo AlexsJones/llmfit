@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use llmfit_core::bench;
 use llmfit_core::cluster::ClusterConfig;
-use llmfit_core::fit::{CalcConfig, ModelFit, SortColumn};
+use llmfit_core::fit::{CalcConfig, ClusterEngine, ModelFit, SortColumn};
 use llmfit_core::hardware::SystemSpecs;
 use llmfit_core::hwprofile::HardwareProfile;
 use llmfit_core::models::{ModelDatabase, matches_provider_filter};
@@ -339,6 +339,21 @@ struct Cli {
     /// Suppresses the "cluster config detected" hint message.
     #[arg(long, global = true, conflicts_with = "cluster")]
     no_cluster: bool,
+
+    /// Engine a cluster fit is planned for (`vllm` or `sglang`).
+    ///
+    /// vLLM is the default. SGLang uses the tensor-parallel and pipeline rules
+    /// it inherited from vLLM, so the split and the memory figures do not
+    /// change; the notes name the engine. Use with `--cluster` on fit, info,
+    /// recommend, diff, concurrency or storage, or with `cluster plan` and
+    /// `cluster place`.
+    #[arg(long, global = true, value_name = "ENGINE", value_parser = parse_cluster_engine)]
+    engine: Option<ClusterEngine>,
+}
+
+fn parse_cluster_engine(s: &str) -> Result<ClusterEngine, String> {
+    ClusterEngine::parse(s)
+        .ok_or_else(|| format!("unknown engine '{s}'. Valid options: vllm, sglang"))
 }
 
 #[derive(Subcommand)]
@@ -2298,6 +2313,7 @@ fn run_fit(
     overrides: &HardwareOverrides,
     context_limit: Option<u32>,
     concurrency: bool,
+    engine: ClusterEngine,
 ) {
     let (specs, config) = detect_specs_and_config(overrides);
     let db = ModelDatabase::new();
@@ -2319,9 +2335,14 @@ fn run_fit(
             context_limit,
             config,
         ),
-        None => {
-            llmfit_core::analysis::build_model_fits(&db, &specs, &installed, context_limit, None)
-        }
+        None => llmfit_core::analysis::build_model_fits_for_engine(
+            &db,
+            &specs,
+            &installed,
+            context_limit,
+            None,
+            engine,
+        ),
     };
 
     if show_incompatible {
@@ -2537,6 +2558,7 @@ fn run_diff(
     json: bool,
     overrides: &HardwareOverrides,
     context_limit: Option<u32>,
+    engine: ClusterEngine,
 ) {
     if limit < 2 {
         eprintln!("Error: --limit must be at least 2 for diff");
@@ -2554,12 +2576,16 @@ fn run_diff(
     let mut fits: Vec<ModelFit> =
         llmfit_core::analysis::rankable_models(db.get_all_models(), &specs)
             .map(|m| {
-                llmfit_core::analysis::analyze_with_optional_config(
-                    m,
-                    &specs,
-                    context_limit,
-                    config.as_ref(),
-                )
+                if specs.cluster_mode {
+                    ModelFit::analyze_for_engine(m, &specs, context_limit, engine)
+                } else {
+                    llmfit_core::analysis::analyze_with_optional_config(
+                        m,
+                        &specs,
+                        context_limit,
+                        config.as_ref(),
+                    )
+                }
             })
             .collect();
 
@@ -2824,6 +2850,7 @@ fn run_recommend(
     family: Option<String>,
     overrides: &HardwareOverrides,
     context_limit: Option<u32>,
+    engine: ClusterEngine,
 ) {
     let (specs, config) = detect_specs_and_config(overrides);
     let db = ModelDatabase::new();
@@ -2890,6 +2917,7 @@ fn run_recommend(
             &specs,
             &db,
             context_limit,
+            engine,
         );
         return;
     }
@@ -2954,12 +2982,13 @@ fn run_recommend(
                 config,
             ),
         },
-        None => llmfit_core::analysis::build_model_fits(
+        None => llmfit_core::analysis::build_model_fits_for_engine(
             &db,
             &specs,
             &installed,
             context_limit,
             effective_forced_rt,
+            engine,
         ),
     };
 
@@ -3094,8 +3123,9 @@ fn run_recommend(
     }
 }
 
-/// `recommend --family`: rank one model family's variants for vLLM serving
-/// on `specs`, highest served precision first.
+/// `recommend --family`: rank one model family's variants for `engine` on
+/// `specs`, highest served precision first. Without `--cluster` the engine
+/// is vLLM, so the text stays as it was.
 #[allow(clippy::too_many_arguments)]
 fn run_recommend_family(
     family: &str,
@@ -3110,6 +3140,7 @@ fn run_recommend_family(
     specs: &SystemSpecs,
     db: &ModelDatabase,
     context_limit: Option<u32>,
+    engine: ClusterEngine,
 ) {
     let fail = |kind: &str, message: &str| -> ! {
         if json && !csv {
@@ -3134,7 +3165,10 @@ fn run_recommend_family(
     {
         fail(
             "family_needs_vllm_hardware",
-            "--family ranks variants for vLLM serving, which needs NVIDIA (CUDA) or AMD (ROCm) GPUs; use it with --cluster, or on a machine with such a GPU",
+            &format!(
+                "--family ranks variants for {} serving, which needs NVIDIA (CUDA) or AMD (ROCm) GPUs; use it with --cluster, or on a machine with such a GPU",
+                engine.label()
+            ),
         );
     }
     if !matches!(runtime_filter.to_lowercase().as_str(), "any" | "vllm") {
@@ -3162,12 +3196,13 @@ fn run_recommend_family(
         ),
     };
 
-    let mut ranking = llmfit_core::family::rank_family(
+    let mut ranking = llmfit_core::family::rank_family_for_engine(
         db.get_all_models(),
         family,
         specs,
         context_limit,
         min_level,
+        engine,
     );
     if !ranking.ambiguous.is_empty() {
         fail(
@@ -3198,9 +3233,10 @@ fn run_recommend_family(
     // What the ranking covered, on stderr so stdout stays one document.
     let fitting = ranking.fits.len();
     eprintln!(
-        "Family {}: {} vLLM-servable variant{} in the catalog, {} fit{}{}",
+        "Family {}: {} {}-servable variant{} in the catalog, {} fit{}{}",
         family.trim(),
         ranking.analysed,
+        engine.label(),
         if ranking.analysed == 1 { "" } else { "s" },
         fitting,
         if fitting == 1 { "s" } else { "" },
@@ -3212,7 +3248,7 @@ fn run_recommend_family(
     for reason in llmfit_core::family::SkipReason::ALL {
         let n = ranking.skipped.iter().filter(|(_, r)| *r == reason).count();
         if n > 0 {
-            eprintln!("  left out {}: {}", n, reason.label());
+            eprintln!("  left out {}: {}", n, reason.label_for(engine));
         }
     }
 
@@ -3709,6 +3745,7 @@ fn run_storage(
     csv: bool,
     overrides: &HardwareOverrides,
     context_limit: Option<u32>,
+    engine: ClusterEngine,
 ) -> Result<(), String> {
     if csv {
         return Err("storage supports text or --json output; --csv is not supported".to_string());
@@ -3743,9 +3780,14 @@ fn run_storage(
             context_limit,
             config,
         ),
-        None => {
-            llmfit_core::analysis::build_model_fits(&db, &specs, &installed, context_limit, None)
-        }
+        None => llmfit_core::analysis::build_model_fits_for_engine(
+            &db,
+            &specs,
+            &installed,
+            context_limit,
+            None,
+            engine,
+        ),
     };
     if let Some(search) = search {
         let names: std::collections::HashSet<&str> = db
@@ -3856,6 +3898,7 @@ fn run_concurrency(
     codes: bool,
     overrides: &HardwareOverrides,
     context_limit: Option<u32>,
+    engine: ClusterEngine,
 ) -> Result<(), String> {
     if let Some(q) = quant.as_deref()
         && !llmfit_core::models::quant_is_recognized(q)
@@ -3878,7 +3921,11 @@ fn run_concurrency(
         None => llmfit_core::models::KvQuant::Fp16,
     };
 
-    let fit = ModelFit::analyze_with_context_limit(model, &specs, context_limit);
+    let fit = if specs.cluster_mode {
+        ModelFit::analyze_for_engine(model, &specs, context_limit, engine)
+    } else {
+        ModelFit::analyze_with_context_limit(model, &specs, context_limit)
+    };
     if instances {
         return run_instances(&fit, &specs, quant, kv, context, json, context_limit);
     }
@@ -5331,6 +5378,42 @@ fn json_misuse(cli: &Cli) -> Option<&'static str> {
     }
 }
 
+/// `--engine` names the engine a cluster fit is planned for. It does nothing
+/// on a single-machine fit, on a command that does not analyze, or in the TUI,
+/// so those are an error rather than a silent ignore. `--tui` is refused too:
+/// it does not get the exception `--csv` and `--json` have.
+fn engine_applies(cli: &Cli) -> bool {
+    if opens_tui(cli) {
+        return false;
+    }
+    match &cli.command {
+        Some(Commands::Cluster { action }) => matches!(
+            action,
+            cluster_cli::ClusterAction::Plan { .. } | cluster_cli::ClusterAction::Place { .. }
+        ),
+        Some(
+            Commands::Fit { .. }
+            | Commands::Info { .. }
+            | Commands::Recommend { .. }
+            | Commands::Diff { .. }
+            | Commands::Concurrency { .. }
+            | Commands::Storage(..),
+        ) => cli.cluster,
+        None => cli.cluster && (cli.cli || cli.json || cli.csv),
+        _ => false,
+    }
+}
+
+fn engine_misuse(cli: &Cli) -> Option<&'static str> {
+    if cli.engine.is_some() && !engine_applies(cli) {
+        Some(
+            "--engine names the engine a cluster fit is planned for. Use it with --cluster on fit, info, recommend, diff, concurrency or storage, or with cluster plan and cluster place",
+        )
+    } else {
+        None
+    }
+}
+
 fn main() {
     let matches = Cli::command().get_matches();
     let bare_bench = bench_is_bare(&matches);
@@ -5363,6 +5446,14 @@ fn main() {
             .error(clap::error::ErrorKind::ArgumentConflict, message)
             .exit();
     }
+    if let Some(message) = engine_misuse(&cli) {
+        <Cli as clap::CommandFactory>::command()
+            .error(clap::error::ErrorKind::ArgumentConflict, message)
+            .exit();
+    }
+    // Absent and explicit `--engine vllm` are the same plan. Resolved once,
+    // after the refusal, so a command that does not analyze never sees it.
+    let engine = cli.engine.unwrap_or(ClusterEngine::Vllm);
     let prints_only = match &cli.command {
         Some(command) => is_readonly_subcommand(command),
         // With no subcommand, --cli, --json and --csv print the fit table.
@@ -5544,6 +5635,7 @@ fn main() {
                     &overrides,
                     context_limit,
                     concurrency,
+                    engine,
                 );
             }
 
@@ -5598,12 +5690,16 @@ fn main() {
                     }
                 };
 
-                let mut fit = llmfit_core::analysis::analyze_with_optional_config(
-                    &models[idx],
-                    &specs,
-                    context_limit,
-                    config.as_ref(),
-                );
+                let mut fit = if specs.cluster_mode {
+                    ModelFit::analyze_for_engine(&models[idx], &specs, context_limit, engine)
+                } else {
+                    llmfit_core::analysis::analyze_with_optional_config(
+                        &models[idx],
+                        &specs,
+                        context_limit,
+                        config.as_ref(),
+                    )
+                };
                 // Your own runs, then community runs, then presets, as the
                 // fit table reports them.
                 let measured = llmfit_core::analysis::measured_for_fit(&fit, &specs);
@@ -5632,6 +5728,7 @@ fn main() {
                     cli.json,
                     &overrides,
                     context_limit,
+                    engine,
                 );
             }
 
@@ -5660,6 +5757,7 @@ fn main() {
                     cli.codes,
                     &overrides,
                     context_limit,
+                    engine,
                 ) {
                     if cli.json {
                         display::display_json_error(command_error_kind("concurrency", &err), &err);
@@ -5697,6 +5795,7 @@ fn main() {
                     cli.csv,
                     &overrides,
                     context_limit,
+                    engine,
                 ) {
                     if cli.json {
                         display::display_json_error("storage", &err);
@@ -5736,6 +5835,7 @@ fn main() {
                     family,
                     &overrides,
                     context_limit,
+                    engine,
                 );
             }
 
@@ -5916,7 +6016,7 @@ fn main() {
             }
 
             Commands::Cluster { action } => {
-                cluster_cli::run(action, cli.json, &overrides, context_limit)
+                cluster_cli::run(action, cli.json, &overrides, context_limit, engine)
             }
         }
         return;
@@ -5938,6 +6038,7 @@ fn main() {
             &overrides,
             context_limit,
             cli.concurrency,
+            engine,
         );
         return;
     }
@@ -6438,6 +6539,56 @@ mod tests {
         assert_eq!(out.gpu_vram_gb, Some(80.0));
     }
 
+    /// `--engine` names a cluster plan. An unknown name is a clap error.
+    /// A known name on a command that does not plan a cluster fit, including
+    /// `--tui`, is refused rather than ignored.
+    #[test]
+    fn engine_flag_names_a_cluster_plan_and_is_refused_elsewhere() {
+        use clap::Parser;
+        let expected = "--engine names the engine a cluster fit is planned for. Use it with --cluster on fit, info, recommend, diff, concurrency or storage, or with cluster plan and cluster place";
+
+        assert!(
+            Cli::try_parse_from(["llmfit", "--engine", "no-such", "info", "m"]).is_err(),
+            "an unknown engine is a clap error"
+        );
+
+        let bare = Cli::try_parse_from(["llmfit", "--engine", "SGLang", "info", "m"]).unwrap();
+        assert_eq!(bare.engine, Some(ClusterEngine::Sglang));
+        assert_eq!(engine_misuse(&bare), Some(expected));
+
+        let tui = Cli::try_parse_from(["llmfit", "--tui", "--engine", "sglang"]).unwrap();
+        assert_eq!(engine_misuse(&tui), Some(expected));
+        let tui_fit =
+            Cli::try_parse_from(["llmfit", "--tui", "--cluster", "--engine", "sglang", "fit"])
+                .unwrap();
+        assert_eq!(
+            engine_misuse(&tui_fit),
+            Some(expected),
+            "--tui is refused, not ignored the way --csv is"
+        );
+
+        let info = Cli::try_parse_from(["llmfit", "--cluster", "--engine", "sglang", "info", "m"])
+            .unwrap();
+        assert_eq!(engine_misuse(&info), None);
+        let plan =
+            Cli::try_parse_from(["llmfit", "cluster", "plan", "--engine", "sglang", "GLM-5.3"])
+                .unwrap();
+        assert_eq!(engine_misuse(&plan), None);
+        let place = Cli::try_parse_from([
+            "llmfit", "--engine", "sglang", "cluster", "place", "-w", "GLM-5.3",
+        ])
+        .unwrap();
+        assert_eq!(engine_misuse(&place), None);
+
+        let status =
+            Cli::try_parse_from(["llmfit", "--engine", "sglang", "cluster", "status"]).unwrap();
+        assert_eq!(engine_misuse(&status), Some(expected));
+        let system =
+            Cli::try_parse_from(["llmfit", "--cluster", "--engine", "vllm", "system"]).unwrap();
+        assert_eq!(system.engine, Some(ClusterEngine::Vllm));
+        assert_eq!(engine_misuse(&system), Some(expected));
+    }
+
     /// A hardware profile is a whole single machine; combining it with
     /// aggregate cluster specs yields a hybrid that exists nowhere.
     #[test]
@@ -6591,6 +6742,7 @@ mod tests {
             estimate_confidence: llmfit_core::fit::EstimateConfidence::Estimated,
             prefill_tps: None,
             ttft_ms: None,
+            cluster_engine: None,
         }
     }
 

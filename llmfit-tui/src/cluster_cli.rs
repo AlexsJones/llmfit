@@ -303,6 +303,7 @@ pub(crate) fn run(
     json: bool,
     overrides: &crate::HardwareOverrides,
     context_limit: Option<u32>,
+    engine: llmfit_core::ClusterEngine,
 ) {
     match action {
         ClusterAction::Init {
@@ -427,6 +428,7 @@ pub(crate) fn run(
             json,
             overrides,
             context_limit,
+            engine,
         ),
         ClusterAction::Place {
             workload,
@@ -443,6 +445,7 @@ pub(crate) fn run(
             json,
             overrides,
             context_limit,
+            engine,
         ),
         ClusterAction::Status => match ClusterConfig::load() {
             Ok(Some(cluster)) if json => println!(
@@ -662,6 +665,7 @@ fn load_planning_cluster(
     json: bool,
     nodes: Option<&str>,
     overrides: &crate::HardwareOverrides,
+    engine: llmfit_core::ClusterEngine,
 ) -> (ClusterConfig, llmfit_core::hardware::SystemSpecs) {
     let cluster = match ClusterConfig::load() {
         Ok(Some(cluster)) => cluster,
@@ -767,7 +771,10 @@ fn load_planning_cluster(
         fail(
             json,
             "family_needs_vllm_hardware",
-            "cluster plan ranks variants for vLLM serving, which needs a saved cluster with NVIDIA (CUDA) or AMD (ROCm) GPU nodes",
+            &format!(
+                "cluster plan ranks variants for {} serving, which needs a saved cluster with NVIDIA (CUDA) or AMD (ROCm) GPU nodes",
+                engine.label()
+            ),
         );
     }
     (sub_cluster, specs)
@@ -853,6 +860,7 @@ fn run_cluster_plan(
     json: bool,
     overrides: &crate::HardwareOverrides,
     context_limit: Option<u32>,
+    engine: llmfit_core::ClusterEngine,
 ) {
     let layout = layout.request(json);
     if csv && layout.is_some() {
@@ -870,7 +878,7 @@ fn run_cluster_plan(
             "--users cannot be combined with --csv; use the table or --json",
         );
     }
-    let (sub_cluster, specs) = load_planning_cluster(json, nodes.as_deref(), overrides);
+    let (sub_cluster, specs) = load_planning_cluster(json, nodes.as_deref(), overrides, engine);
 
     let precision_pin = precision.as_deref().map(|p| parse_precision_pin(p, json));
     let kv = parse_kv_quant(kv_quant, json);
@@ -891,7 +899,7 @@ fn run_cluster_plan(
     };
     if let Some(request) = layout {
         refuse_duplicate_hostnames(json, &sub_cluster);
-        let plan = llmfit_core::family::plan_family_layout(
+        let plan = llmfit_core::family::plan_family_layout_for_engine(
             db.get_all_models(),
             family,
             &sub_cluster,
@@ -902,6 +910,7 @@ fn run_cluster_plan(
             &contexts,
             kv,
             request,
+            engine,
         );
         refuse_unresolved_family(
             json,
@@ -919,10 +928,11 @@ fn run_cluster_plan(
             users,
             limit,
             json,
+            engine,
         );
         return;
     }
-    let plan = llmfit_core::family::plan_family(
+    let plan = llmfit_core::family::plan_family_for_engine(
         db.get_all_models(),
         family,
         &specs,
@@ -931,6 +941,7 @@ fn run_cluster_plan(
         precision_pin,
         &contexts,
         kv,
+        engine,
     );
     refuse_unresolved_family(
         json,
@@ -942,9 +953,10 @@ fn run_cluster_plan(
 
     let fitting = plan.variants.len();
     eprintln!(
-        "Family {}: {} vLLM-servable variant{} in the catalog, {} fit{} across {}, {} GPUs{}",
+        "Family {}: {} {}-servable variant{} in the catalog, {} fit{} across {}, {} GPUs{}",
         family.trim(),
         plan.analysed,
+        engine.label(),
         if plan.analysed == 1 { "" } else { "s" },
         fitting,
         if fitting == 1 { "s" } else { "" },
@@ -957,7 +969,7 @@ fn run_cluster_plan(
     for reason in llmfit_core::family::SkipReason::ALL {
         let n = plan.skipped.iter().filter(|(_, r)| *r == reason).count();
         if n > 0 {
-            eprintln!("  left out {}: {}", n, reason.label());
+            eprintln!("  left out {}: {}", n, reason.label_for(engine));
         }
     }
 
@@ -1129,6 +1141,7 @@ fn print_layout_plan(
     users: Option<u32>,
     limit: usize,
     json: bool,
+    engine: llmfit_core::ClusterEngine,
 ) {
     let stated = request.tp.map(|tp| llmfit_core::placement::ReplicaShape {
         tp,
@@ -1137,9 +1150,10 @@ fn print_layout_plan(
     if plan.variants.is_empty() && plan.analysed > 0 {
         let message = match stated {
             Some(shape) => format!(
-                "No {} variant runs as {} on this cluster: the split is not one vLLM accepts for the model, the cluster cannot supply the GPUs, or a replica's GPUs do not hold it. Run `llmfit cluster plan {}` to see the layout llmfit picks.",
+                "No {} variant runs as {} on this cluster: the split is not one {} accepts for the model, the cluster cannot supply the GPUs, or a replica's GPUs do not hold it. Run `llmfit cluster plan {}` to see the layout llmfit picks.",
                 family.trim(),
                 shape.label(),
+                engine.label(),
                 family.trim()
             ),
             None => format!(
@@ -1180,9 +1194,10 @@ fn print_layout_plan(
     // higher-ranked variant that places fewer.
     variants.sort_by_key(|v| v.packing.is_short());
     eprintln!(
-        "Family {}: {} vLLM-servable variant{} in the catalog, {} fit{} a replica's GPUs on {}, {} GPUs{}",
+        "Family {}: {} {}-servable variant{} in the catalog, {} fit{} a replica's GPUs on {}, {} GPUs{}",
         family.trim(),
         plan.analysed,
+        engine.label(),
         if plan.analysed == 1 { "" } else { "s" },
         fitting,
         if fitting == 1 { "s" } else { "" },
@@ -1195,7 +1210,7 @@ fn print_layout_plan(
     for reason in llmfit_core::family::SkipReason::ALL {
         let n = plan.skipped.iter().filter(|(_, r)| *r == reason).count();
         if n > 0 {
-            eprintln!("  left out {}: {}", n, reason.label());
+            eprintln!("  left out {}: {}", n, reason.label_for(engine));
         }
     }
     variants.truncate(limit);
@@ -1403,13 +1418,14 @@ fn run_cluster_place(
     json: bool,
     overrides: &crate::HardwareOverrides,
     context_limit: Option<u32>,
+    engine: llmfit_core::ClusterEngine,
 ) {
     use llmfit_core::family::WorkloadError;
     use llmfit_core::placement::ExactOutcome;
 
     let specs_in: Vec<llmfit_core::family::WorkloadSpec> =
         workloads.iter().map(|w| parse_workload(w, json)).collect();
-    let (cluster, specs) = load_planning_cluster(json, nodes.as_deref(), overrides);
+    let (cluster, specs) = load_planning_cluster(json, nodes.as_deref(), overrides, engine);
     refuse_duplicate_hostnames(json, &cluster);
     let kv = parse_kv_quant(kv_quant, json);
     let min_level = parse_min_fit(min_fit, json);
@@ -1422,7 +1438,7 @@ fn run_cluster_place(
         (c, cap) => c.or(cap),
     };
     let db = llmfit_core::models::ModelDatabase::new();
-    let plan = match llmfit_core::family::place_workloads(
+    let plan = match llmfit_core::family::place_workloads_for_engine(
         db.get_all_models(),
         &cluster,
         &|pool| crate::apply_hardware_overrides(pool.to_system_specs(), overrides),
@@ -1431,6 +1447,7 @@ fn run_cluster_place(
         &contexts,
         kv,
         &specs_in,
+        engine,
     ) {
         Ok(plan) => plan,
         Err((index, error)) => {

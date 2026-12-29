@@ -193,6 +193,7 @@ One object per recommendation, best rank first. `name` is the catalog id
 | `prefill_tps` | number or null | Estimated prompt-processing tok/s, 1 decimal. |
 | `ttft_ms` | number or null | Estimated time to first token at `effective_context_length`, 1 decimal. |
 | `tp_size` | number or null | Tensor-parallel size chosen for a cluster layout. Integer when present. |
+| `cluster_engine` | string, optional | Engine the cluster layout is planned for: `vllm` or `sglang`. Set by `--engine`; the default is `vllm`, including when the flag is omitted. `runtime` stays vLLM's value for both engines (`vLLM` on this document, `vllm` with `--codes`). `tp_size`, `pp_size` and the memory figures do not change with the engine. Absent outside cluster mode, not `null`. |
 | `layout_refusal` | object or null | Why a cluster split was refused. `null` on a normal single-machine fit. |
 | `runnable` | boolean | Backend is compatible, the fit is not Too Tight, and the runtime is not `unsupported`. |
 | `llamacpp_command` | string, optional | Present only with `--output-llamacpp`, and only when the runtime is llama.cpp, a GGUF source exists, and the run mode is not tensor-parallel. Absent otherwise. Not `null`. |
