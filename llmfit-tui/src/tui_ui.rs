@@ -4098,7 +4098,7 @@ pub(crate) fn status_progress_text(app: &App) -> Option<String> {
         })
 }
 
-fn status_shows_model(app: &App) -> bool {
+pub(crate) fn status_shows_model(app: &App) -> bool {
     !(app.show_detail
         || app.show_compare
         || app.show_multi_compare

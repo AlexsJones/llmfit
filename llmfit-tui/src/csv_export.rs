@@ -92,7 +92,11 @@ pub fn export_csv_fits<'a>(
         });
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => {
-                write_csv_fits(io::BufWriter::new(file), fits)?;
+                if let Err(e) = write_csv_fits(io::BufWriter::new(file), fits) {
+                    // Half a list is worse than none, and it would keep the name taken.
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e.into());
+                }
                 return Ok(path);
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
