@@ -1076,6 +1076,16 @@ impl ModelFit {
                     ));
                     None
                 }
+                Some(rt @ (InferenceRuntime::LlamaCpp | InferenceRuntime::Mlx))
+                    if model.is_published_precision_safetensors() =>
+                {
+                    notes.push(format!(
+                        "Ignoring force_runtime={}: llmfit uses vLLM for {} safetensors",
+                        rt.label(),
+                        model.quantization
+                    ));
+                    None
+                }
                 // llama.cpp and vLLM cannot load MLX weights. Pre-quantized
                 // MLX repos already default to vLLM, so forcing it changes
                 // nothing there.
@@ -7071,6 +7081,43 @@ mod tests {
         labelled.quantization = "NVFP4".to_string();
         assert!(labelled.is_prequantized());
         assert!(!backend_compatible(&labelled, &strix));
+    }
+
+    #[test]
+    fn forced_runtime_preserves_ergos_published_precision() {
+        let db = models::ModelDatabase::embedded();
+        let mut system = test_system_with_gpu(512.0, 80.0, "NVIDIA H100 80GB HBM3");
+        system.available_ram_gb = 460.8;
+        for name in ["Amazon-FMR/Ergo-mxfp8", "Amazon-FMR/Ergo-bf16"] {
+            let model = db.get_all_models().iter().find(|m| m.name == name).unwrap();
+            // The inactive experts alone exceed RAM at the published precision.
+            // Repricing them at IQ3_M would make the model appear to fit.
+            assert!(model.moe_offloaded_ram_gb().unwrap() > system.available_ram_gb);
+            for rt in [InferenceRuntime::LlamaCpp, InferenceRuntime::Mlx] {
+                let fit = ModelFit::analyze_with_forced_runtime(model, &system, None, Some(rt));
+                assert_eq!(fit.runtime, InferenceRuntime::Vllm, "{name} via {rt:?}");
+                assert_eq!(fit.best_quant, model.quantization);
+                assert_eq!(fit.fit_level, FitLevel::TooTight);
+                assert_eq!(fit.moe_offloaded_gb, None);
+                assert!(
+                    fit.notes
+                        .iter()
+                        .any(|n| n.starts_with("Ignoring force_runtime="))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ergo_gguf_conversion_keeps_llamacpp() {
+        let mut model = test_model("7B", 14.0, Some(14.0));
+        model.name = "example/Ergo-BF16-GGUF".into();
+        model.architecture = Some("ergo".into());
+        model.quantization = "BF16".into();
+        let system = test_system_with_gpu(64.0, 24.0, "NVIDIA GeForce RTX 4090");
+        let rt = InferenceRuntime::LlamaCpp;
+        let fit = ModelFit::analyze_with_forced_runtime(&model, &system, None, Some(rt));
+        assert_eq!(fit.runtime, rt);
     }
 
     #[test]
