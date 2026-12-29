@@ -1,4 +1,4 @@
-use crate::fit::{CalcConfig, InferenceRuntime, ModelFit};
+use crate::fit::{CalcConfig, ClusterEngine, InferenceRuntime, ModelFit};
 use crate::hardware::SystemSpecs;
 use crate::models::{LlmModel, ModelDatabase};
 use crate::providers::{
@@ -282,12 +282,35 @@ pub fn build_model_fits(
     context_limit: Option<u32>,
     forced_runtime: Option<InferenceRuntime>,
 ) -> Vec<ModelFit> {
+    build_model_fits_for_engine(
+        db,
+        specs,
+        installed,
+        context_limit,
+        forced_runtime,
+        ClusterEngine::Vllm,
+    )
+}
+
+/// [`build_model_fits`] naming the engine a cluster fit is planned for.
+///
+/// Outside cluster mode the engine is ignored. A hardware-profile `CalcConfig`
+/// is not combined with an engine: cluster fits never carry one.
+pub fn build_model_fits_for_engine(
+    db: &ModelDatabase,
+    specs: &SystemSpecs,
+    installed: &InstalledIndex,
+    context_limit: Option<u32>,
+    forced_runtime: Option<InferenceRuntime>,
+    engine: ClusterEngine,
+) -> Vec<ModelFit> {
     build_fits(
         db,
         specs,
         installed,
         context_limit,
         FitMode::Runtime(forced_runtime),
+        engine,
     )
 }
 
@@ -326,6 +349,7 @@ pub fn build_model_fits_with_config_and_runtime(
             config: Box::new(config),
             forced_runtime,
         },
+        ClusterEngine::Vllm,
     )
 }
 
@@ -335,13 +359,23 @@ fn build_fits(
     installed: &InstalledIndex,
     context_limit: Option<u32>,
     mode: FitMode,
+    engine: ClusterEngine,
 ) -> Vec<ModelFit> {
     let mut fits: Vec<ModelFit> = rankable_models(db.get_all_models(), specs)
         .map(|m| {
             let mut fit = match &mode {
                 FitMode::Runtime(forced_runtime) => {
-                    ModelFit::analyze_with_forced_runtime(m, specs, context_limit, *forced_runtime)
+                    ModelFit::analyze_with_forced_runtime_for_engine(
+                        m,
+                        specs,
+                        context_limit,
+                        *forced_runtime,
+                        engine,
+                    )
                 }
+                // A profile's CalcConfig never reaches a cluster fit, so this
+                // arm stays on the default engine. The runtime pin is the
+                // filter's, which a profile can carry (#1342).
                 FitMode::Config {
                     config,
                     forced_runtime,

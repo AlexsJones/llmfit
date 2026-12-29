@@ -12,7 +12,7 @@
 //! bytes/param checkpoint is otherwise sized as if it were 4-bit. The repo
 //! name is the evidence used here instead (see [`served_precision`]).
 
-use crate::fit::{FitLevel, InferenceRuntime, ModelFit};
+use crate::fit::{ClusterEngine, FitLevel, InferenceRuntime, ModelFit};
 use crate::hardware::SystemSpecs;
 use crate::models::{LlmModel, ModelFormat, quant_bpp};
 
@@ -76,6 +76,20 @@ impl SkipReason {
             SkipReason::DifferentArchitecture => "different architecture from the base repo",
             SkipReason::UnsupportedOnBackend => "quantization this GPU backend cannot run",
             SkipReason::SuspectCatalogEntry => "catalog entry flagged as unreliable",
+        }
+    }
+
+    /// [`SkipReason::label`], naming the engine a cluster plan is for.
+    ///
+    /// vLLM's text matches [`SkipReason::label`] exactly. Which formats are
+    /// dropped does not change: SGLang does not serve EXL, GGUF, MLX or ONNX
+    /// either.
+    pub fn label_for(&self, engine: ClusterEngine) -> String {
+        match (self, engine) {
+            (SkipReason::NotVllmFormat, ClusterEngine::Sglang) => {
+                "not an SGLang format (EXL, GGUF, MLX or ONNX)".to_string()
+            }
+            _ => self.label().to_string(),
         }
     }
 }
@@ -617,7 +631,27 @@ pub fn rank_family(
     context_limit: Option<u32>,
     min_fit: FitLevel,
 ) -> FamilyRanking {
-    rank_family_with(models, family, system, context_limit, min_fit, None)
+    rank_family_for_engine(
+        models,
+        family,
+        system,
+        context_limit,
+        min_fit,
+        ClusterEngine::Vllm,
+    )
+}
+
+/// [`rank_family`] for `engine`. SGLang uses the split rules it inherited from
+/// vLLM, so the ranking and the memory figures match; the notes name the engine.
+pub fn rank_family_for_engine(
+    models: &[LlmModel],
+    family: &str,
+    system: &SystemSpecs,
+    context_limit: Option<u32>,
+    min_fit: FitLevel,
+    engine: ClusterEngine,
+) -> FamilyRanking {
+    rank_family_with(models, family, system, context_limit, min_fit, None, engine)
 }
 
 /// [`rank_family`], sizing every variant as the pipeline layout
@@ -630,6 +664,7 @@ fn rank_family_with(
     context_limit: Option<u32>,
     min_fit: FitLevel,
     pipeline_pin: Option<(u32, u32)>,
+    engine: ClusterEngine,
 ) -> FamilyRanking {
     let selection = select_family_on(models, family, Some(system));
     let reference_org = selection.reference.as_deref().map(org);
@@ -640,14 +675,20 @@ fn rank_family_with(
         .iter()
         .map(|member| {
             let mut fit = match pipeline_pin {
-                Some((tp, pp)) => {
-                    ModelFit::analyze_for_pipeline(&member.model, system, context_limit, tp, pp)
-                }
-                None => ModelFit::analyze_with_forced_runtime(
+                Some((tp, pp)) => ModelFit::analyze_for_pipeline_engine(
+                    &member.model,
+                    system,
+                    context_limit,
+                    tp,
+                    pp,
+                    engine,
+                ),
+                None => ModelFit::analyze_with_forced_runtime_for_engine(
                     &member.model,
                     system,
                     context_limit,
                     Some(InferenceRuntime::Vllm),
+                    engine,
                 ),
             };
             fit.notes.push(format!(
@@ -922,6 +963,33 @@ pub fn plan_family(
     contexts: &[u32],
     kv: crate::models::KvQuant,
 ) -> ClusterPlan {
+    plan_family_for_engine(
+        models,
+        family,
+        system,
+        context_limit,
+        min_fit,
+        precision_pin,
+        contexts,
+        kv,
+        ClusterEngine::Vllm,
+    )
+}
+
+/// [`plan_family`] for `engine`. The concurrency estimate is unchanged; the
+/// notes name the engine.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_family_for_engine(
+    models: &[LlmModel],
+    family: &str,
+    system: &SystemSpecs,
+    context_limit: Option<u32>,
+    min_fit: FitLevel,
+    precision_pin: Option<ServedPrecision>,
+    contexts: &[u32],
+    kv: crate::models::KvQuant,
+    engine: ClusterEngine,
+) -> ClusterPlan {
     plan_family_with(
         models,
         family,
@@ -932,6 +1000,7 @@ pub fn plan_family(
         contexts,
         kv,
         None,
+        engine,
     )
 }
 
@@ -946,8 +1015,17 @@ fn plan_family_with(
     contexts: &[u32],
     kv: crate::models::KvQuant,
     pipeline_pin: Option<(u32, u32)>,
+    engine: ClusterEngine,
 ) -> ClusterPlan {
-    let ranking = rank_family_with(models, family, system, context_limit, min_fit, pipeline_pin);
+    let ranking = rank_family_with(
+        models,
+        family,
+        system,
+        context_limit,
+        min_fit,
+        pipeline_pin,
+        engine,
+    );
     // Suggest other names only when nothing in the catalog matched. A family
     // whose repos were all skipped (GGUF only, say) did match.
     let suggestions =
@@ -1043,6 +1121,37 @@ pub fn plan_family_layout(
     kv: crate::models::KvQuant,
     request: LayoutRequest,
 ) -> LayoutPlan {
+    plan_family_layout_for_engine(
+        models,
+        family,
+        cluster,
+        specs_for,
+        context_limit,
+        min_fit,
+        precision_pin,
+        contexts,
+        kv,
+        request,
+        ClusterEngine::Vllm,
+    )
+}
+
+/// [`plan_family_layout`] for `engine`. The split rules are the ones SGLang
+/// inherited from vLLM, so only the name of the plan changes.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_family_layout_for_engine(
+    models: &[LlmModel],
+    family: &str,
+    cluster: &crate::cluster::ClusterConfig,
+    specs_for: &dyn Fn(&crate::cluster::ClusterConfig) -> SystemSpecs,
+    context_limit: Option<u32>,
+    min_fit: FitLevel,
+    precision_pin: Option<ServedPrecision>,
+    contexts: &[u32],
+    kv: crate::models::KvQuant,
+    request: LayoutRequest,
+    engine: ClusterEngine,
+) -> LayoutPlan {
     use crate::placement::{NodeGpus, ReplicaShape, pack};
 
     let nodes: Vec<NodeGpus> = cluster
@@ -1067,6 +1176,7 @@ pub fn plan_family_layout(
                 contexts,
                 kv,
                 (shape.pp > 1).then_some((shape.tp, shape.pp)),
+                engine,
             )
         })
     };
@@ -1133,11 +1243,12 @@ pub fn plan_family_layout(
                         })
                         .and_then(|tp| {
                             let pool = cluster.replica_pool(tp, 1)?;
-                            let fit = ModelFit::analyze_with_forced_runtime(
+                            let fit = ModelFit::analyze_with_forced_runtime_for_engine(
                                 &variant.fit.model,
                                 &specs_for(&pool),
                                 context_limit,
                                 Some(InferenceRuntime::Vllm),
+                                engine,
                             );
                             (fit.memory_required_gb > 0.0).then(|| {
                                 let needed = fit.memory_required_gb / f64::from(tp);
@@ -1180,6 +1291,7 @@ pub fn plan_family_layout(
             contexts,
             kv,
             None,
+            engine,
         );
         plan.variants.clear();
         plan
@@ -1325,6 +1437,32 @@ pub fn place_workloads(
     kv: crate::models::KvQuant,
     specs: &[WorkloadSpec],
 ) -> Result<PlacePlan, (usize, WorkloadError)> {
+    place_workloads_for_engine(
+        models,
+        cluster,
+        specs_for,
+        context_limit,
+        min_fit,
+        contexts,
+        kv,
+        specs,
+        ClusterEngine::Vllm,
+    )
+}
+
+/// [`place_workloads`] for `engine`. Node-local placement is unchanged.
+#[allow(clippy::too_many_arguments)]
+pub fn place_workloads_for_engine(
+    models: &[LlmModel],
+    cluster: &crate::cluster::ClusterConfig,
+    specs_for: &dyn Fn(&crate::cluster::ClusterConfig) -> SystemSpecs,
+    context_limit: Option<u32>,
+    min_fit: FitLevel,
+    contexts: &[u32],
+    kv: crate::models::KvQuant,
+    specs: &[WorkloadSpec],
+    engine: ClusterEngine,
+) -> Result<PlacePlan, (usize, WorkloadError)> {
     use crate::placement::{NodeGpus, ReplicaRequest, WorkloadRequest, pack_workloads};
 
     let nodes: Vec<NodeGpus> = cluster
@@ -1339,7 +1477,7 @@ pub fn place_workloads(
     let widest = nodes.iter().map(|n| n.gpus).max().unwrap_or(0);
     let mut workloads = Vec::new();
     for (index, spec) in specs.iter().enumerate() {
-        let plan = plan_family_layout(
+        let plan = plan_family_layout_for_engine(
             models,
             &spec.family,
             cluster,
@@ -1354,6 +1492,7 @@ pub fn place_workloads(
                 pp: None,
                 replicas: ReplicaRequest::Max,
             },
+            engine,
         );
         if !plan.ambiguous.is_empty() {
             return Err((index, WorkloadError::Ambiguous(plan.ambiguous)));
@@ -1856,6 +1995,49 @@ mod tests {
             crate::placement::ExactOutcome::Impossible
         );
         assert_eq!(short.packing.workloads[0].replicas.len(), 1);
+    }
+
+    #[test]
+    fn rank_family_for_engine_names_sglang_without_changing_the_split() {
+        use crate::fit::ClusterEngine;
+        let system = b200_cluster(1);
+        let models = catalog();
+        let vllm = rank_family(&models, "GLM-5.3", &system, None, FitLevel::Marginal);
+        let sglang = rank_family_for_engine(
+            &models,
+            "GLM-5.3",
+            &system,
+            None,
+            FitLevel::Marginal,
+            ClusterEngine::Sglang,
+        );
+        assert!(
+            !vllm.fits.is_empty(),
+            "the fixture ranks at least one variant"
+        );
+        assert_eq!(vllm.fits[0].tp_size, sglang.fits[0].tp_size);
+        assert_eq!(sglang.fits[0].cluster_engine, Some(ClusterEngine::Sglang));
+        assert!(
+            sglang.fits[0]
+                .notes
+                .iter()
+                .any(|note| note.contains("SGLang")),
+            "SGLang plan should name the engine: {:?}",
+            sglang.fits[0].notes
+        );
+        assert!(
+            vllm.fits
+                .iter()
+                .all(|fit| !fit.notes.iter().any(|note| note.contains("SGLang"))),
+            "the default ranking must not mention SGLang"
+        );
+        for reason in SkipReason::ALL {
+            assert_eq!(reason.label_for(ClusterEngine::Vllm), reason.label());
+        }
+        assert_eq!(
+            SkipReason::NotVllmFormat.label_for(ClusterEngine::Sglang),
+            "not an SGLang format (EXL, GGUF, MLX or ONNX)"
+        );
     }
 
     fn b200_cluster(nodes: usize) -> SystemSpecs {

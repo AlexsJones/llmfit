@@ -2874,3 +2874,113 @@ fn recommend_models_shows_a_too_tight_model_unless_min_fit_is_given() {
         "an explicit --min-fit still drops the too-tight model: {filtered}"
     );
 }
+
+/// `--engine sglang` names the cluster fit. The split and the memory figures
+/// stay on the vLLM rules SGLang inherited, so they match a plan with no flag.
+/// Linux-only: the config directory is redirected with XDG_CONFIG_HOME.
+#[cfg(target_os = "linux")]
+#[test]
+fn cluster_engine_names_sglang_and_defaults_to_vllm() {
+    let root = unique_temp_dir("cluster-engine");
+    let config_dir = root.join("llmfit");
+    fs::create_dir_all(&config_dir).expect("config dir");
+    fs::write(
+        config_dir.join("cluster.toml"),
+        r#"version = 1
+name = "test"
+head_ip = "10.0.0.1"
+ray_port = 8265
+
+[[nodes]]
+hostname = "a"
+ip = "10.0.0.1"
+gpu_name = "H100"
+gpu_vram_gb = 80.0
+total_ram_gb = 512.0
+cpu_cores = 64
+gpu_count = 1
+backend = "cuda"
+"#,
+    )
+    .expect("cluster.toml");
+
+    let info = |engine: Option<&str>| {
+        let mut args = vec!["--no-dashboard", "--cluster", "--json"];
+        if let Some(engine) = engine {
+            args.extend(["--engine", engine]);
+        }
+        args.extend(["info", "meta-llama/Llama-3.1-8B-Instruct"]);
+        let output = Command::cargo_bin("llmfit")
+            .expect("failed to locate llmfit test binary")
+            .env("XDG_CONFIG_HOME", &root)
+            .env("HOME", &root)
+            .args(&args)
+            .output()
+            .expect("run llmfit");
+        assert!(
+            output.status.success(),
+            "{args:?} failed ({:?}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).expect("info did not emit JSON")
+    };
+
+    let sglang = info(Some("sglang"));
+    let vllm = info(None);
+    let unknown = Command::cargo_bin("llmfit")
+        .expect("failed to locate llmfit test binary")
+        .args(["--engine", "no-such"])
+        .output()
+        .expect("run llmfit");
+    let refused = Command::cargo_bin("llmfit")
+        .expect("failed to locate llmfit test binary")
+        .args(["--engine", "sglang", "info", "m"])
+        .output()
+        .expect("run llmfit");
+    let _ = fs::remove_dir_all(&root);
+
+    let sglang_model = &sglang["models"][0];
+    let vllm_model = &vllm["models"][0];
+    assert_eq!(sglang_model["cluster_engine"], "sglang");
+    assert!(
+        sglang_model["notes"].to_string().contains("SGLang"),
+        "notes should name SGLang: {}",
+        sglang_model["notes"]
+    );
+    assert_eq!(vllm_model["cluster_engine"], "vllm");
+    let vllm_notes = vllm_model["notes"].to_string();
+    assert!(
+        vllm_notes.contains("vLLM"),
+        "a default cluster fit still names vLLM: {vllm_notes}"
+    );
+    assert!(
+        !vllm_notes.contains("SGLang"),
+        "a default cluster fit must not name SGLang: {vllm_notes}"
+    );
+    assert_eq!(sglang_model["tp_size"], vllm_model["tp_size"]);
+    assert_eq!(sglang_model["pp_size"], vllm_model["pp_size"]);
+    assert_eq!(
+        sglang_model["memory_required_gb"], vllm_model["memory_required_gb"],
+        "SGLang reuses the vLLM split, so the memory figure does not change"
+    );
+
+    assert!(
+        !unknown.status.success(),
+        "an unknown engine is a clap error"
+    );
+    assert!(
+        String::from_utf8_lossy(&unknown.stderr).contains("unknown engine"),
+        "{}",
+        String::from_utf8_lossy(&unknown.stderr)
+    );
+    assert!(
+        !refused.status.success(),
+        "--engine without a cluster fit is an error"
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("cluster plan and cluster place"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+}
