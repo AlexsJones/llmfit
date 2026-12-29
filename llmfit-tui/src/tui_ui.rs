@@ -4691,6 +4691,7 @@ fn draw_help_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         ("  H", "Change GPU (in community leaderboard view)"),
         ("  /", "Search results (in community leaderboard view)"),
         ("  y", "Copy model name"),
+        ("  E", "Export the shown list as CSV"),
         ("", ""),
         ("Comparison", ""),
         ("  m", "Mark model for compare"),

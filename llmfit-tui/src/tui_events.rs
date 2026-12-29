@@ -1227,6 +1227,9 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
         KeyCode::Char('x') => app.clear_compare_mark(),
         KeyCode::Char('y') => app.copy_selected_model_name(),
 
+        // Export the list as shown
+        KeyCode::Char('E') => app.export_list(),
+
         _ => {}
     }
 }
