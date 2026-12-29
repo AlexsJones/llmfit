@@ -58,6 +58,9 @@ pub struct OllamaProvider {
     fallback_url: Option<String>,
 }
 
+/// The port Ollama uses when `OLLAMA_HOST` does not name one.
+const OLLAMA_DEFAULT_PORT: u16 = 11434;
+
 fn normalize_ollama_host(raw: &str) -> Option<String> {
     let host = raw.trim();
     if host.is_empty() {
@@ -73,7 +76,22 @@ fn normalize_ollama_host(raw: &str) -> Option<String> {
         return None;
     }
 
-    Some(format!("http://{host}"))
+    let (address, path) = host.split_at(host.find('/').unwrap_or(host.len()));
+    Some(format!("http://{}{path}", with_ollama_port(address)))
+}
+
+/// Add Ollama's own port to an address without one. Ollama does this only
+/// when the value has no scheme: `http://host` means port 80 there.
+fn with_ollama_port(address: &str) -> String {
+    if address.parse::<std::net::Ipv6Addr>().is_ok() {
+        return format!("[{address}]:{OLLAMA_DEFAULT_PORT}");
+    }
+    let after_ipv6 = address.rfind(']').map_or(0, |i| i + 1);
+    if address[after_ipv6..].contains(':') {
+        address.to_string()
+    } else {
+        format!("{address}:{OLLAMA_DEFAULT_PORT}")
+    }
 }
 
 /// The Ollama base URL for one-shot clients (bench): `OLLAMA_HOST` read the
@@ -96,9 +114,10 @@ fn warn_once(once: &std::sync::Once, message: &str) {
     once.call_once(|| eprintln!("{message}"));
 }
 
-/// `OLLAMA_HOST` as a client base URL: the scheme added when missing. `None`
-/// (with a warning) when it cannot be used: an unsupported scheme, or a
-/// wildcard bind address such as `0.0.0.0`.
+/// `OLLAMA_HOST` as a client base URL: the scheme and port added when
+/// missing. `None` (with a warning) when it cannot be used: an unsupported
+/// scheme, or a wildcard bind address such as `0.0.0.0` on the default port.
+/// A wildcard with another port still says where the local server listens.
 fn explicit_ollama_host(raw: Option<&str>) -> Option<String> {
     let raw = raw?;
     let Some(normalized) = normalize_ollama_host(raw) else {
@@ -117,13 +136,22 @@ fn explicit_ollama_host(raw: Option<&str>) -> Option<String> {
                 "Warning: OLLAMA_HOST='{raw}' is a wildcard bind address; falling back to localhost."
             ),
         );
-        return None;
+        let (scheme, _) = normalized.split_once("://")?;
+        return url_port(&normalized)
+            .filter(|port| *port != OLLAMA_DEFAULT_PORT)
+            .map(|port| format!("{scheme}://127.0.0.1:{port}"));
     }
     Some(normalized)
 }
 
+/// The port written in a URL, if any.
+fn url_port(url: &str) -> Option<u16> {
+    let host_port = url.split("://").last()?.split(['/', '?', '#']).next()?;
+    host_port.rsplit_once(':')?.1.parse().ok()
+}
+
 /// Returns true if the URL's host is a wildcard bind address — `0.0.0.0`
-/// (IPv4) or `[::]` (IPv6). Servers listen on these to accept traffic on
+/// (IPv4), `[::]` (IPv6) or none at all (`:8080`). Servers listen on these to accept traffic on
 /// every interface, but they are never valid as a connect target. When
 /// Ollama is started with `OLLAMA_HOST=0.0.0.0`, that value leaks into the
 /// environment and we must not pass it to a client.
@@ -146,7 +174,7 @@ fn is_wildcard_bind_address(url: &str) -> bool {
     }
 
     let host = host_port.split(':').next().unwrap_or("");
-    host == "0.0.0.0"
+    host.is_empty() || host == "0.0.0.0"
 }
 
 impl Default for OllamaProvider {
@@ -6154,6 +6182,38 @@ mod tests {
             ollama_url_from(Some("0.0.0.0:11434")),
             "http://localhost:11434"
         );
+    }
+
+    // The expected values are those of Ollama's own `TestHost`.
+    #[test]
+    fn ollama_url_adds_the_port_ollama_host_omits() {
+        for (raw, expected) in [
+            ("1.2.3.4", "http://1.2.3.4:11434"),
+            ("example.com", "http://example.com:11434"),
+            ("example.com/ollama", "http://example.com:11434/ollama"),
+            ("[::1]", "http://[::1]:11434"),
+            ("::1", "http://[::1]:11434"),
+            ("[::1]:1337", "http://[::1]:1337"),
+            // With a scheme, no port means the port of that scheme.
+            ("http://1.2.3.4", "http://1.2.3.4"),
+            ("https://example.com/ollama", "https://example.com/ollama"),
+        ] {
+            assert_eq!(ollama_url_from(Some(raw)), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn ollama_url_keeps_the_port_of_a_wildcard_bind_address() {
+        for raw in ["0.0.0.0:8080", "[::]:8080", ":8080", "http://0.0.0.0:8080"] {
+            assert_eq!(ollama_url_from(Some(raw)), "http://127.0.0.1:8080", "{raw}");
+        }
+        for raw in ["0.0.0.0", "[::]", "::", ":11434", "http://0.0.0.0"] {
+            assert_eq!(
+                ollama_url_from(Some(raw)),
+                "http://localhost:11434",
+                "{raw}"
+            );
+        }
     }
 
     #[test]

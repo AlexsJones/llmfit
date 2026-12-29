@@ -38,12 +38,24 @@ fn serve() -> String {
 
 #[test]
 fn bench_reaches_ollama_host_given_without_a_scheme() {
+    assert_bench_reaches("host-port", &serve());
+}
+
+/// A server started with `OLLAMA_HOST=0.0.0.0:8080` leaves that value in the
+/// environment. The port in it is still the one to connect to.
+#[test]
+fn bench_keeps_the_port_of_a_wildcard_bind_address() {
+    assert_bench_reaches("wildcard", &serve().replace("127.0.0.1", "0.0.0.0"));
+}
+
+fn assert_bench_reaches(name: &str, ollama_host: &str) {
     // A successful bench saves its result for `--share`: kept out of the
     // user's store, or a later `bench --share` would upload this fake one.
-    let store = std::env::temp_dir().join(format!("llmfit-ollama-host-{}", std::process::id()));
+    let store =
+        std::env::temp_dir().join(format!("llmfit-ollama-host-{name}-{}", std::process::id()));
     let out = Command::cargo_bin("llmfit")
         .expect("llmfit binary")
-        .env("OLLAMA_HOST", serve())
+        .env("OLLAMA_HOST", ollama_host)
         .env("LLMFIT_BENCH_STORE", &store)
         .args([
             "bench",
