@@ -3091,7 +3091,7 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
             Style::default().fg(tc.muted),
         )));
         right_lines.push(Line::from(Span::styled(
-            format!("    --quant {}", fit.best_quant),
+            format!("    {}", crate::serve_shared::gguf_download_flag(fit)),
             Style::default().fg(tc.muted),
         )));
         right_lines.push(Line::from(""));
@@ -9071,5 +9071,66 @@ mod cluster_plan_grid_tests {
             .collect();
         assert!(screen.contains("Cluster Plan"), "{screen}");
         assert!(screen.contains("No cluster configured"), "{screen}");
+    }
+}
+
+#[cfg(test)]
+mod download_hint_tests {
+    use super::*;
+    use llmfit_core::hardware::GpuBackend;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn detail_download_hint_names_a_gguf_quant_on_apple_silicon() {
+        // On a 24 GB Apple Silicon machine GGUF models are estimated for MLX,
+        // and the hint used to pass that `mlx-*` quant to `llmfit download`,
+        // which only fetches GGUF files (#200).
+        let specs = SystemSpecs {
+            total_ram_gb: 24.0,
+            available_ram_gb: 20.0,
+            total_cpu_cores: 14,
+            cpu_name: "Apple M4 Pro".to_string(),
+            has_gpu: true,
+            gpu_vram_gb: Some(24.0),
+            total_gpu_vram_gb: Some(24.0),
+            gpu_available_gb: None,
+            gpu_name: Some("Apple M4 Pro".to_string()),
+            gpu_count: 1,
+            unified_memory: true,
+            backend: GpuBackend::Metal,
+            gpus: vec![],
+            cluster_mode: false,
+            cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
+        };
+        let mut app = crate::tui_app::App::for_test(specs, None, None);
+        app.search_query = "Qwen/Qwen3-8B".to_string();
+        app.apply_filters();
+        app.selected_row = app
+            .filtered_fits
+            .iter()
+            .position(|&i| app.all_fits[i].model.name == "Qwen/Qwen3-8B")
+            .expect("Qwen/Qwen3-8B is listed");
+        let fit = app.selected_fit().expect("a selected row").clone();
+        assert!(!fit.model.gguf_sources.is_empty());
+        assert!(!llmfit_core::models::is_gguf_quant_label(&fit.best_quant));
+        let flag = crate::serve_shared::gguf_download_flag(&fit);
+        assert!(flag.starts_with("--quant Q"), "{flag}");
+
+        app.show_detail = true;
+        let mut terminal = Terminal::new(TestBackend::new(200, 60)).expect("terminal");
+        terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains(&flag), "{screen}");
+        assert!(
+            !screen.contains(&format!("--quant {}", fit.best_quant)),
+            "{screen}"
+        );
     }
 }

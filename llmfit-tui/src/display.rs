@@ -314,14 +314,9 @@ pub fn display_model_detail(fit: &ModelFit) {
         for src in &fit.model.gguf_sources {
             println!("  {} → https://huggingface.co/{}", src.provider, src.repo);
         }
-        println!(
-            "  {}",
-            format!(
-                "Tip: llmfit download {} --quant {}",
-                fit.model.gguf_sources[0].repo, fit.best_quant
-            )
-            .dimmed()
-        );
+        if let Some(tip) = gguf_download_tip(fit) {
+            println!("  {}", tip.dimmed());
+        }
         println!();
     }
 
@@ -904,6 +899,16 @@ pub fn display_json_diff_fits(specs: &SystemSpecs, fits: &[ModelFit]) {
         "{}",
         serde_json::to_string_pretty(&output).expect("JSON serialization failed")
     );
+}
+
+/// The `llmfit download` tip under the GGUF sources of `llmfit info`, or
+/// `None` for a model without GGUF sources.
+fn gguf_download_tip(fit: &ModelFit) -> Option<String> {
+    let repo = &fit.model.gguf_sources.first()?.repo;
+    Some(format!(
+        "Tip: llmfit download {repo} {}",
+        crate::serve_shared::gguf_download_flag(fit)
+    ))
 }
 
 fn system_json(specs: &SystemSpecs) -> serde_json::Value {
@@ -1528,6 +1533,35 @@ mod tests {
         fit.best_quant = "Q8_0".to_string();
 
         assert_eq!(display_best_quant(&fit), "\u{2014}");
+    }
+
+    #[test]
+    fn gguf_download_tip_names_a_gguf_quant_for_an_mlx_row() {
+        let mut fit = mock_fit(RunMode::Gpu, UseCase::Chat, "chat");
+        fit.model.gguf_sources.clear();
+        assert_eq!(gguf_download_tip(&fit), None);
+
+        fit.model.gguf_sources = vec![llmfit_core::models::GgufSource {
+            repo: "example/model-7b-GGUF".to_string(),
+            provider: "example".to_string(),
+            has_mmproj: None,
+        }];
+        assert_eq!(
+            gguf_download_tip(&fit).as_deref(),
+            Some("Tip: llmfit download example/model-7b-GGUF --quant Q4_K_M")
+        );
+
+        // An MLX row's own quant is no GGUF file (#200).
+        fit.runtime = InferenceRuntime::Mlx;
+        fit.best_quant = "mlx-8bit".to_string();
+        let quant = fit.gguf_download_quant().expect("a 7B fits the pool");
+        assert!(llmfit_core::models::is_gguf_quant_label(&quant));
+        assert_eq!(
+            gguf_download_tip(&fit),
+            Some(format!(
+                "Tip: llmfit download example/model-7b-GGUF --quant {quant}"
+            ))
+        );
     }
 
     #[test]
