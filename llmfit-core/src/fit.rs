@@ -4639,7 +4639,7 @@ mod tests {
     #[test]
     fn moe_offload_picks_a_quant_the_verdict_accepts() {
         // Shaped like the Mixtral-8x7B fine-tunes in the catalog: 46.7B total,
-        // 13.4B active. Q4_K_M keeps 7.98 GB of experts in VRAM, 99.8% of an
+        // 13.4B active. Q4_K_M keeps 7.98 GB of experts in VRAM, 99.7% of an
         // 8 GB card, so these were Too Tight there while a 6 GB card ran them
         // at Q2_K.
         let mut model = test_model("46.7B", 26.1, Some(23.9));
