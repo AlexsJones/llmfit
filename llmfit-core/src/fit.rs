@@ -2173,7 +2173,7 @@ fn moe_offload_path<'m>(
 }
 
 /// Compute MoE active VRAM + offloaded RAM for a specific quantization level.
-fn moe_memory_for_quant(model: &LlmModel, quant: &str) -> Option<(f64, f64)> {
+pub(crate) fn moe_memory_for_quant(model: &LlmModel, quant: &str) -> Option<(f64, f64)> {
     if !model.is_moe {
         return None;
     }
