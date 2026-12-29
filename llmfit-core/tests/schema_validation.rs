@@ -255,3 +255,20 @@ fn hf_models_latent_attention_architectures_are_classified() {
             .join("\n")
     );
 }
+
+#[test]
+fn schema_accepts_the_uncensored_flag() {
+    let schema = jsonschema::validator_for(&load_schema()).expect("valid model schema");
+    let data = serde_json::json!([{
+        "name": "test/model",
+        "provider": "test",
+        "parameter_count": "1B",
+        "min_ram_gb": 1,
+        "recommended_ram_gb": 2,
+        "quantization": "Q4_K_M",
+        "context_length": 4096,
+        "use_case": "test",
+        "uncensored": true
+    }]);
+    assert!(schema.is_valid(&data));
+}
