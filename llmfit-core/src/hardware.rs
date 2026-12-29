@@ -3007,7 +3007,10 @@ impl SystemSpecs {
                 };
                 if lhs.trim().eq_ignore_ascii_case(key) {
                     let candidate = rhs.trim();
-                    if !candidate.is_empty() && !candidate.eq_ignore_ascii_case("unknown") {
+                    // A bare number is the core index ("processor : 0") or
+                    // the x86 model ID, not a name.
+                    let is_number = candidate.bytes().all(|b| b.is_ascii_digit());
+                    if !is_number && !candidate.eq_ignore_ascii_case("unknown") {
                         return Some(candidate.to_string());
                     }
                 }
@@ -5904,6 +5907,39 @@ Hardware    : Qualcomm Technologies, Inc SM8650
         assert_eq!(
             SystemSpecs::parse_cpu_name_from_cpuinfo(cpuinfo),
             Some("Qualcomm Technologies, Inc SM8650".to_string())
+        );
+    }
+
+    // arm64 and RISC-V kernels print no "model name" or "Hardware" line, only
+    // the core index under "processor".
+    #[test]
+    fn test_parse_cpu_name_from_cpuinfo_skips_core_index() {
+        let arm64 = "\
+processor\t: 0
+BogoMIPS\t: 38.40
+CPU implementer\t: 0x51
+CPU architecture: 8
+CPU variant\t: 0x2
+CPU part\t: 0x001
+CPU revision\t: 1
+";
+        assert_eq!(SystemSpecs::parse_cpu_name_from_cpuinfo(arm64), None);
+
+        // Boards with a device tree may add their name at the end.
+        let board = format!("{arm64}\nModel\t\t: Raspberry Pi 5 Model B Rev 1.0\n");
+        assert_eq!(
+            SystemSpecs::parse_cpu_name_from_cpuinfo(&board),
+            Some("Raspberry Pi 5 Model B Rev 1.0".to_string())
+        );
+
+        // 32-bit ARM kernels before 3.8 put the name under "Processor".
+        let old_arm = "\
+Processor\t: ARMv7 Processor rev 2 (v7l)
+processor\t: 0
+";
+        assert_eq!(
+            SystemSpecs::parse_cpu_name_from_cpuinfo(old_arm),
+            Some("ARMv7 Processor rev 2 (v7l)".to_string())
         );
     }
 
