@@ -55,10 +55,76 @@ class EvidenceTest(unittest.TestCase):
             self.reason(result(benchmark="LiveCodeBench v6 (Qwen4-Base)")), "score is for a base checkpoint"
         )
 
-    def test_score_in_two_columns_is_unconfirmed(self):
-        row = "| LiveCodeBench v6 | 80.2 | 80.2 |"
-        kept, _ = run(result(quote=row), text=PAGE.replace("61.0", "80.2"))
+    def test_heading_with_run_mode_or_short_name(self):
+        for heading, model in [
+            ("Gemma 4 12B Unified", "google/gemma-4-12B-it"),
+            ("<sup>Kimi K2.5 <sup>(Thinking)</sup></sup>", "moonshotai/Kimi-K2.5"),
+            ("V4-Flash Max", "deepseek-ai/DeepSeek-V4-Flash"),
+            ("DS-V4-Pro Max", "deepseek-ai/DeepSeek-V4-Pro"),
+            ("Qwen3.6-35BA3B", "Qwen/Qwen3.6-35B-A3B"),
+        ]:
+            self.assertTrue(c.names_model(heading, model, frozenset()), heading)
+        for heading, model in [
+            ("V4-Pro Max", "deepseek-ai/DeepSeek-V4-Flash"),
+            ("Qwen3.5-27B", "Qwen/Qwen3.5-2B"),
+            ("Kimi K2 Thinking", "moonshotai/Kimi-K2-Instruct"),
+            ("MedGemma 1 4B", "google/medgemma-1.5-4b-it"),
+            ("", "Qwen/Qwen3.5-2B"),
+        ]:
+            self.assertFalse(c.names_model(heading, model, frozenset({"kimik2thinking"})), heading)
+
+    def test_base_and_tuned_releases_are_kept_apart(self):
+        known = frozenset({"qwen2.572b", "qwen2.572binstruct"})
+        base, tuned = "Qwen/Qwen2.5-72B", "Qwen/Qwen2.5-72B-Instruct"
+        self.assertTrue(c.names_model("Qwen2.5-72B", base, known))
+        self.assertTrue(c.names_model("Qwen2.5-72B-Inst", tuned, known))
+        self.assertFalse(c.names_model("Qwen2.5-72B-Instruct", base, known))
+        self.assertFalse(c.names_model("Qwen2.5-72B", tuned, known))
+        self.assertTrue(c.names_model("Qwen2.5-72B", tuned, frozenset({"qwen2.572binstruct"})))
+
+    def test_rank_before_score_is_unconfirmed(self):
+        kept, _ = run(result(quote="| LiveCodeBench v6 | 7 (80.2) | 61.0 |"), text=PAGE.replace("80.2", "7 (80.2)"))
         self.assertEqual(kept[0]["attribution"], "unconfirmed")
+
+    def test_longer_named_sibling_is_not_a_mention(self):
+        model, known = "deepseek-ai/DeepSeek-V4-Flash", frozenset({"deepseekv4flash0731"})
+        self.assertFalse(c.mentions_model(c.flatten("DeepSeek V4 Flash 0731 review"), model, known))
+        self.assertTrue(c.mentions_model(c.flatten("DeepSeek V4 Flash review"), model, known))
+        self.assertTrue(c.mentions_model(c.flatten("V4 Flash 0731 follows DeepSeek-V4-Flash"), model, known))
+
+    def test_table_with_models_as_rows(self):
+        page = "Models\n| Rank | Model | EvalArena | GPQA |\n|---|---|---|---|\n| 80 | Qwen4-35B-A3B | 1,447 | 80 |\n"
+        quote = "| 80 | Qwen4-35B-A3B | 1,447 | 80 |"
+        kept, _ = run(result(benchmark="EvalArena", task="chat", score=1447, quote=quote), text=page)
+        self.assertEqual(kept[0]["attribution"], "column")
+        kept, _ = run(result(benchmark="EvalArena", task="chat", score=80, quote=quote), text=page)
+        self.assertEqual(kept[0]["attribution"], "unconfirmed")
+
+    def test_sources_that_forbid_reuse_are_dropped(self):
+        for change in ({"benchmark": "GPQA (Artificial Analysis)"}, {"setting": "LMArena text"}):
+            self.assertEqual(self.reason(result(**change)), "source does not allow reuse")
+
+    def test_row_on_the_models_own_page(self):
+        page = "| Benchmark | Score | Rank |\n|---|---|---|\n| GPQA | 80.2 | 12 / 90 |\n"
+        quote = "| GPQA | 80.2 | 12 / 90 |"
+        pages = {c.same_url(URL): {"text": page, "title": "Qwen4-35B-A3B scores", "published": None}}
+        row = result(benchmark="GPQA", quote=quote)
+        self.assertEqual(c.check(row, MODEL, pages)[0]["attribution"], "page")
+        self.assertEqual(c.check({**row, "score": 12}, MODEL, pages)[0]["attribution"], "unconfirmed")
+
+    def test_source_types(self):
+        self.assertEqual(c.source_type("https://huggingface.co/Qwen/x/raw/main/README.md", MODEL), "vendor")
+        self.assertEqual(c.source_type("https://huggingface.co/other/x", MODEL), "web")
+        self.assertEqual(c.source_type("https://huggingface.co/Qwen/x/discussions/3", MODEL), "web")
+        self.assertEqual(c.source_type("https://huggingface.co/Qwen/x/blob/refs%2Fpr%2F1/a.yaml", MODEL), "web")
+        self.assertEqual(c.source_type("https://arxiv.org/abs/2609.1", MODEL), "reference")
+        self.assertEqual(c.source_type("https://notqwen.ai/x", MODEL), "web")
+
+    def test_merge_joins_copies_of_one_source(self):
+        row = run(result())[0][0]
+        copy = {**row, "source_url": URL + "/blob/main/README.md", "attribution": "unconfirmed"}
+        merged = c.merge([], MODEL, [row, copy], "2026-12-30")
+        self.assertEqual([r["attribution"] for r in merged], ["column"])
 
     def test_score_under_the_models_column_is_confirmed(self):
         kept, rejected = run(result())
