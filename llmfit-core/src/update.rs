@@ -21,9 +21,10 @@ const HF_API: &str = "https://huggingface.co/api/models";
 /// fields for GGUF-only repos, #1325; `llmfit update` skips cached names.
 /// 6: parameter counts rounded instead of truncated, so sizes such as
 /// "4.1B" are no longer cached as 4,099,999,999 and labelled "4B".
-/// 7: `custom_code` and `dataset:` tags no longer make a model a coding one).
+/// 7: `custom_code` and `dataset:` tags no longer make a model a coding one.
+/// 8: shared experts sized from the expert width, not the dense layer width).
 /// A cache written by an older version will be discarded and re-fetched.
-const CACHE_VERSION: u32 = 7;
+const CACHE_VERSION: u32 = 8;
 
 const ACCEPTED_PIPELINES: &[&str] = &[
     "text-generation",
@@ -1019,14 +1020,15 @@ fn catalog_model_from_hf_with(
             .or(flat.intermediate_size)
             .or(c.intermediate_size);
         // shared_expert_intermediate_size: explicit field wins,
-        // else derive from n_shared_experts × intermediate_size (DeepSeek-V2/V3)
+        // else derive from n_shared_experts × the width of one expert
+        // (DeepSeek-V2/V3, GLM-4.5). Their `intermediate_size` is the width
+        // of the dense layers, several times larger.
         let shared_inter = flat
             .shared_expert_intermediate_size
             .or(c.shared_expert_intermediate_size)
             .or_else(|| {
                 let n_shared = flat.n_shared_experts.or(c.n_shared_experts)?;
-                let inter = flat.intermediate_size.or(c.intermediate_size)?;
-                Some(n_shared * inter)
+                Some(n_shared * moe_inter?)
             });
         (
             flat.num_hidden_layers.or(c.num_hidden_layers),
@@ -1745,30 +1747,35 @@ mod tests {
     }
 
     #[test]
-    fn test_hfconfig_parses_deepseek_shared_expert_derivation() {
-        // DeepSeek-V2 style: has n_shared_experts but no shared_expert_intermediate_size
-        let json = r#"{
-            "hidden_size": 2048,
-            "moe_intermediate_size": 1408,
-            "intermediate_size": 10944,
-            "n_shared_experts": 2,
-            "vocab_size": 102400,
-            "num_hidden_layers": 27,
-            "n_routed_experts": 64,
-            "num_experts_per_tok": 6
-        }"#;
-        let cfg: HfConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(cfg.n_shared_experts, Some(2));
-        assert_eq!(cfg.intermediate_size, Some(10944));
-        // shared_expert_intermediate_size should be derived: 2 × 10944 = 21888
-        // (this derivation happens in the extraction block, not in serde)
-        assert_eq!(cfg.shared_expert_intermediate_size, None); // not in JSON
-        // Verify derivation logic:
-        let derived = cfg
-            .n_shared_experts
-            .filter(|&n| n > 0)
-            .and_then(|n| cfg.intermediate_size.map(|inter| n * inter));
-        assert_eq!(derived, Some(2 * 10944));
+    fn shared_expert_size_is_derived_from_the_expert_width() {
+        let shared_size = |json: &str| {
+            let repo = "someone/moe-model";
+            let hf = gguf_repo(repo, 15_706_484_224, serde_json::Value::Null);
+            let (model, _, _) = catalog_model_offline(hf, &[(repo, json)], None);
+            model.shared_expert_intermediate_size
+        };
+
+        // deepseek-ai/DeepSeek-V2-Lite: `intermediate_size` is the width of
+        // the dense layers. The checkpoint's shared-expert tensors are
+        // 2816 x 2048, two experts of 1408.
+        let v2_lite = r#"{"hidden_size":2048,"intermediate_size":10944,
+            "moe_intermediate_size":1408,"n_shared_experts":2,
+            "n_routed_experts":64,"num_experts_per_tok":6}"#;
+        assert_eq!(shared_size(v2_lite), Some(2816));
+        // The same fields under `text_config`.
+        let nested = format!(r#"{{"text_config":{v2_lite}}}"#);
+        assert_eq!(shared_size(&nested), Some(2816));
+
+        // Without `moe_intermediate_size` the experts use `intermediate_size`.
+        let one_width = r#"{"intermediate_size":1024,"n_shared_experts":2}"#;
+        assert_eq!(shared_size(one_width), Some(2048));
+
+        // Qwen1.5-MoE states the size, so nothing is derived.
+        let stated = r#"{"moe_intermediate_size":1408,"n_shared_experts":2,
+            "shared_expert_intermediate_size":5632}"#;
+        assert_eq!(shared_size(stated), Some(5632));
+        // A dense config has no shared expert.
+        assert_eq!(shared_size(r#"{"intermediate_size":4096}"#), None);
     }
 
     #[test]
