@@ -304,20 +304,24 @@ def model_aliases(model):
     return aliases
 
 
-def names_model(cell, model, known):
+def names_model(cell, model, known, own_page=False):
     """True when a table heading is this model, allowing for run-mode words.
 
-    known holds the compact names of every catalog model, so "Kimi K2 Thinking"
-    is not taken for Kimi-K2-Instruct run in thinking mode.
+    known holds the compact names of every catalog model, with and without the
+    organisation, so "Kimi K2 Thinking" is not taken for Kimi-K2-Instruct run in
+    thinking mode. own_page is for the model's own card, where a plain name means
+    the tuned release the card is about.
     """
+    cell = re.sub(r"\([^()]*\b(?:19|20)\d\d[a-z]?\)", " ", cell)  # (Team, 2025)
     aliases = model_aliases(model)
     # When the catalog has both a base and a tuned release, the heading must say
     # which one it means.
-    own = compact(model.split("/", 1)[1])
+    org, own = model.split("/", 1)[0].lower(), compact(model.split("/", 1)[1])
     tuned = own not in aliases
-    base = max(aliases, key=len)
+    base = f"{org}/{max(aliases, key=len)}"
     has_sibling = base in known if tuned else any(base + w in known for w in TUNED_WORDS)
-    if has_sibling and tuned != any(w in TUNED_WORDS for w in flatten(cell).split()):
+    says_tuned = any(w in TUNED_WORDS for w in flatten(cell).split())
+    if has_sibling and tuned != says_tuned and not (tuned and own_page):
         return False
     if compact(cell) in aliases or compact(cell) == own:
         return True
@@ -343,7 +347,7 @@ def mentions_model(text_flat, model, known):
     return False
 
 
-def in_named_cell(page, quote_flat, score, model, benchmark, known):
+def in_named_cell(page, quote_flat, score, model, benchmark, known, own_page=False):
     """True when the score sits where the model's and the benchmark's headings cross."""
     lines = page.splitlines()
 
@@ -361,14 +365,14 @@ def in_named_cell(page, quote_flat, score, model, benchmark, known):
             continue
         # Row headings may follow a rank or category column.
         labels = [c for c in row[:3] if re.search(r"[a-zA-Z]", c)]
-        row_is_model = any(names_model(c, model, known) for c in labels)
+        row_is_model = any(names_model(c, model, known, own_page) for c in labels)
         row_is_benchmark = any(names_benchmark(flatten(c), benchmark) for c in labels)
         for cell, heading in zip(row[1:], header[1:]):
             # First number only: "7 (0.53)" is a rank with a score, "88.4 ± 2.6" a score.
             number = re.search(r"\d+(?:\.\d+)?", flatten(cell))
             if not number or float(number.group()) != score:
                 continue
-            if row_is_benchmark and names_model(heading, model, known):
+            if row_is_benchmark and names_model(heading, model, known, own_page):
                 return True
             if row_is_model and names_benchmark(flatten(heading), benchmark):
                 return True
@@ -466,10 +470,11 @@ def check(result, model, pages, known=frozenset()):
         return None, "page does not name the model"
     if bench_flat not in page_flat:
         return None, "page does not name the benchmark"
+    own_page = source_key(url) == f"huggingface.co/{model.lower()}"
     if "view evaluation results" in quote_flat:
         # Hugging Face's results widget, which also shows community submissions.
         attribution = "unconfirmed"
-    elif in_named_cell(page["text"], quote_flat, score, model, benchmark, known):
+    elif in_named_cell(page["text"], quote_flat, score, model, benchmark, known, own_page):
         attribution = "column"
     elif "|" in quote and in_model_page_table(page, quote_flat, score, model, benchmark, known):
         attribution = "page"
@@ -561,7 +566,11 @@ def main():
     if bad := [f for f in focuses if f not in FOCUS]:
         parser.error(f"unknown focus: {', '.join(bad)}")
     catalog = json.loads(CATALOG.read_text())
-    known = frozenset(compact(m["name"].split("/")[-1]) for m in catalog)
+    known = set()
+    for m in catalog:
+        org, _, name = m["name"].rpartition("/")
+        known |= {compact(name), f"{org.lower()}/{compact(name)}"}
+    known = frozenset(known)
     if args.models:
         models = [m.strip() for m in args.models.split(",") if m.strip()]
         if bad := [m for m in models if "/" not in m]:

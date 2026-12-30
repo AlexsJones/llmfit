@@ -74,13 +74,17 @@ class EvidenceTest(unittest.TestCase):
             self.assertFalse(c.names_model(heading, model, frozenset({"kimik2thinking"})), heading)
 
     def test_base_and_tuned_releases_are_kept_apart(self):
-        known = frozenset({"qwen2.572b", "qwen2.572binstruct"})
+        known = frozenset({"qwen/qwen2.572b", "qwen/qwen2.572binstruct"})
         base, tuned = "Qwen/Qwen2.5-72B", "Qwen/Qwen2.5-72B-Instruct"
         self.assertTrue(c.names_model("Qwen2.5-72B", base, known))
         self.assertTrue(c.names_model("Qwen2.5-72B-Inst", tuned, known))
         self.assertFalse(c.names_model("Qwen2.5-72B-Instruct", base, known))
         self.assertFalse(c.names_model("Qwen2.5-72B", tuned, known))
-        self.assertTrue(c.names_model("Qwen2.5-72B", tuned, frozenset({"qwen2.572binstruct"})))
+        self.assertTrue(c.names_model("Qwen2.5-72B", tuned, known, own_page=True))
+        self.assertFalse(c.names_model("Qwen2.5-72B-Instruct", base, known, own_page=True))
+        # Someone else's upload does not make the official name ambiguous.
+        self.assertTrue(c.names_model("Qwen2.5-72B", base, frozenset({"other/qwen2.572binstruct"})))
+        self.assertTrue(c.names_model("Qwen2.5-72B-Instruct (Team, 2024)", tuned, known))
 
     def test_rank_before_score_is_unconfirmed(self):
         kept, _ = run(result(quote="| LiveCodeBench v6 | 7 (80.2) | 61.0 |"), text=PAGE.replace("80.2", "7 (80.2)"))
