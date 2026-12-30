@@ -83,7 +83,10 @@ Source modules in `llmfit-core/src/`:
   the path of the running binary to the upgrade command for its install method.
 - `share.rs`: Stores local benchmark results. It handles GitHub authentication
   and submits community benchmark data.
-- `task_bench.rs`: Provides task benchmark scores for model and task pairs.
+- `task_bench.rs`: Provides task benchmark scores: a curated table per family, and
+  published results per model from `data/model_benchmarks.json`. That file is
+  generated from `data/benchmark_evidence.json` by
+  `scripts/build_model_benchmarks.py`; do not edit it by hand.
 - `update.rs`: Fetches model metadata and manages the local model update cache.
 
 Source modules in `llmfit-tui/src/`:

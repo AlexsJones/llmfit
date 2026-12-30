@@ -6,7 +6,11 @@
 //! embedded from `data/use_case_benchmarks.json` and refreshed alongside the
 //! weekly model-database update; [`score`] returns `None` for models without
 //! an entry, which fall back to the name heuristics in `fit.rs`.
+//!
+//! [`measured`] is the per-model counterpart: results fitted from published
+//! benchmarks by `scripts/build_model_benchmarks.py` (issue #1116).
 
+use crate::models::UseCase;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -97,9 +101,200 @@ pub fn score(name_lower: &str, task: &str) -> Option<f64> {
     best.map(|(_, s)| s)
 }
 
+const MODEL_BENCH_JSON: &str = include_str!("../data/model_benchmarks.json");
+
+/// A copy's parameter count may differ from the benchmarked model's by this
+/// factor before it is taken for a different model. Keeps small distillations,
+/// such as `DeepSeek-R1-Distill-Qwen-7B`, from inheriting the large model's result.
+const SAME_SIZE_FACTOR: f64 = 1.3;
+
+/// Results in standard deviations from the average benchmarked model.
+#[derive(serde::Deserialize)]
+struct ModelEntry {
+    name: String,
+    params_b: f64,
+    coding: Option<f64>,
+    reasoning: Option<f64>,
+    chat: Option<f64>,
+}
+
+#[derive(serde::Deserialize)]
+struct ModelBenchFile {
+    models: Vec<ModelEntry>,
+}
+
+fn model_table() -> &'static HashMap<String, ModelEntry> {
+    static TABLE: OnceLock<HashMap<String, ModelEntry>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        serde_json::from_str::<ModelBenchFile>(MODEL_BENCH_JSON)
+            .expect("embedded model_benchmarks.json is invalid")
+            .models
+            .into_iter()
+            .map(|m| (m.name.clone(), m))
+            .collect()
+    })
+}
+
+/// The benchmarked model that `name` is, or is a copy of: the longest run of
+/// whole `-`-separated words that is in the table and has about the same size.
+///
+/// The flag is true for the model itself or the same weights repackaged, and
+/// false when the name has other words in it, which makes it a fine-tune.
+fn model_entry(name: &str, params_b: f64) -> Option<(&'static ModelEntry, bool)> {
+    let base = name.rsplit('/').next().unwrap_or(name).to_lowercase();
+    let base = base.replace(['_', ' '], "-");
+    // Pretrained checkpoints don't perform like the tuned release.
+    if base.split('-').any(|word| word == "base") {
+        return None;
+    }
+    let starts = std::iter::once(0).chain(base.match_indices('-').map(|(i, _)| i + 1));
+    let ends: Vec<usize> = base
+        .match_indices('-')
+        .map(|(i, _)| i)
+        .chain(std::iter::once(base.len()))
+        .collect();
+    let table = model_table();
+    starts
+        .flat_map(|s| ends.iter().filter(move |&&e| e > s).map(move |&e| (s, e)))
+        .filter_map(|(s, e)| table.get(&base[s..e]))
+        .filter(|m| {
+            params_b > 0.0
+                && m.params_b / params_b <= SAME_SIZE_FACTOR
+                && params_b / m.params_b <= SAME_SIZE_FACTOR
+        })
+        .max_by_key(|m| m.name.len())
+        .map(|m| {
+            let rest = base.replacen(&m.name, "", 1);
+            (m, rest.split(['-', '.']).all(is_packaging_word))
+        })
+}
+
+/// Words a repackaged copy adds to a name: quantization, file format, run mode.
+fn is_packaging_word(word: &str) -> bool {
+    // Mixed-precision builds: INT4-FP8Mix.
+    let word = word.strip_suffix("mix").unwrap_or(word);
+    const WORDS: &[&str] = &[
+        "",
+        "it",
+        "instruct",
+        "chat",
+        "hf",
+        "gguf",
+        "ggml",
+        "mlx",
+        "onnx",
+        "awq",
+        "gptq",
+        "exl2",
+        "exl3",
+        "bnb",
+        "autoround",
+        "quantized",
+        "quant",
+        "qat",
+        "unquantized",
+        "dynamic",
+        "sym",
+        "asym",
+        "bit",
+        "k",
+        "m",
+        "s",
+        "l",
+        "xs",
+        "g128",
+        "g32",
+        "ct",
+        "dwq",
+        "optiq",
+        "unsloth",
+    ];
+    const PREFIXES: &[&str] = &[
+        "fp", "bf", "nvfp", "mxfp", "int", "w4a", "w8a", "q", "iq", "ud",
+    ];
+    let digits_after = |p: &str| {
+        word.strip_prefix(p)
+            .is_some_and(|r| r.chars().all(|c| c.is_ascii_digit()))
+    };
+    WORDS.contains(&word)
+        || PREFIXES.iter().any(|p| digits_after(p))
+        || word
+            .strip_suffix("bit")
+            .is_some_and(|r| r.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// A published result and whether it was measured on these weights.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Measured {
+    /// Standard deviations from the average benchmarked model.
+    pub z: f64,
+    /// False for a fine-tune, whose own performance nobody has published: the
+    /// original's result is then evidence against a high score, not for one.
+    pub same_weights: bool,
+}
+
+/// Published benchmark result for a model at a use case. Quantized copies and
+/// fine-tunes get the original's result.
+///
+/// Coding, reasoning and chat use their own result only. General and multimodal
+/// use the mean of whichever results exist. `None` when there is nothing to go on.
+pub fn measured(name: &str, params_b: f64, use_case: UseCase) -> Option<Measured> {
+    let (entry, same_weights) = model_entry(name, params_b)?;
+    let z = match use_case {
+        UseCase::Coding => entry.coding,
+        UseCase::Reasoning => entry.reasoning,
+        UseCase::Chat => entry.chat,
+        UseCase::General | UseCase::Multimodal => {
+            let all = [entry.coding, entry.reasoning, entry.chat];
+            let known: Vec<f64> = all.into_iter().flatten().collect();
+            (!known.is_empty()).then(|| known.iter().sum::<f64>() / known.len() as f64)
+        }
+        UseCase::Embedding => None,
+    }?;
+    Some(Measured { z, same_weights })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_results_order_models_by_benchmarks_not_family() {
+        let coding = |name, params| measured(name, params, UseCase::Coding).unwrap().z;
+        assert!(coding("Qwen/Qwen3.8-27B", 27.0) > coding("Qwen/Qwen3.5-4B", 4.5) + 0.5);
+    }
+
+    #[test]
+    fn copies_inherit_the_originals_result() {
+        let original = measured("Qwen/Qwen3.8-27B", 27.0, UseCase::Coding);
+        assert!(original.is_some());
+        for copy in [
+            "Qwen/Qwen3.8-27B-FP8",
+            "mlx-community/Qwen3.8-27B-4bit",
+            "unsloth/Qwen3.8-27B-GPTQ-Int4",
+            "someone/Qwen3.8-27B-AWQ-W4A16",
+            "lab/Qwen3.8-27B-INT4-FP8Mix",
+        ] {
+            assert_eq!(measured(copy, 27.0, UseCase::Coding), original, "{copy}");
+        }
+        for tune in ["a/My_Qwen3.8-27B_finetune", "a/Qwen3.8-27B-Claude-Distill"] {
+            let m = measured(tune, 27.0, UseCase::Coding).unwrap();
+            assert!(!m.same_weights && original.unwrap().same_weights, "{tune}");
+        }
+    }
+
+    #[test]
+    fn other_sizes_versions_and_base_checkpoints_do_not_inherit() {
+        for (name, params) in [
+            ("Qwen/Qwen3.8-27B-Distill-4B", 4.0),
+            ("acme/Qwen3.81-27B", 27.0),
+            ("acme/MedQwen3.8-27B", 27.0),
+            ("Qwen/Qwen3.8-27B-Base", 27.0),
+            ("Qwen/Qwen3.8-27B", 0.0),
+        ] {
+            assert_eq!(measured(name, params, UseCase::Coding), None, "{name}");
+        }
+    }
 
     #[test]
     fn test_embedded_table_parses() {

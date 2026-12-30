@@ -34,6 +34,13 @@ The scoring model, speed estimation, and the model database.
 
    Task alignment within the Quality dimension uses a curated per-family benchmark table ([llmfit-core/data/use_case_benchmarks.json](../llmfit-core/data/use_case_benchmarks.json), aggregated from public coding/reasoning/chat leaderboards), so a strong coding model outranks a larger generalist for `--use-case coding` even at fewer parameters. Families without an entry fall back to name-based heuristics; corrections to the table are welcome PRs.
 
+   **Published benchmarks** -- About 420 models also have their own measured result in [llmfit-core/data/model_benchmarks.json](../llmfit-core/data/model_benchmarks.json). For these, the Quality estimate moves toward the measured result, by at most 20 points. Models report different benchmarks, so `scripts/build_model_benchmarks.py` fits model ability and benchmark difficulty together instead of averaging scores. The sources are in [data/benchmark_evidence.json](../data/benchmark_evidence.json); most are the publisher's own figures.
+
+   - Coding, Reasoning and Chat use the result for that task. General and Multimodal use the mean of the results a model has.
+   - Quantized copies of the same size get the original's result, then the usual quantization penalty.
+   - Fine-tunes have no published result of their own, so the original's can lower their score but never raise it.
+   - Models without a result keep the estimate.
+
 5. **Speed estimation** -- Token generation in LLM inference is memory-bandwidth-bound: each token requires reading the full model weights once from VRAM. When the GPU model is recognized, llmfit uses its actual memory bandwidth to estimate throughput:
 
    Formula: `(bandwidth_GB_s / model_size_GB) × efficiency_factor`
