@@ -1211,7 +1211,12 @@ fn filtered_fits(
     }
 
     if let Some(use_case) = use_case_filter {
-        fits.retain(|f| f.use_case == use_case);
+        let weights = state
+            .calc_config
+            .as_ref()
+            .map(|c| c.scoring_weights)
+            .unwrap_or_default();
+        llmfit_core::fit::retain_use_case(&mut fits, use_case, specs, &weights);
     }
 
     if let Some(ref lic_str) = query.license {
