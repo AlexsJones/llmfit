@@ -3316,12 +3316,8 @@ fn run_download(
     // Select the file to download
     let (filename, file_size) = if let Some(q) = quant {
         // User specified a quantization
-        let q_lower = q.to_lowercase();
-        if let Some((f, s)) = files
-            .iter()
-            .find(|(f, _)| f.to_lowercase().contains(&q_lower))
-        {
-            (f.clone(), *s)
+        if let Some(found) = LlamaCppProvider::select_gguf_matching(&files, q) {
+            found
         } else {
             eprintln!(
                 "No GGUF file found matching quantization '{}' in {}.",

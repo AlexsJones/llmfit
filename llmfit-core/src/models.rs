@@ -1277,7 +1277,7 @@ impl SanitizationReason {
 /// match "heretic" or "flashattention"). Deliberately excludes MTP: an
 /// `-MTP-` token alone is not a draft signal here, and this pattern must
 /// never be broadened to match it.
-fn is_speculative_decoding_draft_token(basename: &str) -> bool {
+pub(crate) fn is_speculative_decoding_draft_token(basename: &str) -> bool {
     static DRAFT_TOKEN: OnceLock<Regex> = OnceLock::new();
     let re = DRAFT_TOKEN
         .get_or_init(|| Regex::new(r"(?i)^(eagle|dflash|dspark)\d*$").expect("valid regex"));
