@@ -2104,10 +2104,14 @@ fn is_imatrix_gguf_name(path: &str) -> bool {
 fn model_files(files: &[(String, u64)]) -> Vec<(String, u64)> {
     // A matrix is a few percent of the largest model, any quant of that model
     // well over a tenth. A split model counts with all its parts.
-    let total_size = |(f, size): &(String, u64)| match collect_shard_set(files, f) {
-        Some(shards) => shards.iter().map(|(_, size)| size).sum(),
-        None => *size,
-    };
+    let mut shard_totals: HashMap<(&str, &str), u64> = HashMap::new();
+    for (f, size) in files {
+        if let Some(group) = shard_group(f) {
+            *shard_totals.entry(group).or_default() += size;
+        }
+    }
+    let total_size =
+        |(f, size): &(String, u64)| shard_group(f).map_or(*size, |group| shard_totals[&group]);
     let largest: u64 = files.iter().map(total_size).max().unwrap_or(0);
     let files: Vec<_> = files.iter().filter(|(f, _)| !is_mmproj_gguf(f)).collect();
     let is_model = |file: &&(String, u64)| {
