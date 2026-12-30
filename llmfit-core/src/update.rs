@@ -838,7 +838,8 @@ fn is_accepted_pipeline(hf: &HfApiModel) -> bool {
 }
 
 /// Convert a raw HF API entry into a `CatalogModel`.
-/// Returns `None` for models outside the accepted pipelines.
+/// Returns `None` for models outside the accepted pipelines and for repos
+/// whose size is unknown (see [`has_param_count`]).
 ///
 /// Also fetches `config.json` to populate the architecture metadata used by
 /// the precise KV cache formula (`num_hidden_layers`, `num_attention_heads`,
@@ -898,13 +899,23 @@ fn resolve_model_configs(
     ModelConfigs { config, header }
 }
 
+/// True when the repo's size is known: an exact total from safetensors or
+/// GGUF metadata, or a parameter count in its name. Without one every RAM
+/// estimate would rest on a guessed size, so such repos are not cataloged,
+/// as `scripts/scrape_hf_models.py` already drops them.
+fn has_param_count(hf: &HfApiModel) -> bool {
+    hf.safetensors.as_ref().and_then(|s| s.total).is_some()
+        || hf.gguf.as_ref().and_then(|g| g.total).is_some()
+        || extract_model_params(&hf.id).1.is_some()
+}
+
 /// `catalog_model_from_hf` with the network fetchers passed in.
 fn catalog_model_from_hf_with(
     hf: HfApiModel,
     fetch_config: impl FnMut(&str) -> Option<HfConfig>,
     fetch_header: impl FnOnce(&str) -> Option<crate::gguf_header::ExpertCounts>,
 ) -> Option<CatalogModel> {
-    if !is_accepted_pipeline(&hf) {
+    if !is_accepted_pipeline(&hf) || !has_param_count(&hf) {
         return None;
     }
 
@@ -1206,15 +1217,26 @@ pub fn update_model_cache(
     ));
 
     let mut new_count = 0usize;
+    let mut unsized_repos: Vec<String> = Vec::new();
     for hf in all_hf {
         let id_slug = crate::models::canonical_slug(&hf.id);
         if embedded_names.contains(&id_slug) || already_cached.contains(&id_slug) {
             continue;
         }
+        if is_accepted_pipeline(&hf) && !has_param_count(&hf) {
+            unsized_repos.push(hf.id.clone());
+        }
         if let Some(model) = catalog_model_from_hf(hf, token) {
             cached.push(model);
             new_count += 1;
         }
+    }
+    if !unsized_repos.is_empty() {
+        progress(&format!(
+            "Skipped {} models with no parameter count (no safetensors or GGUF metadata, no size in the name): {}",
+            unsized_repos.len(),
+            unsized_repos.join(", ")
+        ));
     }
 
     let total = cached.len();
@@ -2185,5 +2207,35 @@ mod tests {
         let dense: HfConfig = serde_json::from_str(r#"{"model_type":"qwen3"}"#).unwrap();
         let fields = moe_from_config((false, None, None, None), Some(&dense), Some(8_000_000_000));
         assert_eq!(fields, (false, None, None, None));
+    }
+
+    /// A text-generation repo as the list API returns it, with neither
+    /// safetensors nor GGUF metadata (custom weight files only).
+    fn repo_without_weight_metadata(id: &str) -> HfApiModel {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "pipeline_tag": "text-generation",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_repo_with_no_parameter_count_is_not_cataloged() {
+        // No safetensors total, no GGUF total and no size in the name: the
+        // size would be a guess, and the RAM estimate built on it a fiction.
+        // The scraper drops such repos too ("No parameter count found").
+        let hf = repo_without_weight_metadata("FermionResearch/Neutrino-2");
+        assert!(!has_param_count(&hf));
+        assert!(catalog_model_from_hf_with(hf, |_| None, |_| None).is_none());
+    }
+
+    #[test]
+    fn test_repo_sized_by_its_name_is_still_cataloged() {
+        let hf = repo_without_weight_metadata("acme/Mystery-7B-Instruct");
+        assert!(has_param_count(&hf));
+        let model = catalog_model_from_hf_with(hf, |_| None, |_| None)
+            .expect("a name-derived size is kept")
+            .model;
+        assert_eq!(model.parameters_raw, Some(7_000_000_000));
     }
 }
