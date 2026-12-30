@@ -258,6 +258,13 @@ impl SimulationField {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+struct SimulationOverrides {
+    ram: Option<f64>,
+    vram: Option<f64>,
+    cores: Option<usize>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadManagerFocus {
     Active,
@@ -1349,6 +1356,7 @@ pub struct App {
     /// machine. Benchmarks run here, so they are recorded against it.
     pub bench_record_specs: Option<SystemSpecs>,
     pub sim_active: bool,
+    sim_overrides: SimulationOverrides,
     pub sim_field: SimulationField,
     pub sim_ram_input: String,
     pub sim_vram_input: String,
@@ -2070,6 +2078,7 @@ impl App {
             real_specs,
             bench_record_specs: None,
             sim_active: false,
+            sim_overrides: SimulationOverrides::default(),
             sim_field: SimulationField::Ram,
             sim_ram_input: String::new(),
             sim_vram_input: String::new(),
@@ -5291,10 +5300,16 @@ impl App {
 
     // ── Hardware simulation ──────────────────────────────────────────
 
+    fn simulation_prefill(&self) -> (String, String, String) {
+        (
+            format!("{:.1}", self.specs.total_ram_gb),
+            format!("{:.1}", self.specs.gpu_vram_gb.unwrap_or(0.0)),
+            self.specs.total_cpu_cores.to_string(),
+        )
+    }
+
     pub fn open_simulation_popup(&mut self) {
-        self.sim_ram_input = format!("{:.1}", self.specs.total_ram_gb);
-        self.sim_vram_input = format!("{:.1}", self.specs.gpu_vram_gb.unwrap_or(0.0));
-        self.sim_cpu_input = format!("{}", self.specs.total_cpu_cores);
+        (self.sim_ram_input, self.sim_vram_input, self.sim_cpu_input) = self.simulation_prefill();
         self.sim_field = SimulationField::Ram;
         self.sim_cursor_position = self.sim_ram_input.len();
         self.input_mode = InputMode::Simulation;
@@ -5313,32 +5328,49 @@ impl App {
     }
 
     pub fn apply_simulation(&mut self) {
-        let ram: f64 = self
-            .sim_ram_input
-            .parse()
-            .unwrap_or(self.real_specs.total_ram_gb);
-        let vram: f64 = self
-            .sim_vram_input
-            .parse()
-            .unwrap_or(self.real_specs.gpu_vram_gb.unwrap_or(0.0));
-        let cores: usize = self
-            .sim_cpu_input
-            .parse()
-            .unwrap_or(self.real_specs.total_cpu_cores);
-
-        // Start from real specs, apply overrides (RAM first, then VRAM so it wins on unified)
-        let mut specs = self.real_specs.clone();
-        specs = specs.with_ram_override(ram);
-        specs = specs.with_gpu_memory_override(vram);
-        specs = specs.with_cpu_core_override(cores);
-
-        self.specs = specs;
-        self.sim_active = true;
-        self.rebuild_fits();
+        // Compare against the displayed values, including rounding and the
+        // 0.0 placeholder for unknown VRAM. Only edits override hardware.
+        let (ram, vram, cores) = self.simulation_prefill();
+        let mut overrides = self.sim_overrides;
+        if self.sim_ram_input != ram {
+            overrides.ram = self.sim_ram_input.parse().ok();
+        }
+        if self.sim_vram_input != vram {
+            overrides.vram = self.sim_vram_input.parse().ok();
+        }
+        if self.sim_cpu_input != cores {
+            overrides.cores = self.sim_cpu_input.parse().ok();
+        }
         self.close_simulation_popup();
+        if overrides == self.sim_overrides {
+            return;
+        }
+
+        let real = &self.real_specs;
+        let mut specs = real.clone();
+        if let Some(ram) = overrides.ram {
+            specs = specs.with_ram_override(ram);
+            // Preserve a separate unified VRAM pool, including launch limits.
+            if real.unified_memory && real.total_gpu_vram_gb != Some(real.total_ram_gb) {
+                specs.gpu_vram_gb = real.gpu_vram_gb;
+                specs.total_gpu_vram_gb = real.total_gpu_vram_gb;
+                specs.gpus.clone_from(&real.gpus);
+            }
+        }
+        if let Some(vram) = overrides.vram {
+            specs = specs.with_gpu_memory_override(vram);
+        }
+        if let Some(cores) = overrides.cores {
+            specs = specs.with_cpu_core_override(cores);
+        }
+        self.specs = specs;
+        self.sim_overrides = overrides;
+        self.sim_active = overrides != SimulationOverrides::default();
+        self.rebuild_fits();
     }
 
     pub fn reset_simulation(&mut self) {
+        self.sim_overrides = SimulationOverrides::default();
         self.specs = self.real_specs.clone();
         self.sim_active = false;
         self.rebuild_fits();
@@ -7602,6 +7634,101 @@ mod tests {
             cluster_node_count: 0,
             cluster_node_gpu_counts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn simulation_ram_updates_unified_vram_on_each_edit() {
+        let mut app = App::for_test(unified_specs(), None, None);
+        for ram in [64.0, 32.0] {
+            app.open_simulation_popup();
+            app.sim_ram_input = ram.to_string();
+            app.apply_simulation();
+            assert_eq!(app.specs.total_ram_gb, ram);
+            assert_eq!(app.specs.gpu_vram_gb, Some(ram));
+            assert_eq!(app.specs.total_gpu_vram_gb, Some(ram));
+        }
+    }
+
+    #[test]
+    fn simulation_ram_preserves_unified_memory_limit() {
+        let specs = unified_specs().with_gpu_memory_override(24.0);
+        let mut app = App::for_test(specs, None, None);
+        app.open_simulation_popup();
+        app.sim_ram_input = "64".into();
+        app.apply_simulation();
+        assert_eq!(app.specs.total_ram_gb, 64.0);
+        assert_eq!(app.specs.gpu_vram_gb, Some(24.0));
+        assert_eq!(app.specs.total_gpu_vram_gb, Some(24.0));
+    }
+
+    #[test]
+    fn simulation_ram_preserves_unified_memory_percent_limit() {
+        let specs = unified_specs().with_gpu_memory_percent(50.0);
+        let mut app = App::for_test(specs, None, None);
+        app.open_simulation_popup();
+        app.sim_ram_input = "96".into();
+        app.apply_simulation();
+        assert_eq!(app.specs.total_ram_gb, 96.0);
+        assert_eq!(app.specs.gpu_vram_gb, Some(64.0));
+        assert_eq!(app.specs.total_gpu_vram_gb, Some(64.0));
+    }
+
+    #[test]
+    fn simulation_ram_alone_does_not_create_a_gpu() {
+        let mut app = test_app();
+        app.open_simulation_popup();
+        app.sim_ram_input = "64".into();
+        app.apply_simulation();
+        assert!(app.sim_active);
+        assert_eq!(app.specs.total_ram_gb, 64.0);
+        assert!(!app.specs.has_gpu);
+        assert!(app.specs.gpus.is_empty());
+        assert_eq!(app.specs.backend, GpuBackend::CpuX86);
+    }
+
+    #[test]
+    fn simulation_without_edits_only_closes_the_popup() {
+        let mut app = test_app();
+        app.selected_row = 3;
+        app.open_simulation_popup();
+        app.apply_simulation();
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert!(!app.sim_active);
+        assert!(!app.specs.has_gpu);
+        assert_eq!(app.specs.available_ram_gb, app.real_specs.available_ram_gb);
+        assert_eq!(app.selected_row, 3);
+    }
+
+    #[test]
+    fn simulation_explicit_vram_creates_a_gpu_until_reset() {
+        let mut app = test_app();
+        app.open_simulation_popup();
+        app.sim_vram_input = "24".into();
+        app.apply_simulation();
+        assert!(app.specs.has_gpu);
+        assert_eq!(app.specs.gpu_vram_gb, Some(24.0));
+        assert_eq!(app.specs.available_ram_gb, app.real_specs.available_ram_gb);
+
+        app.reset_simulation();
+        assert!(!app.sim_active);
+        app.open_simulation_popup();
+        app.sim_cpu_input = "16".into();
+        app.apply_simulation();
+        assert_eq!(app.specs.total_cpu_cores, 16);
+        assert!(!app.specs.has_gpu);
+    }
+
+    #[test]
+    fn simulation_keeps_explicit_vram_across_unified_ram_edits() {
+        let mut app = App::for_test(unified_specs(), None, None);
+        app.open_simulation_popup();
+        app.sim_vram_input = "24.25".into();
+        app.apply_simulation();
+        app.open_simulation_popup();
+        app.sim_ram_input = "64".into();
+        app.apply_simulation();
+        assert_eq!(app.specs.total_ram_gb, 64.0);
+        assert_eq!(app.specs.gpu_vram_gb, Some(24.25));
     }
 
     fn cached_rows_for_gpu(gpu: &str) -> Option<usize> {

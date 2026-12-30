@@ -151,9 +151,11 @@ Press `S` to open the hardware simulation popup. Override RAM, VRAM, and CPU cor
 | `Ctrl-R`              | Reset to real detected hardware         |
 | `Esc`                 | Cancel and close                        |
 
+Only edited fields override the current hardware. Pressing `Enter` without edits closes the popup and keeps any previous overrides. On unified-memory systems, VRAM follows simulated RAM only if total VRAM matched total RAM at startup and no VRAM override is active in the popup. Separate GPU memory limits set with `--memory` or `--memory-percent` stay in effect when you edit RAM alone.
+
 When simulation is active, a `SIM` badge appears in the system bar and status bar. The entire model table reflects the simulated hardware until you reset.
 
-**Cluster mode (`--cluster`):** Simulation operates on the cluster's aggregate specs. The VRAM field is per-GPU and applies uniformly to every GPU across all nodes; RAM and CPU cores are cluster-wide totals. Fit and tokens/second estimates do not model interconnect overhead between nodes, so simulated multi-node throughput is optimistic. Confirming the popup without edits applies the simulation availability model (90% of total RAM) rather than the cluster profile's default 85% reservation.
+**Cluster mode (`--cluster`):** Simulation operates on the cluster's aggregate specs. The VRAM field is per-GPU and applies uniformly to every GPU across all nodes; RAM and CPU cores are cluster-wide totals. Fit and tokens/second estimates do not model interconnect overhead between nodes, so simulated multi-node throughput is optimistic. Overriding RAM changes the available share from the cluster default of 85% to 90% of the simulated total.
 
 ### Advanced Configuration (`A`)
 
