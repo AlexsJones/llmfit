@@ -325,3 +325,11 @@ Signing happens automatically in the [release pipeline](.github/workflows/releas
 ## License
 
 MIT
+
+---
+
+## Sponsors
+
+![Exa logo](https://exa.imgix.net/site/brand/exa-mark-email.png)
+
+Sponsored by **Exa**, the search engine for AI. [Try Exa Search →](<https://exa.ai/?utm_source=github&utm_medium=readme&utm_campaign=oss_builder_grant&utm_content=oss_7870935a72c837b7ef14d4fb2306f26b>)
