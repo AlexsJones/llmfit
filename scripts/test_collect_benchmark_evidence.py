@@ -101,7 +101,7 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(kept[0]["attribution"], "unconfirmed")
 
     def test_sources_that_forbid_reuse_are_dropped(self):
-        for change in ({"benchmark": "GPQA (Artificial Analysis)"}, {"setting": "LMArena text"}):
+        for change in ({"benchmark": "GPQA (Artificial Analysis)"}, {"benchmark": "GDPval-AA"}, {"setting": "LMArena text"}):
             self.assertEqual(self.reason(result(**change)), "source does not allow reuse")
 
     def test_row_on_the_models_own_page(self):
@@ -125,6 +125,10 @@ class EvidenceTest(unittest.TestCase):
         copy = {**row, "source_url": URL + "/blob/main/README.md", "attribution": "unconfirmed"}
         merged = c.merge([], MODEL, [row, copy], "2026-12-30")
         self.assertEqual([r["attribution"] for r in merged], ["column"])
+        other = {**row, "setting": "thinking"}
+        self.assertEqual(
+            c.merge([], MODEL, [row, other], "2026-12-30"), c.merge([], MODEL, [other, row], "2026-12-30")
+        )
 
     def test_score_under_the_models_column_is_confirmed(self):
         kept, rejected = run(result())

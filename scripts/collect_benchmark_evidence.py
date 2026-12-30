@@ -101,7 +101,7 @@ SHARED_DOMAINS = [
 # Their terms do not allow republishing, so they are neither searched nor kept,
 # including when another site repeats their numbers.
 NO_REUSE_DOMAINS = ["artificialanalysis.ai", "lmarena.ai", "arena.ai"]
-NO_REUSE = re.compile(r"(?i)artificial\s*analysis|\bAA-|lm\s*arena|chatbot arena|arena\.ai|arena ai")
+NO_REUSE = re.compile(r"(?i)artificial\s*analysis|\bAA-|-AA\b|lm\s*arena|chatbot arena|arena\.ai|arena ai")
 
 TEXT_TAGS = {"text-generation", "image-text-to-text", "any-to-any"}
 # Repackaged weights and non-chat checkpoints: they inherit the base model's score.
@@ -535,7 +535,8 @@ def merge(existing, model, fresh, today):
     rows = {}
     # Several searches can return one score; the firmest attribution wins.
     rank = ["unconfirmed", "page", "quote", "column"]
-    for row in sorted(fresh, key=lambda r: rank.index(r["attribution"])):
+    # The text tiebreak keeps the choice independent of which search finished first.
+    for row in sorted(fresh, key=lambda r: (rank.index(r["attribution"]), json.dumps(r))):
         seen = old.get(identity(row))
         rows[identity(row)] = {**row, "collected": seen["collected"] if seen else today}
     merged = [r for r in existing if r["model"] != model] + list(rows.values())
