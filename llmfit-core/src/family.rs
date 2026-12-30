@@ -2164,8 +2164,8 @@ mod tests {
                 "zai-org/GLM-5.3-FP8",
                 "other/GLM-5.3-FP8",
                 "lab/GLM-5.3-ABLITERATED-FP8",
-                "lab/GLM-5.3-INT4-FP8Mix",
                 "nvidia/GLM-5.3-NVFP4",
+                "lab/GLM-5.3-INT4-FP8Mix",
                 "lab/GLM-5.3-PTPC",
             ]
         );

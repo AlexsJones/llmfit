@@ -3343,8 +3343,41 @@ fn compute_scores(
     }
 }
 
-/// Quality score: base quality from param count + family bump + quant penalty + task alignment.
+/// Mean and standard deviation of the size-based quality estimate across the
+/// benchmarked models. Measured results are placed on the same scale, so having
+/// benchmarks does not by itself raise or lower a model.
+const MEASURED_QUALITY_MEAN: f64 = 74.0;
+const MEASURED_QUALITY_SPREAD: f64 = 21.0;
+/// Most that published benchmarks may move the estimate, in points.
+const MAX_MEASURED_STEP: f64 = 20.0;
+
+/// Quality score: the estimate from [`estimated_quality`], corrected by published
+/// benchmarks when there are any, less the quantization penalty.
 fn quality_score(model: &LlmModel, quant: &str, use_case: UseCase) -> f64 {
+    let estimate = estimated_quality(model, use_case);
+    // The estimate is inferred from the name, size and age. When the model has
+    // published benchmark results, move it toward what they say (issue #1116).
+    // The step is bounded so one odd result can't sink a model.
+    let quality = match crate::task_bench::measured(&model.name, model.params_b(), use_case) {
+        Some(m) => {
+            let measured = MEASURED_QUALITY_MEAN + MEASURED_QUALITY_SPREAD * m.z;
+            // Nobody has benchmarked the fine-tune itself, so the original's
+            // result can only count against it.
+            let most = if m.same_weights {
+                MAX_MEASURED_STEP
+            } else {
+                0.0
+            };
+            estimate + (measured - estimate).clamp(-MAX_MEASURED_STEP, most)
+        }
+        None => estimate,
+    };
+    (quality + models::quant_quality_penalty(quant)).clamp(0.0, 100.0)
+}
+
+/// Quality inferred from param count, family, generation, age and task alignment.
+/// Not capped: large recent models exceed 100 before the quantization penalty.
+fn estimated_quality(model: &LlmModel, use_case: UseCase) -> f64 {
     let params = model.params_b();
 
     // For the base quality tier, MoE models are scored on their *active*
@@ -3415,9 +3448,6 @@ fn quality_score(model: &LlmModel, quant: &str, use_case: UseCase) -> f64 {
         })
         .unwrap_or(0.0);
 
-    // Quantization penalty
-    let q_penalty = models::quant_quality_penalty(quant);
-
     // Task alignment bump. Curated benchmark aggregates (per-family table in
     // data/use_case_benchmarks.json) take precedence over name heuristics:
     // the family's measured task strength, centered on a 72-point baseline,
@@ -3461,7 +3491,7 @@ fn quality_score(model: &LlmModel, quant: &str, use_case: UseCase) -> f64 {
         },
     };
 
-    (base + family_bump + gen_bonus + recency_bonus + q_penalty + task_bump).clamp(0.0, 100.0)
+    base + family_bump + gen_bonus + recency_bonus + task_bump
 }
 
 /// Token count as a compact column string: `"32k"` for ≥1000, raw otherwise.
@@ -5509,6 +5539,28 @@ mod tests {
         // Context below target
         let score2 = context_score(&model, UseCase::Coding); // target: 8192
         assert!(score2 < 100.0);
+    }
+
+    #[test]
+    fn published_benchmarks_correct_the_size_estimate() {
+        let mut model = test_model("27B", 14.0, Some(14.0));
+        model.parameters_raw = Some(27_780_000_000);
+        model.name = "Qwen/Qwen3.8-27B".into();
+        let original = quality_score(&model, "Q8_0", UseCase::Coding);
+        assert!(original > 95.0, "{original}");
+
+        // A fine-tune keeps its own estimate: the original's result can't raise it.
+        model.name = "someone/Qwen3.8-27B-Roleplay".into();
+        let tune = quality_score(&model, "Q8_0", UseCase::Coding);
+        let estimate = estimated_quality(&model, UseCase::Coding).min(100.0);
+        assert!(tune <= estimate, "{tune} > {estimate}");
+
+        // No benchmarks, no change.
+        model.name = "acme/Unknown-27B".into();
+        assert_eq!(
+            quality_score(&model, "Q8_0", UseCase::Coding),
+            estimated_quality(&model, UseCase::Coding).min(100.0)
+        );
     }
 
     #[test]
