@@ -156,7 +156,7 @@ One object per recommendation, best rank first. `name` is the catalog id
 | `usable_context` | number | Context that fits in the memory pool. Integer. `0` when no context fits. |
 | `effective_context_length` | number | Context used for the memory estimate. Integer. |
 | `use_case` | string | Catalog prose, for example `General purpose text generation`. Not an enum. |
-| `category` | string | Inferred bucket. One of `General`, `Coding`, `Reasoning`, `Chat`, `Multimodal`, `Embedding`. This is what `--use-case` filters on. |
+| `category` | string | Inferred bucket. One of `General`, `Coding`, `Reasoning`, `Chat`, `Multimodal`, `Embedding`. This is what `--use-case` filters on. With `--use-case coding`, `reasoning` or `chat`, models from other categories with published results for that task are included too, and report that category. |
 | `release_date` | string or null | Catalog date string, or `null`. |
 | `is_moe` | boolean | Mixture-of-experts model. |
 | `fit_level` | string | CLI display string. See [CLI display strings](#cli-display-strings). |

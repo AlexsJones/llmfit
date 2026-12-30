@@ -193,7 +193,12 @@ impl LlmfitMcpServer {
         }
 
         if let Some(uc) = use_case_filter {
-            fits.retain(|f| f.use_case == uc);
+            let weights = self
+                .calc_config
+                .as_ref()
+                .map(|c| c.scoring_weights)
+                .unwrap_or_default();
+            llmfit_core::fit::retain_use_case(&mut fits, uc, &self.specs, &weights);
         }
 
         if let Some(ref lic) = params.license {

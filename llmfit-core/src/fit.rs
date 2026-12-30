@@ -1745,15 +1745,13 @@ impl ModelFit {
             mem_required,
             mem_available,
         );
-        let mut score = weighted_score(score_components, use_case, &config);
+        let mut score = weighted_score(score_components, use_case, &config.scoring_weights);
 
         // A fixed-format repack that fits in VRAM can still lack the tensor
         // cores its format was built for. Keep it in the list (vLLM loads it
         // through a weight-only fallback) but say so and rank it below a
         // natively supported build of the same weights (issue #1084).
-        if runtime == InferenceRuntime::Vllm
-            && kernel_support(model, system) == QuantKernelSupport::Fallback
-        {
+        if uses_fallback_kernels(model, runtime, system) {
             score = (score - KERNEL_FALLBACK_SCORE_PENALTY).max(0.0);
             let format = crate::hardware::effective_kernel_format(&model.quantization, &model.name);
             let gpu_name = system.gpu_name.as_deref().unwrap_or("this GPU");
@@ -3715,8 +3713,67 @@ pub fn tradeoff_front(fits: &[&ModelFit]) -> Vec<Tradeoff> {
 
 /// Weighted composite score based on use-case category.
 /// Weights: [Quality, Speed, Fit, Context]
-fn weighted_score(sc: ScoreComponents, use_case: UseCase, config: &CalcConfig) -> f64 {
-    let (wq, ws, wf, wc) = config.scoring_weights.get(use_case);
+/// Keep the models that suit `target`, scored for it.
+///
+/// Each model carries one inferred category, so a strong general or vision model
+/// would never be listed for coding. For coding, reasoning and chat this also
+/// keeps models whose own published results for that task are at least average
+/// among benchmarked models (issue #1116), and scores them as that category.
+/// `weights` are the ones the fits were scored with.
+pub fn retain_use_case(
+    fits: &mut Vec<ModelFit>,
+    target: UseCase,
+    system: &SystemSpecs,
+    weights: &ScoringWeights,
+) {
+    fits.retain_mut(|fit| fit.use_case == target || adopt_use_case(fit, target, system, weights));
+}
+
+/// Rescore `fit` as `target` when its published results support that. Returns
+/// false, leaving the fit alone, when they don't.
+fn adopt_use_case(
+    fit: &mut ModelFit,
+    target: UseCase,
+    system: &SystemSpecs,
+    weights: &ScoringWeights,
+) -> bool {
+    let has_own_results = matches!(target, UseCase::Coding | UseCase::Reasoning | UseCase::Chat)
+        && !matches!(fit.use_case, UseCase::Embedding)
+        && fit.runtime != InferenceRuntime::Unsupported
+        && crate::task_bench::measured(&fit.model.name, fit.model.params_b(), target)
+            .is_some_and(|m| m.same_weights && m.z >= 0.0);
+    if !has_own_results {
+        return false;
+    }
+    let components = ScoreComponents {
+        quality: quality_score(&fit.model, &fit.best_quant, target),
+        speed: speed_score(fit.estimated_tps, target),
+        context: context_score(&fit.model, target),
+        ..fit.score_components
+    };
+    let mut score = weighted_score(components, target, weights);
+    if uses_fallback_kernels(&fit.model, fit.runtime, system) {
+        score = (score - KERNEL_FALLBACK_SCORE_PENALTY).max(0.0);
+    }
+    fit.use_case = target;
+    fit.score_components = components;
+    fit.score = score;
+    true
+}
+
+/// True when vLLM would run a fixed-format repack through its slower
+/// weight-only path on this GPU (issue #1084).
+fn uses_fallback_kernels(
+    model: &LlmModel,
+    runtime: InferenceRuntime,
+    system: &SystemSpecs,
+) -> bool {
+    runtime == InferenceRuntime::Vllm
+        && kernel_support(model, system) == QuantKernelSupport::Fallback
+}
+
+fn weighted_score(sc: ScoreComponents, use_case: UseCase, weights: &ScoringWeights) -> f64 {
+    let (wq, ws, wf, wc) = weights.get(use_case);
     let raw = sc.quality * wq + sc.speed * ws + sc.fit * wf + sc.context * wc;
     (raw * 10.0).round() / 10.0
 }
@@ -5564,6 +5621,45 @@ mod tests {
     }
 
     #[test]
+    fn use_case_filter_adds_models_with_published_results() {
+        let system = test_system(64.0, true, Some(24.0));
+        let weights = ScoringWeights::default();
+        let fit = |name: &str, params: u64, use_case: &str| {
+            let mut model = test_model("27B", 14.0, Some(14.0));
+            model.name = name.into();
+            model.parameters_raw = Some(params);
+            model.use_case = use_case.into();
+            ModelFit::analyze(&model, &system)
+        };
+        let vision = "Multimodal, vision and text";
+        let all = vec![
+            fit("Qwen/Qwen3.8-27B", 27_780_000_000, vision),
+            fit("someone/Qwen3.8-27B-Roleplay", 27_780_000_000, vision),
+            fit("acme/Unknown-27B", 27_000_000_000, vision),
+            fit("acme/Coder-27B", 27_000_000_000, "Code generation"),
+        ];
+        let names = |fits: &[ModelFit]| -> Vec<String> {
+            fits.iter().map(|f| f.model.name.clone()).collect()
+        };
+
+        let mut coding = all.clone();
+        retain_use_case(&mut coding, UseCase::Coding, &system, &weights);
+        assert_eq!(names(&coding), ["Qwen/Qwen3.8-27B", "acme/Coder-27B"]);
+        assert_eq!(coding[0].use_case, UseCase::Coding);
+        // Scored as if it had been a coding model all along.
+        let own = coding[0].score_components;
+        let expected = weighted_score(own, UseCase::Coding, &weights);
+        assert!((coding[0].score - expected).abs() < 1e-9);
+        assert_eq!(own.fit, all[0].score_components.fit);
+        // A model already in the category keeps its score.
+        assert_eq!(coding[1].score, all[3].score);
+
+        let mut multimodal = all.clone();
+        retain_use_case(&mut multimodal, UseCase::Multimodal, &system, &weights);
+        assert_eq!(multimodal.len(), 3);
+    }
+
+    #[test]
     fn test_quality_score_by_params() {
         let small = test_model("1B", 1.0, Some(1.0));
         let medium = test_model("7B", 4.0, Some(4.0));
@@ -5732,9 +5828,15 @@ mod tests {
         };
 
         // Different use cases should produce different scores
-        let general_score = weighted_score(components, UseCase::General, &test_config());
-        let coding_score = weighted_score(components, UseCase::Coding, &test_config());
-        let embedding_score = weighted_score(components, UseCase::Embedding, &test_config());
+        let general_score =
+            weighted_score(components, UseCase::General, &test_config().scoring_weights);
+        let coding_score =
+            weighted_score(components, UseCase::Coding, &test_config().scoring_weights);
+        let embedding_score = weighted_score(
+            components,
+            UseCase::Embedding,
+            &test_config().scoring_weights,
+        );
 
         // All should be valid scores
         assert!(general_score > 0.0 && general_score <= 100.0);

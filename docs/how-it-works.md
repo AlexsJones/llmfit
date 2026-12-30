@@ -40,6 +40,7 @@ The scoring model, speed estimation, and the model database.
    - Quantized copies of the same size get the original's result, then the usual quantization penalty.
    - Fine-tunes have no published result of their own, so the original's can lower their score but never raise it.
    - Models without a result keep the estimate.
+   - `--use-case coding`, `reasoning` and `chat` also list models from other categories whose published result for the task is at least average, scored for that task. The TUI's use-case popup still filters on the inferred category.
 
 5. **Speed estimation** -- Token generation in LLM inference is memory-bandwidth-bound: each token requires reading the full model weights once from VRAM. When the GPU model is recognized, llmfit uses its actual memory bandwidth to estimate throughput:
 

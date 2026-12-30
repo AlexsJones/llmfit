@@ -344,7 +344,9 @@ Supported on `/api/v1/models` and `/api/v1/models/top` (also `/api/v1/models/{na
   unified memory), `llamacpp` returns GGUF rows estimated for llama.cpp —
   `best_quant`, memory and throughput are the llama.cpp figures — while MLX-only
   rows stay under `mlx`.
-- `use_case`: `general|coding|reasoning|chat|multimodal|embedding`.
+- `use_case`: `general|coding|reasoning|chat|multimodal|embedding`. `coding`,
+  `reasoning` and `chat` also return models from other categories whose published
+  benchmarks for that task are at least average, scored and labelled as that category.
 - `provider`: provider substring filter.
 - `search`: free-text filter (name/provider/params/use-case/category).
 - `sort`: `score|tps|params|mem|ctx|date|use_case`.

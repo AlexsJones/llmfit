@@ -2936,6 +2936,10 @@ fn run_recommend(
     let pinned_rt = llmfit_core::fit::runtime_for_filter(&specs, runtime_filter);
     let effective_forced_rt = forced_rt.or(pinned_rt);
 
+    let weights = config
+        .as_ref()
+        .map(|c| c.scoring_weights)
+        .unwrap_or_default();
     let mut fits = match config {
         Some(config) => match pinned_rt {
             Some(runtime) => llmfit_core::analysis::build_model_fits_with_config_and_runtime(
@@ -3029,7 +3033,7 @@ fn run_recommend(
                 std::process::exit(1);
             }
         };
-        fits.retain(|f| f.use_case == target);
+        llmfit_core::fit::retain_use_case(&mut fits, target, &specs, &weights);
     }
 
     // Filter by capability if specified
