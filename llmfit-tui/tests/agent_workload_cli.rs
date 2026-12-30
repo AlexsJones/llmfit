@@ -8,12 +8,17 @@ use serde_json::Value;
 const AGENT_CONTEXT: &str = "28672";
 const AGENT_CONTEXT_TOKENS: u64 = 28_672;
 
-fn llmfit(args: &[&str]) -> Command {
+fn llmfit_command() -> Command {
     let mut cmd = Command::cargo_bin("llmfit").expect("failed to locate llmfit test binary");
     cmd.env_remove("LLAMA_CPP_PATH")
         .env_remove("OLLAMA_CONTEXT_LENGTH")
-        .args(["--no-dashboard", "--json", "--memory", "24", "--ram", "32"])
-        .args(args);
+        .args(["--no-dashboard", "--memory", "24", "--ram", "32"]);
+    cmd
+}
+
+fn llmfit(args: &[&str]) -> Command {
+    let mut cmd = llmfit_command();
+    cmd.arg("--json").args(args);
     cmd
 }
 
@@ -152,6 +157,48 @@ fn an_explicit_context_cap_above_a_window_gets_the_same_note() {
             })
     });
     assert!(flagged, "a short window goes unflagged under --max-context");
+}
+
+fn assert_session_context(args: &[&str], expected: &str) {
+    let result = llmfit_command()
+        .args(args)
+        .arg("--concurrency")
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&result.get_output().stdout);
+    let heading = text
+        .lines()
+        .find(|line| line.starts_with("Concurrent sessions"))
+        .expect("session table");
+    assert!(
+        heading.contains(&format!(" {expected} context")),
+        "{args:?}: {heading}"
+    );
+    // Shorter native windows are clamped, but long-window rows must use
+    // the context in the heading, regardless of model ranking or quant.
+    assert!(
+        text.lines().any(|line| line
+            .split_once(" @ ")
+            .is_some_and(|(_, row)| row.split_whitespace().next() == Some(expected))),
+        "{args:?}: no session row sized at {expected}"
+    );
+}
+
+#[test]
+fn fit_concurrency_sizes_sessions_for_the_agent_loop() {
+    for mode in ["fit", "--cli"] {
+        assert_session_context(
+            &[mode, "--agent-turns", "10", "--agent-turn-tokens", "2048"],
+            "28k",
+        );
+    }
+}
+
+#[test]
+fn fit_concurrency_keeps_the_default_unless_a_cap_lowers_it() {
+    assert_session_context(&["fit"], "8k");
+    assert_session_context(&["fit", "--max-context", AGENT_CONTEXT], "8k");
+    assert_session_context(&["fit", "--max-context", "4096"], "4k");
 }
 
 fn instances(args: &[&str]) -> Value {

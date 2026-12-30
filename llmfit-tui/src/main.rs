@@ -2297,7 +2297,7 @@ fn run_fit(
     csv: bool,
     overrides: &HardwareOverrides,
     context_limit: Option<u32>,
-    concurrency: bool,
+    session_context: Option<u32>,
 ) {
     let (specs, config) = detect_specs_and_config(overrides);
     let db = ModelDatabase::new();
@@ -2385,8 +2385,8 @@ fn run_fit(
             );
         }
         display::display_model_fits(&fits);
-        if concurrency {
-            print_concurrency_section(&fits, &specs, context_limit);
+        if let Some(context) = session_context {
+            print_concurrency_section(&fits, &specs, context);
         }
     }
 }
@@ -4163,16 +4163,11 @@ fn run_instances(
     Ok(())
 }
 
-fn print_concurrency_section(fits: &[ModelFit], specs: &SystemSpecs, context_limit: Option<u32>) {
+fn print_concurrency_section(fits: &[ModelFit], specs: &SystemSpecs, ref_ctx: u32) {
     if fits.is_empty() {
         return;
     }
     println!();
-    // Clamp the reference context to a global cap so the density view never
-    // reports a context above --max-context / OLLAMA_CONTEXT_LENGTH.
-    let ref_ctx = context_limit.map_or(llmfit_core::fit::DEFAULT_ESTIMATION_CTX, |c| {
-        c.min(llmfit_core::fit::DEFAULT_ESTIMATION_CTX)
-    });
     println!(
         "Concurrent sessions at a {} context (fp16 KV, memory ceiling):",
         fmt_context_short(ref_ctx)
@@ -5380,6 +5375,15 @@ fn main() {
         eprintln!("{}", agent.describe());
     }
     let context_limit = resolve_context_limit(cli.max_context, agent);
+    // Each agent session needs the full transcript. A plain context cap
+    // can only lower the reference size for the fit table.
+    let fit_session_context = || match agent {
+        Some(workload) => workload.context_tokens(),
+        None => {
+            let default = llmfit_core::fit::DEFAULT_ESTIMATION_CTX;
+            context_limit.map_or(default, |cap| cap.min(default))
+        }
+    };
     let overrides = HardwareOverrides {
         memory: cli.memory,
         memory_percent: cli.memory_percent,
@@ -5543,7 +5547,7 @@ fn main() {
                     cli.csv,
                     &overrides,
                     context_limit,
-                    concurrency,
+                    concurrency.then(fit_session_context),
                 );
             }
 
@@ -5937,7 +5941,7 @@ fn main() {
             cli.csv,
             &overrides,
             context_limit,
-            cli.concurrency,
+            cli.concurrency.then(fit_session_context),
         );
         return;
     }
