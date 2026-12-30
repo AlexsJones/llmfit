@@ -3830,7 +3830,10 @@ fn measure_ram_bandwidth_gbps() -> Option<f64> {
         let handles: Vec<_> = (0..threads)
             .map(|_| {
                 scope.spawn(move || {
-                    let src = vec![1u8; BUF_BYTES];
+                    // Hide the source contents from the compiler: with a known
+                    // fill byte it replaces the copy with a memset, so nothing
+                    // is read and the result counts bytes never moved (#1521).
+                    let src = std::hint::black_box(vec![1u8; BUF_BYTES]);
                     let mut dst = vec![0u8; BUF_BYTES];
                     // Warmup pass faults pages in before the timed window.
                     dst.copy_from_slice(&src);
