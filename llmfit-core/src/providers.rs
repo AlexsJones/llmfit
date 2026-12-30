@@ -2285,23 +2285,30 @@ pub fn set_llama_cpp_path_override(dir: PathBuf) -> bool {
     LLAMA_CPP_PATH_OVERRIDE.set(dir).is_ok()
 }
 
+/// `name` as an executable file directly inside `dir`: `name.exe` on Windows.
+fn find_binary_in(dir: &Path, name: &str) -> Option<String> {
+    let candidate = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    candidate
+        .is_file()
+        .then(|| candidate.to_string_lossy().to_string())
+}
+
 /// Find a binary by checking the explicit override, the `LLAMA_CPP_PATH` env
 /// var, common install locations, and finally the system PATH via `which`.
 fn find_binary(name: &str) -> Option<String> {
     // 1. An explicit override from the caller wins over the environment.
-    if let Some(dir) = LLAMA_CPP_PATH_OVERRIDE.get() {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().to_string());
-        }
+    if let Some(found) = LLAMA_CPP_PATH_OVERRIDE
+        .get()
+        .and_then(|dir| find_binary_in(dir, name))
+    {
+        return Some(found);
     }
 
     // 2. Check LLAMA_CPP_PATH env var next
-    if let Ok(dir) = std::env::var("LLAMA_CPP_PATH") {
-        let candidate = PathBuf::from(&dir).join(name);
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().to_string());
-        }
+    if let Ok(dir) = std::env::var("LLAMA_CPP_PATH")
+        && let Some(found) = find_binary_in(Path::new(&dir), name)
+    {
+        return Some(found);
     }
 
     // 3. Check common install locations
@@ -2312,11 +2319,8 @@ fn find_binary(name: &str) -> Option<String> {
     if let Some(home) = dirs::home_dir() {
         common_dirs.push(home.join(".local").join("bin"));
     }
-    for dir in common_dirs {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().to_string());
-        }
+    if let Some(found) = common_dirs.iter().find_map(|dir| find_binary_in(dir, name)) {
+        return Some(found);
     }
 
     // 4. Fall back to PATH lookup

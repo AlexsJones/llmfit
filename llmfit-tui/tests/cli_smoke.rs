@@ -33,6 +33,11 @@ fn run_json_failure(args: &[&str]) -> (i32, Value) {
     (code, json)
 }
 
+/// The file name a llama.cpp build ships: `llama-cli.exe` on Windows.
+fn executable_name(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
 fn models_array(json: &Value) -> &[Value] {
     json.get("models")
         .and_then(Value::as_array)
@@ -50,7 +55,7 @@ fn unique_temp_dir(name: &str) -> PathBuf {
 fn create_fake_llama_cpp_bin_dir(name: &str) -> PathBuf {
     let dir = unique_temp_dir(name);
     fs::create_dir_all(&dir).expect("failed to create fake llama.cpp bin dir");
-    for binary in ["llama-cli", "llama-server"] {
+    for binary in ["llama-cli", "llama-server"].map(executable_name) {
         let path = dir.join(binary);
         fs::write(&path, "#!/bin/sh\nexit 0\n").expect("failed to write fake llama.cpp binary");
         make_executable(&path);
@@ -884,7 +889,7 @@ fn llama_cpp_path_flag_makes_provider_available() {
     assert_eq!(
         llama_cpp.get("llama_cli_path").and_then(Value::as_str),
         Some(
-            dir.join("llama-cli")
+            dir.join(executable_name("llama-cli"))
                 .to_str()
                 .expect("binary path was not UTF-8")
         )
@@ -892,7 +897,7 @@ fn llama_cpp_path_flag_makes_provider_available() {
     assert_eq!(
         llama_cpp.get("llama_server_path").and_then(Value::as_str),
         Some(
-            dir.join("llama-server")
+            dir.join(executable_name("llama-server"))
                 .to_str()
                 .expect("binary path was not UTF-8")
         )
@@ -931,7 +936,7 @@ fn llama_cpp_path_flag_overrides_env_var() {
         llama_cpp.get("llama_cli_path").and_then(Value::as_str),
         Some(
             flag_dir
-                .join("llama-cli")
+                .join(executable_name("llama-cli"))
                 .to_str()
                 .expect("binary path was not UTF-8")
         )
