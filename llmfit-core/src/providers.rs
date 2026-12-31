@@ -146,13 +146,16 @@ fn explicit_ollama_host(raw: Option<&str>) -> Option<String> {
         if has_explicit_port && port.is_none() {
             return None;
         }
-        let has_suffix = !suffix.trim_end_matches('/').is_empty();
-        if scheme == "http" && port.is_none_or(|p| p == OLLAMA_DEFAULT_PORT) && !has_suffix {
+        let trimmed_suffix = suffix.trim_end_matches('/');
+        if scheme == "http"
+            && port.is_none_or(|p| p == OLLAMA_DEFAULT_PORT)
+            && trimmed_suffix.is_empty()
+        {
             return None;
         }
         return Some(match port {
-            Some(p) => format!("{scheme}://127.0.0.1:{p}{suffix}"),
-            None => format!("{scheme}://127.0.0.1{suffix}"),
+            Some(p) => format!("{scheme}://127.0.0.1:{p}{trimmed_suffix}"),
+            None => format!("{scheme}://127.0.0.1{trimmed_suffix}"),
         });
     }
     Some(normalized)
@@ -6248,6 +6251,12 @@ mod tests {
             ("0.0.0.0:11434/ollama", "http://127.0.0.1:11434/ollama"),
             ("0.0.0.0/ollama", "http://127.0.0.1:11434/ollama"),
             ("http://0.0.0.0/ollama", "http://127.0.0.1/ollama"),
+            ("http://0.0.0.0:8080/", "http://127.0.0.1:8080"),
+            (
+                "http://0.0.0.0:8080/ollama/",
+                "http://127.0.0.1:8080/ollama",
+            ),
+            ("https://0.0.0.0:11434/", "https://127.0.0.1:11434"),
             ("http://0.0.0.0:11434/", "http://localhost:11434"),
             ("http://0.0.0.0:badport/ollama", "http://localhost:11434"),
         ] {
