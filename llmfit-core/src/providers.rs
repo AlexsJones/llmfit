@@ -106,6 +106,7 @@ fn ollama_url_from(raw: Option<&str>) -> String {
 
 static OLLAMA_HOST_WARNING: std::sync::Once = std::sync::Once::new();
 static LMSTUDIO_HOST_WARNING: std::sync::Once = std::sync::Once::new();
+static MLX_HOST_WARNING: std::sync::Once = std::sync::Once::new();
 
 /// Print a configuration warning the first time only. The TUI resolves these
 /// URLs again each time its bench view looks for models, and a line on stderr
@@ -830,7 +831,7 @@ pub struct MlxProvider {
 
 fn normalize_mlx_host(raw: &str) -> Option<String> {
     let host = raw.trim();
-    if host.is_empty() {
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
         return None;
     }
 
@@ -846,7 +847,12 @@ fn normalize_mlx_host(raw: &str) -> Option<String> {
         return None;
     }
 
-    Some(format!("http://{}", host.trim_end_matches('/')))
+    let trimmed = host.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    Some(format!("http://{trimmed}"))
 }
 
 fn explicit_mlx_host(raw: Option<&str>) -> Option<String> {
@@ -856,9 +862,11 @@ fn explicit_mlx_host(raw: Option<&str>) -> Option<String> {
     }
     let normalized = normalize_mlx_host(raw);
     if normalized.is_none() {
-        eprintln!(
-            "Warning: could not parse MLX_LM_HOST='{}'.              Expected host:port or http(s)://host:port",
-            raw
+        warn_once(
+            &MLX_HOST_WARNING,
+            &format!(
+                "Warning: could not parse MLX_LM_HOST='{raw}'. Expected host:port or http(s)://host:port"
+            ),
         );
     }
     normalized
@@ -6196,7 +6204,14 @@ mod tests {
             "http://localhost:8080"
         );
         assert_eq!(mlx_url_from(Some("http://")), "http://localhost:8080");
+        assert_eq!(mlx_url_from(Some("/")), "http://localhost:8080");
+        assert_eq!(
+            mlx_url_from(Some("localhost: 8080")),
+            "http://localhost:8080"
+        );
         assert_eq!(explicit_mlx_host(Some("ftp://mlx.example.com")), None);
+        assert_eq!(explicit_mlx_host(Some("/")), None);
+        assert_eq!(explicit_mlx_host(Some("localhost: 8080")), None);
     }
 
     #[test]
