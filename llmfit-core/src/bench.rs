@@ -894,9 +894,8 @@ pub fn auto_detect_target(model_hint: Option<&str>) -> Result<BenchTarget, Strin
     }
 
     // Check MLX
-    let mlx_url =
-        std::env::var("MLX_LM_HOST").unwrap_or_else(|_| "http://localhost:8080".to_string());
-    if ureq::get(&format!("{}/v1/models", mlx_url))
+    let mlx_url = crate::providers::mlx_url();
+    if ureq::get(&format!("{}/v1/models", mlx_url.trim_end_matches('/')))
         .config()
         .timeout_global(Some(Duration::from_secs(2)))
         .build()
@@ -939,8 +938,7 @@ pub fn discover_local_targets() -> Vec<BenchTarget> {
 fn discover_targets(ollama_cloud: bool) -> Vec<BenchTarget> {
     let ollama_url = crate::providers::ollama_bench_url();
     let llama_url = llamacpp_url();
-    let mlx_url =
-        std::env::var("MLX_LM_HOST").unwrap_or_else(|_| "http://localhost:8080".to_string());
+    let mlx_url = crate::providers::mlx_url();
     discover_targets_at(
         &openai_bench_urls(),
         &ollama_url,
