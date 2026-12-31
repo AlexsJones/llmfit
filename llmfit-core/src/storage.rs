@@ -208,7 +208,7 @@ pub fn estimate_storage(
         }
     };
     let need_gb = request.os_reserve_gb + library_gb + download_scratch_gb;
-    let target_capacity_gb = need_gb / (1.0 - f64::from(request.headroom_percent) / 100.0);
+    let target_capacity_gb = need_gb * 100.0 / f64::from(100 - request.headroom_percent);
     if !need_gb.is_finite() || !target_capacity_gb.is_finite() {
         return Err("Storage requirement exceeds the supported numeric range".to_string());
     }
@@ -477,6 +477,10 @@ mod tests {
             (500.0, 15, Some(512), Some(1000)),
             (512.0, 0, Some(512), Some(512)),
             (512.004, 0, Some(1000), Some(1000)),
+            (200.0, 80, Some(256), Some(1000)),
+            (100.0, 90, Some(256), Some(1000)),
+            (1600.0, 80, Some(2000), Some(8000)),
+            (3200.0, 80, Some(4000), Some(16000)),
             (16000.0, 0, Some(16000), Some(16000)),
             (16000.0, 15, Some(16000), None),
             (16001.0, 0, None, None),
