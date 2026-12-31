@@ -1455,6 +1455,8 @@ fn active_filters_json(query: &ModelsQuery, top_only: bool) -> serde_json::Value
         "perfect": query.perfect,
         "min_fit": query.min_fit,
         "runtime": query.runtime,
+        "force_runtime": query.force_runtime,
+        "license": query.license,
         "use_case": query.use_case,
         "provider": query.provider,
         "search": query.search,
@@ -1862,6 +1864,26 @@ mod tests {
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[test]
+    fn model_endpoints_echo_forced_runtime_and_license_filters() {
+        run_async(async {
+            let router = build_router(state_with(unified_specs(), None));
+            for path in [
+                "/api/v1/models",
+                "/api/v1/models/top",
+                "/api/v1/models/Qwen",
+            ] {
+                let uri = format!("{path}?limit=1&force_runtime=llama.cpp&license=MIT,apache-2.0");
+                let (status, value) = get_json(router.clone(), &uri).await;
+                assert_eq!(status, StatusCode::OK, "GET {uri}");
+                let filters = &value["filters"];
+                assert_eq!(filters["force_runtime"], "llama.cpp", "GET {uri}");
+                assert_eq!(filters["license"], "MIT,apache-2.0", "GET {uri}");
+                assert!(filters["runtime"].is_null());
+            }
+        });
     }
 
     #[test]
