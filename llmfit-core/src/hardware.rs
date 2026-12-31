@@ -2983,6 +2983,10 @@ impl SystemSpecs {
             return cpu_name;
         }
 
+        if let Some(cpu_name) = Self::read_cpu_name_from_windows_registry() {
+            return cpu_name;
+        }
+
         "Unknown CPU".to_string()
     }
 
@@ -3044,6 +3048,30 @@ impl SystemSpecs {
         {
             None
         }
+    }
+
+    /// Read the CPU name from the Windows registry. `sysinfo` takes the brand
+    /// from the x86 `cpuid` instruction, so it is always empty on Windows ARM.
+    fn read_cpu_name_from_windows_registry() -> Option<String> {
+        if !cfg!(target_os = "windows") {
+            return None;
+        }
+
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                r"(Get-ItemProperty -Path 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0').ProcessorNameString",
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+
+        let name = String::from_utf8_lossy(&output.stdout);
+        let name = name.trim();
+        (!name.is_empty()).then(|| name.to_string())
     }
 
     /// Override the primary GPU's VRAM with a user-specified value (in GB).
@@ -5886,6 +5914,13 @@ mod tests {
             super::gpu_memory_bandwidth_gbps("AMD Instinct MI300X"),
             Some(5300.0)
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_read_cpu_name_from_windows_registry() {
+        let name = SystemSpecs::read_cpu_name_from_windows_registry();
+        assert!(name.is_some_and(|name| !name.is_empty()));
     }
 
     #[test]
