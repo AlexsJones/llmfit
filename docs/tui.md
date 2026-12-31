@@ -112,6 +112,12 @@ Plan mode shows estimates for:
 - feasible run paths (GPU, CPU offload, CPU-only)
 - upgrade deltas to reach better fit targets
 
+### Downloads (`HF DLs`)
+
+The last column shows how often a model was downloaded from Hugging Face in the last 30 days, as of the catalog refresh (for example `337`, `34K` or `1.2M`). The detail view (`Enter`) shows the full number. `—` means the count is not known. Downloads do not affect the score or the ranking.
+
+The column needs a terminal at least 156 columns wide; on a narrower one it is hidden.
+
 ### Best trade-offs (`◆`)
 
 A model marked `◆` in the Score column is a best trade-off: no other model in the list has higher or equal quality, higher or equal speed and lower or equal memory, while beating it on at least one of the three. Every other runnable model is beaten on all three by at least one `◆` model.

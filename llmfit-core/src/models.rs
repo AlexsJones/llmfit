@@ -1045,6 +1045,10 @@ pub struct LlmModel {
     /// name says. `None` for a repo without safetensors metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight_dtypes: Option<std::collections::BTreeMap<String, u64>>,
+    /// HuggingFace downloads over the last 30 days, as of the catalog refresh.
+    /// `None` when the count is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hf_downloads: Option<u64>,
     /// Shared expert FFN intermediate size (0 if no shared experts).
     /// Present in Qwen1.5-MoE, DeepSeek-V2, Qwen3.5-MoE.
     #[serde(default)]
@@ -2559,6 +2563,8 @@ fn catalog_model_from_entry(e: HfModelEntry) -> CatalogModel {
         kv_lora_rank: e.kv_lora_rank,
         qk_rope_head_dim: e.qk_rope_head_dim,
         weight_dtypes: e.weight_dtypes,
+        // The scraper also writes 0 when the count is missing.
+        hf_downloads: (e.hf_downloads > 0).then_some(e.hf_downloads),
         shared_expert_intermediate_size: e.shared_expert_intermediate_size,
         license: e.license,
         architecture: e.architecture,
@@ -2722,6 +2728,7 @@ impl OnnxModelEntry {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             license: self.license,
             architecture: None,
@@ -3495,6 +3502,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3818,6 +3826,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3954,6 +3963,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -3995,6 +4005,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4036,6 +4047,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4077,6 +4089,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4126,6 +4139,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4181,6 +4195,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4220,6 +4235,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4267,6 +4283,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4306,6 +4323,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4355,6 +4373,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4396,6 +4415,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4437,6 +4457,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4563,6 +4584,24 @@ mod tests {
         let m = &dedupe_hf_entries(vec![mirror, original])[0];
         assert_eq!(m.name, "zai-org/GLM-5.3");
         assert_eq!(m.weight_dtypes, None);
+    }
+
+    #[test]
+    fn catalog_downloads_reach_the_model_and_zero_is_unknown() {
+        for (field, expected) in [
+            (r#","hf_downloads":1234567"#, Some(1_234_567)),
+            (r#","hf_downloads":0"#, None),
+            ("", None),
+        ] {
+            let entry: HfModelEntry = serde_json::from_str(&format!(
+                r#"{{"name":"acme/Net-7B","provider":"acme","parameter_count":"7B",
+                "min_ram_gb":4.0,"recommended_ram_gb":8.0,"min_vram_gb":4.0,
+                "quantization":"Q4_K_M","context_length":4096,"use_case":"chat"{field}}}"#
+            ))
+            .expect("fixture entry");
+            let model = catalog_model_from_entry(entry).model;
+            assert_eq!(model.hf_downloads, expected, "{field:?}");
+        }
     }
 
     #[test]
@@ -4824,6 +4863,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4868,6 +4908,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -4911,6 +4952,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -5033,6 +5075,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -5181,6 +5224,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -5303,6 +5347,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -5653,6 +5698,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
             license: None,
@@ -6758,6 +6804,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: Some("gpt_oss".to_string()),
         }];
