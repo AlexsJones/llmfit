@@ -272,9 +272,27 @@ llmfit --profile nvidia-rtx-4090 recommend --json
 llmfit --profile apple-m3-max-128gb info "Qwen/Qwen3-4B-MLX-4bit"
 ```
 
+#### Snapshot this machine
+
+The usual way to create a user profile is to capture the box you are sitting on, including the bandwidth figures tok/s needs:
+
+```sh
+llmfit hardware save my-box
+# Wrote ~/.local/share/llmfit/hardware/my-box.json
+# Score models against it with: llmfit --profile my-box fit
+
+llmfit hardware show my-box
+llmfit --profile my-box fit -n 5
+llmfit hardware list   # my-box origin is that path, not "bundled"
+```
+
+`--force` overwrites an existing user file, or writes a user file that shadows a bundled name. `--stdout` prints the profile JSON and does not write. `--profile` and `--cluster` are refused: save captures this machine, not a simulation or a cluster. `--memory` / `--ram` / `--cpu-cores` / percent flags **are** applied (corrected detection). On unified-memory hosts, VRAM is `total_ram_gb` and `gpu_vram_gb` is omitted, so `--memory` does not appear as discrete VRAM.
+
+`--json` prints `{ path, written, shadows_bundled, warnings, profile }`. Combined with `--stdout`, `written` is `false` and no file is created.
+
 #### Simulate unreleased (or any) hardware
 
-You do not need the machine in front of you. Write a profile, validate it, then score models against it.
+You do not need the machine in front of you. For a hypothetical SKU that is not this host, write a profile by hand, validate it, then score models against it.
 
 **1. See where user profiles live**
 
@@ -284,7 +302,7 @@ llmfit hardware path
 # override with: LLMFIT_HARDWARE_PROFILES=/tmp/my-hw
 ```
 
-**2. Write a profile** (file stem must match `"name"`)
+**2. Write a profile** (file stem must match `"name"`; prefer `hardware save` for this machine)
 
 ```sh
 mkdir -p "$(llmfit hardware path)"
@@ -332,6 +350,7 @@ llmfit --profile m5ultra512 recommend --json
 | `gpu_vram_gb` | VRAM of one discrete card; omit → the host's detected VRAM |
 | `gpu_count` | Identical discrete cards (default 1) |
 | `cpu_name`, `gpu_name` | The names llmfit reports on that machine; see below |
+| `total_cpu_cores` | Logical CPU cores; omit → the host's detected count |
 | `gpu_memory_bandwidth_gbps` | Decode / estimated tok/s |
 | `ddr_bandwidth_gbps` | CPU / offload path |
 | `gpu_compute_tflops_fp16` | Prefill / TTFT; omit → honest `null` |
@@ -354,6 +373,9 @@ A discrete-GPU profile should set `gpu_vram_gb`: without it the host's own VRAM 
 #### Managing profiles
 
 ```sh
+llmfit hardware save <name>   # snapshot this machine (primary create path)
+llmfit hardware save <name> --force
+llmfit hardware save <name> --stdout
 llmfit hardware list          # bundled + user
 llmfit hardware list --json
 llmfit hardware show <NAME>   # fields + what would change on this host
@@ -361,7 +383,7 @@ llmfit hardware validate <file>
 llmfit hardware path
 ```
 
-Bundled profiles are embedded in the binary. Your own live under `llmfit hardware path` (or `LLMFIT_HARDWARE_PROFILES`). Same `name` → user file wins.
+Bundled profiles are embedded in the binary. Your own live under `llmfit hardware path` (or `LLMFIT_HARDWARE_PROFILES`). Same `name` → user file wins. `list` / `show` / `validate` / `path` stay read-only; only `save` writes.
 
 Loading **tolerates** unknown keys (forward-compatible). `hardware validate` **rejects** them so typos do not silently no-op:
 
@@ -379,6 +401,7 @@ Limitations today:
 - `calibration[]` is stored for review but **not** applied to estimates (schema v1).
 - `--profile` cannot combine with `--force-runtime` yet.
 - `doctor` rejects `--profile` (it diagnoses *this* host). Use `hardware show` instead.
+- `hardware save` rejects `--profile` and `--cluster` (it snapshots *this* host as a single-machine profile).
 
 ### Context-length cap for estimation
 

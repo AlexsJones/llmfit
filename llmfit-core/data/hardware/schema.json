@@ -40,6 +40,12 @@
           "minLength": 1,
           "description": "CPU name exactly as llmfit reports it on the profiled machine. Measured runs match by CPU and GPU name; unset, none do."
         },
+        "total_cpu_cores": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16384,
+          "description": "Logical CPU cores. Unset, the host's detected count is kept."
+        },
         "gpu_name": {
           "type": "string",
           "minLength": 1,

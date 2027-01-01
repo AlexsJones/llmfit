@@ -510,3 +510,295 @@ fn profile_with_force_runtime_is_refused_rather_than_half_applied() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hardware_save_writes_a_user_profile_and_lists_its_path() {
+    let dir = scratch_dir("save-write");
+    llmfit(&dir)
+        .args(["hardware", "save", "test-box"])
+        .assert()
+        .success();
+
+    let path = dir.join("test-box.json");
+    assert!(path.exists(), "save should write {}", path.display());
+
+    let output = llmfit(&dir)
+        .args(["--json", "hardware", "list"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let json = json_of(output);
+    let profiles = json
+        .get("profiles")
+        .and_then(Value::as_array)
+        .expect("list --json missing profiles");
+    let saved = profiles
+        .iter()
+        .find(|p| p.get("name").and_then(Value::as_str) == Some("test-box"))
+        .expect("saved profile should be listed");
+    assert_eq!(
+        saved.get("origin").and_then(Value::as_str),
+        Some(path.to_str().expect("utf-8 path")),
+        "user snapshot origin must be the file path, not bundled"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hardware_save_refuses_to_overwrite_without_force() {
+    let dir = scratch_dir("save-exists");
+    llmfit(&dir)
+        .args(["hardware", "save", "test-box"])
+        .assert()
+        .success();
+
+    let output = llmfit(&dir)
+        .args(["hardware", "save", "test-box"])
+        .assert()
+        .failure()
+        .get_output()
+        .stderr
+        .clone();
+    let stderr = String::from_utf8_lossy(&output);
+    assert!(
+        stderr.contains("--force"),
+        "overwrite refusal should mention --force, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("already exists"),
+        "overwrite refusal should mention the existing file, got: {stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hardware_save_force_overwrites_an_existing_user_profile() {
+    let dir = scratch_dir("save-force");
+    llmfit(&dir)
+        .args(["hardware", "save", "test-box"])
+        .assert()
+        .success();
+    llmfit(&dir)
+        .args(["hardware", "save", "test-box", "--force"])
+        .assert()
+        .success();
+    assert!(dir.join("test-box.json").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hardware_save_rejects_an_invalid_name() {
+    let dir = scratch_dir("save-invalid");
+    llmfit(&dir)
+        .args(["hardware", "save", "NVIDIA"])
+        .assert()
+        .failure();
+    assert!(
+        !dir.join("NVIDIA.json").exists(),
+        "an invalid name must not create a file"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hardware_save_refuses_to_shadow_a_bundled_profile_without_force() {
+    let dir = scratch_dir("save-bundled");
+    let output = llmfit(&dir)
+        .args(["hardware", "save", "nvidia-rtx-4090"])
+        .assert()
+        .failure()
+        .get_output()
+        .stderr
+        .clone();
+    let stderr = String::from_utf8_lossy(&output);
+    assert!(
+        stderr.contains("bundled"),
+        "refusal should name the bundled profile, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("--force"),
+        "refusal should mention --force, got: {stderr}"
+    );
+    assert!(
+        !dir.join("nvidia-rtx-4090.json").exists(),
+        "must not write a shadowing file without --force"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hardware_save_json_stdout_prints_the_profile_and_writes_nothing() {
+    let dir = scratch_dir("save-stdout");
+    let output = llmfit(&dir)
+        .args(["--json", "hardware", "save", "stdout-box", "--stdout"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let json = json_of(output);
+    assert_eq!(json.get("written").and_then(Value::as_bool), Some(false));
+    assert!(
+        json.get("profile")
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str)
+            == Some("stdout-box"),
+        "stdout JSON should include the profile: {json}"
+    );
+    assert_eq!(
+        json.get("path").and_then(Value::as_str),
+        Some(dir.join("stdout-box.json").to_str().expect("utf-8 path"))
+    );
+    assert!(
+        !dir.join("stdout-box.json").exists(),
+        "--stdout must not create a profile file"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hardware_save_refuses_a_profile_flag() {
+    let dir = scratch_dir("save-profile");
+    llmfit(&dir)
+        .args([
+            "--profile",
+            "ryzen-ai-max-plus-395",
+            "hardware",
+            "save",
+            "x",
+        ])
+        .assert()
+        .failure();
+    assert!(!dir.join("x.json").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--memory` is applied to the snapshot. On a discrete (or CPU-only) host it
+/// becomes `gpu_vram_gb` (~24). On unified memory, VRAM is `total_ram_gb` and
+/// `gpu_vram_gb` stays unset — `--memory` cannot be stored as discrete VRAM.
+#[test]
+fn hardware_save_applies_memory_override() {
+    let dir = scratch_dir("save-memory");
+    let system = json_of(
+        llmfit(&dir)
+            .args(["--json", "--memory", "24G", "system"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    );
+    let unified = system
+        .pointer("/system/unified_memory")
+        .and_then(Value::as_bool)
+        .expect("system JSON missing unified_memory");
+
+    let output = llmfit(&dir)
+        .args(["--json", "--memory", "24G", "hardware", "save", "mem24"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let json = json_of(output);
+    assert_eq!(json.get("written").and_then(Value::as_bool), Some(true));
+    let hardware = json
+        .pointer("/profile/hardware")
+        .expect("save --json missing profile.hardware");
+    assert_eq!(
+        hardware.get("unified_memory").and_then(Value::as_bool),
+        Some(unified)
+    );
+
+    if unified {
+        assert!(
+            hardware.get("gpu_vram_gb").is_none()
+                || hardware.get("gpu_vram_gb") == Some(&Value::Null),
+            "unified snapshots omit gpu_vram_gb, got {hardware}"
+        );
+    } else {
+        let vram = hardware
+            .get("gpu_vram_gb")
+            .and_then(Value::as_f64)
+            .expect("discrete --memory=24G should set gpu_vram_gb");
+        assert!(
+            (vram - 24.0).abs() < 0.1,
+            "expected gpu_vram_gb ~24, got {vram}"
+        );
+    }
+    assert!(dir.join("mem24.json").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--cpu-cores` is applied to the snapshot and restored when the profile
+/// is loaded, so estimates do not pick up the loading machine's core count.
+#[test]
+fn hardware_save_applies_cpu_cores_override() {
+    let dir = scratch_dir("save-cores");
+    let output = llmfit(&dir)
+        .args([
+            "--json",
+            "--cpu-cores",
+            "3",
+            "hardware",
+            "save",
+            "three-cores",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let json = json_of(output);
+    assert_eq!(
+        json.pointer("/profile/hardware/total_cpu_cores")
+            .and_then(Value::as_u64),
+        Some(3),
+        "save JSON should store the --cpu-cores override: {json}"
+    );
+
+    let path = dir.join("three-cores.json");
+    let written: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read saved profile"))
+            .expect("saved profile is JSON");
+    assert_eq!(
+        written
+            .pointer("/hardware/total_cpu_cores")
+            .and_then(Value::as_u64),
+        Some(3)
+    );
+
+    llmfit(&dir)
+        .args(["hardware", "validate"])
+        .arg(&path)
+        .assert()
+        .success();
+
+    let system = json_of(
+        llmfit(&dir)
+            .args(["--json", "--profile", "three-cores", "system"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    );
+    assert_eq!(
+        system.pointer("/system/cpu_cores").and_then(Value::as_u64),
+        Some(3),
+        "loading the saved profile should restore 3 cores: {system}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

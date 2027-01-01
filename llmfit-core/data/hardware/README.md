@@ -39,6 +39,15 @@ llmfit hardware path
 A user profile whose `name` matches an embedded one takes precedence.
 `LLMFIT_HARDWARE_PROFILES` overrides that directory.
 
+To snapshot **this** machine — detected RAM/CPU/GPU plus the bandwidth
+figures tok/s needs — run `llmfit hardware save <name>`. That writes
+`<name>.json` into the user directory above (`schema_version` 1, no
+`estimation` / `calibration` / `match`). `--force` overwrites or shadows a
+bundled name; `--stdout` prints the JSON without writing. `hardware list`,
+`show`, `validate`, and `path` stay read-only. On a CPU-only host the file
+has no `gpu_vram_gb`; applying that profile on a GPU box still uses the
+host's detected VRAM. Mixed GPU models snapshot the primary card only.
+
 ## Fields
 
 | Field | Required | Applied to |
@@ -51,6 +60,7 @@ A user profile whose `name` matches an embedded one takes precedence.
 | `hardware.gpu_vram_gb` | no | VRAM of one discrete card; replaces the detected GPUs. Not allowed on a unified profile |
 | `hardware.gpu_count` | no | identical discrete cards, default 1; needs `gpu_vram_gb` |
 | `hardware.cpu_name` / `hardware.gpu_name` | no | `SystemSpecs` CPU and GPU names; unset, `<name> (profile)` stands in. `gpu_name` also sets the backend and the bandwidth lookup |
+| `hardware.total_cpu_cores` | no | `SystemSpecs::total_cpu_cores`; unset, the host's detected count is kept |
 | `hardware.gpu_memory_bandwidth_gbps` | no | `CalcConfig::gpu_bandwidth_gbps_override` |
 | `hardware.ddr_bandwidth_gbps` | no | `CalcConfig::ddr_bandwidth_gbps` |
 | `hardware.gpu_compute_tflops_fp16` | no | `CalcConfig::gpu_compute_tflops_fp16` (prefill/TTFT) |
