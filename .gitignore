@@ -3,6 +3,8 @@
 llmfit-desktop/gen/schemas/*
 data/gguf_sources_cache.json
 data/release_date_cache.json
+data/exa_cache/
+data/benchmark_evidence_review.json
 data/hf_models.json.backup.*
 llmfit-web/node_modules/
 llmfit-web/dist/
