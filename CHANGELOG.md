@@ -1,5 +1,36 @@
 # Changelog
 
+## [1.1.29](https://github.com/AlexsJones/llmfit/compare/v1.1.28...v1.1.29) (2027-01-01)
+
+
+### Features
+
+* catch uncensored models by Hugging Face tag and more name markers ([#1442](https://github.com/AlexsJones/llmfit/issues/1442)) ([173960e](https://github.com/AlexsJones/llmfit/commit/173960e573d427eeec591b7b85abcc68ddb0c52c))
+* **tui:** export the shown list as CSV ([#1529](https://github.com/AlexsJones/llmfit/issues/1529)) ([28ca2e6](https://github.com/AlexsJones/llmfit/commit/28ca2e61c5d7414e3f265fdfb0f0a53afa009267))
+* **tui:** show Hugging Face downloads in the model list ([#1497](https://github.com/AlexsJones/llmfit/issues/1497)) ([7e01d7c](https://github.com/AlexsJones/llmfit/commit/7e01d7c92eebeab8cd460c63003f2eec167e85f8)), closes [#1473](https://github.com/AlexsJones/llmfit/issues/1473)
+
+
+### Bug Fixes
+
+* **cli:** size fit concurrency for the requested agent workload ([#1534](https://github.com/AlexsJones/llmfit/issues/1534)) ([0b97da8](https://github.com/AlexsJones/llmfit/commit/0b97da80e98d6d8e1a39d25d018c835d4d745d6d))
+* **concurrency:** check inactive MoE experts against RAM at the requested quant ([#1512](https://github.com/AlexsJones/llmfit/issues/1512)) ([dafce18](https://github.com/AlexsJones/llmfit/commit/dafce18f0c030dcf5c75057989f39558a378ecee))
+* **concurrency:** size each instance for the agent's full transcript ([#1513](https://github.com/AlexsJones/llmfit/issues/1513)) ([afb3cf4](https://github.com/AlexsJones/llmfit/commit/afb3cf4551d5932e69338ea62d4d9e42beeb6e52))
+* **fit:** bound unrecognized unified-memory GPUs by system RAM bandwidth ([#1502](https://github.com/AlexsJones/llmfit/issues/1502)) ([0fbb1ae](https://github.com/AlexsJones/llmfit/commit/0fbb1ae1d521610623933f7fca3463d361024629))
+* **hardware:** do not report the core index as the CPU name on ARM and RISC-V ([#1509](https://github.com/AlexsJones/llmfit/issues/1509)) ([4186d27](https://github.com/AlexsJones/llmfit/commit/4186d2783c6086c061b46432875b2b27aaca5675))
+* **hardware:** don't take a T400 for a T4 or a Quadro M4000 for an Apple M4 ([#1514](https://github.com/AlexsJones/llmfit/issues/1514)) ([cc29f85](https://github.com/AlexsJones/llmfit/commit/cc29f85744e6ab5e64381f453fb1ea7da3f8d586))
+* **hardware:** hide the RAM bandwidth source from the compiler so the copy is not a memset ([#1522](https://github.com/AlexsJones/llmfit/issues/1522)) ([224e3a6](https://github.com/AlexsJones/llmfit/commit/224e3a64fa1dd1f93b05ec78d96560a5dde86495))
+* **kube:** exclude MIG slices with NVIDIA profile attributes from whole GPU counts ([#1540](https://github.com/AlexsJones/llmfit/issues/1540)) ([9f75b1a](https://github.com/AlexsJones/llmfit/commit/9f75b1a3392b0403c2e95e235cae132f2dbd5073))
+* **providers:** find llama.cpp in LLAMA_CPP_PATH on Windows ([#1515](https://github.com/AlexsJones/llmfit/issues/1515)) ([65ab97c](https://github.com/AlexsJones/llmfit/commit/65ab97c78cbcaaeab1696c06c39f04ee50639981))
+* **providers:** preserve scheme and path for wildcard OLLAMA_HOST ([#1545](https://github.com/AlexsJones/llmfit/issues/1545)) ([681852c](https://github.com/AlexsJones/llmfit/commit/681852c2cb3caa5c68b139edde902d8d8aa5f7ef))
+* **providers:** read the port of OLLAMA_HOST as Ollama does ([#1518](https://github.com/AlexsJones/llmfit/issues/1518)) ([fe73216](https://github.com/AlexsJones/llmfit/commit/fe732161b4a3645988cc543eadeef233431ed0a7))
+* **storage:** avoid float overshoot on exact SSD headroom boundaries ([#1544](https://github.com/AlexsJones/llmfit/issues/1544)) ([2281dea](https://github.com/AlexsJones/llmfit/commit/2281dea18312f6b9a04b9284f006d830016cf5eb))
+* **tui:** download the GGUF quant the fit chose for llama.cpp ([#1493](https://github.com/AlexsJones/llmfit/issues/1493)) ([a9b8e62](https://github.com/AlexsJones/llmfit/commit/a9b8e621e598776d283ec3668d04e7d2351828f2))
+* **tui:** only override hardware fields edited in the simulation popup ([#1520](https://github.com/AlexsJones/llmfit/issues/1520)) ([cd3b8a1](https://github.com/AlexsJones/llmfit/commit/cd3b8a1cfa915292b99a105b2766cd907ed424ef))
+* **update:** don't label a model as coding for its custom_code tag ([#1519](https://github.com/AlexsJones/llmfit/issues/1519)) ([dffdd18](https://github.com/AlexsJones/llmfit/commit/dffdd18f1f2b70d761eddb9dce584d03497e45be))
+* **update:** size shared experts from the expert width ([#1543](https://github.com/AlexsJones/llmfit/issues/1543)) ([2a00e62](https://github.com/AlexsJones/llmfit/commit/2a00e621cf80b38887a09e04abde6849d016699e))
+* **update:** skip repos with no parameter count instead of assuming 7B ([#1526](https://github.com/AlexsJones/llmfit/issues/1526)) ([a034376](https://github.com/AlexsJones/llmfit/commit/a034376fea5c8b52f4dab95e85f261a21a9d57ae))
+* use requested context for CPU-offload throughput estimates ([#1332](https://github.com/AlexsJones/llmfit/issues/1332)) ([a5692c2](https://github.com/AlexsJones/llmfit/commit/a5692c243c80f566a02ec204e6ee0da923f7c2db))
+
 ## [1.1.28](https://github.com/AlexsJones/llmfit/compare/v1.1.27...v1.1.28) (2026-12-27)
 
 
