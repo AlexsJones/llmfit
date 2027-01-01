@@ -287,7 +287,7 @@ struct Cli {
     /// JSON file. A profile describes a whole machine — capacity, unified
     /// memory, memory bandwidth, fp16 throughput — so it replaces the
     /// single-field overrides rather than combining with them.
-    /// Rejected by `doctor`, which reports this machine's own detection.
+    /// Rejected by `doctor` and `hardware save`, which capture this machine.
     /// Also rejected with `--cluster`: a single-machine profile applied to
     /// aggregate cluster specs describes hardware that does not exist.
     #[arg(long, value_name = "NAME|PATH", conflicts_with_all = ["memory", "memory_percent", "ram", "ram_percent", "cpu_cores", "cluster"], global = true)]
@@ -368,9 +368,9 @@ AGENT USAGE:
   gpu_backend, unified_memory, os } }")]
     System,
 
-    /// List, inspect, and validate hardware profiles
+    /// List, inspect, validate, and snapshot hardware profiles
     #[command(long_about = "\
-List, inspect, and validate hardware profiles.
+List, inspect, validate, and snapshot hardware profiles.
 
 A hardware profile names a whole machine — memory capacity, unified-memory
 topology, memory bandwidth, and fp16 matmul throughput — so `--profile` can
@@ -379,18 +379,33 @@ overrides. Bundled profiles are embedded in the binary; user profiles live in
 the directory printed by `llmfit hardware path` and shadow a bundled profile
 of the same name.
 
+`hardware save <name>` writes a schema-v1 snapshot of this machine (after
+`--memory` / `--ram` / `--cpu-cores` / percent overrides) into that directory.
+`--profile` and `--cluster` are refused: save captures this machine, not a
+simulation or a cluster. `--force` overwrites an existing user file or shadows
+a bundled name. `--stdout` prints the JSON and does not write.
+
 PRECONDITIONS:
   None. `show` also reports what the profile would change on this machine,
-  which runs hardware detection.
+  which runs hardware detection. `save` runs detection (and a short RAM
+  bandwidth probe when measurement succeeds).
 
 SIDE EFFECTS:
-  None — read-only. No directory is created.
+  `save` creates the user profile directory if needed and writes
+  `<name>.json`. `--stdout` writes nothing. list, show, validate, and path
+  remain read-only.
 
 EXIT CODES:
   0  Success
-  1  Unknown profile, unreadable file, or a validation failure
+  1  Unknown profile, unreadable file, a validation failure, a refused
+     `--profile`/`--cluster`, or `save` without `--force` when the name is
+     taken or bundled
 
 AGENT USAGE:
+  llmfit hardware save my-box
+  llmfit hardware save my-box --force
+  llmfit hardware save my-box --stdout --json
+  llmfit --memory 24G hardware save mem24
   llmfit hardware list --json
   llmfit hardware show ryzen-ai-max-plus-395 --json
   llmfit hardware validate ./my-box.json --json
@@ -398,7 +413,8 @@ AGENT USAGE:
 
   `list --json` fields: { profiles: [{ name, origin, total_ram_gb,
   unified_memory, gpu_memory_bandwidth_gbps, ddr_bandwidth_gbps,
-  gpu_compute_tflops_fp16, calibration_entries }], errors: [{ path, error }] }")]
+  gpu_compute_tflops_fp16, calibration_entries }], errors: [{ path, error }] }
+  `save --json` fields: { path, written, shadows_bundled, warnings, profile }")]
     Hardware {
         #[command(subcommand)]
         action: HardwareAction,
@@ -1276,6 +1292,21 @@ enum HardwareAction {
 
     /// Print the directory scanned for user profiles
     Path,
+
+    /// Snapshot this machine as a user profile
+    Save {
+        /// Profile name (file stem); [a-z0-9][a-z0-9._-]*
+        #[arg(value_name = "NAME")]
+        name: String,
+
+        /// Overwrite an existing user file, or shadow a bundled profile
+        #[arg(long)]
+        force: bool,
+
+        /// Print the profile JSON and do not write a file
+        #[arg(long)]
+        stdout: bool,
+    },
 }
 
 /// Bundled hardware override options from CLI flags.
@@ -1999,7 +2030,11 @@ fn profile_row_json(loaded: &llmfit_core::hwprofile::LoadedProfile) -> serde_jso
     })
 }
 
-fn run_hardware(action: HardwareAction, json: bool) -> Result<(), String> {
+fn run_hardware(
+    action: HardwareAction,
+    json: bool,
+    overrides: &HardwareOverrides,
+) -> Result<(), String> {
     match action {
         HardwareAction::List => {
             let catalog = llmfit_core::hwprofile::catalog();
@@ -2282,7 +2317,95 @@ fn run_hardware(action: HardwareAction, json: bool) -> Result<(), String> {
             }
             Ok(())
         }
+
+        HardwareAction::Save {
+            name,
+            force,
+            stdout,
+        } => run_hardware_save(name, force, stdout, json, overrides),
     }
+}
+
+fn run_hardware_save(
+    name: String,
+    force: bool,
+    stdout: bool,
+    json: bool,
+    overrides: &HardwareOverrides,
+) -> Result<(), String> {
+    if overrides.profile.is_some() {
+        return Err(
+            "--profile cannot be used with `hardware save`; it snapshots this machine, \
+             not a simulation."
+                .to_string(),
+        );
+    }
+    if overrides.use_cluster {
+        return Err(
+            "--cluster cannot be used with `hardware save`; a cluster is not a \
+             schema-v1 single-machine profile."
+                .to_string(),
+        );
+    }
+
+    let specs = detect_specs(overrides);
+    let warnings = llmfit_core::hwprofile::snapshot_warnings(&specs);
+    for warning in &warnings {
+        eprintln!("Warning: {warning}");
+    }
+
+    let gpu_bw = specs
+        .gpu_name
+        .as_deref()
+        .and_then(llmfit_core::hardware::gpu_memory_bandwidth_gbps);
+    let ddr_bw = llmfit_core::hardware::measured_ram_bandwidth_gbps();
+    let profile = HardwareProfile::from_detected(&name, &specs, gpu_bw, ddr_bw)?;
+
+    let dir = llmfit_core::hwprofile::user_profile_dir()
+        .ok_or_else(|| "cannot determine the user profile directory".to_string())?;
+    let path = dir.join(format!("{}.json", profile.name));
+    let shadows_bundled = llmfit_core::hwprofile::embedded()
+        .iter()
+        .any(|bundled| bundled.name == profile.name);
+
+    let written = !stdout;
+    if written {
+        if shadows_bundled && !force && !path.exists() {
+            return Err(format!(
+                "'{}' is a bundled profile; --force writes a user file that shadows it",
+                profile.name
+            ));
+        }
+        profile.write_user_profile(force)?;
+    }
+
+    if json {
+        let payload = serde_json::json!({
+            "path": path.display().to_string(),
+            "written": written,
+            "shadows_bundled": shadows_bundled,
+            "warnings": warnings,
+            "profile": profile,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload)
+                .map_err(|e| format!("JSON serialization failed: {e}"))?
+        );
+    } else if stdout {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&profile)
+                .map_err(|e| format!("JSON serialization failed: {e}"))?
+        );
+    } else {
+        println!("Wrote {}", path.display());
+        println!(
+            "Score models against it with: llmfit --profile {} fit",
+            profile.name
+        );
+    }
+    Ok(())
 }
 
 fn run_fit(
@@ -5462,7 +5585,7 @@ fn main() {
             }
 
             Commands::Hardware { action } => {
-                if let Err(err) = run_hardware(action, cli.json) {
+                if let Err(err) = run_hardware(action, cli.json, &overrides) {
                     eprintln!("Error: {}", err);
                     std::process::exit(1);
                 }

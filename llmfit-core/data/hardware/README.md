@@ -39,6 +39,15 @@ llmfit hardware path
 A user profile whose `name` matches an embedded one takes precedence.
 `LLMFIT_HARDWARE_PROFILES` overrides that directory.
 
+To snapshot **this** machine — detected RAM/CPU/GPU plus the bandwidth
+figures tok/s needs — run `llmfit hardware save <name>`. That writes
+`<name>.json` into the user directory above (`schema_version` 1, no
+`estimation` / `calibration` / `match`). `--force` overwrites or shadows a
+bundled name; `--stdout` prints the JSON without writing. `hardware list`,
+`show`, `validate`, and `path` stay read-only. On a CPU-only host the file
+has no `gpu_vram_gb`; applying that profile on a GPU box still uses the
+host's detected VRAM. Mixed GPU models snapshot the primary card only.
+
 ## Fields
 
 | Field | Required | Applied to |

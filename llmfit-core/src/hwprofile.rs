@@ -432,6 +432,118 @@ impl HardwareProfile {
         self.apply_to_config(config);
         self.apply_to_specs(specs)
     }
+
+    /// Snapshot detected (or override-corrected) specs as a schema-v1 profile.
+    ///
+    /// Bandwidth figures are passed in so unit tests never call the RAM probe.
+    /// Discrete cards store one card's VRAM and the count of identical cards
+    /// of that name (the primary `GpuInfo`). Unified profiles omit
+    /// `gpu_vram_gb`; CPU-only hosts omit GPU fields. Estimation, calibration,
+    /// match, and fp16 TFLOP/s are left unset — a capture is hardware, not a
+    /// guess at prefill throughput.
+    pub fn from_detected(
+        name: &str,
+        specs: &SystemSpecs,
+        gpu_bw: Option<f64>,
+        ddr_bw: Option<f64>,
+    ) -> Result<Self, String> {
+        validate_name(name)?;
+
+        let cpu_name = optional_name(&specs.cpu_name);
+        let gpu_name = specs.gpu_name.as_deref().and_then(optional_name);
+
+        let (gpu_vram_gb, gpu_count) = if specs.unified_memory {
+            (None, None)
+        } else {
+            discrete_gpu_capacity(specs)
+        };
+
+        let profile = Self {
+            schema_version: SCHEMA_VERSION,
+            name: name.to_string(),
+            matcher: None,
+            hardware: ProfileHardware {
+                total_ram_gb: specs.total_ram_gb,
+                unified_memory: specs.unified_memory,
+                cpu_name,
+                gpu_name,
+                gpu_vram_gb,
+                gpu_count,
+                gpu_memory_bandwidth_gbps: gpu_bw,
+                ddr_bandwidth_gbps: ddr_bw,
+                gpu_compute_tflops_fp16: None,
+                unknown: BTreeMap::new(),
+            },
+            estimation: None,
+            calibration: Vec::new(),
+            unknown: BTreeMap::new(),
+        };
+        profile.validate_strict()?;
+        Ok(profile)
+    }
+
+    /// Write this profile as `<name>.json` under [`user_profile_dir`].
+    ///
+    /// Creates the directory if needed. Refuses an existing file unless
+    /// `force` is set. The JSON is pretty-printed with a trailing newline
+    /// and must pass [`Self::validate_strict`] plus a name/stem check.
+    pub fn write_user_profile(&self, force: bool) -> Result<PathBuf, String> {
+        let dir = user_profile_dir()
+            .ok_or_else(|| "cannot determine the user profile directory".to_string())?;
+        self.write_user_profile_in(&dir, force)
+    }
+
+    fn write_user_profile_in(&self, dir: &Path, force: bool) -> Result<PathBuf, String> {
+        self.validate_strict()?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create profile directory {}: {e}", dir.display()))?;
+        let path = dir.join(format!("{}.json", self.name));
+        self.check_name_matches_stem(&path)?;
+        if path.exists() && !force {
+            return Err(format!(
+                "profile '{}' already exists at {}; pass --force to overwrite",
+                self.name,
+                path.display()
+            ));
+        }
+        let mut json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("cannot serialize profile '{}': {e}", self.name))?;
+        if !json.ends_with('\n') {
+            json.push('\n');
+        }
+        std::fs::write(&path, json.as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        Ok(path)
+    }
+}
+
+/// Warnings for a snapshot of `specs`. Mixed GPU models keep only the
+/// primary card; a CPU-only host has no `gpu_vram_gb`.
+pub fn snapshot_warnings(specs: &SystemSpecs) -> Vec<String> {
+    let mut warnings = Vec::new();
+
+    let mut names: Vec<&str> = specs.gpus.iter().map(|gpu| gpu.name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    if names.len() > 1 {
+        let primary = specs
+            .gpu_name
+            .as_deref()
+            .or_else(|| specs.gpus.first().map(|gpu| gpu.name.as_str()))
+            .unwrap_or("unknown");
+        warnings.push(format!(
+            "mixed GPU models: snapshotting the primary GPU '{primary}' only"
+        ));
+    }
+
+    if !specs.has_gpu {
+        warnings.push(
+            "CPU-only host: profile has no gpu_vram_gb (applying it on a GPU box keeps that host's detected VRAM)"
+                .to_string(),
+        );
+    }
+
+    warnings
 }
 
 fn validate_name(name: &str) -> Result<(), String> {
@@ -448,6 +560,30 @@ fn validate_name(name: &str) -> Result<(), String> {
             "name '{name}' must start with a lowercase letter or digit and use only [a-z0-9._-]"
         ))
     }
+}
+
+fn optional_name(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn positive_gb(value: Option<f64>) -> Option<f64> {
+    value.filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// Per-card VRAM and identical-card count of the primary discrete GPU.
+fn discrete_gpu_capacity(specs: &SystemSpecs) -> (Option<f64>, Option<u32>) {
+    let primary = specs.gpus.first();
+    let vram = positive_gb(primary.and_then(|gpu| gpu.vram_gb).or(specs.gpu_vram_gb));
+    let Some(vram) = vram else {
+        return (None, None);
+    };
+    let count = primary
+        .map(|gpu| gpu.count)
+        .filter(|&count| count > 0)
+        .or_else(|| (specs.gpu_count > 0).then_some(specs.gpu_count))
+        .unwrap_or(1);
+    (Some(vram), Some(count))
 }
 
 fn check_range(label: &str, value: f64, max: f64) -> Result<(), String> {
@@ -1132,5 +1268,224 @@ mod tests {
         assert!(!looks_like_path("ryzen-ai-max-plus-395"));
         assert!(looks_like_path("profile.json"));
         assert!(looks_like_path("./dir/profile"));
+    }
+
+    fn specs_two_identical_cards() -> SystemSpecs {
+        let mut specs = specs_with_gpu();
+        specs.gpus[0].count = 2;
+        specs.gpu_count = 2;
+        specs.total_gpu_vram_gb = Some(16.0);
+        specs
+    }
+
+    fn specs_unified() -> SystemSpecs {
+        SystemSpecs {
+            unified_memory: true,
+            has_gpu: true,
+            gpu_vram_gb: Some(32.0),
+            total_gpu_vram_gb: Some(32.0),
+            gpu_name: Some("Apple M3 Max".to_string()),
+            gpu_count: 1,
+            backend: GpuBackend::Metal,
+            gpus: vec![GpuInfo {
+                name: "Apple M3 Max".to_string(),
+                vram_gb: Some(32.0),
+                backend: GpuBackend::Metal,
+                count: 1,
+                unified_memory: true,
+                free_vram_gb: None,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: Vec::new(),
+            }],
+            ..specs_no_gpu()
+        }
+    }
+
+    fn specs_mixed_gpus() -> SystemSpecs {
+        let mut specs = specs_with_gpu();
+        specs.gpus.push(GpuInfo {
+            name: "AMD Radeon RX 7600".to_string(),
+            vram_gb: Some(8.0),
+            backend: GpuBackend::Rocm,
+            count: 1,
+            unified_memory: false,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
+        });
+        specs.gpu_count = 2;
+        specs.total_gpu_vram_gb = Some(16.0);
+        specs
+    }
+
+    #[test]
+    fn from_detected_discrete_sets_per_card_vram_count_names_and_bandwidth() {
+        let profile = HardwareProfile::from_detected(
+            "desk",
+            &specs_two_identical_cards(),
+            Some(448.0),
+            Some(50.0),
+        )
+        .expect("discrete snapshot");
+
+        assert!(profile.validate_strict().is_ok());
+        assert_eq!(profile.schema_version, SCHEMA_VERSION);
+        assert_eq!(profile.name, "desk");
+        assert_eq!(profile.hardware.total_ram_gb, 32.0);
+        assert!(!profile.hardware.unified_memory);
+        assert_eq!(profile.hardware.cpu_name.as_deref(), Some("Test CPU"));
+        assert_eq!(
+            profile.hardware.gpu_name.as_deref(),
+            Some("NVIDIA RTX 3070")
+        );
+        assert_eq!(profile.hardware.gpu_vram_gb, Some(8.0));
+        assert_eq!(profile.hardware.gpu_count, Some(2));
+        assert_eq!(profile.hardware.gpu_memory_bandwidth_gbps, Some(448.0));
+        assert_eq!(profile.hardware.ddr_bandwidth_gbps, Some(50.0));
+        assert!(profile.hardware.gpu_compute_tflops_fp16.is_none());
+        assert!(profile.matcher.is_none());
+        assert!(profile.estimation.is_none());
+        assert!(profile.calibration.is_empty());
+    }
+
+    #[test]
+    fn from_detected_unified_omits_gpu_vram() {
+        let profile =
+            HardwareProfile::from_detected("mac", &specs_unified(), Some(400.0), Some(400.0))
+                .expect("unified snapshot");
+
+        assert!(profile.validate_strict().is_ok());
+        assert!(profile.hardware.unified_memory);
+        assert!(
+            profile.hardware.gpu_vram_gb.is_none(),
+            "unified VRAM is total_ram_gb, not gpu_vram_gb"
+        );
+        assert!(profile.hardware.gpu_count.is_none());
+        assert_eq!(profile.hardware.gpu_name.as_deref(), Some("Apple M3 Max"));
+        assert_eq!(profile.hardware.gpu_memory_bandwidth_gbps, Some(400.0));
+    }
+
+    #[test]
+    fn from_detected_cpu_only_omits_gpu_fields() {
+        let profile = HardwareProfile::from_detected("cpu-box", &specs_no_gpu(), None, Some(40.0))
+            .expect("cpu-only snapshot");
+
+        assert!(profile.validate_strict().is_ok());
+        assert!(!profile.hardware.unified_memory);
+        assert!(profile.hardware.gpu_name.is_none());
+        assert!(profile.hardware.gpu_vram_gb.is_none());
+        assert!(profile.hardware.gpu_count.is_none());
+        assert!(profile.hardware.gpu_memory_bandwidth_gbps.is_none());
+        assert_eq!(profile.hardware.ddr_bandwidth_gbps, Some(40.0));
+        assert_eq!(profile.hardware.cpu_name.as_deref(), Some("Test CPU"));
+    }
+
+    #[test]
+    fn from_detected_rejects_an_invalid_name() {
+        let err = HardwareProfile::from_detected("NVIDIA", &specs_no_gpu(), None, None)
+            .expect_err("uppercase names are invalid");
+        assert!(err.contains("NVIDIA"), "{err}");
+        assert!(err.contains("[a-z0-9._-]"), "{err}");
+    }
+
+    #[test]
+    fn from_detected_mixed_gpus_snapshots_the_primary_only() {
+        let specs = specs_mixed_gpus();
+        let profile =
+            HardwareProfile::from_detected("mixed", &specs, None, None).expect("mixed snapshot");
+
+        assert_eq!(
+            profile.hardware.gpu_name.as_deref(),
+            Some("NVIDIA RTX 3070")
+        );
+        assert_eq!(profile.hardware.gpu_vram_gb, Some(8.0));
+        assert_eq!(
+            profile.hardware.gpu_count,
+            Some(1),
+            "mixed cards must not be summed into gpu_count"
+        );
+
+        let warnings = snapshot_warnings(&specs);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("mixed GPU") && w.contains("NVIDIA RTX 3070")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn snapshot_warnings_reports_cpu_only_hosts() {
+        let warnings = snapshot_warnings(&specs_no_gpu());
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("CPU-only") && w.contains("gpu_vram_gb")),
+            "{warnings:?}"
+        );
+        assert!(snapshot_warnings(&specs_with_gpu()).is_empty());
+        assert!(snapshot_warnings(&specs_unified()).is_empty());
+    }
+
+    #[test]
+    fn write_user_profile_creates_dir_and_round_trips() {
+        let dir = temp_dir("write-create");
+        let nested = dir.join("hardware");
+        let _ = std::fs::remove_dir_all(&nested);
+        assert!(!nested.exists());
+
+        let profile =
+            HardwareProfile::from_detected("test-box", &specs_with_gpu(), Some(448.0), None)
+                .expect("snapshot");
+        let path = profile
+            .write_user_profile_in(&nested, false)
+            .expect("first write");
+        assert_eq!(path, nested.join("test-box.json"));
+        assert!(path.exists());
+
+        let loaded = load_file(&path).expect("round-trip load");
+        assert_eq!(loaded, profile);
+
+        let text = std::fs::read_to_string(&path).expect("read written JSON");
+        assert!(text.ends_with('\n'));
+        let value: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        let obj = value.as_object().expect("object");
+        assert!(!obj.contains_key("estimation"), "{obj:?}");
+        assert!(!obj.contains_key("calibration"), "{obj:?}");
+        assert!(!obj.contains_key("match"), "{obj:?}");
+        let hw = obj
+            .get("hardware")
+            .and_then(serde_json::Value::as_object)
+            .expect("hardware object");
+        assert!(!hw.contains_key("gpu_compute_tflops_fp16"), "{hw:?}");
+        assert!(profile.unknown_keys().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_user_profile_refuses_existing_file_without_force() {
+        let dir = temp_dir("write-force");
+        let profile = HardwareProfile::from_detected("test-box", &specs_no_gpu(), None, None)
+            .expect("snapshot");
+        profile
+            .write_user_profile_in(&dir, false)
+            .expect("first write");
+
+        let err = profile
+            .write_user_profile_in(&dir, false)
+            .expect_err("second write without force");
+        assert!(err.contains("already exists"), "{err}");
+        assert!(err.contains("--force"), "{err}");
+
+        let mut updated = profile.clone();
+        updated.hardware.total_ram_gb = 64.0;
+        let path = updated
+            .write_user_profile_in(&dir, true)
+            .expect("force overwrite");
+        let loaded = load_file(&path).expect("reloaded");
+        assert_eq!(loaded.hardware.total_ram_gb, 64.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
