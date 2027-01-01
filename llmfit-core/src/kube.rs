@@ -1793,12 +1793,19 @@ mod tests {
             product("H100-80GB-MIG-1g.10gb-shared"),
             Some(Partitioning::Mig("1g.10gb".to_string()))
         );
+        // Characters whose UTF-8 byte length shrinks (`ﬁ`: 3 -> 2 bytes) or
+        // expands (`ΐ`: 2 -> 6 bytes) under full Unicode `to_uppercase()` must
+        // neither shift the slice nor panic on out-of-bounds indices.
         assert_eq!(
-            product("İİİİİİİ-MIG-1g.5gb"),
+            product("ﬁ-MIG-1g.5gb"),
             Some(Partitioning::Mig("1g.5gb".to_string()))
         );
         assert_eq!(
-            product("A100-MIG-İ-SHARED"),
+            product("ΐΐΐ-MIG-1g.5gb"),
+            Some(Partitioning::Mig("1g.5gb".to_string()))
+        );
+        assert_eq!(
+            product("A100-MIG-ﬁ-SHARED"),
             Some(Partitioning::Shared("shared".to_string()))
         );
         assert_eq!(
