@@ -106,6 +106,10 @@ fn ollama_url_from(raw: Option<&str>) -> String {
 
 static OLLAMA_HOST_WARNING: std::sync::Once = std::sync::Once::new();
 static LMSTUDIO_HOST_WARNING: std::sync::Once = std::sync::Once::new();
+static LLAMA_SERVER_HOST_WARNING: std::sync::Once = std::sync::Once::new();
+static LLAMA_SERVER_PORT_WARNING: std::sync::Once = std::sync::Once::new();
+
+const LLAMA_SERVER_DEFAULT_PORT: u16 = 8080;
 
 /// Print a configuration warning the first time only. The TUI resolves these
 /// URLs again each time its bench view looks for models, and a line on stderr
@@ -1382,18 +1386,101 @@ pub struct LlamaCppProvider {
     server_running: bool,
 }
 
+fn normalize_llama_server_host(raw: &str) -> Option<String> {
+    let host = raw.trim();
+    if host.is_empty() || host.chars().any(char::is_whitespace) || host.contains(['?', '#']) {
+        return None;
+    }
+
+    if let Some((scheme, rest)) = host.split_once("://") {
+        let scheme_lower = scheme.to_ascii_lowercase();
+        if scheme_lower != "http" && scheme_lower != "https" {
+            return None;
+        }
+        let rest = rest.trim_end_matches('/');
+        if rest.is_empty() || rest.starts_with(['/', ':']) {
+            return None;
+        }
+        return Some(format!("{scheme_lower}://{rest}"));
+    }
+
+    let host = host.trim_end_matches('/');
+    if host.is_empty() || host.starts_with(['/', ':']) {
+        return None;
+    }
+
+    Some(format!("http://{host}"))
+}
+
+fn parse_llama_server_port(raw: &str) -> Option<u16> {
+    raw.trim().parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+/// Base URL of a running `llama-server` instance: `LLAMA_SERVER_HOST` when set
+/// to a valid host or `http(s)://` URL, otherwise `http://localhost:$LLAMA_SERVER_PORT`
+/// (default port 8080). Shared by [`LlamaCppProvider`] and `bench` so provider
+/// detection and benchmarking always target the same server.
+pub fn llamacpp_server_url() -> String {
+    llamacpp_server_url_from(
+        std::env::var("LLAMA_SERVER_HOST").ok().as_deref(),
+        std::env::var("LLAMA_SERVER_PORT").ok().as_deref(),
+    )
+}
+
+fn llamacpp_server_url_from(host: Option<&str>, port: Option<&str>) -> String {
+    if let Some(raw) = host
+        && !raw.trim().is_empty()
+    {
+        if let Some(url) = normalize_llama_server_host(raw) {
+            return url;
+        }
+        warn_once(
+            &LLAMA_SERVER_HOST_WARNING,
+            &format!(
+                "Warning: could not parse LLAMA_SERVER_HOST='{raw}'. \
+                 Expected host:port or http(s)://host:port"
+            ),
+        );
+    }
+
+    let port = match port {
+        Some(raw) if !raw.trim().is_empty() => match parse_llama_server_port(raw) {
+            Some(p) => p,
+            None => {
+                warn_once(
+                    &LLAMA_SERVER_PORT_WARNING,
+                    &format!(
+                        "Warning: could not parse LLAMA_SERVER_PORT='{raw}'. \
+                         Expected a TCP port in 1..=65535; using {LLAMA_SERVER_DEFAULT_PORT}"
+                    ),
+                );
+                LLAMA_SERVER_DEFAULT_PORT
+            }
+        },
+        _ => LLAMA_SERVER_DEFAULT_PORT,
+    };
+
+    format!("http://localhost:{port}")
+}
+
+fn detect_running_llama_server(has_binaries: bool, host: Option<&str>, port: Option<&str>) -> bool {
+    if has_binaries {
+        return false;
+    }
+    probe_llama_server(&llamacpp_server_url_from(host, port))
+}
+
 impl Default for LlamaCppProvider {
     fn default() -> Self {
         let models_dir = llamacpp_models_dir();
         let (llama_cli, llama_server, style) = detect_llamacpp_binaries();
 
         // If no binaries found, check if a server is already running
-        let server_running = if llama_cli.is_none() && llama_server.is_none() {
-            let port = std::env::var("LLAMA_SERVER_PORT").unwrap_or_else(|_| "8080".to_string());
-            probe_llama_server(&format!("http://localhost:{}", port))
-        } else {
-            false
-        };
+        let server_running = detect_running_llama_server(
+            llama_cli.is_some() || llama_server.is_some(),
+            std::env::var("LLAMA_SERVER_HOST").ok().as_deref(),
+            std::env::var("LLAMA_SERVER_PORT").ok().as_deref(),
+        );
 
         Self {
             models_dir,
@@ -2347,15 +2434,15 @@ fn find_binary(name: &str) -> Option<String> {
 }
 
 /// Check if a llama-server is reachable at the given URL by probing its
-/// health endpoint. Returns `true` if the server responds.
+/// health endpoint. Returns `true` if the server responds with a 2xx status.
 fn probe_llama_server(base_url: &str) -> bool {
     let url = format!("{}/health", base_url.trim_end_matches('/'));
-    std::process::Command::new("curl")
-        .args(["-sf", "--max-time", "2", &url])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
+    ureq::get(&url)
+        .config()
+        .timeout_global(Some(std::time::Duration::from_secs(2)))
+        .build()
+        .call()
+        .map(|resp| resp.status().is_success())
         .unwrap_or(false)
 }
 
@@ -9484,6 +9571,174 @@ mod tests {
         assert!(is_model_installed(
             "upstage/SOLAR-10.7B-Instruct-v1.0",
             &installed
+        ));
+    }
+
+    #[test]
+    fn normalize_llama_server_host_accepts_valid_urls_and_bare_hosts() {
+        assert_eq!(
+            normalize_llama_server_host("http://192.168.1.50:8080"),
+            Some("http://192.168.1.50:8080".to_string())
+        );
+        assert_eq!(
+            normalize_llama_server_host("  https://gpu-box:8443/llama/  "),
+            Some("https://gpu-box:8443/llama".to_string())
+        );
+        assert_eq!(
+            normalize_llama_server_host("HTTP://GPU-BOX:8080/"),
+            Some("http://GPU-BOX:8080".to_string())
+        );
+        assert_eq!(
+            normalize_llama_server_host("gpu-box:8080/"),
+            Some("http://gpu-box:8080".to_string())
+        );
+        assert_eq!(
+            normalize_llama_server_host("[::1]:8080"),
+            Some("http://[::1]:8080".to_string())
+        );
+    }
+
+    #[test]
+    fn normalize_llama_server_host_rejects_malformed_inputs() {
+        for raw in [
+            "",
+            "   ",
+            "http://",
+            "https:///",
+            "http:///health",
+            "ftp://gpu-box:8080",
+            "://gpu-box:8080",
+            "http://bad host:8080",
+            "gpu box:8080",
+            "/",
+            ":8080",
+            "http://:8080",
+            "http://gpu-box:8080?x=1",
+            "http://gpu-box:8080#frag",
+        ] {
+            assert_eq!(
+                normalize_llama_server_host(raw),
+                None,
+                "expected '{raw}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn llamacpp_server_url_from_prefers_host_and_validates_port() {
+        assert_eq!(
+            llamacpp_server_url_from(None, None),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            llamacpp_server_url_from(None, Some("9090")),
+            "http://localhost:9090"
+        );
+        assert_eq!(
+            llamacpp_server_url_from(None, Some(" 9090 ")),
+            "http://localhost:9090"
+        );
+        for bad_port in ["", "   ", "0", "65536", "-1", "abc", "8080/foo"] {
+            assert_eq!(
+                llamacpp_server_url_from(None, Some(bad_port)),
+                "http://localhost:8080",
+                "bad port '{bad_port}' should fall back to 8080"
+            );
+        }
+
+        // LLAMA_SERVER_HOST takes precedence over LLAMA_SERVER_PORT.
+        assert_eq!(
+            llamacpp_server_url_from(Some("http://gpu-box:9000/"), Some("9090")),
+            "http://gpu-box:9000"
+        );
+        assert_eq!(
+            llamacpp_server_url_from(Some("gpu-box:9000"), Some("9090")),
+            "http://gpu-box:9000"
+        );
+
+        // Blank or invalid LLAMA_SERVER_HOST falls back to LLAMA_SERVER_PORT.
+        assert_eq!(
+            llamacpp_server_url_from(Some("   "), Some("9090")),
+            "http://localhost:9090"
+        );
+        assert_eq!(
+            llamacpp_server_url_from(Some("ftp://gpu-box:9000"), Some("9090")),
+            "http://localhost:9090"
+        );
+        assert_eq!(
+            llamacpp_server_url_from(Some("http://"), Some("not-a-port")),
+            "http://localhost:8080"
+        );
+    }
+
+    fn serve_health_status(status_line: &'static str, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind health listener");
+        let addr = listener.local_addr().expect("health listener addr");
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req.extend_from_slice(&buf[..n]);
+                            if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let is_health = req.starts_with(b"GET /health ");
+                let (line, payload) = if is_health {
+                    (status_line, body)
+                } else {
+                    ("404 Not Found", "")
+                };
+                let response = format!(
+                    "HTTP/1.1 {line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn probe_llama_server_checks_health_endpoint_via_http() {
+        let healthy = serve_health_status("200 OK", r#"{"status":"ok"}"#);
+        assert!(probe_llama_server(&healthy));
+        assert!(probe_llama_server(&format!("{healthy}/")));
+
+        let loading = serve_health_status("503 Service Unavailable", r#"{"error":{"code":503}}"#);
+        assert!(!probe_llama_server(&loading));
+
+        let missing = serve_health_status("404 Not Found", "");
+        assert!(!probe_llama_server(&missing));
+    }
+
+    #[test]
+    fn detect_running_llama_server_uses_llama_server_host_when_binaries_absent() {
+        let healthy = serve_health_status("200 OK", r#"{"status":"ok"}"#);
+        let bare = healthy
+            .strip_prefix("http://")
+            .expect("test server uses http");
+
+        // Uses LLAMA_SERVER_HOST (with or without scheme) instead of localhost:LLAMA_SERVER_PORT.
+        assert!(detect_running_llama_server(
+            false,
+            Some(&healthy),
+            Some("1")
+        ));
+        assert!(detect_running_llama_server(false, Some(bare), Some("1")));
+
+        // Does not probe when local binaries were already found.
+        assert!(!detect_running_llama_server(
+            true,
+            Some(&healthy),
+            Some("1")
         ));
     }
 }
