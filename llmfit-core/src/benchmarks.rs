@@ -432,10 +432,15 @@ pub struct MeasuredTps {
     pub match_grade: Option<HardwareMatch>,
 }
 
+/// Whether a detected GPU is the card a preset names. A laptop GPU is
+/// different silicon from the desktop card with the same model number, so its
+/// runs are not comparable.
 pub fn gpu_matches_hardware_name(gpu_name: &str, hardware_name: &str) -> bool {
+    use crate::hardware::is_mobile_gpu_name;
     let haystack = gpu_name.to_lowercase();
     let needle = hardware_name.to_lowercase();
-    contains_token(&haystack, &needle)
+    is_mobile_gpu_name(&haystack) == is_mobile_gpu_name(&needle)
+        && contains_token(&haystack, &needle)
 }
 
 fn contains_token(haystack: &str, needle: &str) -> bool {
@@ -1642,6 +1647,19 @@ mod tests {
             preset_label("NVIDIA GeForce RTX 4090 (x2)"),
             Some("RTX 4090 (24 GB)")
         );
+    }
+
+    #[test]
+    fn laptop_gpus_do_not_get_desktop_measurements() {
+        for gpu in [
+            "NVIDIA GeForce RTX 4090 Laptop GPU",
+            "NVIDIA GeForce RTX 5080 Laptop GPU",
+            "NVIDIA GeForce RTX 3080 with Max-Q Design",
+            "GeForce RTX 3060 Mobile / Max-Q",
+        ] {
+            assert_eq!(preset_label(gpu), None, "{gpu}");
+            assert!(MeasuredTpsIndex::for_specs(&specs("x", Some(gpu))).is_none());
+        }
     }
 
     #[test]
