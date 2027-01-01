@@ -4774,9 +4774,9 @@ fn resolve_bench_target(
             }
         }
         "mlx" => {
-            let url = url_override.clone().unwrap_or_else(|| {
-                std::env::var("MLX_LM_HOST").unwrap_or_else(|_| "http://localhost:8080".to_string())
-            });
+            let url = url_override
+                .clone()
+                .unwrap_or_else(llmfit_core::providers::mlx_url);
             let model_name = model.unwrap_or_else(|| {
                 eprintln!("Error: model name required for {bench}");
                 std::process::exit(1);
