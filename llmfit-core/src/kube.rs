@@ -385,10 +385,16 @@ fn nvidia_partitioning(label: &dyn Fn(&str) -> Option<String>) -> Option<Partiti
 
 /// Whether `text` is a MIG profile name: GPU slices and memory, optionally
 /// led by compute slices and followed by attributes (`1g.5gb`, `3g.20gb`,
-/// `1c.3g.20gb`, `1g.5gb+me`).
+/// `1c.3g.20gb`, `1g.5gb+me`, `1g.24gb.gfx`).
 fn is_mig_profile(text: &str) -> bool {
     let lower = text.to_lowercase();
     let name = lower.split('+').next().unwrap_or("");
+    // NVIDIA's device plugin replaces '+' with '.' in GPU Feature Discovery
+    // labels and keeps '-me' intact. Only strip known label suffixes.
+    let name = [".me", ".me.all", ".gfx", "-me"]
+        .into_iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .unwrap_or(name);
     let number_then = |part: &str, unit: &str| {
         part.strip_suffix(unit)
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -1753,6 +1759,10 @@ mod tests {
             "7g.80gb",
             "1c.3g.20gb",
             "1g.5gb+me",
+            "1g.5gb.me",
+            "1g.24gb.me.all",
+            "1c.2g.48gb.gfx",
+            "1g.24gb-me",
             "2G.45GB",
         ] {
             assert!(is_mig_profile(profile), "{profile}");
@@ -1775,6 +1785,10 @@ mod tests {
         assert_eq!(
             product("H100-80GB-MIG-1g.10gb-SHARED"),
             Some(Partitioning::Mig("1g.10gb".to_string()))
+        );
+        assert_eq!(
+            product("NVIDIA-RTX-PRO-6000-Blackwell-MIG-1g.24gb.gfx"),
+            Some(Partitioning::Mig("1g.24gb.gfx".to_string()))
         );
         // A name with a MIG segment that is not a profile: whole GPUs.
         assert_eq!(product("NVIDIA-X-MIG-EDITION"), None);
