@@ -116,8 +116,9 @@ fn warn_once(once: &std::sync::Once, message: &str) {
 
 /// `OLLAMA_HOST` as a client base URL: the scheme and port added when
 /// missing. `None` (with a warning) when it cannot be used: an unsupported
-/// scheme, or a wildcard bind address such as `0.0.0.0` on the default port.
-/// A wildcard with another port still says where the local server listens.
+/// scheme, or a plain HTTP wildcard bind address on the default port with no
+/// path prefix. A wildcard with HTTPS, a non-default port, or a path prefix
+/// is rewritten to `127.0.0.1` while preserving scheme, port, and path.
 fn explicit_ollama_host(raw: Option<&str>) -> Option<String> {
     let raw = raw?;
     let Some(normalized) = normalize_ollama_host(raw) else {
@@ -136,10 +137,26 @@ fn explicit_ollama_host(raw: Option<&str>) -> Option<String> {
                 "Warning: OLLAMA_HOST='{raw}' is a wildcard bind address; falling back to localhost."
             ),
         );
-        let (scheme, _) = normalized.split_once("://")?;
-        return url_port(&normalized)
-            .filter(|port| *port != OLLAMA_DEFAULT_PORT)
-            .map(|port| format!("{scheme}://127.0.0.1:{port}"));
+        let (scheme, rest) = normalized.split_once("://")?;
+        let split_idx = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (host_port, suffix) = rest.split_at(split_idx);
+        let after_ipv6 = host_port.rfind(']').map_or(0, |i| i + 1);
+        let has_explicit_port = host_port[after_ipv6..].contains(':');
+        let port = url_port(&normalized);
+        if has_explicit_port && port.is_none() {
+            return None;
+        }
+        let trimmed_suffix = suffix.trim_end_matches('/');
+        if scheme == "http"
+            && port.is_none_or(|p| p == OLLAMA_DEFAULT_PORT)
+            && trimmed_suffix.is_empty()
+        {
+            return None;
+        }
+        return Some(match port {
+            Some(p) => format!("{scheme}://127.0.0.1:{p}{trimmed_suffix}"),
+            None => format!("{scheme}://127.0.0.1{trimmed_suffix}"),
+        });
     }
     Some(normalized)
 }
@@ -6217,6 +6234,33 @@ mod tests {
                 "http://localhost:11434",
                 "{raw}"
             );
+        }
+    }
+
+    #[test]
+    fn ollama_url_preserves_scheme_and_path_for_wildcard_bind_addresses() {
+        for (raw, expected) in [
+            ("https://0.0.0.0:11434", "https://127.0.0.1:11434"),
+            ("https://0.0.0.0", "https://127.0.0.1"),
+            (
+                "https://0.0.0.0:11434/ollama",
+                "https://127.0.0.1:11434/ollama",
+            ),
+            ("https://[::]:8443/ollama", "https://127.0.0.1:8443/ollama"),
+            ("http://0.0.0.0:8080/ollama", "http://127.0.0.1:8080/ollama"),
+            ("0.0.0.0:11434/ollama", "http://127.0.0.1:11434/ollama"),
+            ("0.0.0.0/ollama", "http://127.0.0.1:11434/ollama"),
+            ("http://0.0.0.0/ollama", "http://127.0.0.1/ollama"),
+            ("http://0.0.0.0:8080/", "http://127.0.0.1:8080"),
+            (
+                "http://0.0.0.0:8080/ollama/",
+                "http://127.0.0.1:8080/ollama",
+            ),
+            ("https://0.0.0.0:11434/", "https://127.0.0.1:11434"),
+            ("http://0.0.0.0:11434/", "http://localhost:11434"),
+            ("http://0.0.0.0:badport/ollama", "http://localhost:11434"),
+        ] {
+            assert_eq!(ollama_url_from(Some(raw)), expected, "{raw}");
         }
     }
 
