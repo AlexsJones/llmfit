@@ -138,6 +138,17 @@ fn next_tier(need_gb: f64) -> Option<u32> {
         .find(|&gb| f64::from(gb) >= need_gb)
 }
 
+fn tier_usable_gb(tier_gb: u32, headroom_percent: u8) -> f64 {
+    f64::from(tier_gb * u32::from(100 - headroom_percent)) / 100.0
+}
+
+fn next_tier_with_headroom(need_gb: f64, headroom_percent: u8) -> Option<u32> {
+    SSD_TIERS_GB
+        .iter()
+        .copied()
+        .find(|&gb| need_gb <= tier_usable_gb(gb, headroom_percent))
+}
+
 /// Size a library from the shared analysis builders' backend-compatible,
 /// sanitization-checked fits. The caller may further narrow the search scope.
 /// Counts each catalog identity once and never sums models' RAM requirements.
@@ -208,7 +219,7 @@ pub fn estimate_storage(
         }
     };
     let need_gb = request.os_reserve_gb + library_gb + download_scratch_gb;
-    let target_capacity_gb = need_gb / (1.0 - f64::from(request.headroom_percent) / 100.0);
+    let mut target_capacity_gb = need_gb * 100.0 / f64::from(100 - request.headroom_percent);
     if !need_gb.is_finite() || !target_capacity_gb.is_finite() {
         return Err("Storage requirement exceeds the supported numeric range".to_string());
     }
@@ -228,7 +239,12 @@ pub fn estimate_storage(
             ));
         }
         let minimum = next_tier(need_gb);
-        let suggested = next_tier(target_capacity_gb);
+        let suggested = next_tier_with_headroom(need_gb, request.headroom_percent);
+        if let Some(gb) = suggested
+            && need_gb == tier_usable_gb(gb, request.headroom_percent)
+        {
+            target_capacity_gb = f64::from(gb);
+        }
         if suggested.is_none() {
             warnings.push("No listed SSD tier is large enough for the requested headroom; use target_capacity_gb to size a larger drive".to_string());
         }
@@ -477,6 +493,12 @@ mod tests {
             (500.0, 15, Some(512), Some(1000)),
             (512.0, 0, Some(512), Some(512)),
             (512.004, 0, Some(1000), Some(1000)),
+            (143.36, 44, Some(256), Some(256)),
+            (143.3601, 44, Some(256), Some(512)),
+            (200.0, 80, Some(256), Some(1000)),
+            (100.0, 90, Some(256), Some(1000)),
+            (1600.0, 80, Some(2000), Some(8000)),
+            (3200.0, 80, Some(4000), Some(16000)),
             (16000.0, 0, Some(16000), Some(16000)),
             (16000.0, 15, Some(16000), None),
             (16001.0, 0, None, None),
