@@ -3644,21 +3644,32 @@ pub struct VllmProvider {
     base_url: String,
 }
 
+static VLLM_HOST_WARNING: std::sync::Once = std::sync::Once::new();
+
 fn normalize_vllm_host(raw: &str) -> Option<String> {
     let host = raw.trim();
-    if host.is_empty() {
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
         return None;
     }
 
     if host.starts_with("http://") || host.starts_with("https://") {
-        return Some(host.to_string());
+        let trimmed = host.trim_end_matches('/');
+        if trimmed == "http:" || trimmed == "https:" {
+            return None;
+        }
+        return Some(trimmed.to_string());
     }
 
     if host.contains("://") {
         return None;
     }
 
-    Some(format!("http://{host}"))
+    let trimmed = host.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    Some(format!("http://{trimmed}"))
 }
 
 /// Base URL of the vLLM server: `VLLM_HOST`, else `http://localhost:$VLLM_PORT`
@@ -3672,17 +3683,22 @@ pub fn vllm_url() -> String {
 }
 
 fn vllm_url_from(host: Option<&str>, port: Option<&str>) -> String {
-    if let Some(raw) = host {
+    if let Some(raw) = host.filter(|s| !s.trim().is_empty()) {
         if let Some(url) = normalize_vllm_host(raw) {
             return url;
         }
-        eprintln!(
-            "Warning: could not parse VLLM_HOST='{}'. \
-             Expected host:port or http(s)://host:port",
-            raw
+        warn_once(
+            &VLLM_HOST_WARNING,
+            &format!(
+                "Warning: could not parse VLLM_HOST='{raw}'. Expected host:port or http(s)://host:port"
+            ),
         );
     }
-    format!("http://localhost:{}", port.unwrap_or("8000"))
+    let port = port
+        .map(str::trim)
+        .filter(|p| matches!(p.parse::<u16>(), Ok(n) if n > 0))
+        .unwrap_or("8000");
+    format!("http://localhost:{port}")
 }
 
 impl Default for VllmProvider {
@@ -6173,6 +6189,51 @@ mod tests {
             vllm_url_from(Some("ftp://gpu-box"), Some("8001")),
             "http://localhost:8001"
         );
+        assert_eq!(
+            vllm_url_from(Some("http://"), Some("8001")),
+            "http://localhost:8001"
+        );
+        assert_eq!(
+            vllm_url_from(Some("/"), Some("8001")),
+            "http://localhost:8001"
+        );
+        assert_eq!(
+            vllm_url_from(Some("gpu-box: 8000"), Some("8001")),
+            "http://localhost:8001"
+        );
+    }
+
+    #[test]
+    fn vllm_url_trims_whitespace_and_trailing_slashes() {
+        assert_eq!(
+            vllm_url_from(Some("  http://gpu-box:8000/  "), None),
+            "http://gpu-box:8000"
+        );
+        assert_eq!(
+            vllm_url_from(Some("https://vllm.example.com///"), None),
+            "https://vllm.example.com"
+        );
+        assert_eq!(
+            vllm_url_from(Some("gpu-box:8000/"), None),
+            "http://gpu-box:8000"
+        );
+    }
+
+    #[test]
+    fn vllm_url_falls_back_on_blank_host_or_invalid_port() {
+        assert_eq!(
+            vllm_url_from(Some(""), Some("8001")),
+            "http://localhost:8001"
+        );
+        assert_eq!(
+            vllm_url_from(Some("   "), Some(" 8002 ")),
+            "http://localhost:8002"
+        );
+        assert_eq!(vllm_url_from(None, Some("")), "http://localhost:8000");
+        assert_eq!(vllm_url_from(None, Some("   ")), "http://localhost:8000");
+        assert_eq!(vllm_url_from(None, Some("abc")), "http://localhost:8000");
+        assert_eq!(vllm_url_from(None, Some("0")), "http://localhost:8000");
+        assert_eq!(vllm_url_from(None, Some("99999")), "http://localhost:8000");
     }
 
     #[test]
