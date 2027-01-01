@@ -346,6 +346,7 @@ Supported on `/api/v1/models` and `/api/v1/models/top` (also `/api/v1/models/{na
   rows stay under `mlx`.
 - `use_case`: `general|coding|reasoning|chat|multimodal|embedding`.
 - `provider`: provider substring filter.
+- `license` accepts a comma-separated list such as `mit,apache-2.0`. A model matches if any listed license matches, ignoring case. Models with no license are excluded when this filter is set.
 - `search`: free-text filter (name/provider/params/use-case/category).
 - `sort`: `score|tps|params|mem|ctx|date|use_case`.
 - `include_too_tight`: `true` includes unrunnable (`too_tight`) rows even when `min_fit` is not given; `false` drops them even with `min_fit=too_tight`. With neither parameter, `/models` returns rows from `marginal` up; `/models/top` never returns `too_tight` rows.
