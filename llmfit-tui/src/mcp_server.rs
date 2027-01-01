@@ -341,6 +341,8 @@ impl LlmfitMcpServer {
         else {
             return Err(error(format!("model '{}' not found", params.model)));
         };
+        llmfit_core::plan::validate_kv_backend(kv, self.specs.backend)
+            .map_err(|message| error(message.to_string()))?;
 
         let fit = llmfit_core::analysis::analyze_with_optional_config(
             model,
@@ -1176,6 +1178,7 @@ mod tests {
         for result in [
             estimate("no/such-model", None, None),
             estimate("openai/gpt-oss-120b", Some("int3"), None),
+            estimate("openai/gpt-oss-120b", Some("turboquant"), None),
             estimate("openai/gpt-oss-120b", None, Some(0)),
         ] {
             let call = result.into_call_tool_result().expect("tool result");

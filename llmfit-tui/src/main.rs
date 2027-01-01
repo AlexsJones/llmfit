@@ -3878,6 +3878,7 @@ fn run_concurrency(
         })?,
         None => llmfit_core::models::KvQuant::Fp16,
     };
+    llmfit_core::plan::validate_kv_backend(kv, specs.backend)?;
 
     let fit = ModelFit::analyze_with_context_limit(model, &specs, context_limit);
     if instances {

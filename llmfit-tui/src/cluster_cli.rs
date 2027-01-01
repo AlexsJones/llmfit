@@ -773,8 +773,12 @@ fn load_planning_cluster(
     (sub_cluster, specs)
 }
 
-fn parse_kv_quant(raw: Option<String>, json: bool) -> llmfit_core::models::KvQuant {
-    match raw {
+fn parse_kv_quant(
+    raw: Option<String>,
+    backend: llmfit_core::hardware::GpuBackend,
+    json: bool,
+) -> llmfit_core::models::KvQuant {
+    let kv = match raw {
         Some(s) => llmfit_core::models::KvQuant::parse(&s).unwrap_or_else(|| {
             fail(
                 json,
@@ -786,7 +790,11 @@ fn parse_kv_quant(raw: Option<String>, json: bool) -> llmfit_core::models::KvQua
             )
         }),
         None => llmfit_core::models::KvQuant::Fp16,
+    };
+    if let Err(message) = llmfit_core::plan::validate_kv_backend(kv, backend) {
+        fail(json, "kv_quant_invalid", message);
     }
+    kv
 }
 
 fn parse_min_fit(raw: &str, json: bool) -> llmfit_core::fit::FitLevel {
@@ -873,7 +881,7 @@ fn run_cluster_plan(
     let (sub_cluster, specs) = load_planning_cluster(json, nodes.as_deref(), overrides);
 
     let precision_pin = precision.as_deref().map(|p| parse_precision_pin(p, json));
-    let kv = parse_kv_quant(kv_quant, json);
+    let kv = parse_kv_quant(kv_quant, specs.backend, json);
     let min_level = parse_min_fit(min_fit, json);
     let contexts: Vec<u32> = match context {
         Some(c) => vec![c],
@@ -1411,7 +1419,7 @@ fn run_cluster_place(
         workloads.iter().map(|w| parse_workload(w, json)).collect();
     let (cluster, specs) = load_planning_cluster(json, nodes.as_deref(), overrides);
     refuse_duplicate_hostnames(json, &cluster);
-    let kv = parse_kv_quant(kv_quant, json);
+    let kv = parse_kv_quant(kv_quant, specs.backend, json);
     let min_level = parse_min_fit(min_fit, json);
     let contexts: Vec<u32> = match context {
         Some(c) => vec![c],
