@@ -3871,7 +3871,7 @@ fn measure_ram_bandwidth_gbps() -> Option<f64> {
 /// piece of silicon: an RTX 5070 Laptop GPU carries a 128-bit bus and 8 GB
 /// against the desktop card's 192-bit and 12 GB. Matching on the number
 /// alone is therefore wrong for every one of them (#919).
-fn is_mobile_gpu_name(lower: &str) -> bool {
+pub(crate) fn is_mobile_gpu_name(lower: &str) -> bool {
     lower.contains("laptop") || lower.contains("mobile") || lower.contains("max-q")
 }
 
