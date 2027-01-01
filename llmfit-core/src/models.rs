@@ -1045,6 +1045,11 @@ pub struct LlmModel {
     /// name says. `None` for a repo without safetensors metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight_dtypes: Option<std::collections::BTreeMap<String, u64>>,
+    /// Elements of the n-gram embedding table stored beside the model (Qwen4),
+    /// which `parameters_raw` leaves out. It is on disk with the weights, and
+    /// in memory only on some runtimes: see [`crate::fit::ngram_table_gb`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ngram_table_params: Option<u64>,
     /// HuggingFace downloads over the last 30 days, as of the catalog refresh.
     /// `None` when the count is not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1756,9 +1761,14 @@ impl LlmModel {
     }
 
     /// Approximate on-disk size (GB) for a given quantization level.
-    /// This is just the model weights: params_b * bytes_per_param.
+    /// This is just the stored weights: (params_b + n-gram table) * bytes_per_param.
     pub fn estimate_disk_gb(&self, quant: &str) -> f64 {
-        self.params_b() * quant_bpp(quant)
+        (self.params_b() + self.ngram_table_params_b()) * quant_bpp(quant)
+    }
+
+    /// `ngram_table_params` in billions, 0 for a model without a table.
+    pub(crate) fn ngram_table_params_b(&self) -> f64 {
+        self.ngram_table_params.unwrap_or(0) as f64 / 1e9
     }
 
     /// Effective bytes-per-param for the compute-bound fixed component of MoE
@@ -2194,6 +2204,8 @@ struct HfModelEntry {
     #[serde(default)]
     weight_dtypes: Option<std::collections::BTreeMap<String, u64>>,
     #[serde(default)]
+    ngram_table_params: Option<u64>,
+    #[serde(default)]
     moe_intermediate_size: Option<u32>,
     #[serde(default)]
     shared_expert_intermediate_size: Option<u32>,
@@ -2312,7 +2324,8 @@ pub(crate) fn canonical_slug(name: &str) -> String {
 
 /// The original metadata of the repo that supplies a duplicate group's identity.
 struct HfIdentityMetadata {
-    parameters: Option<(Option<u64>, String)>,
+    /// Raw count, formatted count, and the n-gram table left out of both.
+    parameters: Option<(Option<u64>, String, Option<u64>)>,
     release_date: Option<String>,
 }
 
@@ -2325,8 +2338,13 @@ impl HfIdentityMetadata {
             .or_else(|| parse_parameter_count_raw(&entry.parameter_count))
             .is_some_and(|count| count > 0);
         Self {
-            parameters: has_parameters
-                .then(|| (entry.parameters_raw, entry.parameter_count.clone())),
+            parameters: has_parameters.then(|| {
+                (
+                    entry.parameters_raw,
+                    entry.parameter_count.clone(),
+                    entry.ngram_table_params,
+                )
+            }),
             release_date: entry
                 .release_date
                 .as_ref()
@@ -2336,9 +2354,10 @@ impl HfIdentityMetadata {
     }
 
     fn apply_to(self, entry: &mut HfModelEntry) {
-        if let Some((raw, count)) = self.parameters {
+        if let Some((raw, count, ngram_table)) = self.parameters {
             entry.parameters_raw = raw;
             entry.parameter_count = count;
+            entry.ngram_table_params = ngram_table;
         }
         if let Some(date) = self.release_date {
             entry.release_date = Some(date);
@@ -2417,10 +2436,12 @@ fn dedupe_hf_entries(entries: Vec<HfModelEntry>) -> Vec<HfModelEntry> {
 
 /// Fold a duplicate into the aggregate. Identity metadata is applied after the fold.
 fn merge_duplicate_entry(existing: &mut HfModelEntry, entry: HfModelEntry) {
-    // Accumulate the fallback parameter pair with the higher raw count.
+    // Accumulate the fallback parameter count with the higher raw value, and
+    // the n-gram table it leaves out: another duplicate may still count it.
     if entry.parameters_raw.unwrap_or(0) > existing.parameters_raw.unwrap_or(0) {
         existing.parameter_count = entry.parameter_count.clone();
         existing.parameters_raw = entry.parameters_raw;
+        existing.ngram_table_params = entry.ngram_table_params;
     }
     // Keep the higher memory requirements.
     if entry.min_ram_gb > existing.min_ram_gb {
@@ -2563,6 +2584,7 @@ fn catalog_model_from_entry(e: HfModelEntry) -> CatalogModel {
         kv_lora_rank: e.kv_lora_rank,
         qk_rope_head_dim: e.qk_rope_head_dim,
         weight_dtypes: e.weight_dtypes,
+        ngram_table_params: e.ngram_table_params,
         // The scraper also writes 0 when the count is missing.
         hf_downloads: (e.hf_downloads > 0).then_some(e.hf_downloads),
         shared_expert_intermediate_size: e.shared_expert_intermediate_size,
@@ -2728,6 +2750,7 @@ impl OnnxModelEntry {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             license: self.license,
@@ -3502,6 +3525,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -3826,6 +3850,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -3963,6 +3988,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -4005,6 +4031,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -4047,6 +4074,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -4089,6 +4117,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -4139,6 +4168,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -4195,6 +4225,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -4235,6 +4266,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -4283,6 +4315,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -4323,6 +4356,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -4373,6 +4407,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -4415,6 +4450,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -4457,6 +4493,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -4605,6 +4642,52 @@ mod tests {
     }
 
     #[test]
+    fn test_dedupe_hf_entries_keeps_the_ngram_table_with_its_count() {
+        let entry = |name: &str, downloads: u64, count: Option<u64>, table: Option<u64>| {
+            serde_json::from_value::<HfModelEntry>(serde_json::json!({
+                "name": name, "provider": "Test",
+                "parameter_count": if count.is_some() { "1B" } else { "" },
+                "parameters_raw": count, "ngram_table_params": table,
+                "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "min_vram_gb": 1.0,
+                "quantization": "Q4_K_M", "context_length": 4096, "use_case": "General",
+                "hf_downloads": downloads,
+            }))
+            .expect("entry")
+        };
+        let (full, network, table) = (56_823_261_843, 36_343_261_843, 20_480_000_000);
+        for (top, mirror, expected) in [
+            // The mirror's higher count still includes the table.
+            (
+                (Some(network), Some(table)),
+                (Some(full), None),
+                (Some(network), Some(table)),
+            ),
+            (
+                (Some(full), None),
+                (Some(network), Some(table)),
+                (Some(full), None),
+            ),
+            // Without a count of its own, the top repo takes both.
+            (
+                (None, None),
+                (Some(network), Some(table)),
+                (Some(network), Some(table)),
+            ),
+        ] {
+            let top = entry("Org/Table-1B", 9, top.0, top.1);
+            let mirror = entry("org/table-1b", 1, mirror.0, mirror.1);
+            for order in [[top.clone(), mirror.clone()], [mirror, top]] {
+                let merged = dedupe_hf_entries(order.to_vec());
+                assert_eq!(merged.len(), 1);
+                assert_eq!(
+                    (merged[0].parameters_raw, merged[0].ngram_table_params),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_dedupe_hf_entries_merges_duplicate_metadata() {
         let deduped = dedupe_hf_entries(vec![
             // Entry 1: lower params, lower context, Vision capability, no MoE
@@ -4645,6 +4728,7 @@ mod tests {
                 kv_lora_rank: None,
                 qk_rope_head_dim: None,
                 weight_dtypes: None,
+                ngram_table_params: None,
                 shared_expert_intermediate_size: None,
                 architecture: None,
                 license: Some("apache-2.0".to_string()),
@@ -4695,6 +4779,7 @@ mod tests {
                 kv_lora_rank: None,
                 qk_rope_head_dim: None,
                 weight_dtypes: None,
+                ngram_table_params: None,
                 shared_expert_intermediate_size: None,
                 architecture: None,
                 license: None,
@@ -4863,6 +4948,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -4908,6 +4994,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -4952,6 +5039,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -5075,6 +5163,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -5224,6 +5313,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -5347,6 +5437,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -5698,6 +5789,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -6804,6 +6896,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: Some("gpt_oss".to_string()),

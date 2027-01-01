@@ -435,6 +435,8 @@ pub(crate) struct PipelineStage {
 /// Size the stages of a `pp`-stage pipeline whose stages are each a
 /// `tp`-way tensor-parallel group, and return the busiest one: it has to fit
 /// the stage's GPUs. Without a layer count the split is assumed even.
+/// `table_gb` is the n-gram table's share of GPU memory. The table feeds an
+/// early layer, so the first stage holds it.
 pub(crate) fn pipeline_busiest_stage(
     model: &LlmModel,
     quant: &str,
@@ -442,6 +444,7 @@ pub(crate) fn pipeline_busiest_stage(
     kv_quant: KvQuant,
     tp: u32,
     pp: u32,
+    table_gb: f64,
 ) -> PipelineStage {
     // Matches the fixed runtime overhead in `estimate_memory_gb_with_kv`,
     // paid once per stage.
@@ -470,7 +473,7 @@ pub(crate) fn pipeline_busiest_stage(
         None => 1.0 / f64::from(pp),
     };
     let edge = |i: usize| {
-        let first = if i == 0 { edge_gb } else { 0.0 };
+        let first = if i == 0 { edge_gb + table_gb } else { 0.0 };
         let last = if i + 1 == pp as usize { edge_gb } else { 0.0 };
         first + last
     };
@@ -536,7 +539,7 @@ pub(crate) fn pipeline_layout(
         (1..=per_node)
             .rev()
             .filter(|tp| per_node % tp == 0)
-            .find_map(|tp| pipeline_choice(model, ctx, per_gpu, tp, pp))
+            .find_map(|tp| pipeline_choice(model, system, ctx, per_gpu, tp, pp))
     })
 }
 
@@ -544,6 +547,7 @@ pub(crate) fn pipeline_layout(
 /// model and the busiest stage fits its GPUs.
 fn pipeline_choice(
     model: &LlmModel,
+    system: &SystemSpecs,
     ctx: u32,
     per_gpu: f64,
     tp: u32,
@@ -559,6 +563,7 @@ fn pipeline_choice(
         KvQuant::Fp16,
         tp,
         pp,
+        ngram_table_vram_gb(model, &model.quantization, InferenceRuntime::Vllm, system),
     );
     let stage_pool = per_gpu * f64::from(tp);
     (stage.gb <= quant_budget(stage_pool)).then_some(PipelineChoice {
@@ -589,7 +594,7 @@ pub(crate) fn pinned_pipeline_layout(
     if pp < 2 || pp > gpu_nodes || tp == 0 || tp > per_node || !layers_ok {
         return None;
     }
-    pipeline_choice(model, ctx, per_gpu, tp, pp)
+    pipeline_choice(model, system, ctx, per_gpu, tp, pp)
 }
 
 /// Memory fit -- does the model fit in the available memory pool?
@@ -829,14 +834,21 @@ pub struct ModelFit {
 impl ModelFit {
     /// Estimate memory at the requested context and weight quant with an fp16
     /// KV cache. For a local llama.cpp GGUF fit on the GPU path, use the
-    /// VRAM footprint. Other paths use the full model estimate.
+    /// VRAM footprint. Other paths use the full model estimate. An n-gram
+    /// table is added where the runtime keeps it in that memory.
     pub fn estimate_memory_gb_at_context(
         &self,
         system: &SystemSpecs,
         quant: &str,
         context: u32,
     ) -> f64 {
-        let full_gb = self.model.estimate_memory_gb(quant, context);
+        let table_gb = match self.run_mode {
+            RunMode::CpuOnly | RunMode::CpuOffload => {
+                ngram_table_gb(&self.model, quant, self.runtime)
+            }
+            _ => ngram_table_vram_gb(&self.model, quant, self.runtime, system),
+        };
+        let full_gb = self.model.estimate_memory_gb(quant, context) + table_gb;
         if self.run_mode == RunMode::Gpu
             && !system.cluster_mode
             && uses_llama_cpp_gguf(&self.model, self.runtime)
@@ -1117,6 +1129,10 @@ impl ModelFit {
                 InferenceRuntime::LlamaCpp
             }
         };
+        // What an n-gram table adds to system RAM and to the GPU's pool.
+        let table_ram_gb = |quant: &str| ngram_table_gb(model, quant, runtime);
+        let table_vram_gb = |quant: &str| ngram_table_vram_gb(model, quant, runtime, system);
+        let default_mem_required = default_mem_required + table_vram_gb(&model.quantization);
         let choose_quant = |pool: f64| {
             best_quant_for_runtime_budget(model, runtime, quant_budget(pool), estimation_ctx)
         };
@@ -1140,7 +1156,13 @@ impl ModelFit {
             if llama_cpp_gguf {
                 llama_gpu_quant(pool).map(|(quant, required)| (quant.to_string(), required))
             } else {
-                choose_quant(pool)
+                best_quant_for_budget_with_table(
+                    model,
+                    runtime,
+                    quant_budget(pool),
+                    estimation_ctx,
+                    table_vram_gb,
+                )
             }
         };
 
@@ -1203,11 +1225,12 @@ impl ModelFit {
                 )
             };
             let choose_full = || {
-                best_quant_for_runtime_budget(
+                best_quant_for_budget_with_table(
                     model,
                     runtime,
                     quant_budget(pool) - full_extra,
                     estimation_ctx,
+                    table_vram_gb,
                 )
                 .map(|(q, mem)| (q, mem + full_extra))
             };
@@ -1219,11 +1242,12 @@ impl ModelFit {
                 // With fewer KV heads than ranks, vLLM replicates each KV
                 // head, so the cluster holds more KV than one copy.
                 let extra_kv = kv_replication_extra_gb(model, tp, estimation_ctx);
-                best_quant_for_runtime_budget(
+                best_quant_for_budget_with_table(
                     model,
                     runtime,
                     quant_budget(tp_pool) - extra_kv,
                     estimation_ctx,
+                    table_vram_gb,
                 )
                 .map(|(_, mem)| (tp, mem + extra_kv, tp_pool, extra_kv))
             });
@@ -1618,17 +1642,23 @@ impl ModelFit {
         } else {
             let budget = quant_budget(mem_available);
             let hierarchy = quant_hierarchy_for(model, runtime);
+            let sized = |q: &str, ctx: u32| model.estimate_memory_gb(q, ctx) + table_ram_gb(q);
             let picked = if run_mode == RunMode::Gpu && llama_cpp_gguf {
                 // Sized as the GPU path above picked it.
                 llama_gpu_quant(mem_available)
             } else {
-                model.best_quant_for_budget_with(budget, estimation_ctx, hierarchy)
+                LlmModel::best_quant_for_budget_sized(budget, estimation_ctx, hierarchy, sized)
             };
             picked
                 .or_else(|| {
                     // Fall back to GGUF hierarchy if MLX quants don't fit
                     if runtime == InferenceRuntime::Mlx {
-                        model.best_quant_for_budget(budget, estimation_ctx)
+                        LlmModel::best_quant_for_budget_sized(
+                            budget,
+                            estimation_ctx,
+                            models::QUANT_HIERARCHY,
+                            sized,
+                        )
                     } else {
                         None
                     }
@@ -1806,7 +1836,14 @@ impl ModelFit {
                 (None, RunMode::Gpu) if llama_cpp_gguf => {
                     vec![(llama_gpu_mem(&best_quant_str, 0), 1.0)]
                 }
-                _ => vec![(model.estimate_memory_gb(&best_quant_str, 0), 1.0)],
+                (None, RunMode::CpuOnly | RunMode::CpuOffload) => vec![(
+                    model.estimate_memory_gb(&best_quant_str, 0) + table_ram_gb(&best_quant_str),
+                    1.0,
+                )],
+                _ => vec![(
+                    model.estimate_memory_gb(&best_quant_str, 0) + table_vram_gb(&best_quant_str),
+                    1.0,
+                )],
             };
             stages
                 .iter()
@@ -1829,7 +1866,8 @@ impl ModelFit {
                     estimation_ctx,
                     KvQuant::TurboQuant,
                 ) + model.kv_cache_gb(estimation_ctx, KvQuant::TurboQuant)
-                    * (kv_copies - 1.0);
+                    * (kv_copies - 1.0)
+                    + table_vram_gb(best_quant);
                 tq_mem <= mem_available
             };
 
@@ -2086,7 +2124,8 @@ fn cpu_path(
     } else {
         (
             RunMode::CpuOnly,
-            model.estimate_memory_gb(model.quantization.as_str(), estimation_ctx),
+            model.estimate_memory_gb(model.quantization.as_str(), estimation_ctx)
+                + ngram_table_gb(model, &model.quantization, runtime),
             system.available_ram_gb,
         )
     }
@@ -2113,7 +2152,7 @@ fn moe_offload_path<'m>(
     for &quant in hierarchy {
         if let Some((moe_vram, offloaded_gb)) = moe_memory_for_quant(model, quant)
             && moe_vram <= system_vram
-            && offloaded_gb <= system.available_ram_gb
+            && offloaded_gb + ngram_table_gb(model, quant, runtime) <= system.available_ram_gb
         {
             notes.push(format!(
                 "MoE: {}/{} experts active in VRAM ({:.1} GB) at {}",
@@ -2140,7 +2179,7 @@ fn moe_offload_path<'m>(
         for &quant in models::QUANT_HIERARCHY {
             if let Some((moe_vram, offloaded_gb)) = moe_memory_for_quant(model, quant)
                 && moe_vram <= system_vram
-                && offloaded_gb <= system.available_ram_gb
+                && offloaded_gb + ngram_table_gb(model, quant, runtime) <= system.available_ram_gb
             {
                 notes.push(format!(
                     "MoE: {}/{} experts active in VRAM ({:.1} GB) at {}",
@@ -2164,13 +2203,14 @@ fn moe_offload_path<'m>(
     }
 
     // MoE offloading not viable, fall back to generic paths
-    if model.min_ram_gb <= system.available_ram_gb {
+    let min_ram_gb = model.min_ram_gb + ngram_table_gb(model, &model.quantization, runtime);
+    if min_ram_gb <= system.available_ram_gb {
         notes.push("MoE: insufficient VRAM for expert offloading".to_string());
         notes.push("Spilling entire model to system RAM".to_string());
         notes.push("Performance will be significantly reduced".to_string());
         (
             RunMode::CpuOffload,
-            model.min_ram_gb,
+            min_ram_gb,
             system.available_ram_gb,
             None,
         )
@@ -2248,12 +2288,60 @@ pub(crate) fn quant_hierarchy_for(
     }
 }
 
+/// Memory (GiB) `model`'s n-gram table takes where `runtime` loads it, or 0.
+///
+/// MLX loads the table with the weights. vLLM pins it in host memory
+/// (`--engram-config.cpu_offload`, on by default). llama.cpp reads its rows
+/// from disk as they are needed (`--lazy-mode auto`), so it costs no memory.
+pub fn ngram_table_gb(model: &LlmModel, quant: &str, runtime: InferenceRuntime) -> f64 {
+    match runtime {
+        InferenceRuntime::Mlx | InferenceRuntime::Vllm => {
+            models::weights_gib(model.ngram_table_params_b(), models::quant_bpp(quant))
+        }
+        _ => 0.0,
+    }
+}
+
+/// The part of [`ngram_table_gb`] that counts against the GPU's memory: none
+/// for vLLM on a discrete GPU, unless system RAM is too small for the table
+/// and it has to be kept in VRAM.
+pub(crate) fn ngram_table_vram_gb(
+    model: &LlmModel,
+    quant: &str,
+    runtime: InferenceRuntime,
+    system: &SystemSpecs,
+) -> f64 {
+    let table_gb = ngram_table_gb(model, quant, runtime);
+    let in_host_ram = runtime == InferenceRuntime::Vllm
+        && !system.unified_memory
+        && table_gb <= system.available_ram_gb;
+    if in_host_ram { 0.0 } else { table_gb }
+}
+
+/// Best quant of `model` within `budget`, and its memory, in a pool that also
+/// holds any n-gram table `runtime` keeps in memory: system RAM or unified
+/// memory.
 fn best_quant_for_runtime_budget(
     model: &LlmModel,
     runtime: InferenceRuntime,
     budget: f64,
     estimation_ctx: u32,
 ) -> Option<(String, f64)> {
+    best_quant_for_budget_with_table(model, runtime, budget, estimation_ctx, |quant| {
+        ngram_table_gb(model, quant, runtime)
+    })
+}
+
+/// As `best_quant_for_runtime_budget`, with `table_gb(quant)` giving what the
+/// n-gram table adds to the pool.
+fn best_quant_for_budget_with_table(
+    model: &LlmModel,
+    runtime: InferenceRuntime,
+    budget: f64,
+    estimation_ctx: u32,
+    table_gb: impl Fn(&str) -> f64,
+) -> Option<(String, f64)> {
+    let sized = |quant: &str, ctx: u32| model.estimate_memory_gb(quant, ctx) + table_gb(quant);
     // Pre-quantized models (vLLM) can't be re-quantized, so there is no
     // hierarchy to search — but they still have one fixed footprint. Report
     // that footprint when it fits the budget: returning `None` here would tell
@@ -2261,15 +2349,19 @@ fn best_quant_for_runtime_budget(
     // 24 GB card ended up labelled "Perfect" alongside an "Insufficient VRAM
     // and system RAM" note.
     if runtime == InferenceRuntime::Vllm {
-        let required = model.estimate_memory_gb(model.quantization.as_str(), estimation_ctx);
+        let required = sized(model.quantization.as_str(), estimation_ctx);
         return (required <= budget).then(|| (model.quantization.clone(), required));
     }
     let hierarchy = quant_hierarchy_for(model, runtime);
-    model
-        .best_quant_for_budget_with(budget, estimation_ctx, hierarchy)
+    LlmModel::best_quant_for_budget_sized(budget, estimation_ctx, hierarchy, sized)
         .or_else(|| {
             if runtime == InferenceRuntime::Mlx {
-                model.best_quant_for_budget(budget, estimation_ctx)
+                LlmModel::best_quant_for_budget_sized(
+                    budget,
+                    estimation_ctx,
+                    models::QUANT_HIERARCHY,
+                    sized,
+                )
             } else {
                 None
             }
@@ -3770,6 +3862,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -4223,6 +4316,7 @@ mod tests {
             KvQuant::Fp16,
             1,
             3,
+            0.0,
         );
         assert!((fit.memory_required_gb - stage.gb).abs() < 1e-9);
         assert!(fit.memory_required_gb < model.estimate_memory_gb(&model.quantization, 4096));
@@ -4414,6 +4508,7 @@ mod tests {
             KvQuant::Fp16,
             1,
             3,
+            0.0,
         );
         let per_token =
             (model.kv_cache_gb(4096, KvQuant::Fp16) - model.kv_cache_gb(0, KvQuant::Fp16)) / 4096.0
@@ -4946,6 +5041,137 @@ mod tests {
         assert!(fit.notes.iter().any(|n| n.contains("Unified memory")));
     }
 
+    /// Qwen/Qwen4-35B-A3B: 36.3B parameters beside a 20.5B n-gram table.
+    fn ngram_table_model() -> LlmModel {
+        let mut model = test_model("36.3B", 20.3, Some(18.6));
+        model.parameters_raw = Some(36_343_261_843);
+        model.ngram_table_params = Some(20_480_000_000);
+        model.num_hidden_layers = Some(40);
+        model.num_attention_heads = Some(16);
+        model.num_key_value_heads = Some(2);
+        model.head_dim = Some(256);
+        model.is_moe = true;
+        model.num_experts = Some(256);
+        model.active_experts = Some(8);
+        model.active_parameters = Some(2_894_391_373);
+        model
+    }
+
+    /// Checks a fit's memory figures against the model's own plus `table_gb`.
+    fn assert_sized_with_table(fit: &ModelFit, system: &SystemSpecs, table_gb: f64) {
+        let quant = fit.best_quant.as_str();
+        let ctx = fit.effective_context_length;
+        let need = fit.model.estimate_memory_gb(quant, ctx) + table_gb;
+        let context = format!("{:?} {:?} {quant}", fit.runtime, fit.run_mode);
+        assert!(
+            (fit.memory_required_gb - need).abs() < 1e-9,
+            "{context}: {} GB, expected {need}",
+            fit.memory_required_gb
+        );
+        let at_context = fit.estimate_memory_gb_at_context(system, quant, ctx);
+        assert!((at_context - need).abs() < 1e-9, "{context}: {at_context}");
+    }
+
+    #[test]
+    fn mlx_keeps_the_ngram_table_in_unified_memory() {
+        let model = ngram_table_model();
+        let mut system = test_system(36.0, true, Some(36.0));
+        system.unified_memory = true;
+        system.backend = GpuBackend::Metal;
+
+        let mlx = ModelFit::analyze(&model, &system);
+        assert_eq!(mlx.runtime, InferenceRuntime::Mlx);
+        assert_eq!(mlx.best_quant, "mlx-4bit");
+        let table_gb = models::weights_gib(20.48, models::quant_bpp("mlx-4bit"));
+        assert_sized_with_table(&mlx, &system, table_gb);
+
+        // llama.cpp reads the table from disk.
+        let llama_cpp = ModelFit::analyze_with_forced_runtime(
+            &model,
+            &system,
+            None,
+            Some(InferenceRuntime::LlamaCpp),
+        );
+        assert_sized_with_table(&llama_cpp, &system, 0.0);
+
+        // Too small for the model and its table, but not for the model alone.
+        let mut small = system.clone();
+        small.gpu_vram_gb = Some(20.0);
+        small.total_gpu_vram_gb = Some(20.0);
+        small.available_ram_gb = 20.0;
+        assert_eq!(
+            ModelFit::analyze(&model, &small).fit_level,
+            FitLevel::TooTight
+        );
+        let table_free = LlmModel {
+            ngram_table_params: None,
+            ..model
+        };
+        assert_ne!(
+            ModelFit::analyze(&table_free, &small).fit_level,
+            FitLevel::TooTight
+        );
+    }
+
+    #[test]
+    fn vllm_keeps_the_ngram_table_in_host_memory() {
+        let model = ngram_table_model();
+        let vllm = |system: &SystemSpecs| {
+            ModelFit::analyze_with_forced_runtime(
+                &model,
+                system,
+                None,
+                Some(InferenceRuntime::Vllm),
+            )
+        };
+        let table_gb = models::weights_gib(20.48, models::quant_bpp("Q4_K_M"));
+
+        // Discrete GPU: pinned in system RAM, or in VRAM when RAM is too small.
+        let roomy = test_system(64.0, true, Some(48.0));
+        let fit = vllm(&roomy);
+        assert_eq!(fit.run_mode, RunMode::Gpu);
+        assert_sized_with_table(&fit, &roomy, 0.0);
+        let low_ram = test_system(8.0, true, Some(48.0));
+        let fit = vllm(&low_ram);
+        assert_eq!(fit.run_mode, RunMode::Gpu);
+        assert_sized_with_table(&fit, &low_ram, table_gb);
+
+        // One pool, or no GPU: it is in the memory the model uses.
+        let mut unified = test_system(64.0, true, Some(64.0));
+        unified.unified_memory = true;
+        assert_sized_with_table(&vllm(&unified), &unified, table_gb);
+        let cpu = test_system(64.0, false, None);
+        let fit = vllm(&cpu);
+        assert_eq!(fit.run_mode, RunMode::CpuOnly);
+        assert_sized_with_table(&fit, &cpu, table_gb);
+
+        // Offloaded experts share system RAM with the table: 18.1 + 11.1 GB.
+        let mut offload = test_system(64.0, true, Some(12.0));
+        offload.available_ram_gb = 30.0;
+        assert_eq!(vllm(&offload).run_mode, RunMode::MoeOffload);
+        offload.available_ram_gb = 28.0;
+        assert_ne!(vllm(&offload).run_mode, RunMode::MoeOffload);
+
+        // Every shard of a cluster holds its part of the table.
+        let mut cluster = cluster_system(1, 2, 32.0);
+        cluster.unified_memory = true;
+        let fit = ModelFit::analyze(&model, &cluster);
+        assert_eq!(fit.tp_size, Some(2));
+        assert_sized_with_table(&fit, &cluster, table_gb);
+    }
+
+    #[test]
+    fn pipeline_first_stage_holds_the_ngram_table() {
+        let model = ngram_table_model();
+        let stage = |table_gb| {
+            pipeline_busiest_stage(&model, "Q4_K_M", 4096, KvQuant::Fp16, 1, 2, table_gb)
+        };
+        let (without, with) = (stage(0.0), stage(10.0));
+        assert_eq!(with.index, 0);
+        assert!((with.stage_costs[0].0 - without.stage_costs[0].0 - 10.0).abs() < 1e-9);
+        assert_eq!(with.stage_costs[1], without.stage_costs[1]);
+    }
+
     /// A unified-memory system whose GPU pool is `pool` GB of `ram` GB. A
     /// Windows integrated GPU reports a pool below RAM (issue #1304).
     /// `test_system` leaves 80% of RAM available.
@@ -5232,6 +5458,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -5282,6 +5509,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -7338,6 +7566,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -7631,6 +7860,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -7922,6 +8152,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: if shared_expert_intermediate_size > 0 {
                 Some(shared_expert_intermediate_size)
