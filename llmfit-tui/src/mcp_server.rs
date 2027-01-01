@@ -652,8 +652,9 @@ fn parse_runtime(raw: Option<&str>) -> Result<Option<InferenceRuntime>, String> 
         "llamacpp" | "llama.cpp" | "llama_cpp" => Ok(Some(InferenceRuntime::LlamaCpp)),
         "vllm" => Ok(Some(InferenceRuntime::Vllm)),
         "bitnetcpp" | "bitnet.cpp" | "bitnet" => Ok(Some(InferenceRuntime::BitNet)),
+        "unsloth" => Ok(Some(InferenceRuntime::Unsloth)),
         _ => Err(format!(
-            "invalid runtime '{raw}': use mlx, llamacpp, vllm or bitnetcpp"
+            "invalid runtime '{raw}': use mlx, llamacpp, vllm, bitnetcpp or unsloth"
         )),
     }
 }

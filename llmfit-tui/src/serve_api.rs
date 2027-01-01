@@ -1327,6 +1327,7 @@ enum RuntimeFilter {
     LlamaCpp,
     Vllm,
     BitNet,
+    Unsloth,
 }
 
 impl RuntimeFilter {
@@ -1338,6 +1339,7 @@ impl RuntimeFilter {
             RuntimeFilter::LlamaCpp => Some(InferenceRuntime::LlamaCpp),
             RuntimeFilter::Vllm => Some(InferenceRuntime::Vllm),
             RuntimeFilter::BitNet => Some(InferenceRuntime::BitNet),
+            RuntimeFilter::Unsloth => Some(InferenceRuntime::Unsloth),
         }
     }
 }
@@ -1388,9 +1390,10 @@ fn parse_runtime(raw: Option<&str>) -> Result<RuntimeFilter, ApiError> {
         "llamacpp" | "llama.cpp" | "llama_cpp" => RuntimeFilter::LlamaCpp,
         "vllm" => RuntimeFilter::Vllm,
         "bitnetcpp" | "bitnet.cpp" | "bitnet" => RuntimeFilter::BitNet,
+        "unsloth" => RuntimeFilter::Unsloth,
         _ => {
             return Err(ApiError::bad_request(
-                "invalid runtime value: use any|mlx|llamacpp|vllm|bitnetcpp",
+                "invalid runtime value: use any|mlx|llamacpp|vllm|bitnetcpp|unsloth",
             ));
         }
     };

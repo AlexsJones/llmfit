@@ -147,6 +147,10 @@ pub enum InferenceRuntime {
     Mlx,      // Apple MLX framework
     Vllm,     // vLLM (for AWQ/GPTQ/AutoRound pre-quantized models)
     BitNet,   // bitnet.cpp (native ternary / i2_s CPU inference)
+    // Unsloth Studio: llama.cpp-powered GGUF runtime whose dynamic
+    // quantization (`UD-Q*` labels) plus selective offload lets models run
+    // larger than raw VRAM alone would permit.
+    Unsloth,
     Unsupported,
 }
 
@@ -157,6 +161,7 @@ impl InferenceRuntime {
             InferenceRuntime::Mlx => "MLX",
             InferenceRuntime::Vllm => "vLLM",
             InferenceRuntime::BitNet => "bitnet.cpp",
+            InferenceRuntime::Unsloth => "Unsloth Studio",
             InferenceRuntime::Unsupported => "unsupported",
         }
     }
@@ -1113,6 +1118,8 @@ impl ModelFit {
                 InferenceRuntime::Vllm
             } else if system.backend == GpuBackend::Metal && system.unified_memory {
                 InferenceRuntime::Mlx
+            } else if model.provider.eq_ignore_ascii_case("unsloth") {
+                InferenceRuntime::Unsloth
             } else {
                 InferenceRuntime::LlamaCpp
             }
@@ -2221,8 +2228,11 @@ pub fn runtime_for_filter(
 }
 
 /// Whether llama.cpp sizing applies to the model's GGUF weights.
+///
+/// Unsloth Studio also runs GGUF weights via the llama.cpp engine, with
+/// dynamic quantization (`UD-Q*` labels) plus selective offload.
 pub(crate) fn uses_llama_cpp_gguf(model: &LlmModel, runtime: InferenceRuntime) -> bool {
-    runtime == InferenceRuntime::LlamaCpp
+    (runtime == InferenceRuntime::LlamaCpp || runtime == InferenceRuntime::Unsloth)
         && model.format == models::ModelFormat::Gguf
         && !model.is_prequantized()
 }
@@ -3263,6 +3273,7 @@ fn estimate_tps_with_bandwidth(
         (GpuBackend::Metal, InferenceRuntime::Mlx) => 250.0,
         (GpuBackend::Metal, InferenceRuntime::LlamaCpp) => 160.0,
         (GpuBackend::Metal, InferenceRuntime::Vllm) => 160.0,
+        (GpuBackend::Metal, InferenceRuntime::Unsloth) => 160.0,
         (GpuBackend::Cuda, _) => 220.0,
         (GpuBackend::Rocm, _) => 180.0,
         (GpuBackend::Vulkan, _) => 150.0,
@@ -3934,6 +3945,31 @@ mod tests {
         assert_eq!(forced.runtime, InferenceRuntime::LlamaCpp);
         assert_ne!(forced.best_quant, automatic.best_quant);
         assert_eq!(forced.estimate_basis.gpu_bandwidth_gbps, Some(777.0));
+    }
+
+    #[test]
+    fn unsloth_provider_models_pick_the_unsloth_runtime() {
+        // Unsloth Studio is a distinct runtime profile: it runs GGUF weights
+        // with dynamic quantization plus selective offload, so a model
+        // published by the `unsloth` org is profiled on the GGUF ladder
+        // (which includes the `UD-Q*` dynamic labels) under its own
+        // runtime instead of the generic llama.cpp one (issue #1036).
+        let mut model = test_model("27B", 16.0, Some(16.0));
+        model.provider = "unsloth".to_string();
+        let system = test_system(64.0, true, Some(24.0));
+
+        let fit = ModelFit::analyze(&model, &system);
+        assert_eq!(fit.runtime, InferenceRuntime::Unsloth);
+        assert_eq!(fit.runtime_text(), "Unsloth Studio");
+
+        // An explicitly forced runtime still wins over the provider pick.
+        let forced = ModelFit::analyze_with_forced_runtime(
+            &model,
+            &system,
+            None,
+            InferenceRuntime::LlamaCpp,
+        );
+        assert_eq!(forced.runtime, InferenceRuntime::LlamaCpp);
     }
 
     fn headed(name: &str, attn: Option<u32>, kv: Option<u32>) -> LlmModel {

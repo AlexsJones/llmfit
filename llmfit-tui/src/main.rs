@@ -2801,9 +2801,10 @@ fn parse_recommend_runtime_filter(
         "bitnetcpp" | "bitnet.cpp" | "bitnet" => {
             Ok(Some(llmfit_core::fit::InferenceRuntime::BitNet))
         }
+        "unsloth" => Ok(Some(llmfit_core::fit::InferenceRuntime::Unsloth)),
         "any" => Ok(None),
         other => Err(format!(
-            "Unknown --runtime '{}'. Valid options: mlx, llamacpp, vllm, bitnetcpp, any",
+            "Unknown --runtime '{}'. Valid options: mlx, llamacpp, vllm, bitnetcpp, unsloth, any",
             other
         )),
     }
@@ -2903,9 +2904,10 @@ fn run_recommend(
             "llamacpp" | "llama.cpp" | "llama_cpp" => llmfit_core::fit::InferenceRuntime::LlamaCpp,
             "vllm" => llmfit_core::fit::InferenceRuntime::Vllm,
             "bitnetcpp" | "bitnet.cpp" | "bitnet" => llmfit_core::fit::InferenceRuntime::BitNet,
+            "unsloth" => llmfit_core::fit::InferenceRuntime::Unsloth,
             other => {
                 eprintln!(
-                    "Unknown runtime '{}'. Valid options: mlx, llamacpp, vllm, bitnetcpp",
+                    "Unknown runtime '{}'. Valid options: mlx, llamacpp, vllm, bitnetcpp, unsloth",
                     other
                 );
                 std::process::exit(1);

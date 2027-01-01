@@ -204,6 +204,7 @@ pub fn runtime_code(runtime: InferenceRuntime) -> &'static str {
         InferenceRuntime::LlamaCpp => "llamacpp",
         InferenceRuntime::Vllm => "vllm",
         InferenceRuntime::BitNet => "bitnetcpp",
+        InferenceRuntime::Unsloth => "unsloth",
         InferenceRuntime::Unsupported => "unsupported",
     }
 }
@@ -921,6 +922,14 @@ mod tests {
                 "Good",
                 "unsupported",
                 "unsupported",
+            ),
+            (
+                FitLevel::Good,
+                InferenceRuntime::Unsloth,
+                "good",
+                "Good",
+                "unsloth",
+                "unsloth",
             ),
         ];
         let storage = StorageEstimate {
