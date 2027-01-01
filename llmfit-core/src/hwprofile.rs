@@ -20,6 +20,7 @@ use crate::fit::CalcConfig;
 use crate::hardware::SystemSpecs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -42,6 +43,7 @@ const RUN_MODES: [&str; 5] = [
 
 const MAX_RAM_GB: f64 = 16_384.0;
 const MAX_GPU_COUNT: u32 = 1_024;
+const MAX_CPU_CORES: u32 = 16_384;
 const MAX_BANDWIDTH_GBPS: f64 = 100_000.0;
 const MAX_TFLOPS: f64 = 100_000.0;
 const MAX_TPS: f64 = 100_000.0;
@@ -89,6 +91,10 @@ pub struct ProfileHardware {
     /// that machine; unset, the profile's name stands in and none match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_name: Option<String>,
+    /// Logical CPU cores. Unset, the host's detected count is kept — schema v1
+    /// profiles written before this field existed have no core count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_cpu_cores: Option<u32>,
     /// The GPU name llmfit reports on the profiled machine. Also used to look
     /// up bandwidth when `gpu_memory_bandwidth_gbps` is unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -244,6 +250,13 @@ impl HardwareProfile {
                 ));
             }
         }
+        if let Some(cores) = hw.total_cpu_cores
+            && (cores == 0 || cores > MAX_CPU_CORES)
+        {
+            return Err(format!(
+                "hardware.total_cpu_cores must be between 1 and {MAX_CPU_CORES}; got {cores}"
+            ));
+        }
         for (label, value) in [
             (
                 "hardware.gpu_memory_bandwidth_gbps",
@@ -364,7 +377,8 @@ impl HardwareProfile {
     ///
     /// The CPU and GPU take the profile's names (or the profile's own name
     /// when unset), so benchmarks measured on the host never calibrate a
-    /// machine the host is only simulating.
+    /// machine the host is only simulating. `total_cpu_cores`, when set,
+    /// replaces the host's detected count the same way `--cpu-cores` does.
     pub fn apply_to_specs(&self, specs: SystemSpecs) -> SystemSpecs {
         let hw = &self.hardware;
         let mut specs = specs.with_profile_capacity(hw.total_ram_gb, hw.unified_memory);
@@ -374,6 +388,9 @@ impl HardwareProfile {
                 hw.gpu_count.unwrap_or(1),
                 hw.gpu_name.as_deref(),
             );
+        }
+        if let Some(cores) = hw.total_cpu_cores {
+            specs = specs.with_cpu_core_override(cores as usize);
         }
         let stand_in = format!("{} (profile)", self.name);
         specs.with_profile_identity(
@@ -438,7 +455,9 @@ impl HardwareProfile {
     /// Bandwidth figures are passed in so unit tests never call the RAM probe.
     /// Discrete cards store one card's VRAM and the count of identical cards
     /// of that name (the primary `GpuInfo`). Unified profiles omit
-    /// `gpu_vram_gb`; CPU-only hosts omit GPU fields. Estimation, calibration,
+    /// `gpu_vram_gb`; CPU-only hosts omit GPU fields. The logical CPU core
+    /// count is stored as `total_cpu_cores` so `--cpu-cores` (and the detected
+    /// count) survive reload on another machine. Estimation, calibration,
     /// match, and fp16 TFLOP/s are left unset — a capture is hardware, not a
     /// guess at prefill throughput.
     pub fn from_detected(
@@ -451,6 +470,9 @@ impl HardwareProfile {
 
         let cpu_name = optional_name(&specs.cpu_name);
         let gpu_name = specs.gpu_name.as_deref().and_then(optional_name);
+        let total_cpu_cores = u32::try_from(specs.total_cpu_cores)
+            .ok()
+            .filter(|&cores| cores > 0);
 
         let (gpu_vram_gb, gpu_count) = if specs.unified_memory {
             (None, None)
@@ -466,6 +488,7 @@ impl HardwareProfile {
                 total_ram_gb: specs.total_ram_gb,
                 unified_memory: specs.unified_memory,
                 cpu_name,
+                total_cpu_cores,
                 gpu_name,
                 gpu_vram_gb,
                 gpu_count,
@@ -485,8 +508,10 @@ impl HardwareProfile {
     /// Write this profile as `<name>.json` under [`user_profile_dir`].
     ///
     /// Creates the directory if needed. Refuses an existing file unless
-    /// `force` is set. The JSON is pretty-printed with a trailing newline
-    /// and must pass [`Self::validate_strict`] plus a name/stem check.
+    /// `force` is set. Without `force`, the file is opened with `create_new`
+    /// so two concurrent saves cannot both pass an existence check and
+    /// overwrite. The JSON is pretty-printed with a trailing newline and must
+    /// pass [`Self::validate_strict`] plus a name/stem check.
     pub fn write_user_profile(&self, force: bool) -> Result<PathBuf, String> {
         let dir = user_profile_dir()
             .ok_or_else(|| "cannot determine the user profile directory".to_string())?;
@@ -499,21 +524,36 @@ impl HardwareProfile {
             .map_err(|e| format!("cannot create profile directory {}: {e}", dir.display()))?;
         let path = dir.join(format!("{}.json", self.name));
         self.check_name_matches_stem(&path)?;
-        if path.exists() && !force {
-            return Err(format!(
-                "profile '{}' already exists at {}; pass --force to overwrite",
-                self.name,
-                path.display()
-            ));
-        }
         let mut json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("cannot serialize profile '{}': {e}", self.name))?;
         if !json.ends_with('\n') {
             json.push('\n');
         }
-        std::fs::write(&path, json.as_bytes())
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        Ok(path)
+        let bytes = json.as_bytes();
+        if force {
+            std::fs::write(&path, bytes)
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            return Ok(path);
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(format!("cannot write {}: {e}", path.display()));
+                }
+                Ok(path)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+                "profile '{}' already exists at {}; pass --force to overwrite",
+                self.name,
+                path.display()
+            )),
+            Err(e) => Err(format!("cannot write {}: {e}", path.display())),
+        }
     }
 }
 
@@ -1111,6 +1151,7 @@ mod tests {
             (r#", "gpu_vram_gb": 8.0, "gpu_count": 0"#, "gpu_count"),
             (r#", "gpu_name": " ""#, "gpu_name must not be empty"),
             (r#", "cpu_name": """#, "cpu_name must not be empty"),
+            (r#", "total_cpu_cores": 0"#, "total_cpu_cores"),
         ] {
             let err = discrete_profile(extra)
                 .validate()
@@ -1334,6 +1375,7 @@ mod tests {
         assert_eq!(profile.hardware.total_ram_gb, 32.0);
         assert!(!profile.hardware.unified_memory);
         assert_eq!(profile.hardware.cpu_name.as_deref(), Some("Test CPU"));
+        assert_eq!(profile.hardware.total_cpu_cores, Some(8));
         assert_eq!(
             profile.hardware.gpu_name.as_deref(),
             Some("NVIDIA RTX 3070")
@@ -1378,6 +1420,7 @@ mod tests {
         assert!(profile.hardware.gpu_memory_bandwidth_gbps.is_none());
         assert_eq!(profile.hardware.ddr_bandwidth_gbps, Some(40.0));
         assert_eq!(profile.hardware.cpu_name.as_deref(), Some("Test CPU"));
+        assert_eq!(profile.hardware.total_cpu_cores, Some(8));
     }
 
     #[test]
@@ -1485,6 +1528,80 @@ mod tests {
             .expect("force overwrite");
         let loaded = load_file(&path).expect("reloaded");
         assert_eq!(loaded.hardware.total_ram_gb, 64.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn from_detected_saves_and_restores_cpu_core_count() {
+        let mut detected = specs_no_gpu();
+        detected.total_cpu_cores = 3;
+        let profile = HardwareProfile::from_detected("three-cores", &detected, None, None)
+            .expect("snapshot with overridden cores");
+
+        assert_eq!(profile.hardware.total_cpu_cores, Some(3));
+        assert!(profile.validate_strict().is_ok());
+
+        let dir = temp_dir("write-cores");
+        let path = profile
+            .write_user_profile_in(&dir, false)
+            .expect("write snapshot");
+        let loaded = load_file(&path).expect("reload snapshot");
+        assert_eq!(loaded.hardware.total_cpu_cores, Some(3));
+
+        let mut host = specs_with_gpu();
+        host.total_cpu_cores = 16;
+        assert_eq!(loaded.apply_to_specs(host.clone()).total_cpu_cores, 3);
+
+        let legacy = HardwareProfile::parse(MINIMAL).expect("legacy profile parses");
+        assert!(legacy.hardware.total_cpu_cores.is_none());
+        assert_eq!(
+            legacy.apply_to_specs(host).total_cpu_cores,
+            16,
+            "profiles without total_cpu_cores keep the host count"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_user_profile_without_force_allows_only_one_creator() {
+        let dir = temp_dir("write-race");
+        let profile = HardwareProfile::from_detected("race-box", &specs_no_gpu(), None, None)
+            .expect("snapshot");
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let spawn = |profile: HardwareProfile,
+                     dir: PathBuf,
+                     barrier: std::sync::Arc<std::sync::Barrier>| {
+            std::thread::spawn(move || {
+                barrier.wait();
+                profile.write_user_profile_in(&dir, false)
+            })
+        };
+        let first = spawn(profile.clone(), dir.clone(), barrier.clone());
+        let second = spawn(profile.clone(), dir.clone(), barrier);
+
+        let results = [
+            first.join().expect("first saver"),
+            second.join().expect("second saver"),
+        ];
+        let successes: Vec<&PathBuf> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+        let errors: Vec<&String> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+        assert_eq!(
+            successes.len(),
+            1,
+            "exactly one save should succeed: {results:?}"
+        );
+        assert_eq!(errors.len(), 1, "the other save should fail: {results:?}");
+        assert!(
+            errors[0].contains("already exists") && errors[0].contains("--force"),
+            "loser should mention --force, got {}",
+            errors[0]
+        );
+
+        let loaded = load_file(successes[0]).expect("winning write is readable");
+        assert_eq!(loaded, profile);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

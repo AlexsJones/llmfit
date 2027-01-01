@@ -740,3 +740,65 @@ fn hardware_save_applies_memory_override() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `--cpu-cores` is applied to the snapshot and restored when the profile
+/// is loaded, so estimates do not pick up the loading machine's core count.
+#[test]
+fn hardware_save_applies_cpu_cores_override() {
+    let dir = scratch_dir("save-cores");
+    let output = llmfit(&dir)
+        .args([
+            "--json",
+            "--cpu-cores",
+            "3",
+            "hardware",
+            "save",
+            "three-cores",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let json = json_of(output);
+    assert_eq!(
+        json.pointer("/profile/hardware/total_cpu_cores")
+            .and_then(Value::as_u64),
+        Some(3),
+        "save JSON should store the --cpu-cores override: {json}"
+    );
+
+    let path = dir.join("three-cores.json");
+    let written: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read saved profile"))
+            .expect("saved profile is JSON");
+    assert_eq!(
+        written
+            .pointer("/hardware/total_cpu_cores")
+            .and_then(Value::as_u64),
+        Some(3)
+    );
+
+    llmfit(&dir)
+        .args(["hardware", "validate"])
+        .arg(&path)
+        .assert()
+        .success();
+
+    let system = json_of(
+        llmfit(&dir)
+            .args(["--json", "--profile", "three-cores", "system"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    );
+    assert_eq!(
+        system.pointer("/system/cpu_cores").and_then(Value::as_u64),
+        Some(3),
+        "loading the saved profile should restore 3 cores: {system}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

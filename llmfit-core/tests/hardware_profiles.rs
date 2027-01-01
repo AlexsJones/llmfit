@@ -79,6 +79,29 @@ fn bundled_profile_names_match_file_stems_and_validate_strictly() {
 }
 
 #[test]
+fn optional_total_cpu_cores_matches_schema() {
+    let data = serde_json::json!({
+        "schema_version": 1,
+        "name": "three-cores",
+        "hardware": {
+            "total_ram_gb": 32.0,
+            "unified_memory": false,
+            "total_cpu_cores": 3
+        }
+    });
+    let errors: Vec<String> = validator()
+        .iter_errors(&data)
+        .take(10)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "schema v1 must accept optional total_cpu_cores: {}",
+        errors.join("; ")
+    );
+}
+
+#[test]
 fn every_bundled_profile_is_embedded_and_selectable() {
     let on_disk: Vec<String> = profile_paths()
         .iter()

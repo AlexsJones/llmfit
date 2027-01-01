@@ -60,6 +60,7 @@ host's detected VRAM. Mixed GPU models snapshot the primary card only.
 | `hardware.gpu_vram_gb` | no | VRAM of one discrete card; replaces the detected GPUs. Not allowed on a unified profile |
 | `hardware.gpu_count` | no | identical discrete cards, default 1; needs `gpu_vram_gb` |
 | `hardware.cpu_name` / `hardware.gpu_name` | no | `SystemSpecs` CPU and GPU names; unset, `<name> (profile)` stands in. `gpu_name` also sets the backend and the bandwidth lookup |
+| `hardware.total_cpu_cores` | no | `SystemSpecs::total_cpu_cores`; unset, the host's detected count is kept |
 | `hardware.gpu_memory_bandwidth_gbps` | no | `CalcConfig::gpu_bandwidth_gbps_override` |
 | `hardware.ddr_bandwidth_gbps` | no | `CalcConfig::ddr_bandwidth_gbps` |
 | `hardware.gpu_compute_tflops_fp16` | no | `CalcConfig::gpu_compute_tflops_fp16` (prefill/TTFT) |

@@ -350,6 +350,7 @@ llmfit --profile m5ultra512 recommend --json
 | `gpu_vram_gb` | VRAM of one discrete card; omit → the host's detected VRAM |
 | `gpu_count` | Identical discrete cards (default 1) |
 | `cpu_name`, `gpu_name` | The names llmfit reports on that machine; see below |
+| `total_cpu_cores` | Logical CPU cores; omit → the host's detected count |
 | `gpu_memory_bandwidth_gbps` | Decode / estimated tok/s |
 | `ddr_bandwidth_gbps` | CPU / offload path |
 | `gpu_compute_tflops_fp16` | Prefill / TTFT; omit → honest `null` |

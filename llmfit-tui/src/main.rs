@@ -2156,6 +2156,9 @@ fn run_hardware(
                 "  CPU name:            {}",
                 hw.cpu_name.as_deref().unwrap_or(&stand_in)
             );
+            if let Some(cores) = hw.total_cpu_cores {
+                println!("  CPU cores:           {cores}");
+            }
             println!(
                 "  GPU name:            {}",
                 hw.gpu_name.as_deref().unwrap_or(&stand_in)
