@@ -17,7 +17,7 @@ use crate::tui_app::{
     DownloadProvider, FitFilter, InputMode, PlanField, SimulationField, matched_gguf_provider,
     provider_selected,
 };
-use llmfit_core::fit::{FitLevel, ModelFit, Tradeoff, rank_preset_score};
+use llmfit_core::fit::{FitLevel, ModelFit, Tradeoff, ngram_table_gb, rank_preset_score};
 use llmfit_core::hardware::{SystemSpecs, is_running_in_wsl};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -2686,7 +2686,10 @@ fn detail_context_row(
     let mem_gb = fit.estimate_memory_gb_at_context(specs, quant, ctx);
     let mem_color = if specs.gpu_vram_gb.is_some_and(|vram| mem_gb <= vram) {
         tc.good
-    } else if fit.model.estimate_memory_gb(quant, ctx) <= specs.available_ram_gb {
+    } else if fit.model.estimate_memory_gb(quant, ctx)
+        + ngram_table_gb(&fit.model, quant, fit.runtime)
+        <= specs.available_ram_gb
+    {
         tc.warning
     } else {
         tc.error

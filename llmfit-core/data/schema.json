@@ -257,6 +257,9 @@
             }
           ]
         },
+        "ngram_table_params": {
+          "$ref": "#/$defs/positiveIntegerOrNull"
+        },
         "tie_word_embeddings": {
           "oneOf": [
             {

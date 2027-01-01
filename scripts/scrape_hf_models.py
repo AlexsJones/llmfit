@@ -1031,6 +1031,8 @@ def preserve_existing_metadata(old_model: dict, fresh_model: dict) -> list[str]:
     if old_model.get("weight_dtypes") and not fresh_model.get("weight_dtypes"):
         fresh_model["weight_dtypes"] = old_model["weight_dtypes"]
         restored.append("weight_dtypes")
+    # ngram_table_params is not kept: without a config the table stays in the
+    # fresh parameter count.
     # The MLA fields come from config.json. Keep them only when that fetch
     # was dropped, so a repo whose config really is not MLA is not resurrected.
     # The builders record the fetch itself: restored head counts are not a
@@ -1769,6 +1771,7 @@ def scrape_model(repo_id: str) -> dict | None:
         infer_context_length(full_config) if full_config else infer_context_length(config),
     )
 
+    stored_params = total_params
     total_params = correct_packed_param_count(
         repo_id, total_params, full_config, card_data=info.get("cardData")
     )
@@ -1812,6 +1815,7 @@ def scrape_model(repo_id: str) -> dict | None:
         ),
         **arch_meta,
         **extract_latent_attention(full_config),
+        **extract_ngram_table(full_config, stored_params, total_params),
         # Read by preserve_existing_metadata, then dropped before writing.
         "_config_missing": full_config is None,
     }
@@ -1960,6 +1964,17 @@ def ngram_table_params(config: dict | None) -> int:
     return 0
 
 
+def extract_ngram_table(config: dict | None, stored: int, model_params: int) -> dict:
+    """`ngram_table_params` for a catalog entry, or ``{}``.
+
+    Set when `correct_packed_param_count` changed the `stored` count to
+    `model_params`. An unchanged count is a repo without the table, or one
+    whose count still includes it.
+    """
+    table = ngram_table_params(config)
+    return {"ngram_table_params": table} if table and stored != model_params else {}
+
+
 def _params_without_ngram_table(total_params: int, table_params: int,
                                 arch_params: int) -> int:
     """Model size of a repo whose config declares an n-gram table.
@@ -2061,6 +2076,7 @@ def revalidation_priority(model: dict) -> int | None:
         return 1
     if (
         model.get("architecture") in NGRAM_TABLE_ARCHITECTURES
+        and not model.get("ngram_table_params")
         and _stored_params(model) == model.get("parameters_raw")
     ):
         return 2  # n-gram table may still be counted as parameters
@@ -3296,6 +3312,7 @@ def _build_discovered_model(listing: dict) -> dict | None:
         infer_context_length(full_config) if full_config else infer_context_length(config),
     )
 
+    stored_params = total_params
     total_params = correct_packed_param_count(
         repo_id, total_params, full_config, card_data=listing.get("cardData")
     )
@@ -3335,6 +3352,7 @@ def _build_discovered_model(listing: dict) -> dict | None:
         ),
         **arch_meta,
         **extract_latent_attention(full_config),
+        **extract_ngram_table(full_config, stored_params, total_params),
         # Read by preserve_existing_metadata, then dropped before writing.
         "_config_missing": full_config is None,
         "_discovered": True,

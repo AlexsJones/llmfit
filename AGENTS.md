@@ -152,6 +152,7 @@ Interface-specific flow:
 - Embedded at compile time via `include_str!("../data/hf_models.json")`.
 - Schema per entry: name, provider, parameter_count, min_ram_gb, recommended_ram_gb, min_vram_gb, quantization, context_length, use_case.
 - Optional per entry, written only when the repo has them: `weight_dtypes` (stored element count per safetensors dtype) and `kv_lora_rank` with `qk_rope_head_dim` (Multi-head Latent Attention). They let the Rust side read precision and KV-cache width from the model instead of its name; `hf_models_latent_attention_architectures_are_classified` fails the weekly refresh when a new MLA architecture is not yet in `LATENT_KV_WIDTH`.
+- `ngram_table_params`, also optional: elements of an n-gram embedding table (Qwen4) that `parameters_raw` leaves out. `ngram_table_gb` in `fit.rs` adds its memory for the runtimes that load it (MLX, vLLM).
 - `min_vram_gb` is VRAM needed for GPU inference. `min_ram_gb` is system RAM needed for CPU inference. Both are derived from the same parameter count.
 - RAM formula: `params * 0.5 bytes (Q4_K_M) / 1024^3 * 1.2 overhead`.
 - VRAM formula: `params * 0.5 bytes (Q4_K_M) / 1024^3 * 1.1 activation overhead`.

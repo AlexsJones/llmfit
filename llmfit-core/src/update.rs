@@ -1100,6 +1100,8 @@ fn catalog_model_from_hf_with(
         kv_lora_rank: latent_attention.map(|(rank, _)| rank),
         qk_rope_head_dim: latent_attention.map(|(_, rope)| rope),
         weight_dtypes: weight_dtypes(hf.safetensors.as_ref()),
+        // An n-gram table is still part of `parameters_raw` here.
+        ngram_table_params: None,
         hf_downloads: hf.downloads,
         shared_expert_intermediate_size,
         architecture,

@@ -37,7 +37,10 @@
 
 use serde::Serialize;
 
-use crate::fit::{InferenceRuntime, ModelFit, RunMode, moe_memory_for_quant, uses_llama_cpp_gguf};
+use crate::fit::{
+    InferenceRuntime, ModelFit, RunMode, moe_memory_for_quant, ngram_table_gb, ngram_table_vram_gb,
+    uses_llama_cpp_gguf,
+};
 use crate::hardware::SystemSpecs;
 use crate::models::{KvQuant, LlmModel};
 
@@ -156,6 +159,33 @@ pub fn estimate_tensor_parallel_concurrency(
     context_cap: Option<u32>,
     tp: u32,
 ) -> ConcurrencyEstimate {
+    tensor_parallel_concurrency(
+        model,
+        pool_gb,
+        quant,
+        kv,
+        contexts,
+        run_mode,
+        context_cap,
+        tp,
+        0.0,
+    )
+}
+
+/// [`estimate_tensor_parallel_concurrency`] with `table_gb` of the pool taken
+/// by the model's n-gram table.
+#[allow(clippy::too_many_arguments)]
+fn tensor_parallel_concurrency(
+    model: &LlmModel,
+    pool_gb: f64,
+    quant: &str,
+    kv: KvQuant,
+    contexts: &[u32],
+    run_mode: RunMode,
+    context_cap: Option<u32>,
+    tp: u32,
+    table_gb: f64,
+) -> ConcurrencyEstimate {
     let kv_copies = crate::fit::kv_replication_copies(model, tp.max(1));
     // Weights and fixed runtime overhead are resident once (KV at context 0 is
     // zero). A fully-resident model charges its full weight to the pool, but
@@ -167,7 +197,7 @@ pub fn estimate_tensor_parallel_concurrency(
         RunMode::MoeOffload => model
             .moe_active_vram_gb_at(quant)
             .unwrap_or_else(|| model.estimate_memory_gb(quant, 0)),
-        _ => model.estimate_memory_gb(quant, 0),
+        _ => model.estimate_memory_gb(quant, 0) + table_gb,
     };
     estimate_with_weights(
         model,
@@ -224,9 +254,9 @@ pub fn estimate_fit_concurrency(
     // A quant override can leave the active experts fitting in VRAM but the
     // inactive experts too large for host RAM. No context can serve that split.
     let pool_gb = if fit.run_mode == RunMode::MoeOffload
-        && moe_memory_for_quant(model, quant)
-            .is_some_and(|(_, inactive_gb)| inactive_gb > system.available_ram_gb)
-    {
+        && moe_memory_for_quant(model, quant).is_some_and(|(_, inactive_gb)| {
+            inactive_gb + ngram_table_gb(model, quant, fit.runtime) > system.available_ram_gb
+        }) {
         0.0
     } else {
         fit.memory_available_gb
@@ -245,9 +275,13 @@ pub fn estimate_fit_concurrency(
         );
     }
     let tp = fit.tp_size.unwrap_or(1);
+    let table_gb = match fit.run_mode {
+        RunMode::CpuOnly | RunMode::CpuOffload => ngram_table_gb(model, quant, fit.runtime),
+        _ => ngram_table_vram_gb(model, quant, fit.runtime, system),
+    };
     // A pipeline fit reports the memory pool of one stage.
     if let Some(pp) = fit.pp_size.filter(|&pp| pp > 1) {
-        return estimate_pipeline_concurrency(
+        return pipeline_concurrency(
             model,
             pool_gb,
             quant,
@@ -256,9 +290,10 @@ pub fn estimate_fit_concurrency(
             context_cap,
             tp,
             pp,
+            table_gb,
         );
     }
-    estimate_tensor_parallel_concurrency(
+    tensor_parallel_concurrency(
         model,
         pool_gb,
         quant,
@@ -267,6 +302,7 @@ pub fn estimate_fit_concurrency(
         fit.run_mode,
         context_cap,
         tp,
+        table_gb,
     )
 }
 
@@ -352,9 +388,37 @@ pub fn estimate_pipeline_concurrency(
     tp: u32,
     pp: u32,
 ) -> ConcurrencyEstimate {
+    pipeline_concurrency(
+        model,
+        stage_pool_gb,
+        quant,
+        kv,
+        contexts,
+        context_cap,
+        tp,
+        pp,
+        0.0,
+    )
+}
+
+/// [`estimate_pipeline_concurrency`] with `table_gb` of the first stage's pool
+/// taken by the model's n-gram table.
+#[allow(clippy::too_many_arguments)]
+fn pipeline_concurrency(
+    model: &LlmModel,
+    stage_pool_gb: f64,
+    quant: &str,
+    kv: KvQuant,
+    contexts: &[u32],
+    context_cap: Option<u32>,
+    tp: u32,
+    pp: u32,
+    table_gb: f64,
+) -> ConcurrencyEstimate {
     let pp = pp.max(1);
     // Context 0: the fixed cost of each stage, with no KV cache.
-    let stages = crate::fit::pipeline_busiest_stage(model, quant, 0, kv, tp, pp).stage_costs;
+    let stages =
+        crate::fit::pipeline_busiest_stage(model, quant, 0, kv, tp, pp, table_gb).stage_costs;
     let kv_copies = crate::fit::kv_replication_copies(model, tp);
     let stage_budget = |fixed_gb: f64| (stage_pool_gb - fixed_gb).max(0.0);
     let native_context = model.context_length;
@@ -693,8 +757,10 @@ pub fn estimate_fit_instances(
         |full, quant| {
             if size_gpu_path {
                 crate::plan::gpu_path_memory_gb(model, quant, full, specs)
+            } else if pools.kind == InstancePoolKind::GpuCards {
+                full + ngram_table_vram_gb(model, quant, fit.runtime, specs)
             } else {
-                full
+                full + ngram_table_gb(model, quant, fit.runtime)
             }
         },
     )
@@ -944,6 +1010,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -1427,6 +1494,30 @@ mod tests {
         assert_eq!(est.ladder[0].per_session_kv_gb, 0.25);
         assert_eq!(est.ladder[0].max_sessions, 1);
         assert_eq!(est.max_context_for(1), Some(4096));
+    }
+
+    #[test]
+    fn an_ngram_table_is_resident_once_per_server() {
+        let mut model = calibrated_model(8192);
+        model.ngram_table_params = Some(10_000_000_000);
+        let mut specs = test_specs(vec![test_gpu(64.0, 1, &[])], true);
+        specs.backend = GpuBackend::Metal;
+        let resident = |runtime| {
+            let fit = ModelFit::analyze_with_forced_runtime(&model, &specs, None, Some(runtime));
+            let quant = "mlx-4bit";
+            estimate_fit_concurrency(&fit, &specs, quant, KvQuant::Fp16, &[8192], None)
+                .weights_resident_gb
+                - model.estimate_memory_gb(quant, 0)
+        };
+        assert_eq!(resident(InferenceRuntime::LlamaCpp), 0.0);
+        let table_gb = crate::models::weights_gib(10.0, 0.55);
+        assert!((resident(InferenceRuntime::Mlx) - table_gb).abs() < 1e-9);
+
+        // Separate instances each load their own copy.
+        let quants = ["mlx-4bit".to_string()];
+        let rows = estimate_fit_instances(&model, &specs, &quants, KvQuant::Fp16, 8192, None).rows;
+        let need = model.estimate_memory_gb("mlx-4bit", 8192) + table_gb;
+        assert!((rows[0].per_instance_gb - need).abs() < 1e-9);
     }
 
     #[test]

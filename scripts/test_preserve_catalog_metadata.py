@@ -892,6 +892,32 @@ def test_ngram_table_is_not_counted_as_parameters():
         assert shm.ngram_table_params(cfg) == 0
 
 
+def test_both_entry_builders_record_the_ngram_table():
+    def response(payload):
+        return _FakeResponse(json.dumps(payload).encode(), None)
+
+    full, table = 56_823_261_843, 20_480_000_000
+    estimate = estimate_params_from_arch(_QWEN4_35B)
+    for stored, params, expected in (
+        (full, full - table, table),
+        (26_200_000_000, estimate, table),  # packed weights
+        (36_343_000_000, 36_343_000_000, None),  # repo without the table
+    ):
+        info = {"id": "org/Qwen4-35B-A3B-Tune", "pipeline_tag": "text-generation",
+                "downloads": 10, "likes": 1, "tags": [], "config": {"model_type": "qwen4_moe"},
+                "safetensors": {"total": stored}}
+        with _FakeHF([response(info), response(_QWEN4_35B)]):
+            scraped = shm.scrape_model(info["id"])
+        with _FakeHF([response(_QWEN4_35B)]):
+            discovered = shm._build_discovered_model({**info, "_total_params": stored})
+        for built in (scraped, discovered):
+            assert built["parameters_raw"] == params, built
+            assert built.get("ngram_table_params") == expected, built
+            assert expected or "ngram_table_params" not in built, built
+    assert shm.extract_ngram_table(None, full, full) == {}
+    assert shm.extract_ngram_table({"text_config": _QWEN38_27B_TEXT}, 7, 27) == {}
+
+
 def test_retained_entries_that_count_an_ngram_table_are_refetched():
     stale = {"name": "org/Qwen4-35B-A3B-Tune", "format": "gguf", "hidden_size": 2048,
              "architecture": "qwen4_moe", "parameters_raw": 56_823_261_843}
@@ -901,6 +927,10 @@ def test_retained_entries_that_count_an_ngram_table_are_refetched():
     # The lower count is a correction, and is not fetched again.
     assert not revalidation_lost_parameters(stale, fresh)
     assert revalidation_priority(fresh) is None
+    # Nor is a packed repo sized by its architecture.
+    packed = {**fresh, "weight_dtypes": {"U32": 7_100_000_000}}
+    assert revalidation_priority(packed) == 2
+    assert revalidation_priority({**packed, "ngram_table_params": 20_480_000_000}) is None
     # A packed count is still rejected.
     assert revalidation_lost_parameters(
         stale, {"parameters_raw": 7_100_000_000, "weight_dtypes": {"U32": 7_100_000_000}})
@@ -1837,6 +1867,7 @@ if __name__ == "__main__":
         test_hybrid_ssm_models_are_never_sized_by_the_estimator,
         test_estimate_is_capped_by_the_size_the_name_declares,
         test_ngram_table_is_not_counted_as_parameters,
+        test_both_entry_builders_record_the_ngram_table,
         test_retained_entries_that_count_an_ngram_table_are_refetched,
         test_mirror_check_compares_stored_counts,
         test_name_declared_params,

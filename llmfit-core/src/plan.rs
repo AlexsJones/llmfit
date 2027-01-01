@@ -1,5 +1,6 @@
 use crate::fit::{
-    CalcConfig, FIT_GOOD_MAX_RATIO, FIT_PERFECT_MAX_RATIO, FitLevel, RunMode, score_fit,
+    CalcConfig, FIT_GOOD_MAX_RATIO, FIT_PERFECT_MAX_RATIO, FitLevel, InferenceRuntime, RunMode,
+    ngram_table_gb, ngram_table_vram_gb, score_fit,
 };
 use crate::hardware::{GpuBackend, SystemSpecs};
 use crate::models::{
@@ -281,6 +282,18 @@ pub(crate) fn gpu_path_memory_gb(
     model_mem - input_embedding_gb
 }
 
+/// The runtime `quant` is published for. `plan` takes a quant but no runtime,
+/// and the two decide where an n-gram table is kept.
+fn quant_runtime(quant: &str) -> InferenceRuntime {
+    if is_gguf_quant_label(quant) {
+        InferenceRuntime::LlamaCpp
+    } else if quant.to_lowercase().starts_with("mlx") {
+        InferenceRuntime::Mlx
+    } else {
+        InferenceRuntime::Vllm
+    }
+}
+
 /// Grade a path's memory requirement against what the current machine actually has,
 /// with the same thresholds `fit` uses.
 ///
@@ -343,6 +356,8 @@ fn evaluate_current(
     config: &CalcConfig,
 ) -> PlanCurrentStatus {
     let model_mem = model.estimate_memory_gb_with_kv(quant, context, kv_quant);
+    let runtime = quant_runtime(quant);
+    let ram_mem = model_mem + ngram_table_gb(model, quant, runtime);
     // Free VRAM when the backend reports it, so a card another process has
     // filled is not graded as if it were empty (#835).
     let gpu_vram = system.gpu_fit_pool_gb();
@@ -350,7 +365,8 @@ fn evaluate_current(
     let mut candidates: Vec<(FitLevel, PlanRunPath, f64)> = Vec::new();
 
     if system.has_gpu && gpu_vram > 0.0 {
-        let gpu_mem = gpu_path_memory_gb(model, quant, model_mem, system);
+        let gpu_mem = gpu_path_memory_gb(model, quant, model_mem, system)
+            + ngram_table_vram_gb(model, quant, runtime, system);
         let gpu_fit = fit_level_for(PlanRunPath::Gpu, gpu_mem, gpu_vram);
         let gpu_tps = estimate_tps_with_gpu(
             model,
@@ -367,7 +383,7 @@ fn evaluate_current(
 
         if !system.unified_memory {
             let offload_fit =
-                fit_level_for(PlanRunPath::CpuOffload, model_mem, system.available_ram_gb);
+                fit_level_for(PlanRunPath::CpuOffload, ram_mem, system.available_ram_gb);
             let offload_tps = estimate_tps_with_gpu(
                 model,
                 quant,
@@ -383,7 +399,7 @@ fn evaluate_current(
         }
     }
 
-    let cpu_fit = fit_level_for(PlanRunPath::CpuOnly, model_mem, system.available_ram_gb);
+    let cpu_fit = fit_level_for(PlanRunPath::CpuOnly, ram_mem, system.available_ram_gb);
     let cpu_tps = estimate_tps(
         model,
         quant,
@@ -442,6 +458,8 @@ fn build_path_estimate(
     config: &CalcConfig,
 ) -> PathEstimate {
     let model_mem = model.estimate_memory_gb_with_kv(quant, context, kv_quant);
+    let table_ram_gb = ngram_table_gb(model, quant, quant_runtime(quant));
+    let table_vram_gb = ngram_table_vram_gb(model, quant, quant_runtime(quant), system);
     let backend = default_gpu_backend(system);
     let mut notes = vec![];
 
@@ -474,9 +492,12 @@ fn build_path_estimate(
 
     match path {
         PlanRunPath::Gpu => {
-            let min_vram = gpu_path_memory_gb(model, quant, model_mem, system);
-            let rec_vram = model.recommended_ram_gb.max(model_mem * 1.2);
-            let min_ram = (model_mem * 0.2).max(8.0);
+            let min_vram = gpu_path_memory_gb(model, quant, model_mem, system) + table_vram_gb;
+            let rec_vram = model
+                .recommended_ram_gb
+                .max((model_mem + table_vram_gb) * 1.2);
+            // A table that is not in VRAM is in system RAM.
+            let min_ram = (model_mem * 0.2).max(8.0) + table_ram_gb - table_vram_gb;
             let rec_ram = (min_ram * 1.25).max(12.0);
             let tps =
                 estimate_tps_with_gpu(model, quant, backend, path, min_cores, Some(system), config);
@@ -532,8 +553,8 @@ fn build_path_estimate(
 
             let min_vram = 2.0;
             let rec_vram = 4.0;
-            let min_ram = model_mem;
-            let rec_ram = model_mem * 1.2;
+            let min_ram = model_mem + table_ram_gb;
+            let rec_ram = min_ram * 1.2;
             let fit = fit_level_for(path, min_ram, system.available_ram_gb);
             let tps =
                 estimate_tps_with_gpu(model, quant, backend, path, min_cores, Some(system), config);
@@ -558,8 +579,8 @@ fn build_path_estimate(
             }
         }
         PlanRunPath::CpuOnly => {
-            let min_ram = model_mem;
-            let rec_ram = model_mem * 1.2;
+            let min_ram = model_mem + table_ram_gb;
+            let rec_ram = min_ram * 1.2;
             let fit = fit_level_for(path, min_ram, system.available_ram_gb);
             let tps = estimate_tps(model, quant, GpuBackend::CpuX86, path, min_cores, config);
             notes.push(
@@ -821,12 +842,18 @@ fn compute_kv_alternatives(
 ) -> Vec<KvQuantAlternative> {
     let baseline_kv = model.kv_cache_gb(context, KvQuant::Fp16);
     let layout = model.effective_attention_layout();
+    let runtime = quant_runtime(quant);
+    let table_gb = if system.has_gpu {
+        ngram_table_vram_gb(model, quant, runtime, system)
+    } else {
+        ngram_table_gb(model, quant, runtime)
+    };
 
     KvQuant::all()
         .iter()
         .map(|&kv| {
             let kv_gb = model.kv_cache_gb(context, kv);
-            let mem = model.estimate_memory_gb_with_kv(quant, context, kv);
+            let mem = model.estimate_memory_gb_with_kv(quant, context, kv) + table_gb;
             let savings = if baseline_kv > 0.0 {
                 (1.0 - kv_gb / baseline_kv).max(0.0)
             } else {
@@ -959,6 +986,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             hf_downloads: None,
             shared_expert_intermediate_size: None,
             architecture: None,
@@ -1180,6 +1208,56 @@ mod tests {
             assert_eq!(json["quantization"], expected_quant);
             let disk = json["disk_size_gb"].as_f64().expect("numeric disk size");
             assert!((disk - expected_gb).abs() < 1e-10);
+        }
+    }
+
+    #[test]
+    fn plan_counts_an_ngram_table_where_the_quants_runtime_keeps_it() {
+        let plain = test_model();
+        let model = LlmModel {
+            ngram_table_params: Some(4_000_000_000),
+            ..plain.clone()
+        };
+        let mut unified = test_specs();
+        unified.unified_memory = true;
+        let discrete = test_specs();
+        let (mlx, vllm) = (4.0 * 0.55, 4.0 * 0.5);
+        // (quant, system, extra GPU memory, extra RAM on the CPU path)
+        for (quant, system, gpu_gb, ram_gb) in [
+            ("Q4_K_M", &unified, 0.0, 0.0),
+            ("mlx-4bit", &unified, mlx, mlx),
+            ("AWQ-4bit", &unified, vllm, vllm),
+            ("AWQ-4bit", &discrete, 0.0, vllm),
+        ] {
+            let request = PlanRequest {
+                context: 8192,
+                quant: Some(quant.to_string()),
+                target_tps: None,
+                kv_quant: None,
+            };
+            let plan = |model| estimate_model_plan(model, &request, system).expect("plan");
+            let (with, without) = (plan(&model), plan(&plain));
+            let extra = |path: PlanRunPath, size: fn(&HardwareEstimate) -> f64| {
+                let of = |plan: &PlanEstimate| {
+                    let found = plan.run_paths.iter().find(|p| p.path == path);
+                    size(found.and_then(|p| p.minimum.as_ref()).expect("minimum"))
+                };
+                of(&with) - of(&without)
+            };
+            let close = |got: f64, want_gb: f64| (got - weights_gib(want_gb, 1.0)).abs() < 1e-9;
+            let vram = extra(PlanRunPath::Gpu, |hw| hw.vram_gb.unwrap_or(0.0));
+            assert!(close(vram, gpu_gb), "{quant}: {vram}");
+            // What vLLM keeps out of VRAM is asked of system RAM.
+            let host = extra(PlanRunPath::Gpu, |hw| hw.ram_gb);
+            assert!(close(host, ram_gb - gpu_gb), "{quant}: {host}");
+            let ram = extra(PlanRunPath::CpuOnly, |hw| hw.ram_gb);
+            assert!(close(ram, ram_gb), "{quant}: {ram}");
+            // The table is in the files whatever runs them.
+            let disk = with.disk_size_gb - without.disk_size_gb;
+            assert!(
+                (disk - 4.0 * quant_bpp(quant)).abs() < 1e-9,
+                "{quant}: {disk}"
+            );
         }
     }
 
@@ -2445,6 +2523,7 @@ mod tests {
                 kv_lora_rank: None,
                 qk_rope_head_dim: None,
                 weight_dtypes: None,
+                ngram_table_params: None,
                 ..catalog.clone()
             };
             let plan = estimate_model_plan(&model, &req, &specs).unwrap();
@@ -2530,6 +2609,7 @@ mod tests {
                 kv_lora_rank: None,
                 qk_rope_head_dim: None,
                 weight_dtypes: None,
+                ngram_table_params: None,
                 ..catalog.clone()
             };
             let vllm = crate::fit::ModelFit::analyze_with_forced_runtime(
@@ -2579,6 +2659,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             ..catalog.clone()
         };
         let mut unified = specs.clone();
@@ -2625,6 +2706,7 @@ mod tests {
             kv_lora_rank: None,
             qk_rope_head_dim: None,
             weight_dtypes: None,
+            ngram_table_params: None,
             ..catalog
         };
         let q4 = gpu_path_memory_gb(&untied, "Q4_K_M", 20.0, &specs);

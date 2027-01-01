@@ -217,11 +217,15 @@ fn hf_models_schema_takes_the_weight_and_latent_attention_fields() {
         "qk_rope_head_dim": 0,
         "weight_dtypes": {"BF16": 6926096640u64, "F8_E4M3": 314396639232u64, "F32": 295518}
     }))));
+    assert!(schema.is_valid(&entry(
+        serde_json::json!({"ngram_table_params": 20_480_000_000u64})
+    )));
     assert!(schema.is_valid(&entry(serde_json::json!({
         "kv_lora_rank": null, "qk_rope_head_dim": null, "weight_dtypes": null
     }))));
     for bad in [
         serde_json::json!({"kv_lora_rank": 0}),
+        serde_json::json!({"ngram_table_params": 0}),
         serde_json::json!({"qk_rope_head_dim": -1}),
         serde_json::json!({"weight_dtypes": {}}),
         serde_json::json!({"weight_dtypes": {"Q4_K_M": 5}}),
