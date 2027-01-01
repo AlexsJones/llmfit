@@ -160,6 +160,16 @@ pub(crate) fn best_quant_mismatch_note(fit: &ModelFit) -> Option<String> {
     ))
 }
 
+/// The flag that completes a `llmfit download <repo>` hint: `--quant` with a
+/// GGUF quant that fits (see `ModelFit::gguf_download_quant`), or `--list`
+/// when none does.
+pub(crate) fn gguf_download_flag(fit: &ModelFit) -> String {
+    match fit.gguf_download_quant() {
+        Some(quant) => format!("--quant {quant}"),
+        None => "--list".to_string(),
+    }
+}
+
 pub fn fit_level_code(fit_level: FitLevel) -> &'static str {
     match fit_level {
         FitLevel::Perfect => "perfect",
@@ -474,6 +484,26 @@ mod tests {
             prefill_tps: None,
             ttft_ms: None,
         }
+    }
+
+    #[test]
+    fn gguf_download_flag_names_a_gguf_quant_or_falls_back_to_list() {
+        // A llama.cpp row keeps its quant.
+        assert_eq!(
+            gguf_download_flag(&mock_fit("m", "Q4_K_M")),
+            "--quant Q4_K_M"
+        );
+
+        // An MLX row names the GGUF quant that fits the same pool (#200).
+        let mut mlx = mock_fit("m", "mlx-8bit");
+        mlx.runtime = InferenceRuntime::Mlx;
+        let quant = mlx.gguf_download_quant().expect("a 7B fits 16 GB");
+        assert!(llmfit_core::models::is_gguf_quant_label(&quant));
+        assert_eq!(gguf_download_flag(&mlx), format!("--quant {quant}"));
+
+        // With no GGUF quant that fits, the hint lists the repo's files.
+        mlx.memory_available_gb = 1.0;
+        assert_eq!(gguf_download_flag(&mlx), "--list");
     }
 
     fn specs_with_gpu(name: &str) -> SystemSpecs {

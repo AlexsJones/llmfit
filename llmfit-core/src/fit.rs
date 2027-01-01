@@ -827,6 +827,32 @@ pub struct ModelFit {
 }
 
 impl ModelFit {
+    /// The quantization to name in a `llmfit download` hint for this row.
+    ///
+    /// `llmfit download` fetches GGUF files, so a row estimated for another
+    /// runtime has no file matching its `best_quant` (MLX's `mlx-8bit` on
+    /// Apple Silicon, #200). For those rows this is the quant llama.cpp would
+    /// get here: the best of its ladder that fits the same pool at the same
+    /// context, chosen the way the fit chooses one. A llama.cpp or bitnet.cpp
+    /// row, or any row already carrying a GGUF label, keeps its own quant.
+    /// `None` when no GGUF quant fits.
+    pub fn gguf_download_quant(&self) -> Option<String> {
+        if matches!(
+            self.runtime,
+            InferenceRuntime::LlamaCpp | InferenceRuntime::BitNet
+        ) || models::is_gguf_quant_label(&self.best_quant)
+        {
+            return Some(self.best_quant.clone());
+        }
+        best_quant_for_runtime_budget(
+            &self.model,
+            InferenceRuntime::LlamaCpp,
+            quant_budget(self.memory_available_gb),
+            self.effective_context_length,
+        )
+        .map(|(quant, _)| quant)
+    }
+
     /// Estimate memory at the requested context and weight quant with an fp16
     /// KV cache. For a local llama.cpp GGUF fit on the GPU path, use the
     /// VRAM footprint. Other paths use the full model estimate.
@@ -4944,6 +4970,54 @@ mod tests {
         // Should use GPU path on unified memory
         assert_eq!(fit.run_mode, RunMode::Gpu);
         assert!(fit.notes.iter().any(|n| n.contains("Unified memory")));
+    }
+
+    /// An Apple Silicon machine: Metal on a unified pool of `ram` GB.
+    fn metal_system(ram: f64) -> SystemSpecs {
+        let mut system = test_system(ram, true, Some(ram));
+        system.unified_memory = true;
+        system.backend = GpuBackend::Metal;
+        system
+    }
+
+    #[test]
+    fn gguf_download_quant_names_the_llamacpp_quant_on_an_mlx_row() {
+        // On Apple Silicon a GGUF model is estimated for MLX, and no GGUF repo
+        // carries its `mlx-*` quant (#200). The download hint takes the quant
+        // the fit picks for llama.cpp on the same machine instead.
+        let model = test_model("8B", 8.0, Some(8.0));
+        let mac = metal_system(24.0);
+
+        let fit = ModelFit::analyze(&model, &mac);
+        assert_eq!(fit.runtime, InferenceRuntime::Mlx);
+        assert!(!models::is_gguf_quant_label(&fit.best_quant));
+
+        let llamacpp = ModelFit::analyze_with_forced_runtime(
+            &model,
+            &mac,
+            None,
+            Some(InferenceRuntime::LlamaCpp),
+        );
+        assert_eq!(llamacpp.runtime, InferenceRuntime::LlamaCpp);
+        assert!(models::is_gguf_quant_label(&llamacpp.best_quant));
+        assert_eq!(fit.gguf_download_quant(), Some(llamacpp.best_quant.clone()));
+
+        // A llama.cpp row keeps its own quant.
+        assert_eq!(llamacpp.gguf_download_quant(), Some(llamacpp.best_quant));
+    }
+
+    #[test]
+    fn gguf_download_quant_is_none_when_no_gguf_quant_fits() {
+        // A vLLM row keeps its AWQ quant, which no GGUF repo has either. When
+        // even the smallest GGUF quant is over the row's pool, there is none
+        // to name.
+        let mut model = test_model("70B", 40.0, Some(40.0));
+        model.format = models::ModelFormat::Awq;
+        model.quantization = "AWQ-4bit".to_string();
+        let fit = ModelFit::analyze(&model, &test_system(16.0, true, Some(8.0)));
+        assert_eq!(fit.runtime, InferenceRuntime::Vllm);
+        assert!(!models::is_gguf_quant_label(&fit.best_quant));
+        assert_eq!(fit.gguf_download_quant(), None);
     }
 
     /// A unified-memory system whose GPU pool is `pool` GB of `ram` GB. A
