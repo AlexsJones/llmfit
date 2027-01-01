@@ -2607,6 +2607,67 @@ mod tests {
         );
     }
 
+    // Regression fixture from issue #1550: a 20 GB RX 7900 XT with 62 GB
+    // system RAM. The reported Qwen3.8-27B UD-Q5_K_M runs at 8k and 14,080
+    // remain on-GPU. The GPU path excludes the untied input embedding table;
+    // the full model estimate remains the CPU/offload requirement.
+    #[test]
+    fn test_qwen38_27b_gpu_path_matches_7900xt_8k_and_14080_rows() {
+        let catalog = crate::models::ModelDatabase::embedded()
+            .get_all_models()
+            .iter()
+            .find(|m| m.name == "Qwen/Qwen3.8-27B")
+            .expect("catalog is missing Qwen/Qwen3.8-27B")
+            .clone();
+        let model = LlmModel {
+            tie_word_embeddings: Some(false),
+            kv_lora_rank: None,
+            qk_rope_head_dim: None,
+            weight_dtypes: None,
+            ..catalog
+        };
+        let mut specs = test_specs();
+        specs.gpu_vram_gb = Some(19.98);
+        specs.total_gpu_vram_gb = Some(19.98);
+        specs.available_ram_gb = 62.0;
+
+        // Expected GPU-path and full estimates from the issue's 20 GB
+        // single-card profile. Tolerance covers one-decimal CLI rounding.
+        for (context, expected_gpu_gb, expected_full_gb) in
+            [(8192, 17.8, 18.6), (14_080, 18.1, 19.0)]
+        {
+            let request = PlanRequest {
+                context,
+                quant: Some("UD-Q5_K_M".to_string()),
+                target_tps: None,
+                kv_quant: None,
+            };
+            let plan = estimate_model_plan(&model, &request, &specs).unwrap();
+            let gpu = plan
+                .run_paths
+                .iter()
+                .find(|path| path.path == PlanRunPath::Gpu)
+                .expect("plan must include the GPU path");
+            let gpu_gb = gpu
+                .minimum
+                .as_ref()
+                .and_then(|minimum| minimum.vram_gb)
+                .expect("GPU path must report minimum VRAM");
+            let full_gb = model.estimate_memory_gb("UD-Q5_K_M", context);
+
+            assert!(gpu.feasible, "context={context}: {gpu:?}");
+            assert_eq!(gpu.fit_level, Some(FitLevel::Marginal), "context={context}");
+            assert!(
+                (gpu_gb - expected_gpu_gb).abs() < 0.15,
+                "context={context}: GPU path {gpu_gb:.3} GB, expected about {expected_gpu_gb:.1} GB"
+            );
+            assert!(
+                (full_gb - expected_full_gb).abs() < 0.15,
+                "context={context}: full estimate {full_gb:.3} GB, expected about {expected_full_gb:.1} GB"
+            );
+        }
+    }
+
     // Unsloth's `UD-Q*` labels and ggml's ternary `TQ*_0` types are GGUF
     // labels too, so they leave the untied input embedding on the CPU like
     // `Q4_K_M` does. `UD-Q4_K_M` and `Q4_K_M` are both 0.58 bytes/param, so
