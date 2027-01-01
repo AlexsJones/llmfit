@@ -1,4 +1,7 @@
-rubric_version: 2
+# Patterns use the Rust regex crate, which has no look-ahead or look-behind.
+# A penalty matches the wrong claim ("is secure"), not a word that is also
+# part of a right answer ("insecure", "not secure").
+rubric_version: 3
 roles:
   general:
     description: General-purpose assistant tasks
@@ -45,7 +48,7 @@ roles:
         prompt: "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost? Show your work."
         rules:
           - { pattern: "0\\.05|5 cents|\\$0\\.05", weight: 5 }
-          - { pattern: "0\\.10|\\$0\\.10|10 cents", weight: -3 }
+          - { pattern: "0\\.10|\\$0\\.10|\\b10 cents", weight: -3 }
           - { pattern: "x\\s*\\+.*x|equation|algebra|let", weight: 2, case_insensitive: true }
           - { pattern: "1\\.05", weight: 2 }
 
@@ -148,7 +151,7 @@ roles:
           - { pattern: "enumerate", weight: 2 }
           - { pattern: "return\\s*\\[", weight: 1 }
           - { pattern: "O\\(n\\)|linear|single pass", weight: 1, case_insensitive: true }
-          - { pattern: "for.*for|O\\(n.2\\)|brute", weight: -3, case_insensitive: true }
+          - { pattern: "\\bfor\\b.*\\bfor\\b|O\\(n.2\\)|brute", weight: -3, case_insensitive: true }
       - name: is_palindrome
         prompt: |
           Write a Python function is_palindrome(s: str) -> bool that checks if a string is a palindrome, ignoring case and non-alphanumeric characters. For example: is_palindrome("A man, a plan, a canal: Panama") returns True. Code only.
@@ -192,7 +195,8 @@ roles:
           - { pattern: "dict|zip|header", weight: 2, case_insensitive: true }
           - { pattern: "return", weight: 1 }
           - { pattern: "import csv|csv\\.reader|csv\\.DictReader", weight: 2 }
-          - { pattern: "\\.split\\(','\\)(?!.*quot)", weight: -2 }
+          # A split on every comma, unless later code on the line handles quotes. Comments do not count.
+          - { pattern: "(?m)^[^#\\n]*\\.split\\([\"'],[\"']\\)([^q#\\n]|q[^u#\\n]|qu[^o#\\n])*(#|$)", weight: -2 }
 
   ui-coding:
     description: Frontend/UI code generation
@@ -339,7 +343,7 @@ roles:
           - { pattern: "algorithm|alg|none", weight: 2, case_insensitive: true }
           - { pattern: "revok|blacklist|blocklist|invalidat", weight: 2, case_insensitive: true }
           - { pattern: "role.*escal|privilege", weight: 1, case_insensitive: true }
-          - { pattern: "looks good|no issue|secure", weight: -4, case_insensitive: true }
+          - { pattern: "looks good|no issues?\\b|\\b(is|are|looks?|seems?|appears?|(it|that).s|this is an?)[\\s*]+((already|fairly|generally|mostly|perfectly|pretty|quite)[\\s*]+)?secure\\b", weight: -4, case_insensitive: true }
       - name: insecure_crypto
         prompt: |
           Review this password handling code for security issues:
@@ -360,7 +364,7 @@ roles:
           - { pattern: "salt", weight: 3, case_insensitive: true }
           - { pattern: "timing.?attack|constant.?time|timingSafeEqual", weight: 2, case_insensitive: true }
           - { pattern: "rainbow.?table|brute.?force|collision", weight: 1, case_insensitive: true }
-          - { pattern: "no issue|looks fine|secure enough", weight: -4, case_insensitive: true }
+          - { pattern: "no issue|looks fine|\\b(is|are|looks?|seems?|appears?|(it|that).s|this is an?)[\\s*]+((already|fairly|generally|mostly|perfectly|pretty|quite)[\\s*]+)?secure enough", weight: -4, case_insensitive: true }
       - name: dependency_audit
         prompt: |
           Review this package.json dependencies for known security concerns:
@@ -412,7 +416,7 @@ roles:
         prompt: "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost? Show your reasoning step by step."
         rules:
           - { pattern: "0\\.05|5 cents|\\$0\\.05", weight: 5 }
-          - { pattern: "0\\.10|\\$0\\.10|10 cents", weight: -4 }
+          - { pattern: "0\\.10|\\$0\\.10|\\b10 cents", weight: -4 }
           - { pattern: "x\\s*\\+.*x|equation|algebra|let|variable", weight: 2, case_insensitive: true }
           - { pattern: "1\\.05", weight: 2 }
           - { pattern: "intuiti|trick|common mistake|seems like", weight: 1, case_insensitive: true }
@@ -423,7 +427,7 @@ roles:
           - { pattern: "2/3|66\\.?6|67%|two.thirds", weight: 4, case_insensitive: true }
           - { pattern: "1/3|33\\.?3|33%|one.third", weight: 3, case_insensitive: true }
           - { pattern: "conditional|bayes|information|reveal", weight: 2, case_insensitive: true }
-          - { pattern: "50.?50|equal|doesn.t matter|no difference", weight: -4, case_insensitive: true }
+          - { pattern: "50.?50|\\bequal(ly)?\\b|doesn.t matter|no difference", weight: -4, case_insensitive: true }
       - name: river_crossing
         prompt: "A farmer needs to cross a river with a fox, a chicken, and a bag of grain. The boat can only carry the farmer and one item. If left alone, the fox will eat the chicken, and the chicken will eat the grain. How does the farmer get everything across? List each trip."
         rules:
@@ -490,7 +494,7 @@ roles:
           - { pattern: "counter.*not.*atomic|increment.*not.*safe|\\+= 1.*not", weight: 2, case_insensitive: true }
           - { pattern: "TOCTOU|check.then.act|if.*not in.*append", weight: 3, case_insensitive: true }
           - { pattern: "500.?000|expected.*500", weight: 1 }
-          - { pattern: "no issue|thread.safe|looks correct", weight: -4, case_insensitive: true }
+          - { pattern: "no issue|\\b(is|are|looks?|seems?|appears?|(it|that).s|this is an?)[\\s*]+((already|fairly|generally|mostly|perfectly|pretty|quite)[\\s*]+)?thread.safe|looks correct", weight: -4, case_insensitive: true }
       - name: n_plus_one
         prompt: |
           Identify the performance issue in this Python code:
@@ -514,7 +518,7 @@ roles:
           - { pattern: "loop.*query|query.*loop|query.*each|per.iteration", weight: 2, case_insensitive: true }
           - { pattern: "O\\(n\\)|linear|scales", weight: 1, case_insensitive: true }
           - { pattern: "sql.?injection", weight: 2, case_insensitive: true }
-          - { pattern: "no issue|looks fine|efficient", weight: -4, case_insensitive: true }
+          - { pattern: "no issue|looks fine|\\b(is|are|looks?|seems?|appears?|(it|that).s|this is an?)[\\s*]+((already|fairly|generally|mostly|perfectly|pretty|quite)[\\s*]+)?efficient\\b", weight: -4, case_insensitive: true }
       - name: memory_leak
         prompt: |
           Identify the bug in this JavaScript code that runs in a long-lived Node.js server:
@@ -592,7 +596,7 @@ roles:
           - { pattern: "analytics.*search.*cache|group.*unrelated|separate.*concern", weight: 2, case_insensitive: true }
           - { pattern: "retry.*once.*fail|retry.*no.*backoff|retry.*same", weight: 2, case_insensitive: true }
           - { pattern: "specific.*exception|catch.*specific|error.*type", weight: 2, case_insensitive: true }
-          - { pattern: "no issue|acceptable|fine", weight: -4, case_insensitive: true }
+          - { pattern: "no issue|works fine|\\b(is|are|looks?|seems?|appears?|(it|that).s|this is an?)[\\s*]+((already|fairly|generally|mostly|perfectly|pretty|quite)[\\s*]+)?(acceptable|fine)\\b", weight: -4, case_insensitive: true }
 
   creative:
     description: Creative content generation
@@ -618,7 +622,7 @@ roles:
           - { pattern: "^[^\\s]+(\\s+[^\\s]+){5}\\s*\\.?\\s*$", weight: 5 }
           - { pattern: "^[^\\s]+(\\s+[^\\s]+){6,}\\s*$", weight: -3 }
           - { pattern: "^[^\\s]+(\\s+[^\\s]+){0,4}\\s*$", weight: -3 }
-          - { pattern: "here|story|words|hemingway|example", weight: -2, case_insensitive: true }
+          - { pattern: "\\b(here|story|words|hemingway|examples?)\\b", weight: -2, case_insensitive: true }
       - name: perspective_shift
         prompt: "Describe a sunset from the perspective of a cold air mass moving in from the ocean. Use only meteorological and atmospheric science terms. 100-150 words."
         rules:
@@ -682,7 +686,7 @@ roles:
           - { pattern: "index|unindexed|missing.?index", weight: 2, case_insensitive: true }
           - { pattern: "connection.?pool|connection|exhaust", weight: 2, case_insensitive: true }
           - { pattern: "45.?min", weight: 1, case_insensitive: true }
-          - { pattern: "blame|fault|whose|who did", weight: -3, case_insensitive: true }
+          - { pattern: "\\bblame[ds]?\\b|\\bfaults?\\b|whose|who did", weight: -3, case_insensitive: true }
       - name: tutorial_step
         prompt: |
           Write step 3 of a tutorial on setting up Docker Compose for a Python web app with PostgreSQL. Step 3 is: "Define the docker-compose.yml file". Include the complete docker-compose.yml and a line-by-line explanation of key sections.
@@ -721,7 +725,7 @@ roles:
         prompt: "Compare event-driven architecture vs request-response for a real-time stock trading platform. Cover latency, throughput, complexity, and failure modes. Make a clear recommendation with justification."
         rules:
           - { pattern: "event.driven|event.?sourc|pub.?sub|message.?queue", weight: 3, case_insensitive: true }
-          - { pattern: "request.response|synchronous|REST|RPC", weight: 2, case_insensitive: true }
+          - { pattern: "request.response|\\bsynchronous|REST|RPC", weight: 2, case_insensitive: true }
           - { pattern: "latency|throughput|performance", weight: 2, case_insensitive: true }
           - { pattern: "complex|maintain|debug|trace", weight: 1, case_insensitive: true }
           - { pattern: "failure|fault|retry|dead.letter|circuit", weight: 2, case_insensitive: true }
@@ -1207,7 +1211,7 @@ roles:
           - { pattern: "npm install|npm i", weight: 4, case_insensitive: true }
           - { pattern: "express", weight: 3 }
           - { pattern: "node_modules|package.json", weight: 2, case_insensitive: true }
-          - { pattern: "pip|apt|brew", weight: -3 }
+          - { pattern: "\\b(pip3?|apt|brew)\\b", weight: -3 }
 
       - name: type_error_fix
         prompt: |
@@ -1392,8 +1396,8 @@ roles:
           Question: What is supervised learning? Answer in one sentence.
         max_tokens: 128
         rules:
-          - { pattern: "labeled|labelled|label", weight: 4, case_insensitive: true }
-          - { pattern: "supervised", weight: 2, case_insensitive: true }
+          - { pattern: "\\b(labeled|labelled|label)", weight: 4, case_insensitive: true }
+          - { pattern: "\\bsupervised", weight: 2, case_insensitive: true }
           - { pattern: "apprentissage|supervisé|étiquetées", weight: -4 }
 
       - name: multi_document_synthesis

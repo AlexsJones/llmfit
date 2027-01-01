@@ -542,6 +542,9 @@ Do not pass `--share` when you need a single JSON value on stdout.
 Without `--share`, a successful throughput run also appends a one-line save
 hint to stderr. That hint is not JSON and does not affect the exit code.
 
+A rule in `--quality-config` whose pattern does not compile is ignored. A
+`Warning:` line on stderr names it, and the exit code does not change.
+
 ### Exit codes
 
 | Code | stdout | When |
