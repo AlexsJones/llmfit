@@ -4309,8 +4309,8 @@ pub fn strip_gguf_quant_suffix(stem: &str) -> Option<String> {
     // so they read as neither installed nor served.
     // Most publishers put a dash before the quant, mradermacher a dot.
     let quants = [
-        "q8_0", "q8_k", "q6_k", "q5_k", "q4_k", "q4_0", "q3_k", "q2_k", "iq4_", "iq3_", "iq2_",
-        "iq1_", "f16", "f32", "bf16", "mxfp4",
+        "q8_0", "q8_k", "q6_k", "q5_k", "q5_0", "q5_1", "q4_k", "q4_0", "q4_1", "q3_k", "q2_k",
+        "iq4_", "iq3_", "iq2_", "iq1_", "f16", "f32", "bf16", "mxfp4",
     ];
     for sep in ['-', '.'] {
         for quant in &quants {
@@ -7187,6 +7187,9 @@ mod tests {
             "mymodel.f16",
             "mymodel.i1-q4_k_m",
             "mymodel.i1-iq3_xxs",
+            "mymodel.i1-q4_1",
+            "mymodel.i1-q5_1",
+            "mymodel-q5_0",
             "mymodel-mxfp4",
         ] {
             assert_eq!(
@@ -7198,6 +7201,11 @@ mod tests {
         assert!(tag_matches_model(
             "Qwen3-4B-abliterated.i1-Q4_K_M.gguf",
             "mlabonne/Qwen3-4B-abliterated"
+        ));
+        // The official Qwen repos ship Q5_0 next to the K-quants.
+        assert!(tag_matches_model(
+            "qwen2.5-7b-instruct-q5_0.gguf",
+            "Qwen/Qwen2.5-7B-Instruct"
         ));
         // A version that only looks like the start of a quant stays.
         assert_eq!(strip_gguf_quant_suffix("mymodel-v1.1"), None);
