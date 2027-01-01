@@ -1166,7 +1166,7 @@ AGENT USAGE:
         url: Option<String>,
 
         /// Number of benchmark runs
-        #[arg(long, default_value = "3")]
+        #[arg(long, default_value = "3", value_parser = clap::value_parser!(u32).range(1..))]
         runs: u32,
 
         /// Benchmark all discovered models across all running providers
@@ -5976,6 +5976,12 @@ mod tests {
             "--memory corrects detection of the host, so it stays"
         );
     }
+    #[test]
+    fn bench_requires_at_least_one_run() {
+        assert!(Cli::try_parse_from(["llmfit", "bench", "--runs", "0"]).is_err());
+        assert!(Cli::try_parse_from(["llmfit", "bench", "--runs", "1"]).is_ok());
+    }
+
     #[test]
     fn explicit_bench_targets_and_runs_are_not_bare() {
         let classify = |args: &[&str]| {
