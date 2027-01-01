@@ -358,11 +358,14 @@ const NVIDIA_MIG_RESOURCE_PREFIX: &str = "nvidia.com/mig-";
 ///   set up without the manager.
 fn nvidia_partitioning(label: &dyn Fn(&str) -> Option<String>) -> Option<Partitioning> {
     let product = label("nvidia.com/gpu.product").unwrap_or_default();
-    let upper = product.to_uppercase();
+    let upper = product.to_ascii_uppercase();
     if let Some(at) = upper.rfind("-MIG-") {
         // `A100-SXM4-40GB-MIG-1g.5gb`: the profile follows the marker. A
         // product that merely has a `MIG` segment in its name is not sliced.
-        let profile = product[at + "-MIG-".len()..].trim_end_matches("-SHARED");
+        let tail_start = at + "-MIG-".len();
+        let raw_tail = &product[tail_start..];
+        let upper_tail = &upper[tail_start..];
+        let profile = &raw_tail[..upper_tail.trim_end_matches("-SHARED").len()];
         if is_mig_profile(profile) {
             return Some(Partitioning::Mig(profile.to_string()));
         }
@@ -524,12 +527,12 @@ fn cluster_from_kube_rerun(
         };
         // What the scheduler can hand out; `capacity` only when a node
         // reports no allocatable figure at all.
-        let allocatable =
-            |key: &str| status("allocatable", key).or_else(|| status("capacity", key));
-        let mig_devices = mig_resources(
-            node.pointer("/status/allocatable")
-                .or_else(|| node.pointer("/status/capacity")),
-        );
+        let allocatable_section = node
+            .pointer("/status/allocatable")
+            .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+            .or_else(|| node.pointer("/status/capacity"));
+        let allocatable = |key: &str| allocatable_section.and_then(|s| s.get(key));
+        let mig_devices = mig_resources(allocatable_section);
         let Some((vendor, gpus)) = GPU_VENDORS
             .iter()
             .map(|v| (v, device_count(allocatable(v.resource))))
@@ -1787,6 +1790,18 @@ mod tests {
             Some(Partitioning::Mig("1g.10gb".to_string()))
         );
         assert_eq!(
+            product("H100-80GB-MIG-1g.10gb-shared"),
+            Some(Partitioning::Mig("1g.10gb".to_string()))
+        );
+        assert_eq!(
+            product("İİİİİİİ-MIG-1g.5gb"),
+            Some(Partitioning::Mig("1g.5gb".to_string()))
+        );
+        assert_eq!(
+            product("A100-MIG-İ-SHARED"),
+            Some(Partitioning::Shared("shared".to_string()))
+        );
+        assert_eq!(
             product("NVIDIA-RTX-PRO-6000-Blackwell-MIG-1g.24gb.gfx"),
             Some(Partitioning::Mig("1g.24gb.gfx".to_string()))
         );
@@ -1814,7 +1829,21 @@ mod tests {
             .remove("nvidia.com/gpu");
         sliced["status"]["allocatable"]["nvidia.com/mig-3g.90gb"] = json!("16");
 
-        let found = cluster_from_kube(&list(vec![both, sliced.clone()]), None, "ctx").unwrap();
+        // When status.allocatable is present without nvidia.com/gpu, a stale
+        // status.capacity nvidia.com/gpu entry must not be planned as whole GPUs.
+        let mut capacity_only_gpu = b200_node("mix-3", "10.0.0.3");
+        capacity_only_gpu["status"]["allocatable"]
+            .as_object_mut()
+            .unwrap()
+            .remove("nvidia.com/gpu");
+        capacity_only_gpu["status"]["allocatable"]["nvidia.com/mig-3g.90gb"] = json!("16");
+
+        let found = cluster_from_kube(
+            &list(vec![both, sliced.clone(), capacity_only_gpu]),
+            None,
+            "ctx",
+        )
+        .unwrap();
         assert_eq!(found.cluster.nodes.len(), 1);
         assert_eq!(found.cluster.nodes[0].gpu_count, 6);
         assert!(
@@ -1827,13 +1856,27 @@ mod tests {
             found.notes
         );
         assert!(
-            found
-                .notes
-                .iter()
-                .any(|n| n.contains("MIG slices") && n.contains("mix-2 (16 × mig-3g.90gb)")),
+            found.notes.iter().any(|n| n.contains("MIG slices")
+                && n.contains("mix-2 (16 × mig-3g.90gb)")
+                && n.contains("mix-3 (16 × mig-3g.90gb)")),
             "{:?}",
             found.notes
         );
+
+        // A node with no status.allocatable (or an empty object) still falls back to status.capacity.
+        let mut capacity_only_node = b200_node("cap-only", "10.0.0.4");
+        capacity_only_node["status"]
+            .as_object_mut()
+            .unwrap()
+            .remove("allocatable");
+        let fallback = cluster_from_kube(&list(vec![capacity_only_node]), None, "ctx").unwrap();
+        assert_eq!(fallback.cluster.total_gpu_count(), 8);
+
+        let mut empty_allocatable = b200_node("empty-alloc", "10.0.0.5");
+        empty_allocatable["status"]["allocatable"] = json!({});
+        let empty_fallback =
+            cluster_from_kube(&list(vec![empty_allocatable]), None, "ctx").unwrap();
+        assert_eq!(empty_fallback.cluster.total_gpu_count(), 8);
 
         // A MIG-only cluster is "nothing to plan", not "no GPU operator".
         let err = cluster_from_kube(&list(vec![sliced]), None, "ctx").unwrap_err();
