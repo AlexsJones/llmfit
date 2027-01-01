@@ -169,4 +169,22 @@ mod tests {
         assert!(score("zai-org/glm-4.5-air", "chat").is_some());
         assert!(score("zai-org/glm-4.5v", "chat").is_some());
     }
+
+    #[test]
+    fn test_qwen4_and_qwen3_minor_generations_outscore_older_qwen() {
+        for task in ["coding", "reasoning", "chat"] {
+            let q3 = score("qwen/qwen3-32b", task).unwrap();
+            let q35 = score("qwen/qwen3.5-32b", task).unwrap();
+            let q36 = score("qwen/qwen3.6-35b-a3b", task).unwrap();
+            let q38 = score("qwen/qwen3.8-flash-next", task).unwrap();
+            let q4 = score("qwen/qwen4-35b-a3b", task).unwrap();
+            assert!(
+                q3 < q35 && q35 < q36 && q36 <= q38 && q38 <= q4,
+                "unexpected {task} progression: q3={q3}, q3.5={q35}, q3.6={q36}, q3.8={q38}, q4={q4}"
+            );
+            assert_eq!(score("acme/qwen-4-16b-a3b", task), Some(q4));
+            assert_eq!(score("acme/qwen3_6-35b", task), Some(q36));
+            assert_eq!(score("acme/qwen3_8-27b", task), Some(q38));
+        }
+    }
 }

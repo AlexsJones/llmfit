@@ -2,6 +2,9 @@
   "_comment": "Curated per-family use-case scores (0-100), aggregated from public leaderboards (LiveCodeBench/HumanEval-class for coding, GPQA/MMLU-Pro-class for reasoning, arena-style preference for chat). Values encode RELATIVE family strength per task, not absolute benchmark numbers. Longest matching substring of the lowercased model name wins. Refresh alongside the weekly model-database update; models without an entry fall back to the name heuristic in fit.rs.",
   "families": [
     { "match": ["qwen3.5-coder", "qwen3-coder", "qwen2.5-coder"], "scores": { "coding": 90, "reasoning": 78, "chat": 72 } },
+    { "match": ["qwen-4", "qwen4"], "scores": { "coding": 86, "reasoning": 88, "chat": 84 } },
+    { "match": ["qwen3.8", "qwen3_8"], "scores": { "coding": 85, "reasoning": 87, "chat": 83 } },
+    { "match": ["qwen3.6", "qwen3_6"], "scores": { "coding": 84, "reasoning": 86, "chat": 83 } },
     { "match": ["qwen3.5"], "scores": { "coding": 82, "reasoning": 84, "chat": 82 } },
     { "match": ["qwen3"], "scores": { "coding": 78, "reasoning": 80, "chat": 78 } },
     { "match": ["deepseek-v4"], "scores": { "coding": 90, "reasoning": 92, "chat": 84 } },
