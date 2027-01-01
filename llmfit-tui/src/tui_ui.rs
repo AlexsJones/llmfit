@@ -4154,7 +4154,7 @@ pub(crate) fn status_progress_text(app: &App) -> Option<String> {
         })
 }
 
-fn status_shows_model(app: &App) -> bool {
+pub(crate) fn status_shows_model(app: &App) -> bool {
     !(app.show_detail
         || app.show_compare
         || app.show_multi_compare
@@ -4747,6 +4747,7 @@ fn draw_help_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         ("  H", "Change GPU (in community leaderboard view)"),
         ("  /", "Search results (in community leaderboard view)"),
         ("  y", "Copy model name"),
+        ("  E", "Export the shown list as CSV"),
         ("", ""),
         ("Comparison", ""),
         ("  m", "Mark model for compare"),

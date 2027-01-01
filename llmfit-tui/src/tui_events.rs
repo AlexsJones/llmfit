@@ -1227,6 +1227,9 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
         KeyCode::Char('x') => app.clear_compare_mark(),
         KeyCode::Char('y') => app.copy_selected_model_name(),
 
+        // Export the list as shown, so not while another view covers it
+        KeyCode::Char('E') if crate::tui_ui::status_shows_model(app) => app.export_list(),
+
         _ => {}
     }
 }
@@ -4253,5 +4256,15 @@ mod tests {
         // Enter on the model line opens the box as well.
         press(&mut app, KeyCode::Enter);
         assert!(app.cluster_plan_family_active);
+    }
+    #[test]
+    fn export_key_does_nothing_while_another_view_covers_the_list() {
+        let mut app = normal_mode_app();
+        app.show_multi_compare = true;
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('E'), KeyModifiers::NONE),
+        );
+        assert_eq!(app.pull_status, None);
     }
 }

@@ -40,6 +40,7 @@ The search and filter bar uses compact labels in narrow terminals. When only sea
 | `m`                        | Mark selected model for compare                                       |
 | `c`                        | Open compare view (marked vs selected)                                |
 | `x`                        | Clear compare mark                                                    |
+| `E`                        | Export the shown list (filters and sort order) as CSV                 |
 | `i`                        | Toggle installed-first sorting (any detected runtime provider)        |
 | `d`                        | Download selected model (provider picker when multiple are available) |
 | `D`                        | Open Download Manager (history, deletion, config)                     |

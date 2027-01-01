@@ -3061,6 +3061,30 @@ impl App {
         }
     }
 
+    /// Save the list as shown, with its filters and sort order, as CSV in the current directory.
+    pub fn export_list(&mut self) {
+        match std::env::current_dir() {
+            Ok(dir) => self.export_list_to(&dir),
+            Err(e) => self.pull_status = Some(format!("Export failed: {}", e)),
+        }
+    }
+
+    fn export_list_to(&mut self, dir: &std::path::Path) {
+        if self.filtered_fits.is_empty() {
+            self.pull_status = Some("No models to export".to_string());
+            return;
+        }
+        let fits = self.filtered_fits.iter().map(|&i| &self.all_fits[i]);
+        self.pull_status = Some(match crate::csv_export::export_csv_fits(dir, fits) {
+            Ok(path) => format!(
+                "Exported {} models to {}",
+                self.filtered_fits.len(),
+                path.display()
+            ),
+            Err(e) => format!("Export failed: {}", e),
+        });
+    }
+
     pub fn selected_compare_pair(&self) -> Option<(&ModelFit, &ModelFit)> {
         let selected = self.selected_fit()?;
         let mark_name = self.compare_mark_model.as_deref()?;
@@ -7586,6 +7610,52 @@ mod tests {
 
         app.clear_search();
         assert_eq!(app.filtered_fits.len(), unfiltered);
+    }
+
+    #[test]
+    fn export_writes_the_list_as_shown_and_keeps_earlier_exports() {
+        let dir = std::env::temp_dir().join(format!("llmfit-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exported = |file: &str| -> Vec<String> {
+            csv::Reader::from_path(dir.join(file))
+                .unwrap()
+                .records()
+                .map(|row| row.unwrap()[0].to_string())
+                .collect()
+        };
+        let shown = |app: &App| -> Vec<String> {
+            let fits = app.filtered_fits.iter().map(|&i| &app.all_fits[i]);
+            fits.map(|fit| fit.model.name.clone()).collect()
+        };
+
+        let mut app = test_app();
+        app.search_query = "qwen".to_string();
+        app.apply_filters();
+        assert!(app.filtered_fits.len() < app.all_fits.len());
+        app.export_list_to(&dir);
+        let status = app.pull_status.clone().unwrap();
+        assert!(status.starts_with("Exported "), "{status}");
+        assert!(status.ends_with("llmfit-models.csv"), "{status}");
+        let first = shown(&app);
+        assert_eq!(exported("llmfit-models.csv"), first);
+
+        // Another order is another file with the same models.
+        app.sort_ascending = !app.sort_ascending;
+        app.re_sort();
+        app.export_list_to(&dir);
+        assert_ne!(shown(&app), first);
+        assert_eq!(exported("llmfit-models-2.csv"), shown(&app));
+        assert_eq!(exported("llmfit-models.csv"), first);
+
+        app.filtered_fits.clear();
+        app.export_list_to(&dir);
+        assert_eq!(app.pull_status.as_deref(), Some("No models to export"));
+        assert!(!dir.join("llmfit-models-3.csv").exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        app.apply_filters();
+        app.export_list_to(&dir);
+        assert!(app.pull_status.unwrap().starts_with("Export failed: "));
     }
 
     fn test_app() -> App {

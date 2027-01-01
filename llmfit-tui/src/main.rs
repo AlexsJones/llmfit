@@ -1,4 +1,5 @@
 mod cluster_cli;
+mod csv_export;
 mod display;
 mod download_history;
 #[cfg(feature = "nats")]

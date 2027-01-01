@@ -93,6 +93,7 @@ Source modules in `llmfit-tui/src/`:
 - `cluster_cli.rs`: Runs `llmfit cluster` subcommands: interactive setup,
   status output, clearing the saved config, and `plan` (family ranking with
   overrides).
+- `csv_export.rs`: Writes model fits as CSV for `--csv` and the TUI export.
 - `display.rs`: Renders classic CLI tables, model plans, JSON, and CSV output.
 - `download_history.rs`: Stores persistent model download records.
 - `events.rs`: Publishes optional NATS system events and periodic snapshots.
