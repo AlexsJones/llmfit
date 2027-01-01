@@ -1521,6 +1521,7 @@ impl ModelFit {
                             system_vram,
                             min_vram,
                             runtime,
+                            estimation_ctx,
                             &mut notes,
                         );
                         moe_offload_choice = choice;
@@ -2100,6 +2101,7 @@ fn moe_offload_path<'m>(
     system_vram: f64,
     total_vram: f64,
     runtime: InferenceRuntime,
+    estimation_ctx: u32,
     notes: &mut Vec<String>,
 ) -> (RunMode, f64, f64, Option<(&'m str, f64)>) {
     // vLLM keeps the model's own quantization, as in `best_quant_for_runtime_budget`.
@@ -2163,17 +2165,19 @@ fn moe_offload_path<'m>(
         }
     }
 
-    // MoE offloading not viable, fall back to generic paths
-    if model.min_ram_gb <= system.available_ram_gb {
+    // MoE offloading not viable, fall back to generic paths. The model is sized
+    // at the best quant that fits system RAM, the one reported for it, as a
+    // dense model spilled to RAM is.
+    if let Some((_, best_mem)) = best_quant_for_runtime_budget(
+        model,
+        runtime,
+        quant_budget(system.available_ram_gb),
+        estimation_ctx,
+    ) {
         notes.push("MoE: insufficient VRAM for expert offloading".to_string());
         notes.push("Spilling entire model to system RAM".to_string());
         notes.push("Performance will be significantly reduced".to_string());
-        (
-            RunMode::CpuOffload,
-            model.min_ram_gb,
-            system.available_ram_gb,
-            None,
-        )
+        (RunMode::CpuOffload, best_mem, system.available_ram_gb, None)
     } else {
         notes.push("Insufficient VRAM and system RAM".to_string());
         notes.push(format!(
@@ -9314,6 +9318,40 @@ mod tests {
                 fit.memory_required_gb
             );
             assert_eq!(fit.fit_level, FitLevel::Good, "{ram} GB");
+        }
+    }
+
+    #[test]
+    fn moe_spilled_to_ram_is_rated_as_without_a_gpu() {
+        // Shaped like Mixtral-8x7B: 46.7B total, 12.9B active. The active
+        // experts need 4.9 GB at Q2_K, so a 4 GB card can't hold them and the
+        // whole model goes to system RAM.
+        let mut model = test_model("46.7B", 26.1, Some(23.9));
+        model.is_moe = true;
+        model.num_experts = Some(8);
+        model.active_experts = Some(2);
+        model.parameters_raw = Some(46_702_792_704);
+        model.active_parameters = Some(12_900_000_000);
+
+        // The catalog's 26.1 GB is for Q4_K_M. That rated the 24 GB machine
+        // Too Tight, where Q2_K fits, and Q8_0 at about half of what it needs.
+        for (ram, quant) in [(24.0, "Q2_K"), (48.0, "Q6_K"), (128.0, "Q8_0")] {
+            let spilled = ModelFit::analyze(
+                &model,
+                &test_system_with_gpu(ram, 4.0, "NVIDIA GeForce GTX 1650"),
+            );
+            assert_eq!(spilled.run_mode, RunMode::CpuOffload, "{ram} GB");
+            assert_eq!(spilled.best_quant, quant, "{ram} GB");
+
+            let cpu = ModelFit::analyze(&model, &test_system(ram, false, None));
+            assert_eq!(cpu.run_mode, RunMode::CpuOnly, "{ram} GB");
+            assert_eq!(cpu.best_quant, quant, "{ram} GB");
+            assert_eq!(
+                spilled.memory_required_gb, cpu.memory_required_gb,
+                "{ram} GB"
+            );
+            assert_eq!(spilled.fit_level, cpu.fit_level, "{ram} GB");
+            assert_ne!(spilled.fit_level, FitLevel::TooTight, "{ram} GB");
         }
     }
 
