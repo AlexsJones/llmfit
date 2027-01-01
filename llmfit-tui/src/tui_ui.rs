@@ -1098,6 +1098,7 @@ fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeC
         AvailabilityFilter::All => Style::default().fg(tc.fg),
         AvailabilityFilter::HasGguf => Style::default().fg(tc.info),
         AvailabilityFilter::Installed => Style::default().fg(tc.good),
+        AvailabilityFilter::Starred => Style::default().fg(tc.accent),
     };
 
     let avail_block = Block::default()
@@ -1180,6 +1181,57 @@ fn pull_indicator(percent: Option<f64>, tick: u64) -> String {
             bar
         }
         None => format!(" {} ", spin),
+    }
+}
+
+/// Inst-column glyph. Column width stays 5; a star replaces the leading space
+/// so installed is `★✓` and not-installed is `★`.
+fn inst_column_text(
+    installed: bool,
+    starred: bool,
+    is_pulling: bool,
+    pull_percent: Option<f64>,
+    tick_count: u64,
+    capability: DownloadCapability,
+) -> String {
+    if starred {
+        return if installed {
+            "★✓".to_string()
+        } else {
+            "★".to_string()
+        };
+    }
+    if installed {
+        " ✓".to_string()
+    } else if is_pulling {
+        pull_indicator(pull_percent, tick_count)
+    } else {
+        match capability {
+            DownloadCapability::Unknown => " …".to_string(),
+            DownloadCapability::Known(flags) => {
+                if flags == 0 {
+                    " —".to_string()
+                } else {
+                    let mut s = String::new();
+                    if flags & DL_OLLAMA != 0 {
+                        s.push('O');
+                    }
+                    if flags & DL_LLAMACPP != 0 {
+                        s.push('L');
+                    }
+                    if flags & DL_DOCKER != 0 {
+                        s.push('D');
+                    }
+                    if flags & DL_LMSTUDIO != 0 {
+                        s.push('S');
+                    }
+                    if flags & DL_VLLM != 0 {
+                        s.push('V');
+                    }
+                    format!("{:>2}", s)
+                }
+            }
+        }
     }
 }
 
@@ -1534,38 +1586,14 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                 && app.pull_model_name.as_deref() == Some(&fit.model.name);
             let capability = app.download_capability_for(&fit.model.name);
 
-            let installed_icon = if fit.installed {
-                " ✓".to_string()
-            } else if is_pulling {
-                pull_indicator(app.pull_percent, app.tick_count)
-            } else {
-                match capability {
-                    DownloadCapability::Unknown => " …".to_string(),
-                    DownloadCapability::Known(flags) => {
-                        if flags == 0 {
-                            " —".to_string()
-                        } else {
-                            let mut s = String::new();
-                            if flags & DL_OLLAMA != 0 {
-                                s.push('O');
-                            }
-                            if flags & DL_LLAMACPP != 0 {
-                                s.push('L');
-                            }
-                            if flags & DL_DOCKER != 0 {
-                                s.push('D');
-                            }
-                            if flags & DL_LMSTUDIO != 0 {
-                                s.push('S');
-                            }
-                            if flags & DL_VLLM != 0 {
-                                s.push('V');
-                            }
-                            format!("{:>2}", s)
-                        }
-                    }
-                }
-            };
+            let installed_icon = inst_column_text(
+                fit.installed,
+                app.stars.contains(&fit.model.name),
+                is_pulling,
+                app.pull_percent,
+                app.tick_count,
+                capability,
+            );
             let installed_color = if fit.installed {
                 tc.good
             } else if is_pulling {
@@ -1716,7 +1744,10 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
     // Empty-state hint when filters hide all models
     if app.filtered_fits.is_empty() && !app.all_fits.is_empty() {
         let ranges = app.advanced_range_labels();
-        let hint = if !ranges.is_empty() {
+        let hint = if app.availability_filter == AvailabilityFilter::Starred && app.stars.is_empty()
+        {
+            "No starred models. Press w to star the selected row.".to_string()
+        } else if !ranges.is_empty() {
             format!(
                 "No models match current filters — active filter: {}. Press F to adjust, / to check search.",
                 ranges.join(", ")
@@ -4706,7 +4737,7 @@ fn draw_help_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         ("Filters", ""),
         ("  f", "Cycle fit filter (◆ Trade-off)"),
         ("  F", "Filter popup (range, sort dir)"),
-        ("  a", "Cycle availability filter"),
+        ("  a", "Cycle availability (All/GGUF/Installed/Starred)"),
         ("  T", "Cycle tensor-parallel filter"),
         ("  P", "Provider filter"),
         ("  *", "Provider via a GGUF publisher"),
@@ -4747,6 +4778,7 @@ fn draw_help_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         ("  H", "Change GPU (in community leaderboard view)"),
         ("  /", "Search results (in community leaderboard view)"),
         ("  y", "Copy model name"),
+        ("  w", "Star / unstar selected model"),
         ("  E", "Export the shown list as CSV"),
         ("", ""),
         ("Comparison", ""),
@@ -7245,6 +7277,7 @@ fn draw_filter_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         AvailabilityFilter::All => tc.fg,
         AvailabilityFilter::HasGguf => tc.info,
         AvailabilityFilter::Installed => tc.good,
+        AvailabilityFilter::Starred => tc.accent,
     };
     let avail_val_style = if is_avail {
         Style::default().fg(avail_color).bg(tc.highlight_bg)
@@ -8482,6 +8515,26 @@ mod tests {
         assert_eq!(
             best_quant_text("Q4_K_M", InferenceRuntime::LlamaCpp, Some("unsloth")),
             " Q4_K_M (for this hardware)"
+        );
+    }
+
+    #[test]
+    fn inst_column_text_prefixes_star_without_widening() {
+        assert_eq!(
+            inst_column_text(true, false, false, None, 0, DownloadCapability::Unknown),
+            " ✓"
+        );
+        assert_eq!(
+            inst_column_text(true, true, false, None, 0, DownloadCapability::Unknown),
+            "★✓"
+        );
+        assert_eq!(
+            inst_column_text(false, true, false, None, 0, DownloadCapability::Unknown),
+            "★"
+        );
+        assert_eq!(
+            inst_column_text(false, false, false, None, 0, DownloadCapability::Unknown),
+            " …"
         );
     }
 

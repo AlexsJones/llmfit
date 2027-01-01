@@ -21,7 +21,8 @@ The search and filter bar uses compact labels in narrow terminals. When only sea
 | `Esc` or `Enter`           | Exit search mode                                                      |
 | `Ctrl-U`                   | Clear search                                                          |
 | `f`                        | Cycle fit filter: All, Runnable, Trade-off, Perfect, Good, Marginal   |
-| `a`                        | Cycle availability filter: All, GGUF Avail, Installed                 |
+| `a`                        | Cycle availability filter: All, GGUF Avail, Installed, Starred        |
+| `w`                        | Star or unstar the selected model (persisted shortlist)               |
 | `s`                        | Cycle sort: Score, Qual+, Speed+, Room+, tok/s, Mem%, Ctx, Date, …    |
 | `v`                        | Enter Visual mode (select multiple models)                            |
 | `V`                        | Enter Select mode (column-based filtering)                            |
@@ -49,6 +50,8 @@ The search and filter bar uses compact labels in narrow terminals. When only sea
 | `PgUp` / `PgDn`            | Scroll by 10                                                          |
 | `g` / `G`                  | Jump to top / bottom                                                  |
 | `q`                        | Quit                                                                  |
+
+**Starred models.** Press `w` on a selected row (table or detail) to star or unstar it. A `★` appears in the Inst column (`★✓` when the model is also installed). Stars persist in `~/.config/llmfit/stars.json` and reload on the next TUI start. Cycle `a` to **Starred** to show only that shortlist; it still combines with search, fit, provider, and the other filters. An empty Starred list leaves the table empty — press `w` to star the last selected model.
 
 ### Mouse navigation
 

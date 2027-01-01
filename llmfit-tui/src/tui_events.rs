@@ -1226,6 +1226,14 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
         KeyCode::Char('c') => app.toggle_compare_view(),
         KeyCode::Char('x') => app.clear_compare_mark(),
         KeyCode::Char('y') => app.copy_selected_model_name(),
+        KeyCode::Char('w')
+            if !app.show_bench
+                && !app.show_downloads
+                && !app.show_benchmarks
+                && !app.show_cluster_plan =>
+        {
+            app.toggle_star_selected()
+        }
 
         // Export the list as shown, so not while another view covers it
         KeyCode::Char('E') if crate::tui_ui::status_shows_model(app) => app.export_list(),
@@ -1703,7 +1711,7 @@ fn handle_filter_popup_mode(app: &mut App, key: KeyEvent) {
             app.cycle_filter_fit()
         }
 
-        // Availability filter cycling (All / GGUF Avail / Installed)
+        // Availability filter cycling (All / GGUF Avail / Installed / Starred)
         KeyCode::Char(' ')
             if app.filter_field == crate::tui_app::FilterPopupField::Availability =>
         {
@@ -4266,5 +4274,38 @@ mod tests {
             KeyEvent::new(KeyCode::Char('E'), KeyModifiers::NONE),
         );
         assert_eq!(app.pull_status, None);
+    }
+
+    #[test]
+    fn w_toggles_star_in_normal_mode_and_is_ignored_in_covered_views() {
+        let mut app = normal_mode_app();
+        assert!(app.stars.is_empty());
+        handle_key(&mut app, plain('w'));
+        assert_eq!(app.stars.len(), 1);
+        let starred = app.stars.len();
+
+        app.show_bench = true;
+        handle_key(&mut app, plain('w'));
+        assert_eq!(app.stars.len(), starred);
+
+        app.show_bench = false;
+        app.show_downloads = true;
+        handle_key(&mut app, plain('w'));
+        assert_eq!(app.stars.len(), starred);
+
+        app.show_downloads = false;
+        app.show_benchmarks = true;
+        handle_key(&mut app, plain('w'));
+        assert_eq!(app.stars.len(), starred);
+
+        app.show_benchmarks = false;
+        app.show_cluster_plan = true;
+        handle_key(&mut app, plain('w'));
+        assert_eq!(app.stars.len(), starred);
+
+        app.show_cluster_plan = false;
+        app.show_detail = true;
+        handle_key(&mut app, plain('w'));
+        assert_eq!(app.stars.len(), 0);
     }
 }
