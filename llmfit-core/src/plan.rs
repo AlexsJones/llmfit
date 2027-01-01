@@ -2638,7 +2638,7 @@ mod tests {
         {
             let request = PlanRequest {
                 context,
-                quant: Some("Q5_K_M".to_string()),
+                quant: Some("UD-Q5_K_M".to_string()),
                 target_tps: None,
                 kv_quant: None,
             };
@@ -2653,7 +2653,7 @@ mod tests {
                 .as_ref()
                 .and_then(|minimum| minimum.vram_gb)
                 .expect("GPU path must report minimum VRAM");
-            let full_gb = model.estimate_memory_gb("Q5_K_M", context);
+            let full_gb = model.estimate_memory_gb("UD-Q5_K_M", context);
 
             assert!(gpu.feasible, "context={context}: {gpu:?}");
             assert_eq!(gpu.fit_level, Some(FitLevel::Marginal), "context={context}");
