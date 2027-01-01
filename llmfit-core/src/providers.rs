@@ -1638,6 +1638,19 @@ impl LlamaCppProvider {
         })
     }
 
+    /// Find the file for `llmfit download --quant`, where any part of a path is
+    /// accepted. A projector, draft head or importance matrix is returned only
+    /// when the query names one, as in `mmproj-F16`.
+    pub fn select_gguf_matching(files: &[(String, u64)], query: &str) -> Option<(String, u64)> {
+        let q = query.to_lowercase();
+        let matches = |(f, _): &&(String, u64)| f.to_lowercase().contains(&q);
+        let name = q.trim_end_matches('/');
+        if is_mmproj_gguf(name) || is_draft_head_gguf(name) || is_imatrix_gguf_name(name) {
+            return files.iter().find(matches).cloned();
+        }
+        model_files(files).iter().find(matches).cloned()
+    }
+
     /// Pick the smallest model for the CLI's over-budget fallback.
     /// As in `select_best_gguf`, size zero means unknown.
     pub fn select_smallest_gguf(files: &[(String, u64)]) -> Option<(String, u64)> {
@@ -2063,18 +2076,65 @@ fn is_mmproj_gguf(path: &str) -> bool {
     basename.to_ascii_lowercase().contains("mmproj")
 }
 
+/// True if a GGUF path names a speculative-decoding head, a small network that
+/// speeds up the model it is published next to and does not run on its own:
+/// `MTP/mtp-model-Q8_0.gguf`, `dflash-model-Q8_0.gguf`, `model-draft-Q4_0.gguf`.
+///
+/// Only a leading `mtp` counts. Elsewhere in the name (`model-MTP-Q4_K_M.gguf`)
+/// it usually marks a complete model with the head built in.
+fn is_draft_head_gguf(path: &str) -> bool {
+    let basename = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let mut tokens = basename.split(['-', '_', '.']);
+    crate::models::is_speculative_decoding_draft_token(&basename)
+        || tokens.any(|t| matches!(t, "draft" | "drafter"))
+        || basename.split(['-', '_', '.']).next() == Some("mtp")
+}
+
+/// True if a GGUF path has `imatrix` in its basename, like the importance
+/// matrices `imatrix.gguf` and `model-imatrix.gguf`. Some models quantized with
+/// one do too (`model-Q4_K_M-imatrix.gguf`), so check the size as well.
+fn is_imatrix_gguf_name(path: &str) -> bool {
+    let basename = path.rsplit('/').next().unwrap_or(path);
+    basename.to_ascii_lowercase().contains("imatrix")
+}
+
+/// Drop the files of a repo listing that are not models: vision projectors,
+/// draft heads and importance matrices. Heads and matrices are kept when the
+/// repo holds nothing else, so a repo of draft models can still be used.
+fn model_files(files: &[(String, u64)]) -> Vec<(String, u64)> {
+    // A matrix is a few percent of the largest model, any quant of that model
+    // well over a tenth. A split model counts with all its parts.
+    let mut shard_totals: HashMap<(&str, &str), u64> = HashMap::new();
+    for (f, size) in files {
+        if let Some(group) = shard_group(f) {
+            *shard_totals.entry(group).or_default() += size;
+        }
+    }
+    let total_size =
+        |(f, size): &(String, u64)| shard_group(f).map_or(*size, |group| shard_totals[&group]);
+    let largest: u64 = files.iter().map(total_size).max().unwrap_or(0);
+    let files: Vec<_> = files.iter().filter(|(f, _)| !is_mmproj_gguf(f)).collect();
+    let is_model = |file: &&(String, u64)| {
+        !is_draft_head_gguf(&file.0)
+            && !(is_imatrix_gguf_name(&file.0) && total_size(file) < largest / 10)
+    };
+    if files.iter().any(&is_model) {
+        files.into_iter().filter(is_model).cloned().collect()
+    } else {
+        files.into_iter().cloned().collect()
+    }
+}
+
 /// Convert a flat repo file listing into selection candidates. Each shard
 /// group is collapsed to a single entry whose path is the first shard and
 /// whose size is the sum of all shards. Non-shard files are passed through
-/// unchanged. Vision projectors are excluded. Order is preserved relative to
-/// the first occurrence.
+/// unchanged. Files that are not models are left out (see `model_files`).
+/// Order is preserved relative to the first occurrence.
 fn build_gguf_candidates(files: &[(String, u64)]) -> Vec<(String, u64)> {
+    let files = &model_files(files);
     let mut seen_groups: HashSet<(&str, &str)> = HashSet::new();
     let mut out: Vec<(String, u64)> = Vec::new();
     for (f, s) in files {
-        if is_mmproj_gguf(f) {
-            continue;
-        }
         if let Some(group) = shard_group(f) {
             if !seen_groups.insert(group) {
                 continue;
@@ -2401,8 +2461,9 @@ impl ModelProvider for LlamaCppProvider {
             if let Some((filename, _)) = Self::select_best_gguf(&files, 999.0) {
                 return self.download_gguf(model_tag, &filename);
             }
-            // Fallback: the first file that is not a vision projector
-            let Some((filename, _)) = files.iter().find(|(f, _)| !is_mmproj_gguf(f)) else {
+            // Fallback: the first file that is a model
+            let candidates = build_gguf_candidates(&files);
+            let Some((filename, _)) = candidates.first() else {
                 return Err(format!(
                     "Repository '{}' only contains vision projector (mmproj) GGUF files",
                     model_tag
@@ -2428,7 +2489,8 @@ impl ModelProvider for LlamaCppProvider {
         if let Some((filename, _)) = Self::select_best_gguf(&files, 999.0) {
             return self.download_gguf(repo_id, &filename);
         }
-        let Some((filename, _)) = files.iter().find(|(f, _)| !is_mmproj_gguf(f)) else {
+        let candidates = build_gguf_candidates(&files);
+        let Some((filename, _)) = candidates.first() else {
             return Err(format!(
                 "Repository '{}' only contains vision projector (mmproj) GGUF files",
                 repo_id
@@ -3521,9 +3583,10 @@ fn lmstudio_memory_info() -> sysinfo::System {
 /// Used to verify a repo actually ships llama.cpp-compatible GGUF weights
 /// before we hand LM Studio its repo URL (LM Studio 404s on repos without
 /// downloadable artifacts). This function looks up known GGUF repos, lists
-/// their files, selects the best quantization that fits in system RAM, and
-/// returns a resolve URL; `lmstudio_pull_tag` converts it back to the repo
-/// URL form the download API accepts.
+/// their files, selects the best quantization that fits in system RAM (or the
+/// smallest one when none does), and returns a resolve URL;
+/// `lmstudio_pull_tag` converts it back to the repo URL form the download API
+/// accepts.
 ///
 /// Returns `None` if no GGUF files are found or the network is unavailable.
 fn lmstudio_find_gguf_url(hf_name: &str) -> Option<String> {
@@ -3532,38 +3595,35 @@ fn lmstudio_find_gguf_url(hf_name: &str) -> Option<String> {
     // Leave headroom for OS and overhead
     let budget_gb = system_ram_gb * 0.85;
 
-    // Try known mappings first
-    if let Some(repo) = lookup_gguf_repo(hf_name)
-        && let Some(url) = try_gguf_repo(repo, budget_gb)
-    {
-        return Some(url);
+    // Known mapping or heuristic candidates (bartowski/, ggml-org/, TheBloke/),
+    // then the base repo itself (some repos host GGUF directly)
+    let mut repos = hf_name_to_gguf_candidates(hf_name);
+    if hf_name.contains('/') {
+        repos.push(hf_name.to_string());
     }
-
-    // Try heuristic candidates (bartowski/, ggml-org/, TheBloke/)
-    for candidate in hf_name_to_gguf_candidates(hf_name) {
-        if let Some(url) = try_gguf_repo(&candidate, budget_gb) {
-            return Some(url);
-        }
-    }
-
-    // Try the base repo itself (some repos host GGUF directly)
-    if hf_name.contains('/')
-        && let Some(url) = try_gguf_repo(hf_name, budget_gb)
-    {
-        return Some(url);
-    }
-
-    None
+    find_gguf_url_in(&repos, budget_gb, LlamaCppProvider::list_repo_gguf_files)
 }
 
-/// Try to find a GGUF file in a specific repo.
-fn try_gguf_repo(repo_id: &str, budget_gb: f64) -> Option<String> {
-    let files = LlamaCppProvider::list_repo_gguf_files(repo_id);
-    if files.is_empty() {
-        return None;
+/// The best GGUF file within the budget from the first repo that has one. LM
+/// Studio picks the quantization itself and may offload to a GPU, so when no
+/// repo has a file that small, the first repo with a model still counts.
+fn find_gguf_url_in(
+    repos: &[String],
+    budget_gb: f64,
+    list_files: impl Fn(&str) -> Vec<(String, u64)>,
+) -> Option<String> {
+    let mut over_budget = None;
+    for repo in repos {
+        let files = list_files(repo);
+        if let Some((filename, _)) = LlamaCppProvider::select_best_gguf(&files, budget_gb) {
+            return Some(lmstudio_gguf_resolve_url(repo, &filename));
+        }
+        over_budget = over_budget.or_else(|| {
+            let (filename, _) = LlamaCppProvider::select_smallest_gguf(&files)?;
+            Some(lmstudio_gguf_resolve_url(repo, &filename))
+        });
     }
-    let (filename, _) = LlamaCppProvider::select_best_gguf(&files, budget_gb)?;
-    Some(lmstudio_gguf_resolve_url(repo_id, &filename))
+    over_budget
 }
 
 /// Given an HF model name, return the model identifier to use for LM Studio download.
@@ -6561,6 +6621,185 @@ mod tests {
         assert!(is_mmproj_gguf("llava-v1.5-7b-mmproj-Q4_0.gguf"));
         assert!(!is_mmproj_gguf("mmproj-assets/vision-F16.gguf"));
         assert!(!is_mmproj_gguf("model-Q4_K_M.gguf"));
+    }
+
+    /// Part of the unsloth/Qwen4-35B-A3B-GGUF listing, in repo order. The
+    /// draft heads in `MTP/` come before every model file but BF16.
+    fn listing_with_draft_heads() -> Vec<(String, u64)> {
+        [
+            ("BF16/Qwen4-35B-A3B-BF16-00001-of-00003.gguf", 33.63),
+            ("BF16/Qwen4-35B-A3B-BF16-00002-of-00003.gguf", 33.28),
+            ("BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf", 38.15),
+            ("MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf", 0.22),
+            ("MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf", 0.40),
+            ("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", 1.87),
+            ("Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", 35.61),
+            ("Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf", 20.27),
+            (
+                "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+                22.04,
+            ),
+            (
+                "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+                10.73,
+            ),
+            ("mmproj-F16.gguf", 0.84),
+        ]
+        .map(|(f, gib)| (f.to_string(), (gib * 1024.0 * 1024.0 * 1024.0) as u64))
+        .to_vec()
+    }
+
+    #[test]
+    fn test_gguf_selection_skips_draft_heads() {
+        let files = listing_with_draft_heads();
+        let q8 = "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf";
+        let q4 = "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf";
+        let name = |found: Option<(String, u64)>| found.map(|(f, _)| f);
+
+        let best = |gb| name(LlamaCppProvider::select_best_gguf(&files, gb));
+        assert_eq!(best(999.0).as_deref(), Some(q8));
+        assert_eq!(best(48.0).as_deref(), Some(q4));
+        // Only a draft head fits: that is no fit, not a 0.4 GB model.
+        assert_eq!(best(24.0), None);
+        assert_eq!(
+            name(LlamaCppProvider::select_smallest_gguf(&files)).as_deref(),
+            Some(q4)
+        );
+
+        let for_quant = |q| name(LlamaCppProvider::select_gguf_for_quant(&files, q));
+        assert_eq!(for_quant("Q8_0").as_deref(), Some(q8));
+        assert_eq!(for_quant("Q4_K_M").as_deref(), Some(q4));
+    }
+
+    #[test]
+    fn test_select_gguf_matching_returns_a_draft_head_only_by_name() {
+        let files = listing_with_draft_heads();
+        let pick = |q| LlamaCppProvider::select_gguf_matching(&files, q).map(|(f, _)| f);
+        assert_eq!(
+            pick("q8_0").as_deref(),
+            Some("Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf")
+        );
+        assert_eq!(
+            pick("UD-Q4").as_deref(),
+            Some("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf")
+        );
+        assert_eq!(pick("Q6_K"), None);
+        assert_eq!(
+            pick("Q8_0-00002-of-00002").as_deref(),
+            Some("Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf")
+        );
+        assert_eq!(pick("mmproj-F16").as_deref(), Some("mmproj-F16.gguf"));
+        assert_eq!(
+            pick("MTP/").as_deref(),
+            Some("MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf")
+        );
+        assert_eq!(
+            pick("mtp-Qwen4-35B-A3B-Q8_0").as_deref(),
+            Some("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
+        );
+    }
+
+    #[test]
+    fn test_gguf_fallbacks_skip_importance_matrix() {
+        // With no quant in budget the size fallbacks used to return the
+        // imatrix, the one file that always fits.
+        let gib = |g: f64| (g * 1024.0 * 1024.0 * 1024.0) as u64;
+        let files = vec![
+            ("Llama-70B-Q2_K.gguf".to_string(), gib(24.6)),
+            ("Llama-70B-Q4_K_M.gguf".to_string(), gib(39.6)),
+            ("Llama-70B-imatrix.gguf".to_string(), gib(0.02)),
+        ];
+        assert_eq!(LlamaCppProvider::select_best_gguf(&files, 16.0), None);
+        assert_eq!(
+            LlamaCppProvider::select_smallest_gguf(&files),
+            Some(files[0].clone())
+        );
+
+        // From sokann/GLM-5.2-GGUF-2.244bpw: named like a matrix, but models.
+        let files = vec![
+            (
+                "GLM-5.2-2.244bpw-muzzy-imatrix.gguf".to_string(),
+                gib(196.8),
+            ),
+            (
+                "GLM-5.2-2.244bpw-muzzy-imatrix-r1.gguf".to_string(),
+                gib(196.8),
+            ),
+            ("GLM-5.2-imatrix.gguf".to_string(), gib(0.9)),
+        ];
+        assert_eq!(model_files(&files), files[..2]);
+
+        // From bboy3334/Kimi-K3.1-Pro-abliterated-IQ2_XXS-Q2_K-z820: the matrix
+        // is over a tenth of each part, not of the model.
+        let mut files: Vec<_> = (1..=20)
+            .map(|i| (format!("kimi-k31-Q2_K-{i:05}-of-00020.gguf"), gib(40.0)))
+            .collect();
+        files.push(("kimi-k31.imatrix.gguf".to_string(), gib(6.4)));
+        assert_eq!(model_files(&files), files[..20]);
+
+        // A split model with the word in its name is kept, small parts and all.
+        for (name, _) in &mut files[..20] {
+            *name = name.replace("Q2_K", "imatrix-Q2_K");
+        }
+        assert_eq!(model_files(&files), files[..20]);
+    }
+
+    #[test]
+    fn test_find_gguf_url_prefers_a_repo_that_fits_in_ram() {
+        let gib = |g: u64| g * 1024 * 1024 * 1024;
+        let list = |repo: &str| match repo {
+            "a/large-GGUF" => vec![
+                ("large-Q8_0.gguf".to_string(), gib(80)),
+                ("mtp-large-Q8_0.gguf".to_string(), gib(1)),
+            ],
+            "b/small-GGUF" => vec![("small-Q4_K_M.gguf".to_string(), gib(20))],
+            _ => Vec::new(),
+        };
+        let find = |repos: &[&str]| {
+            let repos: Vec<String> = repos.iter().map(|r| r.to_string()).collect();
+            find_gguf_url_in(&repos, 27.0, list)
+        };
+        let small = lmstudio_gguf_resolve_url("b/small-GGUF", "small-Q4_K_M.gguf");
+        let large = lmstudio_gguf_resolve_url("a/large-GGUF", "large-Q8_0.gguf");
+        assert_eq!(find(&["none", "a/large-GGUF", "b/small-GGUF"]), Some(small));
+        assert_eq!(find(&["none", "a/large-GGUF"]), Some(large));
+        assert_eq!(find(&["none"]), None);
+    }
+
+    #[test]
+    fn test_draft_only_repo_stays_downloadable() {
+        let files = vec![
+            ("Qwen3.8-27B-DFlash2-BF16.gguf".to_string(), 3_600_000_000),
+            ("Qwen3.8-27B-DFlash2-Q8_0.gguf".to_string(), 1_900_000_000),
+        ];
+        assert_eq!(
+            LlamaCppProvider::select_best_gguf(&files, 8.0),
+            Some(files[1].clone())
+        );
+    }
+
+    #[test]
+    fn test_is_draft_head_gguf() {
+        // Names from published repos.
+        for name in [
+            "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+            "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+            "dspark-Inkling-2-Mini-Q8_0_Old.gguf",
+            "Ternary-Bonsai-2-9B-DFlash2-Q8_0.gguf",
+            "eagle3-gpt-oss-20b-BF16.gguf",
+            "Qwen3.8-27B-Uncensored-draft-Q8_0.gguf",
+            "mtp/draft-Qwen4-35B-A3B-RP-Uncensored-4bit.gguf",
+        ] {
+            assert!(is_draft_head_gguf(name), "{name}");
+        }
+        for name in [
+            "Qwen4-35B-A3B-UD-Q4_K_M.gguf",
+            "MTP/Qwen4-35B-A3B-Q4_K_M.gguf",
+            "Tiel-Coder-35B-A3B-MTP-UD-IQ3_S.gguf",
+            "Hy3-Q4_K_M-mtp.gguf",
+        ] {
+            assert!(!is_draft_head_gguf(name), "{name}");
+        }
     }
 
     #[test]
