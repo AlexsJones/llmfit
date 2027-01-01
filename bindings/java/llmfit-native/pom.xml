@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <parent><groupId>org.bytedeco</groupId><artifactId>llmfit-parent</artifactId><version>1.1.27-1.5.14</version></parent>
+  <artifactId>llmfit-native</artifactId>
+  <packaging>jar</packaging>
+  <name>llmfit (native)</name>
+  <build>
+    <plugins>
+      <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-resources-plugin</artifactId><version>3.3.1</version>
+        <executions><execution><id>stage-native</id><phase>process-classes</phase><goals><goal>copy-resources</goal></goals>
+        <configuration><outputDirectory>${project.build.outputDirectory}</outputDirectory><resources><resource>
+          <directory>${project.basedir}/../build/native</directory><includes><include>*.so</include></includes><filtering>false</filtering>
+        </resource></resources></configuration></execution></executions></plugin>
+      <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-jar-plugin</artifactId><version>3.4.1</version>
+        <executions>
+          <execution><id>default-jar</id><configuration><excludes><exclude>**/*.so</exclude></excludes>
+            <archive><manifestEntries><Implementation-Title>llmfit-native</Implementation-Title><Implementation-Version>${project.version}</Implementation-Version></manifestEntries></archive></configuration></execution>
+          <execution><id>native-jar</id><phase>package</phase><goals><goal>jar</goal></goals>
+            <configuration><classifier>${llmfit.platform}</classifier><includes><include>**/*.so</include></includes></configuration></execution>
+        </executions></plugin>
+    </plugins>
+  </build>
+</project>

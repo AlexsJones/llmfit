@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <parent><groupId>org.bytedeco</groupId><artifactId>llmfit-parent</artifactId><version>1.1.27-1.5.14</version></parent>
+  <artifactId>llmfit</artifactId>
+  <packaging>jar</packaging>
+  <name>llmfit (Java glue + replica + router)</name>
+  <dependencies>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>llmfit-native</artifactId><version>${project.version}</version><classifier>${llmfit.platform}</classifier></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>tokenizers</artifactId><version>${tokenizers.version}</version></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>tokenizers-native</artifactId><version>${tokenizers.version}</version><classifier>${llmfit.platform}</classifier></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>safetensors</artifactId><version>${safetensors.version}</version></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>safetensors-native</artifactId><version>${safetensors.version}</version><classifier>${llmfit.platform}</classifier></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>hfhub</artifactId><version>${hfhub.version}</version></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>hfhub-native</artifactId><version>${hfhub.version}</version><classifier>${llmfit.platform}</classifier></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>pytorch</artifactId><version>${pytorch.version}</version></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>pytorch</artifactId><version>${pytorch.version}</version><classifier>${llmfit.platform}</classifier></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>pytorch</artifactId><version>${pytorch.version}</version><classifier>${llmfit.platform}-gpu</classifier></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>openblas</artifactId><version>0.3.34-${javacpp.version}</version><classifier>${llmfit.platform}</classifier></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>javacpp</artifactId><version>${javacpp.version}</version></dependency>
+  </dependencies>
+  <build>
+    <sourceDirectory>${project.basedir}/../build/gen/java</sourceDirectory>
+    <plugins>
+      <plugin><groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId><version>3.6.1</version>
+        <executions><execution><id>add-src</id><phase>generate-sources</phase><goals><goal>add-source</goal></goals>
+        <configuration><sources><source>${project.basedir}/src/main/java</source></sources></configuration></execution></executions></plugin>
+      <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version>
+        <configuration><release>${maven.compiler.release}</release></configuration></plugin>
+      <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-jar-plugin</artifactId><version>3.4.1</version>
+        <configuration><archive><manifestEntries><Implementation-Title>llmfit</Implementation-Title><Implementation-Version>${project.version}</Implementation-Version></manifestEntries></archive></configuration></plugin>
+    </plugins>
+  </build>
+</project>
