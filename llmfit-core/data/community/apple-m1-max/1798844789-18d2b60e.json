@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "submittedAtUnix": 1798844789,
+  "tool": {
+    "name": "llmfit",
+    "version": "1.1.28"
+  },
+  "hardware": {
+    "hwClass": "UNIFIED",
+    "hardwareName": "Apple M1 Max",
+    "memTierGb": 64,
+    "vramGb": 64.0,
+    "gpuCount": 1,
+    "unifiedMemory": true,
+    "cpu": "Apple M1 Max",
+    "cpuCores": 10,
+    "ramGb": 64.0,
+    "os": "macos"
+  },
+  "results": [
+    {
+      "model": "local/Qwen3.6-35B-A3B-Ollama-NVFP4",
+      "provider": "openai_compat",
+      "engine": {
+        "name": "Autobahn Metal",
+        "version": "0.1.0"
+      },
+      "numRuns": 10,
+      "avgTps": 162.79,
+      "minTps": 113.48,
+      "maxTps": 222.41,
+      "avgTtftMs": null,
+      "avgTotalMs": 793.04,
+      "avgOutputTokens": 125.1
+    }
+  ]
+}
