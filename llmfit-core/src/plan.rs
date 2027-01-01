@@ -2414,6 +2414,37 @@ mod tests {
 
     // ── Input embedding stays on the CPU (#1339) ─────────────────────
 
+    #[test]
+    fn ud_q5_k_m_gpu_path_spills_at_32k() {
+        // #1550 used plain Q5_K_M in the CLI, but the measured file was
+        // UD-Q5_K_M. Check the GPU row independently of the CPU offload grade.
+        let db = crate::models::ModelDatabase::embedded();
+        let model = db
+            .get_all_models()
+            .iter()
+            .find(|m| m.name == "Qwen/Qwen3.8-27B")
+            .expect("catalog is missing Qwen/Qwen3.8-27B");
+        let specs = SystemSpecs {
+            gpu_vram_gb: Some(19.98),
+            total_gpu_vram_gb: Some(19.98),
+            backend: GpuBackend::Vulkan,
+            ..test_specs()
+        };
+        for (context, expected) in [
+            (8192, FitLevel::Marginal),
+            (14080, FitLevel::Marginal),
+            (32768, FitLevel::TooTight),
+        ] {
+            let request = PlanRequest {
+                context,
+                quant: Some("UD-Q5_K_M".to_string()),
+                ..plan_request()
+            };
+            let plan = estimate_model_plan(model, &request, &specs).expect("UD plan");
+            assert_eq!(gpu_path_fit(&plan), expected, "context {context}");
+        }
+    }
+
     // Qwen3.8-27B at Q5_K_M and 8,192 tokens runs fully on the card in #1339,
     // which llmfit reads as 19.98 GB, but was graded TooTight. The model is
     // untied, so llama.cpp leaves its vocab x hidden input table in RAM. A
