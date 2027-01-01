@@ -551,9 +551,9 @@ hint to stderr. That hint is not JSON and does not affect the exit code.
 | 1 | Empty | `--all` found no running provider. stderr names the providers to start. |
 | 1 | Empty | Provider resolution failed (no model for a provider that requires one, endpoint identity mismatch, unreachable detector). stderr is `Error: ...`. |
 | 1 | Empty | Quality benchmarking collected no results, or `--roles` matched nothing, or the quality config could not be read. stderr is plain text. |
-| 1 | Empty | The tool probe could not complete a request, or `--runs` was 0. |
+| 1 | Empty | The tool probe could not complete a request. |
 | 1 | Empty, or a throughput document already printed | `--share` could not authenticate, or the upload failed. |
-| 2 | Empty | clap usage error. |
+| 2 | Empty | clap usage error, including `--runs 0` with or without `--tool-calls`. |
 
 `bench --json` does not print the `{"error":{"kind","message"}}` document.
 A non-zero exit with empty stdout is the failure signal, except for the
