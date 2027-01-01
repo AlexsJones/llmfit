@@ -1565,9 +1565,15 @@ pub struct App {
     /// User-starred model names. Loaded from `stars.json` only when
     /// `persist_user_state` is true.
     pub(crate) stars: StarSet,
-    /// Last `all_fits` index that had a valid table selection. Used so `w`
-    /// can still star a model when the Starred filter has emptied the list.
-    last_selected_fit_idx: Option<usize>,
+    /// Last selected model name. Used so `w` can still star a model when the
+    /// Starred filter has emptied the list, even if sorting has reordered
+    /// `all_fits`.
+    last_selected_model: Option<String>,
+    /// Tests that exercise star persistence point this at a temp path.
+    /// Production and [`App::for_test`] leave it `None` so they never write
+    /// `~/.config/llmfit/stars.json` unless `persist_user_state` is true.
+    #[cfg(test)]
+    stars_save_path: Option<std::path::PathBuf>,
 }
 
 impl App {
@@ -2222,7 +2228,9 @@ impl App {
             providers_loading: true,
             persist_user_state,
             stars,
-            last_selected_fit_idx: None,
+            last_selected_model: None,
+            #[cfg(test)]
+            stars_save_path: None,
         };
 
         // Restore persisted range filters
@@ -2358,7 +2366,7 @@ impl App {
     }
 
     pub fn apply_filters(&mut self) {
-        self.remember_selected_fit_idx();
+        self.remember_selected_model();
         // Pass 1: every filter except search and the fit filter. This is the
         // pool the trade-off front is computed over, so "best trade-offs among
         // coding models" works, and typing a search does not move the front.
@@ -2581,7 +2589,7 @@ impl App {
             self.apply_filters();
             return;
         }
-        self.remember_selected_fit_idx();
+        self.remember_selected_model();
         let query = self.search_query.to_lowercase();
         // Split query into space-separated terms for fuzzy matching
         let terms: Vec<&str> = query.split_whitespace().collect();
@@ -2650,11 +2658,11 @@ impl App {
         self.enqueue_capability_probes_for_visible(24);
     }
 
-    fn remember_selected_fit_idx(&mut self) {
+    fn remember_selected_model(&mut self) {
         if let Some(&idx) = self.filtered_fits.get(self.selected_row)
             && idx < self.all_fits.len()
         {
-            self.last_selected_fit_idx = Some(idx);
+            self.last_selected_model = Some(self.all_fits[idx].model.name.clone());
         }
     }
 
@@ -2664,7 +2672,7 @@ impl App {
         } else if self.selected_row >= self.filtered_fits.len() {
             self.selected_row = self.filtered_fits.len() - 1;
         }
-        self.remember_selected_fit_idx();
+        self.remember_selected_model();
     }
 
     fn maybe_empty_starred_status(&mut self) {
@@ -2680,8 +2688,8 @@ impl App {
         {
             return Some(idx);
         }
-        if let Some(idx) = self.last_selected_fit_idx
-            && idx < self.all_fits.len()
+        if let Some(name) = &self.last_selected_model
+            && let Some(idx) = self.all_fits.iter().position(|f| f.model.name == *name)
         {
             return Some(idx);
         }
@@ -2693,8 +2701,8 @@ impl App {
     }
 
     /// Star or unstar the selected model. When the Starred filter has emptied
-    /// the table, the last selected `all_fits` row (or row 0) is used so `w`
-    /// never panics.
+    /// the table, the last selected model (or row 0) is used so `w` never
+    /// panics.
     pub fn toggle_star_selected(&mut self) {
         let Some(idx) = self.star_target_fit_idx() else {
             self.pull_status = Some("No model selected".to_string());
@@ -2702,8 +2710,12 @@ impl App {
         };
         let name = self.all_fits[idx].model.name.clone();
         let starred = self.stars.toggle(&name);
-        if self.persist_user_state {
-            self.stars.save();
+        if let Err(e) = self.persist_stars() {
+            // Keep the session in line with disk so a failed write is not
+            // shown as a successful star.
+            let _ = self.stars.toggle(&name);
+            self.pull_status = Some(format!("Could not save stars: {e}"));
+            return;
         }
         if self.availability_filter == AvailabilityFilter::Starred {
             self.apply_filters();
@@ -2714,6 +2726,18 @@ impl App {
         } else {
             format!("Unstarred '{name}' ({n}).")
         });
+    }
+
+    fn persist_stars(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(path) = &self.stars_save_path {
+            return self.stars.save_to(path);
+        }
+        if self.persist_user_state {
+            self.stars.save()
+        } else {
+            Ok(())
+        }
     }
 
     pub fn selected_fit(&self) -> Option<&ModelFit> {
@@ -12004,6 +12028,99 @@ mod tests {
             AvailabilityFilter::All
         );
         assert_eq!(AvailabilityFilter::from_label(""), AvailabilityFilter::All);
+    }
+
+    #[test]
+    fn unstar_then_sort_then_w_restores_the_same_model() {
+        let mut app = app_with_star_models(&["org/Alpha", "org/Beta"]);
+        for fit in &mut app.all_fits {
+            match fit.model.name.as_str() {
+                "org/Alpha" => {
+                    fit.score = 90.0;
+                    fit.estimated_tps = 5.0;
+                }
+                "org/Beta" => {
+                    fit.score = 10.0;
+                    fit.estimated_tps = 50.0;
+                }
+                _ => {}
+            }
+        }
+        // Score uses `score` (Alpha first). QualityFirst uses equal quality
+        // components and `estimated_tps` (Beta first after one `s` press).
+        app.sort_column = SortColumn::Score;
+        app.sort_ascending = false;
+        app.re_sort();
+        assert_eq!(app.all_fits[0].model.name, "org/Alpha");
+        app.selected_row = 0;
+        app.toggle_star_selected();
+        app.availability_filter = AvailabilityFilter::Starred;
+        app.apply_filters();
+        assert_eq!(visible_names(&app), vec!["org/Alpha"]);
+
+        app.toggle_star_selected();
+        assert!(app.filtered_fits.is_empty());
+        assert!(app.stars.is_empty());
+
+        app.cycle_sort_column();
+        assert_eq!(app.sort_column, SortColumn::QualityFirst);
+        assert_eq!(
+            app.all_fits[0].model.name, "org/Beta",
+            "sort must move a different model into the remembered index"
+        );
+
+        app.toggle_star_selected();
+        assert!(app.stars.contains("org/Alpha"));
+        assert!(!app.stars.contains("org/Beta"));
+        assert_eq!(
+            app.pull_status.as_deref(),
+            Some("Starred 'org/Alpha' (1). Press a for the Starred filter.")
+        );
+    }
+
+    #[test]
+    fn failed_star_save_is_reported_and_reverted() {
+        let mut app = app_with_star_models(&["org/Alpha"]);
+        let dir = std::env::temp_dir().join(format!(
+            "llmfit-stars-save-err-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let parent = dir.join("not-a-dir");
+        std::fs::write(&parent, b"x").expect("parent as file");
+        app.stars_save_path = Some(parent.join("stars.json"));
+
+        let stars_path = dirs::config_dir().map(|p| p.join("llmfit").join("stars.json"));
+        let stars_before = stars_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+
+        app.toggle_star_selected();
+        assert!(
+            app.stars.is_empty(),
+            "in-memory star must revert when the write fails"
+        );
+        let status = app.pull_status.as_deref().unwrap_or("");
+        assert!(
+            status.starts_with("Could not save stars:"),
+            "failed save must not look successful, got {status:?}"
+        );
+
+        let stars_after = stars_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+        assert_eq!(
+            stars_before, stars_after,
+            "failed save test must not touch ~/.config/llmfit/stars.json"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

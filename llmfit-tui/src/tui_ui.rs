@@ -20,7 +20,7 @@ use crate::tui_app::{
 use llmfit_core::fit::{FitLevel, ModelFit, Tradeoff, rank_preset_score};
 use llmfit_core::hardware::{SystemSpecs, is_running_in_wsl};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const DM_MODELS_DIR_LABEL: &str = "  Models dir:  ";
 
@@ -1185,7 +1185,8 @@ fn pull_indicator(percent: Option<f64>, tick: u64) -> String {
 }
 
 /// Inst-column glyph. Column width stays 5; a star replaces the leading space
-/// so installed is `★✓` and not-installed is `★`.
+/// so installed is `★✓` and not-installed is `★`. While a transfer is running
+/// the download indicator stays visible; a star is prefixed when it fits.
 fn inst_column_text(
     installed: bool,
     starred: bool,
@@ -1194,6 +1195,13 @@ fn inst_column_text(
     tick_count: u64,
     capability: DownloadCapability,
 ) -> String {
+    if is_pulling {
+        let indicator = pull_indicator(pull_percent, tick_count);
+        if starred {
+            return prefix_star_in_inst_column(&indicator);
+        }
+        return indicator;
+    }
     if starred {
         return if installed {
             "★✓".to_string()
@@ -1203,8 +1211,6 @@ fn inst_column_text(
     }
     if installed {
         " ✓".to_string()
-    } else if is_pulling {
-        pull_indicator(pull_percent, tick_count)
     } else {
         match capability {
             DownloadCapability::Unknown => " …".to_string(),
@@ -1233,6 +1239,22 @@ fn inst_column_text(
             }
         }
     }
+}
+
+const INST_COL_WIDTH: usize = 5;
+
+fn prefix_star_in_inst_column(indicator: &str) -> String {
+    let mut out = String::from("★");
+    let mut used = '★'.width().unwrap_or(1);
+    for ch in indicator.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > INST_COL_WIDTH {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out
 }
 
 fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
@@ -8535,6 +8557,40 @@ mod tests {
         assert_eq!(
             inst_column_text(false, false, false, None, 0, DownloadCapability::Unknown),
             " …"
+        );
+    }
+
+    #[test]
+    fn inst_column_text_keeps_download_progress_on_starred_models() {
+        let percent = Some(50.0);
+        let pulling = pull_indicator(percent, 0);
+        let starred_pulling =
+            inst_column_text(false, true, true, percent, 0, DownloadCapability::Unknown);
+        assert_ne!(starred_pulling, "★");
+        assert_eq!(starred_pulling, prefix_star_in_inst_column(&pulling));
+        assert!(starred_pulling.starts_with('★'), "{starred_pulling}");
+        assert!(
+            starred_pulling.width() <= INST_COL_WIDTH,
+            "{starred_pulling}"
+        );
+        assert_eq!(
+            inst_column_text(false, false, true, percent, 0, DownloadCapability::Unknown),
+            pulling
+        );
+
+        let spinning = pull_indicator(None, 0);
+        let starred_spinning =
+            inst_column_text(false, true, true, None, 0, DownloadCapability::Unknown);
+        assert_ne!(starred_spinning, "★");
+        assert_eq!(starred_spinning, prefix_star_in_inst_column(&spinning));
+        assert!(
+            starred_spinning.contains(spinning.trim()),
+            "{starred_spinning}"
+        );
+
+        assert_ne!(
+            inst_column_text(true, true, true, percent, 0, DownloadCapability::Unknown),
+            "★✓"
         );
     }
 

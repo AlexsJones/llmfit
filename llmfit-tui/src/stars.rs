@@ -35,21 +35,33 @@ impl StarSet {
     }
 
     /// Save the shortlist to the user config path, creating the parent dir.
-    pub fn save(&self) {
-        if let Some(path) = Self::config_path() {
-            let _ = self.save_to(&path);
-        }
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = Self::config_path().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "could not resolve config directory",
+            )
+        })?;
+        self.save_to(&path)
     }
 
     /// Write the shortlist to `path` as pretty JSON `{ "models": [...] }`.
+    ///
+    /// Contents are written to a sibling temporary file and then renamed into
+    /// place so a failed write cannot truncate an existing shortlist. On
+    /// Windows, `rename` may refuse to replace an existing file; that case
+    /// removes the destination and retries.
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        match serde_json::to_string_pretty(self) {
-            Ok(json) => fs::write(path, json),
-            Err(_) => Ok(()),
+        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let tmp = sibling_temp_path(path);
+        let result = fs::write(&tmp, json.as_bytes()).and_then(|_| replace_file(&tmp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
+        result
     }
 
     /// Star `name` if it is not starred, or unstar it if it is.
@@ -74,6 +86,35 @@ impl StarSet {
 
     pub fn is_empty(&self) -> bool {
         self.models.is_empty()
+    }
+}
+
+fn sibling_temp_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "stars.json".into());
+    name.push(".tmp");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    match fs::rename(tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            // Unix rename replaces a file in the same directory. Windows
+            // `rename` can fail when `dest` already exists, even for a
+            // same-directory temp file, so remove and retry.
+            if dest.exists() {
+                fs::remove_file(dest)?;
+                fs::rename(tmp, dest)
+            } else {
+                Err(err)
+            }
+        }
     }
 }
 
@@ -122,6 +163,64 @@ mod tests {
         assert!(StarSet::from_path(&dir.join("missing.json")).is_empty());
         fs::write(&path, "{not json").expect("write corrupt file");
         assert!(StarSet::from_path(&path).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_to_replaces_an_existing_file_and_leaves_no_tmp() {
+        let dir = temp_stars_path();
+        let path = dir.join("stars.json");
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut stars = StarSet::default();
+        assert!(stars.toggle("org/Alpha"));
+        stars.save_to(&path).expect("first write");
+
+        assert!(stars.toggle("org/Beta"));
+        stars.save_to(&path).expect("replace existing stars.json");
+
+        let tmp = path.with_file_name("stars.json.tmp");
+        assert!(!tmp.exists(), "successful save must not leave a temp file");
+
+        let loaded = StarSet::from_path(&path);
+        assert!(loaded.contains("org/Alpha"));
+        assert!(loaded.contains("org/Beta"));
+        assert_eq!(loaded.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_to_returns_error_when_parent_is_a_file() {
+        let dir = temp_stars_path();
+        fs::create_dir_all(&dir).expect("temp dir");
+        let parent = dir.join("not-a-dir");
+        fs::write(&parent, b"x").expect("parent as file");
+        let path = parent.join("stars.json");
+
+        let mut stars = StarSet::default();
+        assert!(stars.toggle("org/Alpha"));
+        assert!(stars.save_to(&path).is_err());
+        assert_eq!(fs::read(&parent).expect("parent file"), b"x");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_to_leaves_existing_path_when_replace_fails() {
+        let dir = temp_stars_path();
+        let path = dir.join("stars.json");
+        fs::create_dir_all(&path).expect("dest as directory");
+
+        let mut stars = StarSet::default();
+        assert!(stars.toggle("org/Alpha"));
+        assert!(stars.save_to(&path).is_err());
+        assert!(path.is_dir(), "failed save must not replace dest");
+        assert!(
+            !path.with_file_name("stars.json.tmp").exists(),
+            "failed save must not leave a temp file"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
