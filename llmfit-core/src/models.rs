@@ -61,7 +61,11 @@ pub fn quant_bpp(quant: &str) -> f64 {
         "UD-Q2_K_XL" | "UD-Q2_K_L" | "UD-Q2_K_M" | "UD-Q2_K_S" => 0.37,
         "UD-Q3_K_XL" | "UD-Q3_K_L" | "UD-Q3_K_M" | "UD-Q3_K_S" => 0.48,
         "UD-Q4_K_XL" | "UD-Q4_K_L" | "UD-Q4_K_M" | "UD-Q4_K_S" => 0.58,
-        "UD-Q5_K_XL" | "UD-Q5_K_L" | "UD-Q5_K_M" | "UD-Q5_K_S" => 0.68,
+        // Unsloth's mixed tensor types average 5.79 bits/weight in the
+        // Qwen3.8-27B GGUF (#1339, #1550). Approximate whole-file sizes:
+        // 19.9 GB / 27.78B params there, 26.5 GB / 35.95B on Qwen3.6-35B-A3B.
+        "UD-Q5_K_M" => 0.72,
+        "UD-Q5_K_XL" | "UD-Q5_K_L" | "UD-Q5_K_S" => 0.68,
         "UD-Q6_K_XL" | "UD-Q6_K_L" | "UD-Q6_K_M" | "UD-Q6_K_S" => 0.80,
         "UD-Q8_K_XL" | "UD-Q8_K_L" | "UD-Q8_K_M" | "UD-Q8_K_S" => 1.05,
         "mlx-4bit" => 0.55,
@@ -3752,6 +3756,9 @@ mod tests {
 
     #[test]
     fn test_ud_quant_mappings() {
+        assert_eq!(quant_bpp("UD-Q5_K_M"), 0.72);
+        assert_eq!(quant_bpp("Q5_K_M"), 0.68);
+
         // UD-Q2_K_XL should match Q2_K values (not hit the default fallback)
         assert_eq!(quant_bpp("UD-Q2_K_XL"), quant_bpp("Q2_K"));
         assert_eq!(
