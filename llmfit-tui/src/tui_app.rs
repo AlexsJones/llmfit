@@ -20,6 +20,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::download_history::{DownloadHistory, DownloadRecord, DownloadResult};
 use crate::filter_config::FilterConfig;
+use crate::stars::StarSet;
 use crate::theme::Theme;
 
 fn floor_char_boundary(value: &str, index: usize) -> usize {
@@ -925,6 +926,7 @@ pub enum AvailabilityFilter {
     All,
     HasGguf,   // Has GGUF download sources (unsloth, bartowski, etc.)
     Installed, // Already installed in a local runtime
+    Starred,   // Starred by the user as a personal shortlist
 }
 
 impl AvailabilityFilter {
@@ -933,6 +935,7 @@ impl AvailabilityFilter {
             AvailabilityFilter::All => "All",
             AvailabilityFilter::HasGguf => "GGUF Avail",
             AvailabilityFilter::Installed => "Installed",
+            AvailabilityFilter::Starred => "Starred",
         }
     }
 
@@ -940,6 +943,7 @@ impl AvailabilityFilter {
         match s {
             "GGUF Avail" => AvailabilityFilter::HasGguf,
             "Installed" => AvailabilityFilter::Installed,
+            "Starred" => AvailabilityFilter::Starred,
             _ => AvailabilityFilter::All,
         }
     }
@@ -948,7 +952,8 @@ impl AvailabilityFilter {
         match self {
             AvailabilityFilter::All => AvailabilityFilter::HasGguf,
             AvailabilityFilter::HasGguf => AvailabilityFilter::Installed,
-            AvailabilityFilter::Installed => AvailabilityFilter::All,
+            AvailabilityFilter::Installed => AvailabilityFilter::Starred,
+            AvailabilityFilter::Starred => AvailabilityFilter::All,
         }
     }
 }
@@ -1553,10 +1558,22 @@ pub struct App {
     pub providers_loading: bool,
     /// Whether the app reads and writes the user's saved state: filters,
     /// theme, download history, bench cache, cluster config, custom models,
-    /// the model update cache, stored benchmark runs, and the cached GitHub
-    /// token. Disabled in unit tests so tests never read or overwrite the
-    /// developer's state.
+    /// the model update cache, stored benchmark runs, starred models, and the
+    /// cached GitHub token. Disabled in unit tests so tests never read or
+    /// overwrite the developer's state.
     persist_user_state: bool,
+    /// User-starred model names. Loaded from `stars.json` only when
+    /// `persist_user_state` is true.
+    pub(crate) stars: StarSet,
+    /// Last selected model name. Used so `w` can still star a model when the
+    /// Starred filter has emptied the list, even if sorting has reordered
+    /// `all_fits`.
+    last_selected_model: Option<String>,
+    /// Tests that exercise star persistence point this at a temp path.
+    /// Production and [`App::for_test`] leave it `None` so they never write
+    /// `~/.config/llmfit/stars.json` unless `persist_user_state` is true.
+    #[cfg(test)]
+    stars_save_path: Option<std::path::PathBuf>,
 }
 
 impl App {
@@ -1585,8 +1602,8 @@ impl App {
     /// Construct an `App` for unit tests without reading or writing persisted
     /// user state (`filters.json`, `theme`, `download_history.json`,
     /// `bench-cache.json`, `cluster.toml`, custom models, the update cache,
-    /// stored benchmark runs, and the cached GitHub token). Models come from
-    /// the embedded catalog only.
+    /// stored benchmark runs, `stars.json`, and the cached GitHub token).
+    /// Models come from the embedded catalog only.
     #[cfg(test)]
     pub(crate) fn for_test(
         specs: SystemSpecs,
@@ -1625,6 +1642,11 @@ impl App {
     ) -> Self {
         let real_specs = specs.clone();
         let db = Self::model_database(persist_user_state);
+        let stars = if persist_user_state {
+            StarSet::load()
+        } else {
+            StarSet::default()
+        };
 
         // Detect llama.cpp synchronously (local filesystem check, fast)
         let mut llamacpp = LlamaCppProvider::new();
@@ -2205,6 +2227,10 @@ impl App {
             provider_detection_rx,
             providers_loading: true,
             persist_user_state,
+            stars,
+            last_selected_model: None,
+            #[cfg(test)]
+            stars_save_path: None,
         };
 
         // Restore persisted range filters
@@ -2340,6 +2366,7 @@ impl App {
     }
 
     pub fn apply_filters(&mut self) {
+        self.remember_selected_model();
         // Pass 1: every filter except search and the fit filter. This is the
         // pool the trade-off front is computed over, so "best trade-offs among
         // coding models" works, and typing a search does not move the front.
@@ -2370,6 +2397,7 @@ impl App {
                     AvailabilityFilter::All => true,
                     AvailabilityFilter::HasGguf => !fit.model.gguf_sources.is_empty(),
                     AvailabilityFilter::Installed => fit.installed,
+                    AvailabilityFilter::Starred => self.stars.contains(&fit.model.name),
                 };
 
                 let matches_uncensored = self.uncensored_filter.matches(&fit.model.name);
@@ -2561,6 +2589,7 @@ impl App {
             self.apply_filters();
             return;
         }
+        self.remember_selected_model();
         let query = self.search_query.to_lowercase();
         // Split query into space-separated terms for fuzzy matching
         let terms: Vec<&str> = query.split_whitespace().collect();
@@ -2624,13 +2653,91 @@ impl App {
 
         self.table_follow_selection = true;
         self.last_model_click = None;
-        // Clamp selection
+        self.clamp_selected_row();
+        self.maybe_empty_starred_status();
+        self.enqueue_capability_probes_for_visible(24);
+    }
+
+    fn remember_selected_model(&mut self) {
+        if let Some(&idx) = self.filtered_fits.get(self.selected_row)
+            && idx < self.all_fits.len()
+        {
+            self.last_selected_model = Some(self.all_fits[idx].model.name.clone());
+        }
+    }
+
+    fn clamp_selected_row(&mut self) {
         if self.filtered_fits.is_empty() {
             self.selected_row = 0;
         } else if self.selected_row >= self.filtered_fits.len() {
             self.selected_row = self.filtered_fits.len() - 1;
         }
-        self.enqueue_capability_probes_for_visible(24);
+        self.remember_selected_model();
+    }
+
+    fn maybe_empty_starred_status(&mut self) {
+        if self.availability_filter == AvailabilityFilter::Starred && self.stars.is_empty() {
+            self.pull_status =
+                Some("No starred models. Press w to star the selected row.".to_string());
+        }
+    }
+
+    fn star_target_fit_idx(&self) -> Option<usize> {
+        if let Some(&idx) = self.filtered_fits.get(self.selected_row)
+            && idx < self.all_fits.len()
+        {
+            return Some(idx);
+        }
+        if let Some(name) = &self.last_selected_model
+            && let Some(idx) = self.all_fits.iter().position(|f| f.model.name == *name)
+        {
+            return Some(idx);
+        }
+        if self.all_fits.is_empty() {
+            None
+        } else {
+            Some(0)
+        }
+    }
+
+    /// Star or unstar the selected model. When the Starred filter has emptied
+    /// the table, the last selected model (or row 0) is used so `w` never
+    /// panics.
+    pub fn toggle_star_selected(&mut self) {
+        let Some(idx) = self.star_target_fit_idx() else {
+            self.pull_status = Some("No model selected".to_string());
+            return;
+        };
+        let name = self.all_fits[idx].model.name.clone();
+        let starred = self.stars.toggle(&name);
+        if let Err(e) = self.persist_stars() {
+            // Keep the session in line with disk so a failed write is not
+            // shown as a successful star.
+            let _ = self.stars.toggle(&name);
+            self.pull_status = Some(format!("Could not save stars: {e}"));
+            return;
+        }
+        if self.availability_filter == AvailabilityFilter::Starred {
+            self.apply_filters();
+        }
+        let n = self.stars.len();
+        self.pull_status = Some(if starred {
+            format!("Starred '{name}' ({n}). Press a for the Starred filter.")
+        } else {
+            format!("Unstarred '{name}' ({n}).")
+        });
+    }
+
+    fn persist_stars(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(path) = &self.stars_save_path {
+            return self.stars.save_to(path);
+        }
+        if self.persist_user_state {
+            self.stars.save()
+        } else {
+            Ok(())
+        }
     }
 
     pub fn selected_fit(&self) -> Option<&ModelFit> {
@@ -11777,12 +11884,28 @@ mod tests {
         );
         assert!(!app.persist_user_state);
         assert_eq!(app.user_bench_cache_path(), None);
+        assert!(app.stars.is_empty());
 
         // Mutations update in-memory state cleanly without persisting to disk.
         app.cycle_theme();
         assert_eq!(app.theme, Theme::Dracula);
         app.save_filters();
         app.save_bench_cache();
+        let stars_path = dirs::config_dir().map(|p| p.join("llmfit").join("stars.json"));
+        let stars_before = stars_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+        app.toggle_star_selected();
+        assert_eq!(app.stars.len(), 1);
+        let stars_after = stars_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+        assert_eq!(
+            stars_before, stars_after,
+            "for_test must not create or rewrite ~/.config/llmfit/stars.json"
+        );
         app.record_download(DownloadRecord {
             model_name: "test/model".to_string(),
             provider: "Ollama".to_string(),
@@ -11798,6 +11921,234 @@ mod tests {
         app.load_cluster_plan_config();
         assert!(app.cluster_plan_config.is_none());
         assert!(app.cluster_plan_error.is_some());
+    }
+
+    fn app_with_star_models(names: &[&str]) -> App {
+        let mut app = test_app();
+        app.all_fits = names
+            .iter()
+            .map(|n| test_fit(n, FitLevel::Good, 80.0))
+            .collect();
+        app.providers = vec!["Test".to_string()];
+        app.selected_providers = vec![true];
+        app.selected_row = 0;
+        app.apply_filters();
+        app
+    }
+
+    fn visible_names(app: &App) -> Vec<String> {
+        app.filtered_fits
+            .iter()
+            .map(|&i| app.all_fits[i].model.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn starring_the_selected_row_toggles_and_is_idempotent() {
+        let mut app = app_with_star_models(&["org/Alpha", "org/Beta"]);
+        let name = app.selected_fit().unwrap().model.name.clone();
+        assert!(!app.stars.contains(&name));
+
+        app.toggle_star_selected();
+        assert!(app.stars.contains(&name));
+        assert_eq!(app.stars.len(), 1);
+        assert_eq!(
+            app.pull_status.as_deref(),
+            Some("Starred 'org/Alpha' (1). Press a for the Starred filter.")
+        );
+
+        app.toggle_star_selected();
+        assert!(!app.stars.contains(&name));
+        assert!(app.stars.is_empty());
+        assert_eq!(
+            app.pull_status.as_deref(),
+            Some("Unstarred 'org/Alpha' (0).")
+        );
+
+        app.toggle_star_selected();
+        app.toggle_star_selected();
+        assert!(!app.stars.contains(&name));
+        assert!(app.stars.is_empty());
+    }
+
+    #[test]
+    fn starred_availability_filter_hides_unstarred_models() {
+        let mut app = app_with_star_models(&["org/Alpha", "org/Beta", "org/Gamma"]);
+        app.toggle_star_selected();
+        app.availability_filter = AvailabilityFilter::Starred;
+        app.apply_filters();
+        let names = visible_names(&app);
+        assert_eq!(names, vec!["org/Alpha"]);
+        assert!(names.iter().all(|n| app.stars.contains(n)));
+        assert!(!names.iter().any(|n| n == "org/Beta" || n == "org/Gamma"));
+    }
+
+    #[test]
+    fn starred_filter_composes_with_search() {
+        let mut app = app_with_star_models(&["org/Alpha", "org/Beta"]);
+        app.toggle_star_selected();
+        app.selected_row = 1;
+        app.toggle_star_selected();
+        app.availability_filter = AvailabilityFilter::Starred;
+        app.search_query = "alpha".to_string();
+        app.apply_filters();
+        assert_eq!(visible_names(&app), vec!["org/Alpha"]);
+    }
+
+    #[test]
+    fn availability_cycle_includes_starred_after_installed() {
+        assert_eq!(AvailabilityFilter::All.next(), AvailabilityFilter::HasGguf);
+        assert_eq!(
+            AvailabilityFilter::HasGguf.next(),
+            AvailabilityFilter::Installed
+        );
+        assert_eq!(
+            AvailabilityFilter::Installed.next(),
+            AvailabilityFilter::Starred
+        );
+        assert_eq!(AvailabilityFilter::Starred.next(), AvailabilityFilter::All);
+    }
+
+    #[test]
+    fn from_label_round_trips_starred() {
+        assert_eq!(
+            AvailabilityFilter::from_label("Starred"),
+            AvailabilityFilter::Starred
+        );
+        assert_eq!(
+            AvailabilityFilter::from_label(AvailabilityFilter::Starred.label()),
+            AvailabilityFilter::Starred
+        );
+        assert_eq!(
+            AvailabilityFilter::from_label("All"),
+            AvailabilityFilter::All
+        );
+        assert_eq!(
+            AvailabilityFilter::from_label("not-a-filter"),
+            AvailabilityFilter::All
+        );
+        assert_eq!(AvailabilityFilter::from_label(""), AvailabilityFilter::All);
+    }
+
+    #[test]
+    fn unstar_then_sort_then_w_restores_the_same_model() {
+        let mut app = app_with_star_models(&["org/Alpha", "org/Beta"]);
+        for fit in &mut app.all_fits {
+            match fit.model.name.as_str() {
+                "org/Alpha" => {
+                    fit.score = 90.0;
+                    fit.estimated_tps = 5.0;
+                }
+                "org/Beta" => {
+                    fit.score = 10.0;
+                    fit.estimated_tps = 50.0;
+                }
+                _ => {}
+            }
+        }
+        // Score uses `score` (Alpha first). QualityFirst uses equal quality
+        // components and `estimated_tps` (Beta first after one `s` press).
+        app.sort_column = SortColumn::Score;
+        app.sort_ascending = false;
+        app.re_sort();
+        assert_eq!(app.all_fits[0].model.name, "org/Alpha");
+        app.selected_row = 0;
+        app.toggle_star_selected();
+        app.availability_filter = AvailabilityFilter::Starred;
+        app.apply_filters();
+        assert_eq!(visible_names(&app), vec!["org/Alpha"]);
+
+        app.toggle_star_selected();
+        assert!(app.filtered_fits.is_empty());
+        assert!(app.stars.is_empty());
+
+        app.cycle_sort_column();
+        assert_eq!(app.sort_column, SortColumn::QualityFirst);
+        assert_eq!(
+            app.all_fits[0].model.name, "org/Beta",
+            "sort must move a different model into the remembered index"
+        );
+
+        app.toggle_star_selected();
+        assert!(app.stars.contains("org/Alpha"));
+        assert!(!app.stars.contains("org/Beta"));
+        assert_eq!(
+            app.pull_status.as_deref(),
+            Some("Starred 'org/Alpha' (1). Press a for the Starred filter.")
+        );
+    }
+
+    #[test]
+    fn failed_star_save_is_reported_and_reverted() {
+        let mut app = app_with_star_models(&["org/Alpha"]);
+        let dir = std::env::temp_dir().join(format!(
+            "llmfit-stars-save-err-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let parent = dir.join("not-a-dir");
+        std::fs::write(&parent, b"x").expect("parent as file");
+        app.stars_save_path = Some(parent.join("stars.json"));
+
+        let stars_path = dirs::config_dir().map(|p| p.join("llmfit").join("stars.json"));
+        let stars_before = stars_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+
+        app.toggle_star_selected();
+        assert!(
+            app.stars.is_empty(),
+            "in-memory star must revert when the write fails"
+        );
+        let status = app.pull_status.as_deref().unwrap_or("");
+        assert!(
+            status.starts_with("Could not save stars:"),
+            "failed save must not look successful, got {status:?}"
+        );
+
+        let stars_after = stars_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+        assert_eq!(
+            stars_before, stars_after,
+            "failed save test must not touch ~/.config/llmfit/stars.json"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unstar_while_starred_filter_is_on_clamps_the_cursor() {
+        let mut app = app_with_star_models(&["org/Keep", "org/Drop"]);
+        app.toggle_star_selected();
+        app.selected_row = 1;
+        app.toggle_star_selected();
+        app.availability_filter = AvailabilityFilter::Starred;
+        app.apply_filters();
+        assert_eq!(visible_names(&app), vec!["org/Keep", "org/Drop"]);
+        app.selected_row = 1;
+        app.toggle_star_selected();
+        assert!(
+            app.filtered_fits.is_empty() || app.selected_row < app.filtered_fits.len(),
+            "selected_row {} out of range for {} visible",
+            app.selected_row,
+            app.filtered_fits.len()
+        );
+        assert_eq!(visible_names(&app), vec!["org/Keep"]);
+        assert_eq!(app.selected_row, 0);
+
+        app.toggle_star_selected();
+        assert!(app.filtered_fits.is_empty());
+        assert_eq!(app.selected_row, 0);
+        app.toggle_star_selected();
+        assert_eq!(app.stars.len(), 1);
+        assert_eq!(visible_names(&app).len(), 1);
     }
 
     #[test]

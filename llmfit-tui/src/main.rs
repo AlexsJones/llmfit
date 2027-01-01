@@ -8,6 +8,7 @@ mod filter_config;
 mod mcp_server;
 mod serve_api;
 mod serve_shared;
+mod stars;
 mod theme;
 mod tui_app;
 mod tui_events;

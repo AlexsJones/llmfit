@@ -196,6 +196,7 @@ Keybindings inside the TUI:
 - `h`: Show help and keybindings
 - `↑` / `↓` or `k` / `j`: Navigate list items
 - `/`: Filter models by name, family, or quantization
+- `w`: Star or unstar the selected model; `a` cycles to a Starred shortlist
 - `Esc`: Clear search / Back
 
 ### Command Line Options
