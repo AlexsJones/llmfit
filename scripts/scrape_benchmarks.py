@@ -72,8 +72,8 @@ HARDWARE_PRESETS = [
 ]
 
 
-def fetch_leaderboard(preset: dict, api_key: str | None, limit: int) -> dict:
-    """Fetch leaderboard for a single hardware preset."""
+def fetch_leaderboard(preset: dict, api_key: str | None, limit: int) -> dict | None:
+    """Fetch leaderboard for a single hardware preset, or return None on failure."""
     params = [f"hwClass={preset['hwClass']}"]
     if preset["hardwareName"]:
         name = preset["hardwareName"].replace(" ", "+")
@@ -96,13 +96,13 @@ def fetch_leaderboard(preset: dict, api_key: str | None, limit: int) -> dict:
             return data
     except urllib.error.HTTPError as e:
         print(f"    HTTP {e.code}: {e.reason}")
-        return {"rows": [], "total": 0}
+        return None
     except urllib.error.URLError as e:
         print(f"    Network error: {e.reason}")
-        return {"rows": [], "total": 0}
+        return None
     except Exception as e:
         print(f"    Error: {e}")
-        return {"rows": [], "total": 0}
+        return None
 
 
 def main():
@@ -146,12 +146,28 @@ def main():
         "presets": {},
     }
 
+    output_paths = ["llmfit-core/data/benchmark_cache.json"]
+    previous_presets = None
+
     total_results = 0
     for i, preset in enumerate(presets):
         label = preset["label"]
         print(f"  [{i+1}/{len(presets)}] {label}...", end=" ", flush=True)
 
         data = fetch_leaderboard(preset, api_key, args.limit)
+        if data is None:
+            # This cache is the offline fallback. A failed request must not
+            # erase the last successful result for this hardware preset.
+            if previous_presets is None:
+                previous_presets = {}
+                if os.path.exists(output_paths[0]):
+                    with open(output_paths[0]) as f:
+                        previous_presets = json.load(f).get("presets", {})
+            if label in previous_presets:
+                data = previous_presets[label]
+                print("kept cached results;", end=" ")
+            else:
+                data = {"rows": [], "total": 0}
         count = len(data.get("rows", []))
         total = data.get("total", count)
 
@@ -167,7 +183,6 @@ def main():
         if i < len(presets) - 1:
             time.sleep(0.5)
 
-    output_paths = ["llmfit-core/data/benchmark_cache.json"]
     for path in output_paths:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as f:
