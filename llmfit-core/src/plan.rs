@@ -194,20 +194,27 @@ fn estimate_tps_with_gpu(
     // ~34 tok/s against fit.rs's ~160. Delegating keeps the MoE decomposition,
     // the VRAM cache-pressure penalty, and the run-mode factors in one place.
     //
-    // `runtime` only selects fixed-constant K values inside `estimate_tps`; on
-    // the bandwidth path it is unused, so LlamaCpp is a safe stand-in for a
-    // subcommand that has no runtime concept of its own.
+    // `plan` has no runtime concept of its own, so derive the stand-in from
+    // the quant label: `estimate_tps` applies llama.cpp layer-split latency on
+    // multi-GPU single-machine runs only when `runtime == LlamaCpp`.
+    // `is_gguf_quant_label` does not match `F16`, so include it explicitly.
+    let is_llama_cpp_quant = is_gguf_quant_label(quant) || quant.eq_ignore_ascii_case("F16");
     if path != PlanRunPath::CpuOnly
         && let Some(specs) = system
         && (crate::fit::resolve_gpu_bandwidth(specs, config).is_some()
             || crate::fit::unified_ram_bandwidth_gbps(specs, config).is_some())
     {
+        let runtime = if is_llama_cpp_quant {
+            InferenceRuntime::LlamaCpp
+        } else {
+            InferenceRuntime::Vllm
+        };
         return crate::fit::estimate_tps(
             model,
             quant,
             specs,
             speed_run_mode(path, model),
-            InferenceRuntime::LlamaCpp,
+            runtime,
             config,
         );
     }
@@ -249,7 +256,8 @@ fn estimate_tps_with_gpu(
     base *= config.run_mode_factors.for_run_mode(path.run_mode());
 
     let mut tps = base.max(0.1);
-    if path == PlanRunPath::Gpu
+    if is_llama_cpp_quant
+        && path == PlanRunPath::Gpu
         && let Some(specs) = system
         && !specs.cluster_mode
         && specs.gpu_count > 1
@@ -1819,6 +1827,79 @@ mod tests {
         );
         assert!(cores.is_some());
         assert!(cores.unwrap() >= 1);
+    }
+
+    #[test]
+    fn multi_gpu_layer_split_latency_applies_only_to_gguf_and_f16_quants() {
+        let model = test_model();
+        let config = cfg();
+
+        let known_one = test_specs_known_gpu();
+        let mut known_two = known_one.clone();
+        known_two.gpu_count = 2;
+        known_two.total_gpu_vram_gb = known_one.gpu_vram_gb.map(|v| v * 2.0);
+
+        let mut unknown_one = known_one.clone();
+        unknown_one.gpu_name = Some("Synthetic Unlisted GPU".to_string());
+        unknown_one.gpus = Vec::new();
+        let mut unknown_two = unknown_one.clone();
+        unknown_two.gpu_count = 2;
+        unknown_two.total_gpu_vram_gb = unknown_one.gpu_vram_gb.map(|v| v * 2.0);
+
+        for (label, one, two) in [
+            ("known_bandwidth", &known_one, &known_two),
+            ("fallback_constant", &unknown_one, &unknown_two),
+        ] {
+            for quant in ["Q8_0", "F16"] {
+                let tps_1 = estimate_tps_with_gpu(
+                    &model,
+                    quant,
+                    GpuBackend::Cuda,
+                    PlanRunPath::Gpu,
+                    8,
+                    Some(one),
+                    &config,
+                );
+                let tps_2 = estimate_tps_with_gpu(
+                    &model,
+                    quant,
+                    GpuBackend::Cuda,
+                    PlanRunPath::Gpu,
+                    8,
+                    Some(two),
+                    &config,
+                );
+                let expected = crate::fit::layer_split_decode_tps(tps_1, 2);
+                assert!(
+                    (tps_2 - expected).abs() < 1e-9,
+                    "{label} {quant}: got {tps_2}, expected {expected} (1-card {tps_1})"
+                );
+                assert!(tps_2 < tps_1, "{label} {quant}: expected slowdown");
+            }
+
+            let awq_1 = estimate_tps_with_gpu(
+                &model,
+                "AWQ-4bit",
+                GpuBackend::Cuda,
+                PlanRunPath::Gpu,
+                8,
+                Some(one),
+                &config,
+            );
+            let awq_2 = estimate_tps_with_gpu(
+                &model,
+                "AWQ-4bit",
+                GpuBackend::Cuda,
+                PlanRunPath::Gpu,
+                8,
+                Some(two),
+                &config,
+            );
+            assert_eq!(
+                awq_2, awq_1,
+                "{label} AWQ-4bit should not pay split latency"
+            );
+        }
     }
 
     /// Issue #1253: the target check must use the same estimate the path
