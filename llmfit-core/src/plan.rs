@@ -212,6 +212,18 @@ fn estimate_tps_with_gpu(
         );
     }
 
+    // Dense CPU-only follows system RAM bandwidth when it is known (issue
+    // #1554); `fit` owns the formula so both modules agree.
+    if path == PlanRunPath::CpuOnly && !model.is_moe {
+        let cpu_bw = match system {
+            Some(specs) => crate::fit::cpu_only_ram_bandwidth_gbps(specs, config),
+            None => crate::fit::host_ram_bandwidth_gbps(config),
+        };
+        if let Some(ram_bw) = cpu_bw {
+            return crate::fit::cpu_only_roofline_tps(params, quant, config, ram_bw);
+        }
+    }
+
     // Fallback: fixed-constant approach
     let k: f64 = match backend {
         GpuBackend::Metal => 160.0,
