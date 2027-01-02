@@ -407,6 +407,7 @@ const de = {
     basisMethod: {
       gpu_bandwidth_roofline: 'GPU-Bandbreiten-Roofline',
       backend_constant: 'Backend-Konstante',
+      cpu_ram_bandwidth_roofline: 'CPU-RAM-Bandbreiten-Roofline',
       cpu_constant: 'CPU-Konstante',
       unsupported: 'Nicht geschätzt'
     },

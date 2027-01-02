@@ -44,6 +44,8 @@ The scoring model, speed estimation, and the model database.
 
    The Apple Silicon entries describe llama.cpp and MLX on Metal. Under Asahi Linux the same GPU runs through Mesa's Vulkan driver, which is much slower on the larger chips, so there it gets the Vulkan constant below, or the chip's bandwidth estimate when that is lower.
 
+   A dense model that runs on the CPU alone uses the same formula with the system's RAM bandwidth, either configured (`ddr_bandwidth_gbps` or `LLMFIT_DDR_BANDWIDTH`) or measured once per run. The measurement briefly uses 64 MiB per thread, at most 512 MiB; set the value where memory is tight, for example in a small container. The efficiency factor is divided by 0.70 here (0.55 becomes 0.79), as for unrecognized unified-memory GPUs, because a measured bandwidth is already below the memory's rated peak. A configured value should therefore be a bandwidth the system reaches in practice; a rated peak gives an estimate that is too high. On unified memory the RAM figure is capped at 0.70 of the known GPU bandwidth, so that the CPU is not rated above a GPU estimated from that bandwidth. MoE and native ternary models, and systems whose RAM bandwidth is unknown, keep the CPU constants below.
+
    For unrecognized GPUs, llmfit falls back to per-backend speed constants:
 
    | Backend      | Speed constant |

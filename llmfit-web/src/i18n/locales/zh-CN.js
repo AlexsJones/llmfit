@@ -404,6 +404,7 @@ const zhCN = {
     basisMethod: {
       gpu_bandwidth_roofline: 'GPU 带宽上限模型',
       backend_constant: '后端常数',
+      cpu_ram_bandwidth_roofline: 'CPU 内存带宽上限模型',
       cpu_constant: 'CPU 常数',
       unsupported: '未估算'
     },
