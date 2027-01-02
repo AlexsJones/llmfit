@@ -1392,7 +1392,7 @@ fn normalize_llama_server_host(raw: &str) -> Option<String> {
         return None;
     }
 
-    if let Some((scheme, rest)) = host.split_once("://") {
+    let normalized = if let Some((scheme, rest)) = host.split_once("://") {
         let scheme_lower = scheme.to_ascii_lowercase();
         if scheme_lower != "http" && scheme_lower != "https" {
             return None;
@@ -1401,15 +1401,43 @@ fn normalize_llama_server_host(raw: &str) -> Option<String> {
         if rest.is_empty() || rest.starts_with(['/', ':']) {
             return None;
         }
-        return Some(format!("{scheme_lower}://{rest}"));
-    }
+        format!("{scheme_lower}://{rest}")
+    } else {
+        let host = host.trim_end_matches('/');
+        if host.is_empty() || host.starts_with(['/', ':']) {
+            return None;
+        }
+        format!("http://{host}")
+    };
 
-    let host = host.trim_end_matches('/');
-    if host.is_empty() || host.starts_with(['/', ':']) {
+    let uri = normalized.parse::<http::Uri>().ok()?;
+    let authority = uri.authority()?;
+    let authority_text = authority.as_str();
+    let uri_host = authority.host();
+    if uri_host.is_empty() || authority_text.contains('@') {
         return None;
     }
 
-    Some(format!("http://{host}"))
+    if let Some(ipv6) = uri_host.strip_prefix('[') {
+        let ipv6 = ipv6.strip_suffix(']')?;
+        ipv6.parse::<std::net::Ipv6Addr>().ok()?;
+    }
+
+    match authority_text.strip_prefix(uri_host)? {
+        "" => {}
+        suffix => {
+            let port_str = suffix.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let port = port_str.parse::<u16>().ok()?;
+            if port == 0 {
+                return None;
+            }
+        }
+    }
+
+    Some(normalized)
 }
 
 fn parse_llama_server_port(raw: &str) -> Option<u16> {
@@ -9577,6 +9605,10 @@ mod tests {
     #[test]
     fn normalize_llama_server_host_accepts_valid_urls_and_bare_hosts() {
         assert_eq!(
+            normalize_llama_server_host("http://127.0.0.1:8080"),
+            Some("http://127.0.0.1:8080".to_string())
+        );
+        assert_eq!(
             normalize_llama_server_host("http://192.168.1.50:8080"),
             Some("http://192.168.1.50:8080".to_string())
         );
@@ -9589,12 +9621,24 @@ mod tests {
             Some("http://GPU-BOX:8080".to_string())
         );
         assert_eq!(
+            normalize_llama_server_host("localhost:8080"),
+            Some("http://localhost:8080".to_string())
+        );
+        assert_eq!(
             normalize_llama_server_host("gpu-box:8080/"),
             Some("http://gpu-box:8080".to_string())
         );
         assert_eq!(
+            normalize_llama_server_host("http://[::1]:8080"),
+            Some("http://[::1]:8080".to_string())
+        );
+        assert_eq!(
             normalize_llama_server_host("[::1]:8080"),
             Some("http://[::1]:8080".to_string())
+        );
+        assert_eq!(
+            normalize_llama_server_host("http://[::1]"),
+            Some("http://[::1]".to_string())
         );
     }
 
@@ -9615,6 +9659,19 @@ mod tests {
             "http://:8080",
             "http://gpu-box:8080?x=1",
             "http://gpu-box:8080#frag",
+            "http://localhost:abc",
+            "http://localhost:65536",
+            "http://localhost:0",
+            "http://localhost:",
+            "localhost:abc",
+            "localhost:65536",
+            "localhost:",
+            "http://[::1",
+            "[::1",
+            "http://[::1]:",
+            "http://[::1]:65536",
+            "http://[not-ipv6]:8080",
+            "http://user@localhost:8080",
         ] {
             assert_eq!(
                 normalize_llama_server_host(raw),
@@ -9657,14 +9714,20 @@ mod tests {
         );
 
         // Blank or invalid LLAMA_SERVER_HOST falls back to LLAMA_SERVER_PORT.
-        assert_eq!(
-            llamacpp_server_url_from(Some("   "), Some("9090")),
-            "http://localhost:9090"
-        );
-        assert_eq!(
-            llamacpp_server_url_from(Some("ftp://gpu-box:9000"), Some("9090")),
-            "http://localhost:9090"
-        );
+        for bad_host in [
+            "   ",
+            "ftp://gpu-box:9000",
+            "http://localhost:abc",
+            "http://localhost:65536",
+            "http://localhost:",
+            "http://[::1",
+        ] {
+            assert_eq!(
+                llamacpp_server_url_from(Some(bad_host), Some("9090")),
+                "http://localhost:9090",
+                "bad host '{bad_host}' should fall back to LLAMA_SERVER_PORT"
+            );
+        }
         assert_eq!(
             llamacpp_server_url_from(Some("http://"), Some("not-a-port")),
             "http://localhost:8080"
