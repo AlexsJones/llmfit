@@ -24,8 +24,9 @@ pub struct InstalledIndex {
     pub lmstudio: HashSet<String>,
     pub lmstudio_count: usize,
     /// Models found in LM Studio's models directory. Kept apart from
-    /// `lmstudio` because the API ids there are matched by substring, while
-    /// these directory-derived names are matched by equality.
+    /// `lmstudio` because the API ids there may differ from the catalog name in
+    /// owner and format, while these directory-derived names are matched by
+    /// equality.
     pub lmstudio_disk: HashSet<String>,
     pub lmstudio_disk_count: usize,
     pub vllm: HashSet<String>,

@@ -2826,9 +2826,7 @@ fn lmstudio_models_dir() -> Option<PathBuf> {
 ///
 /// Layout is `<models>/<publisher>/<repo>/<file>.gguf`. These names are
 /// matched by equality (see [`is_model_installed_lmstudio_disk`]) rather than
-/// the substring rule used for API ids, so only canonical forms go in:
-/// feeding loose stems to a substring matcher makes `llama` match
-/// `meta-llama-3.1-8b-instruct`.
+/// the looser rule used for API ids, so only canonical forms go in.
 ///
 /// Returns `(names, model_count)`. `mmproj-*` files are vision projectors
 /// shipped beside a model rather than models of their own, so they are not
@@ -2889,10 +2887,11 @@ fn scan_lmstudio_models_dir_at(root: Option<&Path>) -> (HashSet<String>, usize) 
 /// Candidate ids for the equality-matched disk path.
 ///
 /// Deliberately not [`hf_name_to_lmstudio_candidates`], which also offers a
-/// form with `-instruct`, `-chat`, `-hf` and `-it` removed. Widening the net
-/// that way is reasonable for a substring search, but under equality it
-/// collides: it reduces the distinct `gemma-4-12b-it` entry to `gemma-4-12b`,
-/// so an installed base model would mark the IT variant installed too.
+/// form with `-instruct`, `-chat`, `-hf` and `-it` removed. API ids need it,
+/// because LM Studio serves `gemma-3-12b-it` as `google/gemma-3-12b`. Directory
+/// names keep the suffix, so here it would only reduce the distinct
+/// `gemma-4-12b-it` entry to `gemma-4-12b`, and an installed base model would
+/// mark the IT variant installed too.
 fn hf_name_to_lmstudio_disk_candidates(hf_name: &str) -> Vec<String> {
     let full = hf_name.to_lowercase();
     let repo = hf_name
@@ -2909,9 +2908,8 @@ fn hf_name_to_lmstudio_disk_candidates(hf_name: &str) -> Vec<String> {
 
 /// Is this catalog model present in LM Studio's models directory?
 ///
-/// Deliberately equality rather than the substring test used for API ids:
-/// these names come from directory and file names, which are numerous enough
-/// that a substring rule starts matching unrelated catalog entries.
+/// Plain equality, unlike the rule for API ids (see `served_id_matches`): the
+/// directory scan already stores the forms without quant and `-gguf` suffixes.
 pub fn is_model_installed_lmstudio_disk(hf_name: &str, on_disk: &HashSet<String>) -> bool {
     hf_name_to_lmstudio_disk_candidates(hf_name)
         .iter()
@@ -3462,6 +3460,95 @@ impl ModelProvider for LmStudioProvider {
 }
 
 // ---------------------------------------------------------------------------
+// Served-id matching, shared by LM Studio, vLLM and RamaLama
+// ---------------------------------------------------------------------------
+
+/// Does the id a server reports name one of these catalog candidates?
+///
+/// The whole model name has to agree. A substring test made an installed
+/// `deepseek-r1-0528-qwen3-8b` mark the 684B `DeepSeek-R1` and `Qwen3-8B`
+/// installed too. What may differ is how the same model is published: the
+/// owner or transport in front, and trailing format markers such as `-gguf`,
+/// `@q4_k_m`, `-mlx-4bit`, `-awq` or `:latest`.
+///
+/// A size tag is part of the name, so `deepseek-r1:8b` is not `deepseek-r1`.
+fn served_id_matches(id: &str, candidates: &[String]) -> bool {
+    let id = id.trim_end_matches('/');
+    let name = id.rsplit('/').next().unwrap_or(id);
+    // LM Studio numbers further instances of a loaded model: `qwen3-8b:2`.
+    let name = match name.rsplit_once(':') {
+        Some((base, instance)) if instance.parse::<u32>().is_ok() => base,
+        _ => name,
+    };
+    // LM Studio puts `text-embedding-` in front of embedding models, and
+    // Llama 3 repos exist both with and without Meta's name.
+    let bare = ["text-embedding-", "meta-"]
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .unwrap_or(name);
+
+    candidates.iter().any(|candidate| {
+        if candidate == id {
+            return true;
+        }
+        let candidate = candidate.strip_suffix("-hf").unwrap_or(candidate);
+        // bartowski names repos `Qwen_Qwen3-8B-GGUF`.
+        let after_owner = candidate.split_once('/').and_then(|(owner, repo)| {
+            name.strip_prefix(owner)?
+                .strip_prefix('_')?
+                .strip_prefix(repo)
+        });
+        [
+            name.strip_prefix(candidate),
+            bare.strip_prefix(candidate),
+            after_owner,
+        ]
+        .into_iter()
+        .flatten()
+        .any(is_format_suffix)
+    })
+}
+
+/// True when what follows a model name only says how it is packaged:
+/// nothing, `-gguf`, `-mlx@4bit`, `:q4_k_m`.
+fn is_format_suffix(suffix: &str) -> bool {
+    const SEPARATORS: [char; 4] = ['-', '.', '@', ':'];
+    match suffix.strip_prefix(SEPARATORS) {
+        Some(tokens) => tokens.split(SEPARATORS).all(is_format_token),
+        None => suffix.is_empty(),
+    }
+}
+
+/// True for a name token that says how a model is packaged or quantized
+/// rather than which model it is.
+fn is_format_token(token: &str) -> bool {
+    let suffixed = format!("x-{token}");
+    matches!(
+        token,
+        "latest"
+            | "gguf"
+            | "hf"
+            | "i1"
+            | "ud"
+            | "q4"
+            | "q8"
+            | "dwq"
+            | "optiq"
+            | "bnb"
+            | "unsloth"
+            | "dynamic"
+            | "quantized"
+    ) || crate::family::is_precision_token(token)
+        || [
+            strip_gguf_quant_suffix(&suffixed),
+            strip_mlx_quant_suffix(&suffixed),
+        ]
+        .iter()
+        .flatten()
+        .any(|base| base == "x")
+}
+
+// ---------------------------------------------------------------------------
 // LM Studio name-matching helpers
 // ---------------------------------------------------------------------------
 
@@ -3492,11 +3579,9 @@ pub fn hf_name_to_lmstudio_candidates(hf_name: &str) -> Vec<String> {
 /// Check if any LM Studio candidates for an HF model appear in the installed set.
 pub fn is_model_installed_lmstudio(hf_name: &str, installed: &HashSet<String>) -> bool {
     let candidates = hf_name_to_lmstudio_candidates(hf_name);
-    candidates.iter().any(|candidate| {
-        installed
-            .iter()
-            .any(|installed_name| installed_name.contains(candidate))
-    })
+    installed
+        .iter()
+        .any(|id| served_id_matches(id, &candidates))
 }
 
 /// Returns `true` when we can reasonably expect LM Studio to download this
@@ -3839,11 +3924,9 @@ pub fn hf_name_to_vllm_candidates(hf_name: &str) -> Vec<String> {
 /// Check if any vLLM candidates for an HF model appear in the installed set.
 pub fn is_model_installed_vllm(hf_name: &str, installed: &HashSet<String>) -> bool {
     let candidates = hf_name_to_vllm_candidates(hf_name);
-    candidates.iter().any(|candidate| {
-        installed
-            .iter()
-            .any(|installed_name| installed_name.contains(candidate))
-    })
+    installed
+        .iter()
+        .any(|id| served_id_matches(id, &candidates))
 }
 
 /// vLLM can serve any HuggingFace model, so we always return true.
@@ -4058,8 +4141,8 @@ struct RamaLamaStoreModel {
 /// Insert a RamaLama model identifier into the installed set: the full
 /// lowercased identifier plus its trailing path component, so both
 /// "huggingface://meta-llama/llama-3.1-8b-instruct" and "llama-3.1-8b-instruct"
-/// match. Matching against these is substring-based (see
-/// `is_model_installed_ramalama`).
+/// match. Transport, tag and quant suffixes are handled when matching (see
+/// `served_id_matches`).
 fn insert_ramalama_name(set: &mut HashSet<String>, raw: &str) {
     let lower = raw.to_lowercase();
     if let Some(name) = lower.split('/').next_back()
@@ -4185,11 +4268,9 @@ pub fn hf_name_to_ramalama_candidates(hf_name: &str) -> Vec<String> {
 /// Check if any RamaLama candidates for an HF model appear in the installed set.
 pub fn is_model_installed_ramalama(hf_name: &str, installed: &HashSet<String>) -> bool {
     let candidates = hf_name_to_ramalama_candidates(hf_name);
-    candidates.iter().any(|candidate| {
-        installed
-            .iter()
-            .any(|installed_name| installed_name.contains(candidate))
-    })
+    installed
+        .iter()
+        .any(|id| served_id_matches(id, &candidates))
 }
 
 /// RamaLama can serve any HuggingFace model, so we always return true.
@@ -9232,6 +9313,106 @@ mod tests {
         ));
     }
 
+    /// The three matchers that compare ids reported by a server.
+    const SERVED_ID_MATCHERS: [(&str, fn(&str, &HashSet<String>) -> bool); 3] = [
+        ("LM Studio", is_model_installed_lmstudio),
+        ("vLLM", is_model_installed_vllm),
+        ("RamaLama", is_model_installed_ramalama),
+    ];
+
+    #[test]
+    fn test_served_id_does_not_mark_other_models_installed() {
+        for (id, hf_name) in [
+            (
+                "deepseek/deepseek-r1-0528-qwen3-8b",
+                "deepseek-ai/DeepSeek-R1",
+            ),
+            (
+                "deepseek/deepseek-r1-0528-qwen3-8b",
+                "deepseek-ai/DeepSeek-R1-0528",
+            ),
+            ("deepseek/deepseek-r1-0528-qwen3-8b", "Qwen/Qwen3-8B"),
+            // Short catalog names are part of almost anything.
+            ("qwen/qwen3-8b", "grafon-g2p/en"),
+            ("openai/gpt-oss-20b", "Yodha123/gpt"),
+            // A fine-tune is another model, whatever its weight format.
+            ("lab/qwen3-8b-abliterated-fp8", "Qwen/Qwen3-8B"),
+            (
+                "meta-llama/llama-3.1-8b-instruct",
+                "meta-llama/Llama-3.1-8B",
+            ),
+            // A size tag says which model of the family it is.
+            ("ollama://library/deepseek-r1:8b", "deepseek-ai/DeepSeek-R1"),
+            (
+                "ollama://library/deepseek-r1:8b-llama-distill-q4_k_m",
+                "deepseek-ai/DeepSeek-R1",
+            ),
+            (
+                "ollama://library/deepseek-r1:8b-fp16",
+                "deepseek-ai/DeepSeek-R1",
+            ),
+        ] {
+            let installed = HashSet::from([id.to_string()]);
+            for (provider, is_installed) in SERVED_ID_MATCHERS {
+                assert!(
+                    !is_installed(hf_name, &installed),
+                    "{provider}: {id} is not {hf_name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_served_id_matches_repackaged_model() {
+        for (id, hf_name) in [
+            (
+                "deepseek/deepseek-r1-0528-qwen3-8b",
+                "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
+            ),
+            ("qwen3-8b@q4_k_m", "Qwen/Qwen3-8B"),
+            ("qwen/qwen3-8b:2", "Qwen/Qwen3-8B"),
+            ("lmstudio-community/qwen3-8b-mlx-4bit", "Qwen/Qwen3-8B"),
+            (
+                "text-embedding-nomic-embed-text-v1.5",
+                "nomic-ai/nomic-embed-text-v1.5",
+            ),
+            // LM Studio drops `-it` from the ids of its own catalog.
+            ("google/gemma-3-12b", "google/gemma-3-12b-it"),
+            ("qwen3-8b-mlx@6bit", "Qwen/Qwen3-8B"),
+            ("qwen/qwen3-8b-awq", "Qwen/Qwen3-8B"),
+            ("redhatai/qwen3-8b-fp8-dynamic", "Qwen/Qwen3-8B"),
+            ("redhatai/qwen3-8b-quantized.w4a16", "Qwen/Qwen3-8B"),
+            ("unsloth/qwen3-8b-unsloth-bnb-4bit", "Qwen/Qwen3-8B"),
+            ("/models/qwen3-8b/", "Qwen/Qwen3-8B"),
+            (
+                "meta-llama-3.1-8b-instruct",
+                "meta-llama/Llama-3.1-8B-Instruct",
+            ),
+            ("hf://bartowski/qwen_qwen3-8b-gguf", "Qwen/Qwen3-8B"),
+            (
+                "hf://thebloke/llama-2-7b-chat-gguf",
+                "meta-llama/Llama-2-7b-chat-hf",
+            ),
+            ("hf://unsloth/qwen3-8b-gguf:q4_k_m", "Qwen/Qwen3-8B"),
+            (
+                "huggingface://mradermacher/qwen3-8b-i1-gguf/qwen3-8b.i1-q4_k_m.gguf",
+                "Qwen/Qwen3-8B",
+            ),
+            (
+                "ollama://library/deepseek-r1:latest",
+                "deepseek-ai/DeepSeek-R1",
+            ),
+        ] {
+            let installed = HashSet::from([id.to_string()]);
+            for (provider, is_installed) in SERVED_ID_MATCHERS {
+                assert!(
+                    is_installed(hf_name, &installed),
+                    "{provider}: {id} is {hf_name}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_has_ramalama_mapping() {
         assert!(has_ramalama_mapping("meta-llama/Llama-3.1-8B-Instruct"));
@@ -9258,7 +9439,7 @@ mod tests {
         // Full transport-qualified names, lowercased.
         assert!(set.contains("ollama://granite-code:8b"));
         assert!(set.contains("huggingface://meta-llama/llama-3.1-8b-instruct"));
-        // Trailing path components, for substring matching.
+        // Trailing path components.
         assert!(set.contains("granite-code:8b"));
         assert!(set.contains("llama-3.1-8b-instruct"));
         // Shortname included when present.

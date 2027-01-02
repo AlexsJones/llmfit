@@ -568,7 +568,7 @@ pub fn select_family_on(
 /// True for a name token that states a precision or packing (`fp8`,
 /// `nvfp4`, `bf16`, `w4a16`, `awq`), which describes the same model and so
 /// never marks a sibling.
-fn is_precision_token(token: &str) -> bool {
+pub(crate) fn is_precision_token(token: &str) -> bool {
     let (precision, _, _) = served_precision(token, "", false);
     precision != ServedPrecision::Unstated
 }
