@@ -1801,7 +1801,7 @@ impl LlamaCppProvider {
                 ));
             }
 
-            let url = format!("https://huggingface.co/{}/resolve/main/{}", repo_id, path);
+            let url = hf_gguf_resolve_url(repo_id, path);
             jobs.push((url, dest_path));
         }
 
@@ -3519,12 +3519,19 @@ pub fn has_lmstudio_mapping(hf_name: &str) -> bool {
     first_existing_gguf_repo(hf_name).is_some()
 }
 
-/// Build a HuggingFace resolve URL for a specific GGUF file.
-fn lmstudio_gguf_resolve_url(repo_id: &str, filename: &str) -> String {
+/// Build a HuggingFace resolve URL for a specific GGUF path, percent-encoding
+/// path segments while preserving `/` separators.
+fn hf_gguf_resolve_url(repo_id: &str, path: &str) -> String {
     format!(
         "https://huggingface.co/{}/resolve/main/{}",
-        repo_id, filename
+        repo_id,
+        crate::gguf_header::encode_path(path)
     )
+}
+
+/// Build a HuggingFace resolve URL for a specific GGUF file.
+fn lmstudio_gguf_resolve_url(repo_id: &str, filename: &str) -> String {
+    hf_gguf_resolve_url(repo_id, filename)
 }
 
 fn lmstudio_memory_info() -> sysinfo::System {
@@ -5894,6 +5901,18 @@ mod tests {
         assert_eq!(
             url,
             "https://huggingface.co/lmstudio-community/DeepSeek-Coder-V2-Lite-Instruct-GGUF/resolve/main/DeepSeek-Coder-V2-Lite-Instruct-Q6_K.gguf"
+        );
+    }
+
+    #[test]
+    fn test_hf_gguf_resolve_url_encodes_path_segments() {
+        let path = "Q4_K_M/Model v1+chat #1?v=2 100%.gguf";
+        let expected = "https://huggingface.co/org/repo/resolve/main/Q4_K_M/Model%20v1%2Bchat%20%231%3Fv%3D2%20100%25.gguf";
+        assert_eq!(hf_gguf_resolve_url("org/repo", path), expected);
+        assert_eq!(lmstudio_gguf_resolve_url("org/repo", path), expected);
+        assert_eq!(
+            lmstudio_repo_url_from_gguf_url(expected),
+            "https://huggingface.co/org/repo"
         );
     }
 
