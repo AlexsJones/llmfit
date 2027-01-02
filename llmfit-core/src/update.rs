@@ -458,6 +458,7 @@ fn infer_languages(hf: &HfApiModel) -> Vec<String> {
 
 fn infer_context_length(model_id: &str, params_raw: Option<u64>) -> u32 {
     let low = model_id.to_lowercase();
+    let tokens: Vec<&str> = low.split(['-', '/', '_', ' ', ':']).collect();
     for (kw, ctx) in &[
         ("1m", 1_048_576u32),
         ("128k", 131_072),
@@ -466,7 +467,7 @@ fn infer_context_length(model_id: &str, params_raw: Option<u64>) -> u32 {
         ("16k", 16_384),
         ("8k", 8_192),
     ] {
-        if low.contains(kw) {
+        if tokens.contains(kw) {
             return *ctx;
         }
     }
@@ -1497,6 +1498,32 @@ mod tests {
     fn test_infer_context_length_keywords() {
         assert_eq!(infer_context_length("model-128k", None), 131_072);
         assert_eq!(infer_context_length("model-32k", None), 32_768);
+    }
+
+    #[test]
+    fn test_infer_context_length_requires_token_boundaries() {
+        // Explicit delimited context tokens still match
+        assert_eq!(
+            infer_context_length("Qwen/Qwen2.5-7B-Instruct-1M", None),
+            1_048_576
+        );
+        assert_eq!(infer_context_length("org/model_128k_chat", None), 131_072);
+        assert_eq!(infer_context_length("org/model-8k", None), 8_192);
+
+        // Parameter-count suffixes ending in 1M must not match "1m"
+        assert_eq!(
+            infer_context_length("org/MiniLM-21M", Some(21_000_000)),
+            4_096
+        );
+        assert_eq!(
+            infer_context_length("org/Tiny-1.1M", Some(1_100_000)),
+            4_096
+        );
+
+        // Sample-rate and non-context numeric suffixes must not match "8k" / "16k"
+        assert_eq!(infer_context_length("org/tts-48khz", None), 4_096);
+        assert_eq!(infer_context_length("org/tts-16khz", None), 4_096);
+        assert_eq!(infer_context_length("org/model-28k", None), 4_096);
     }
 
     #[test]
