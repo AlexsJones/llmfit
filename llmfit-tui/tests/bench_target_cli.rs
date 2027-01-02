@@ -78,6 +78,59 @@ fn a_named_model_still_reaches_the_provider() {
 }
 
 #[test]
+fn an_unknown_provider_is_refused_instead_of_auto_detected() {
+    for extra in [
+        &["--json"][..],
+        &["--quality"][..],
+        &["--tool-calls"][..],
+        &["--json", "--all"][..],
+        &["--quality", "--all"][..],
+    ] {
+        let args: Vec<&str> = extra
+            .iter()
+            .copied()
+            .chain(["--provider", "bogus", "--url", DEAD, "some-model"])
+            .collect();
+        let stderr = bench_fails(&args);
+        assert!(
+            stderr.contains(
+                "Error: Unknown --provider 'bogus'. Valid options: auto, ollama, vllm, ferrum, lmstudio, mlx, llamacpp, openai_compat"
+            ),
+            "{extra:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn provider_aliases_still_reach_their_provider() {
+    for (provider, message) in [
+        (
+            "lm-studio",
+            "Error: Endpoint at http://127.0.0.1:9 did not identify as LM Studio",
+        ),
+        (
+            "LM-Studio",
+            "Error: Endpoint at http://127.0.0.1:9 did not identify as LM Studio",
+        ),
+        (
+            "llama.cpp",
+            "Error: could not detect model from llama-server at http://127.0.0.1:9",
+        ),
+        (
+            "llama-server",
+            "Error: could not detect model from llama-server at http://127.0.0.1:9",
+        ),
+        (
+            "openai-compat",
+            "Error: --provider openai_compat needs --engine-name and --engine-version",
+        ),
+    ] {
+        let stderr = bench_fails(&["--json", "--provider", provider, "--url", DEAD]);
+        assert!(stderr.contains(message), "{provider}: {stderr}");
+    }
+}
+
+#[test]
 fn the_quality_bench_and_the_probe_ask_for_a_model() {
     for flag in ["--quality", "--tool-calls"] {
         let stderr = bench_fails(&[flag, "--provider", "ollama"]);
