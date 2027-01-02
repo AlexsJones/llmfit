@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "submittedAtUnix": 1798897676,
+  "tool": {
+    "name": "llmfit",
+    "version": "1.1.28"
+  },
+  "hardware": {
+    "hwClass": "DISCRETE_GPU",
+    "hardwareName": "NVIDIA GeForce RTX 5070 Ti",
+    "memTierGb": 16,
+    "vramGb": 15.92,
+    "gpuCount": 1,
+    "unifiedMemory": false,
+    "cpu": "AMD Ryzen 9 9900X 12-Core Processor",
+    "cpuCores": 24,
+    "ramGb": 89.18,
+    "os": "linux",
+    "pcieLinks": [
+      {
+        "index": 0,
+        "generation": 5,
+        "width": 8,
+        "max_generation": 5,
+        "max_width": 16
+      }
+    ]
+  },
+  "results": [
+    {
+      "model": "qwen3.8-flash-next-nvfp4-mtp",
+      "provider": "openai_compat",
+      "engine": {
+        "name": "capy-flash",
+        "version": "0.22.2",
+        "repository": "https://github.com/ValerioDolci/capy-flash"
+      },
+      "numRuns": 3,
+      "avgTps": 78.71,
+      "minTps": 76.97,
+      "maxTps": 79.89,
+      "avgTtftMs": null,
+      "avgTotalMs": 1657.44,
+      "avgOutputTokens": 131.0
+    }
+  ]
+}
