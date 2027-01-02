@@ -68,12 +68,30 @@
         }
       ]
     },
+    "artifactSizes": {
+      "type": "object",
+      "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }
+    },
     "ggufSource": {
       "type": "object",
       "properties": {
+        "weight_sizes_bytes": {
+          "$ref": "#/$defs/artifactSizes",
+          "description": "Complete weight bytes by uppercase quantization. Unknown or ambiguous sizes are omitted."
+        },
+        "mmproj_sizes_bytes": {
+          "$ref": "#/$defs/artifactSizes",
+          "description": "Complete projector bytes by repository path, using the first shard for split projectors."
+        },
         "has_mmproj": {
           "type": "boolean",
           "description": "Whether this repo lists a vision projector GGUF. Omitted when unknown."
+        },
+        "quantizations": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true,
+          "description": "Available GGUF weight quantizations, excluding projectors. Omitted when unknown."
         },
         "repo": {
           "type": "string",
