@@ -1,0 +1,42 @@
+{
+  "hardware": {
+    "cpu": "AMD Ryzen 9 3950X 16-Core Processor",
+    "cpuCores": 32,
+    "gpuCount": 1,
+    "hardwareName": "NVIDIA GeForce RTX 3060 Ti",
+    "hwClass": "DISCRETE_GPU",
+    "memTierGb": 8,
+    "os": "windows",
+    "pcieLinks": [
+      {
+        "generation": 4,
+        "index": 0,
+        "max_generation": 4,
+        "max_width": 16,
+        "width": 16
+      }
+    ],
+    "ramGb": 95.91,
+    "unifiedMemory": false,
+    "vramGb": 8.0
+  },
+  "results": [
+    {
+      "avgOutputTokens": 300.0,
+      "avgTotalMs": 12030.37,
+      "avgTps": 60.57,
+      "avgTtftMs": 7057.51,
+      "maxTps": 61.2,
+      "minTps": 59.4,
+      "model": "qwen3.5:9b",
+      "numRuns": 3,
+      "provider": "ollama"
+    }
+  ],
+  "schemaVersion": 1,
+  "submittedAtUnix": 1798901456,
+  "tool": {
+    "name": "llmfit",
+    "version": "1.1.28"
+  }
+}
