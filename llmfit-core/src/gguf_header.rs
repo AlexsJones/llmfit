@@ -306,7 +306,7 @@ fn split_part(name: &str) -> Option<u32> {
 }
 
 /// Percent-encode a repo path for a URL, keeping the `/` separators.
-fn encode_path(path: &str) -> String {
+pub(crate) fn encode_path(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for b in path.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
