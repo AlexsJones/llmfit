@@ -7180,6 +7180,7 @@ mod tests {
             repo: "example/Qwen3-8B-GGUF".to_string(),
             provider: "example".to_string(),
             has_mmproj: None,
+            quantizations: None,
         }];
         assert!(!sourced.is_prequantized());
 
