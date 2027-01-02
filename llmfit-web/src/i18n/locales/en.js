@@ -404,6 +404,7 @@ const en = {
     basisMethod: {
       gpu_bandwidth_roofline: 'GPU bandwidth roofline',
       backend_constant: 'Backend constant',
+      cpu_ram_bandwidth_roofline: 'CPU RAM bandwidth roofline',
       cpu_constant: 'CPU constant',
       unsupported: 'Not estimated'
     },

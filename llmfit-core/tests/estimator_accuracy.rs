@@ -1,24 +1,26 @@
 //! Replay the embedded benchmark data through the fit estimator and gate the
 //! median error against reality, per chip class (issue #972).
 //!
-//! The replay covers both embedded measurement sources:
+//! The replay covers both embedded measurement sources and a small pinned set:
 //!
 //! - the localmaxxing leaderboard cache (`data/benchmark_cache.json`, read
-//!   through [`llmfit_core::benchmarks`]), and
-//! - the community submissions aggregated from `data/community/`.
+//!   through [`llmfit_core::benchmarks`]),
+//! - the community submissions aggregated from `data/community/`, and
+//! - the CPU-only rows in [`CPU_ONLY_MACHINES`] (issue #1554).
 //!
-//! Both replay through the same estimator the `fit` and `plan` commands use
-//! (`plan::estimate_model_plan_with_config` delegates to the fit estimator
-//! whenever the GPU bandwidth is known), with the same comparability filters
+//! The embedded sources replay through the same estimator the `fit` and `plan`
+//! commands use (`plan::estimate_model_plan_with_config` delegates to the fit
+//! estimator whenever the GPU bandwidth is known), with the same comparability filters
 //! as the in-crate calibration replay: single-request generation only, no
 //! speculative decoding or MTP, models present in the catalog, and only
 //! configurations that fit the GPU path. Community submissions record no
 //! engine flags, so the batch and draft-acceleration filters apply to
-//! leaderboard rows only.
+//! leaderboard rows only. CPU-only rows of both sources are skipped: they do
+//! not record the RAM bandwidth that the CPU-only estimate needs.
 //!
 //! The gate is the median relative error `|estimate/measured - 1|` per chip
-//! class (`UNIFIED`, `DISCRETE_GPU`). The overall median used by the older
-//! replay is deliberately loose; a class-level median catches a systematic
+//! class (`UNIFIED`, `DISCRETE_GPU`, and one class per CPU-only machine). The
+//! overall median used by the older replay is deliberately loose; a class-level median catches a systematic
 //! bias that hides inside a fine overall figure. Classes whose median already
 //! exceeded [`MAX_MEDIAN_ERROR`] when this gate landed are recorded in
 //! [`EXCEPTIONS`] with a ceiling just above their measured baseline; remove an
@@ -34,6 +36,9 @@
 //! 2026-08-31): 665 rows total, 397 leaderboard + 268 community.
 //!   UNIFIED:      n=184, median error 0.206 (median ratio 0.84)
 //!   DISCRETE_GPU: n=481, median error 0.301 (median ratio 0.96, excepted)
+//! CPU-only rows, added 2027-01-02:
+//!   CPU_ONLY_PI_5:      n=7, median error 0.359 (median ratio 0.64, excepted)
+//!   CPU_ONLY_I7_12700H: n=7, median error 0.133 (median ratio 1.00)
 //!
 //! The replay is hermetic: synthetic `SystemSpecs`, embedded data only, and a
 //! pinned `CalcConfig` (no environment or measurement inputs).
@@ -62,12 +67,21 @@ const MAX_MEDIAN_ERROR: f64 = 0.25;
 ///
 /// `DISCRETE_GPU` measured a 0.301 median error on 2026-09-18 (481 rows:
 /// 362 leaderboard, 119 community), hence the 0.35 ceiling.
-const EXCEPTIONS: &[(&str, f64)] = &[("DISCRETE_GPU", 0.35)];
+///
+/// `CPU_ONLY_PI_5` measured 0.359 on 2027-01-02, hence the 0.40 ceiling. The
+/// estimates are too low: the RAM probe measures copy bandwidth, and a
+/// separate read-only test on this board gave about twice as much (14 GB/s).
+const EXCEPTIONS: &[(&str, f64)] = &[("DISCRETE_GPU", 0.35), ("CPU_ONLY_PI_5", 0.40)];
 
 /// Landing-time replayed rows per gated class. Each class must keep at least
 /// [`MIN_COVERAGE`] of its landing sample so a silent shrinkage (say, most
 /// rows suddenly failing the memory fit) cannot pass.
-const LANDING_COUNTS: &[(&str, usize)] = &[("UNIFIED", 184), ("DISCRETE_GPU", 481)];
+const LANDING_COUNTS: &[(&str, usize)] = &[
+    ("UNIFIED", 184),
+    ("DISCRETE_GPU", 481),
+    ("CPU_ONLY_PI_5", 7),
+    ("CPU_ONLY_I7_12700H", 7),
+];
 
 /// Fraction of the landing sample a class must retain.
 const MIN_COVERAGE: f64 = 0.6;
@@ -80,6 +94,70 @@ const MIN_TOTAL_ROWS: usize = 400;
 /// the gate would mostly be measuring label translation; revisit the fallback
 /// policy before loosening.
 const MAX_QUANT_FALLBACK_SHARE: f64 = 0.60;
+
+/// One machine measured with llama.cpp on the CPU alone.
+struct CpuOnlyMachine {
+    class: &'static str,
+    cpu_name: &'static str,
+    backend: GpuBackend,
+    cores: usize,
+    total_ram_gb: f64,
+    /// Median of ten `llmfit system` readings, which print whole GB/s.
+    ram_bandwidth_gbps: f64,
+    /// (catalog model, quantization, measured tok/s).
+    rows: &'static [(&'static str, &'static str, f64)],
+}
+
+/// CPU-only measurements from issue #1554. Each speed is the `llama-bench`
+/// generation speed (128 tokens, 3 repetitions) at the fastest thread count
+/// tried; on the Pi, the four quantizations of Qwen2.5-0.5B other than Q4_K_M
+/// were run with 4 threads only. The speeds are in
+/// <https://github.com/manunicholasjacob/llama-roofline/tree/main/examples>.
+/// They were measured in July and August 2026 and the RAM bandwidth on
+/// 2026-12-31.
+///
+/// Every machine is its own class because the old fixed constant missed in
+/// opposite directions on these two.
+const CPU_ONLY_MACHINES: &[CpuOnlyMachine] = &[
+    // Readings ranged from 6 to 8 GB/s.
+    CpuOnlyMachine {
+        class: "CPU_ONLY_PI_5",
+        cpu_name: "Cortex-A76",
+        backend: GpuBackend::CpuArm,
+        cores: 4,
+        total_ram_gb: 1.96,
+        ram_bandwidth_gbps: 7.0,
+        rows: &[
+            ("Qwen/Qwen2.5-0.5B-Instruct", "Q2_K", 31.13),
+            ("Qwen/Qwen2.5-0.5B-Instruct", "Q3_K_M", 29.12),
+            ("Qwen/Qwen2.5-0.5B-Instruct", "Q4_K_M", 28.05),
+            ("Qwen/Qwen2.5-0.5B-Instruct", "Q5_K_M", 25.54),
+            ("Qwen/Qwen2.5-0.5B-Instruct", "Q8_0", 19.09),
+            ("meta-llama/Llama-3.2-1B-Instruct", "Q4_K_M", 14.41),
+            ("Qwen/Qwen2.5-1.5B-Instruct", "Q4_K_M", 12.20),
+        ],
+    },
+    // Readings ranged from 39 to 47 GB/s. They were taken under WSL with other
+    // work running; the speeds were measured on Windows. The median hides one
+    // large miss: Qwen2.5-0.5B Q2_K is estimated 71% too high.
+    CpuOnlyMachine {
+        class: "CPU_ONLY_I7_12700H",
+        cpu_name: "12th Gen Intel(R) Core(TM) i7-12700H",
+        backend: GpuBackend::CpuX86,
+        cores: 20,
+        total_ram_gb: 31.68,
+        ram_bandwidth_gbps: 45.0,
+        rows: &[
+            ("Qwen/Qwen2.5-0.5B-Instruct", "Q2_K", 113.30),
+            ("Qwen/Qwen2.5-0.5B-Instruct", "Q4_K_M", 89.33),
+            ("Qwen/Qwen2.5-0.5B-Instruct", "Q8_0", 78.58),
+            ("meta-llama/Llama-3.2-1B-Instruct", "Q4_K_M", 48.24),
+            ("Qwen/Qwen2.5-1.5B-Instruct", "Q4_K_M", 39.30),
+            ("Qwen/Qwen2.5-3B-Instruct", "Q4_K_M", 20.95),
+            ("Qwen/Qwen2.5-7B-Instruct", "Q4_K_M", 11.16),
+        ],
+    },
+];
 
 /// One replayed measurement: the estimate/measured ratio and its provenance.
 struct Sample {
@@ -212,6 +290,28 @@ fn specs_for_community_hardware(hw: &Value) -> Option<SystemSpecs> {
     })
 }
 
+/// Synthetic specs for a CPU-only machine.
+fn specs_for_cpu_only_machine(machine: &CpuOnlyMachine) -> SystemSpecs {
+    SystemSpecs {
+        total_ram_gb: machine.total_ram_gb,
+        available_ram_gb: machine.total_ram_gb * 0.85,
+        total_cpu_cores: machine.cores,
+        cpu_name: machine.cpu_name.to_string(),
+        has_gpu: false,
+        gpu_vram_gb: None,
+        total_gpu_vram_gb: None,
+        gpu_available_gb: None,
+        gpu_name: None,
+        gpu_count: 0,
+        unified_memory: false,
+        backend: machine.backend,
+        gpus: Vec::new(),
+        cluster_mode: false,
+        cluster_node_count: 0,
+        cluster_node_gpu_counts: Vec::new(),
+    }
+}
+
 /// Mirror of `models`' canonical slug (org prefix stripped, lowercased,
 /// punctuation removed); the original is crate-private, so keep this in sync
 /// with `models::canonical_slug`.
@@ -265,12 +365,13 @@ fn fits_gpu(model: &LlmModel, quant: &str, ctx: u32, specs: &SystemSpecs) -> boo
 }
 
 /// Estimate through the public planner, which delegates to the fit estimator
-/// on the bandwidth path; `None` when the GPU path has no estimate.
+/// on the bandwidth path; `None` when `run_path` has no estimate.
 fn estimate_via_plan(
     model: &LlmModel,
     quant: &str,
     specs: &SystemSpecs,
     config: &CalcConfig,
+    run_path: PlanRunPath,
 ) -> Option<f64> {
     let request = PlanRequest {
         context: DEFAULT_ESTIMATION_CTX,
@@ -281,7 +382,7 @@ fn estimate_via_plan(
     let plan = estimate_model_plan_with_config(model, &request, specs, config).ok()?;
     plan.run_paths
         .iter()
-        .find(|path| path.path == PlanRunPath::Gpu)
+        .find(|path| path.path == run_path)
         .and_then(|path| path.estimated_tps)
 }
 
@@ -331,8 +432,9 @@ fn estimator_median_error_within_target_per_chip_class() {
     let db = ModelDatabase::embedded();
     let models = db.get_all_models();
     // Pin the RAM-bandwidth input so the replay stays strictly hermetic: the
-    // automatic default (LLMFIT_DDR_BANDWIDTH or a measured sweep) feeds only
-    // the CPU-offload / MoE paths, which this gate never reads.
+    // automatic default is LLMFIT_DDR_BANDWIDTH or a measured sweep. The GPU
+    // path of the embedded rows never reads it; each CPU-only machine below
+    // replaces it with its own value.
     let config = CalcConfig {
         ddr_bandwidth_gbps: Some(50.0),
         ..CalcConfig::default()
@@ -420,7 +522,8 @@ fn estimator_median_error_within_target_per_chip_class() {
                 skips.not_fitting += 1;
                 continue;
             }
-            let Some(est) = estimate_via_plan(model, &quant, &specs, &config) else {
+            let Some(est) = estimate_via_plan(model, &quant, &specs, &config, PlanRunPath::Gpu)
+            else {
                 // Unreachable today: the specs above are bandwidth-gated, and
                 // the GPU path always carries an estimate once bandwidth is
                 // known. Kept as a guard against future planner changes.
@@ -562,7 +665,13 @@ fn estimator_median_error_within_target_per_chip_class() {
                     Some(quant) => {
                         let ctx = DEFAULT_ESTIMATION_CTX;
                         if fits_gpu(model, &quant, ctx, &submission.specs) {
-                            estimate_via_plan(model, &quant, &submission.specs, &config)
+                            estimate_via_plan(
+                                model,
+                                &quant,
+                                &submission.specs,
+                                &config,
+                                PlanRunPath::Gpu,
+                            )
                         } else {
                             None
                         }
@@ -589,6 +698,28 @@ fn estimator_median_error_within_target_per_chip_class() {
         }
     }
     let match_ms = match_started.elapsed().as_millis();
+
+    // ── pinned CPU-only rows ──────────────────────────────────────────
+    for machine in CPU_ONLY_MACHINES {
+        let specs = specs_for_cpu_only_machine(machine);
+        let cpu_config = CalcConfig {
+            ddr_bandwidth_gbps: Some(machine.ram_bandwidth_gbps),
+            ..config.clone()
+        };
+        for &(name, quant, measured) in machine.rows {
+            let Some(model) = models.iter().find(|m| m.name == name) else {
+                skips.unknown_model += 1;
+                continue;
+            };
+            let est = estimate_via_plan(model, quant, &specs, &cpu_config, PlanRunPath::CpuOnly)
+                .expect("the CPU-only path always carries an estimate");
+            samples.push(Sample {
+                class: machine.class.to_string(),
+                source: "pinned",
+                ratio: est / measured,
+            });
+        }
+    }
 
     // ── aggregate, report, and gate ───────────────────────────────────
     let mut errors_by_class: BTreeMap<String, Vec<f64>> = BTreeMap::new();
@@ -650,7 +781,7 @@ fn estimator_median_error_within_target_per_chip_class() {
             pct(&sorted_ratios, 0.10),
             pct(&sorted_ratios, 0.90),
         );
-        for source in ["leaderboard", "community"] {
+        for source in ["leaderboard", "community", "pinned"] {
             let Some(source_errors) = errors_by_class_source.get(&(class.clone(), source)) else {
                 continue;
             };

@@ -133,6 +133,7 @@ pub fn normalize_quant(quant: &str) -> Option<String> {
     canonical_quant_label(quant).map(str::to_string)
 }
 
+#[cfg(test)]
 fn estimate_tps(
     model: &LlmModel,
     quant: &str,
@@ -162,7 +163,8 @@ fn speed_run_mode(path: PlanRunPath, model: &LlmModel) -> RunMode {
 /// When the effective GPU bandwidth is known, this delegates to
 /// [`crate::fit::estimate_tps`] so `plan` and `fit` cannot report different
 /// speeds for the same model. This includes an explicit configuration override
-/// from a hardware profile. Otherwise it falls back to fixed per-backend
+/// from a hardware profile. The CPU-only path delegates the same way when the
+/// RAM bandwidth is known. Otherwise it falls back to fixed per-backend
 /// constants, which is all we can do for an unrecognized GPU.
 fn estimate_tps_with_gpu(
     model: &LlmModel,
@@ -197,10 +199,16 @@ fn estimate_tps_with_gpu(
     // `runtime` only selects fixed-constant K values inside `estimate_tps`; on
     // the bandwidth path it is unused, so LlamaCpp is a safe stand-in for a
     // subcommand that has no runtime concept of its own.
-    if path != PlanRunPath::CpuOnly
-        && let Some(specs) = system
-        && (crate::fit::resolve_gpu_bandwidth(specs, config).is_some()
-            || crate::fit::unified_ram_bandwidth_gbps(specs, config).is_some())
+    let bandwidth_known = |specs: &SystemSpecs| {
+        if path == PlanRunPath::CpuOnly {
+            crate::fit::cpu_only_ram_bandwidth_gbps(model, specs, config).is_some()
+        } else {
+            crate::fit::resolve_gpu_bandwidth(specs, config).is_some()
+                || crate::fit::unified_ram_bandwidth_gbps(specs, config).is_some()
+        }
+    };
+    if let Some(specs) = system
+        && bandwidth_known(specs)
     {
         return crate::fit::estimate_tps(
             model,
@@ -384,12 +392,13 @@ fn evaluate_current(
     }
 
     let cpu_fit = fit_level_for(PlanRunPath::CpuOnly, model_mem, system.available_ram_gb);
-    let cpu_tps = estimate_tps(
+    let cpu_tps = estimate_tps_with_gpu(
         model,
         quant,
         system.backend,
         PlanRunPath::CpuOnly,
         system.total_cpu_cores,
+        Some(system),
         config,
     );
     if target_tps.is_none_or(|t| cpu_tps >= t) {
@@ -561,7 +570,8 @@ fn build_path_estimate(
             let min_ram = model_mem;
             let rec_ram = model_mem * 1.2;
             let fit = fit_level_for(path, min_ram, system.available_ram_gb);
-            let tps = estimate_tps(model, quant, GpuBackend::CpuX86, path, min_cores, config);
+            let tps =
+                estimate_tps_with_gpu(model, quant, backend, path, min_cores, Some(system), config);
             notes.push(
                 "CPU-only fit is always capped at Marginal in current heuristics".to_string(),
             );
@@ -1563,11 +1573,10 @@ mod tests {
         );
     }
 
-    /// The CPU-only path always takes the fixed-constant fallback in both modules
-    /// (each gates its bandwidth path on `!= CpuOnly`), so the two must agree
-    /// there too. The fallback previously applied no run-mode factor at all,
-    /// leaving `plan` faster than `fit` by `1 / cpu_only` even at defaults, and
-    /// ignoring the tuned value entirely.
+    /// The CPU-only path must agree between the two modules, whether it takes the
+    /// RAM bandwidth path or the fixed-constant fallback. The fallback previously
+    /// applied no run-mode factor at all, leaving `plan` faster than `fit` by
+    /// `1 / cpu_only` even at defaults, and ignoring the tuned value entirely.
     #[test]
     fn test_plan_cpu_only_speed_matches_fit_and_honours_config() {
         let model = test_model();
@@ -1606,6 +1615,54 @@ mod tests {
                 cfg_used.run_mode_factors.cpu_only
             );
         }
+    }
+
+    /// Both CPU-only figures `plan` reports come from RAM bandwidth for a dense
+    /// model, and from the constant for a MoE one, as in `fit`.
+    #[test]
+    fn test_plan_cpu_only_uses_ram_bandwidth_like_fit() {
+        let mut specs = test_specs();
+        specs.has_gpu = false;
+        specs.gpu_name = None;
+        specs.gpu_vram_gb = None;
+        specs.total_gpu_vram_gb = None;
+        specs.backend = GpuBackend::CpuX86;
+        specs.available_ram_gb = 64.0;
+
+        let speeds = |model: &LlmModel, ddr: f64| {
+            let config = CalcConfig {
+                ddr_bandwidth_gbps: Some(ddr),
+                ..cfg()
+            };
+            let request = PlanRequest {
+                context: 4096,
+                quant: Some("Q4_K_M".to_string()),
+                kv_quant: None,
+                target_tps: None,
+            };
+            let plan = estimate_model_plan_with_config(model, &request, &specs, &config).unwrap();
+            assert_eq!(plan.current.run_mode, RunMode::CpuOnly);
+            let fit_tps = crate::fit::estimate_tps(
+                model,
+                "Q4_K_M",
+                &specs,
+                RunMode::CpuOnly,
+                crate::fit::InferenceRuntime::LlamaCpp,
+                &config,
+            );
+            assert_eq!(plan.current.estimated_tps, fit_tps, "{}", model.name);
+            (fit_tps, plan.run_paths[2].estimated_tps.unwrap())
+        };
+
+        let dense = test_model();
+        let (fit_slow, path_slow) = speeds(&dense, 10.0);
+        let (fit_fast, path_fast) = speeds(&dense, 50.0);
+        assert_eq!(path_slow, fit_slow);
+        assert_eq!(path_fast, fit_fast);
+        assert!((fit_fast / fit_slow - 5.0).abs() < 1e-9);
+
+        let moe = test_moe_model();
+        assert_eq!(speeds(&moe, 10.0), speeds(&moe, 50.0));
     }
 
     /// Regression test for the duplicate estimator: `plan` must not report a
@@ -1649,6 +1706,10 @@ mod tests {
     fn test_plan_f32_runs_at_half_f16_speed() {
         let model = test_model();
         let specs = test_specs_known_gpu();
+        let config = CalcConfig {
+            ddr_bandwidth_gbps: Some(50.0),
+            ..cfg()
+        };
         for path in [PlanRunPath::Gpu, PlanRunPath::CpuOnly] {
             let tps = |quant| {
                 estimate_tps_with_gpu(
@@ -1658,7 +1719,7 @@ mod tests {
                     path,
                     8,
                     Some(&specs),
-                    &cfg(),
+                    &config,
                 )
             };
             let ratio = tps("F32") / tps("F16");
@@ -2649,15 +2710,19 @@ mod tests {
         specs.gpu_vram_gb = None;
         specs.total_gpu_vram_gb = None;
         specs.backend = GpuBackend::CpuX86;
-        let config = CalcConfig::default();
+        let config = CalcConfig {
+            ddr_bandwidth_gbps: Some(50.0),
+            ..CalcConfig::default()
+        };
 
         let plan_tps = |q: &str| {
-            estimate_tps(
+            estimate_tps_with_gpu(
                 &model,
                 q,
                 specs.backend,
                 PlanRunPath::CpuOnly,
                 specs.total_cpu_cores,
+                Some(&specs),
                 &config,
             )
         };
