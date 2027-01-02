@@ -651,16 +651,10 @@ pub fn ferrum_url() -> String {
 }
 
 /// Base URL for a running llama-server instance.
-/// `LLAMA_SERVER_HOST` (full URL) wins; otherwise localhost with
+/// `LLAMA_SERVER_HOST` wins; otherwise localhost with
 /// `LLAMA_SERVER_PORT` (default 8080, llama-server's own default).
 pub fn llamacpp_url() -> String {
-    if let Ok(host) = std::env::var("LLAMA_SERVER_HOST")
-        && !host.trim().is_empty()
-    {
-        return host.trim().trim_end_matches('/').to_string();
-    }
-    let port = std::env::var("LLAMA_SERVER_PORT").unwrap_or_else(|_| "8080".to_string());
-    format!("http://localhost:{}", port)
+    crate::providers::llamacpp_server_url()
 }
 
 /// Positively identify a llama-server instance via its `/props` endpoint.
