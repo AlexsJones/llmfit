@@ -635,20 +635,24 @@ pub struct EstimateBasis {
     /// at the GPU roofline and spilled weights at system RAM bandwidth;
     /// `"unified_ram_bandwidth_roofline"` — unified-memory GPU absent from the
     /// static GPU table, bounded by achievable system RAM bandwidth;
-    /// `"backend_constant"` — GPU not in the bandwidth table, per-backend
-    /// heuristic constant used; `"cpu_constant"` — CPU-only path;
+    /// `"cpu_ram_bandwidth_roofline"` — dense CPU-only decode capped by
+    /// system RAM bandwidth; `"backend_constant"` — GPU not in the bandwidth
+    /// table, per-backend heuristic constant used; `"cpu_constant"` —
+    /// CPU-only path with unknown bandwidth or a MoE model;
     /// `"unsupported"` — no estimate produced.
     pub method: String,
     /// GPU memory bandwidth assumed (GB/s), when the roofline path was used.
     pub gpu_bandwidth_gbps: Option<f64>,
     /// System RAM bandwidth assumed (GB/s) when the estimate reads DDR:
-    /// MoE expert streaming, dense weights spilled off the GPU, or an
-    /// unrecognized unified-memory GPU using host RAM bandwidth.
+    /// MoE expert streaming, dense weights spilled off the GPU, an
+    /// unrecognized unified-memory GPU using host RAM bandwidth, or a dense
+    /// CPU-only estimate.
     /// Unset when the estimate does not consult DDR.
     pub ddr_bandwidth_gbps: Option<f64>,
     /// Efficiency factor applied to raw bandwidth (default 0.55; for
-    /// `"unified_ram_bandwidth_roofline"`, the converted multiplier applied
-    /// to achievable system RAM bandwidth).
+    /// `"unified_ram_bandwidth_roofline"` and
+    /// `"cpu_ram_bandwidth_roofline"`, the converted multiplier applied to
+    /// achievable system RAM bandwidth).
     pub efficiency: f64,
     /// The estimate models single-request *generation* throughput at this
     /// context length. Prompt processing (prefill/TTFT) is not estimated.
@@ -1695,9 +1699,19 @@ impl ModelFit {
                 && gpu_bw.is_none())
             .then(|| unified_ram_bandwidth_gbps(system, &config))
             .flatten();
+            let cpu_ram_bw = (run_mode == RunMode::CpuOnly
+                && !model.is_moe
+                && !matches!(
+                    runtime,
+                    InferenceRuntime::Unsupported | InferenceRuntime::BitNet
+                ))
+            .then(|| cpu_only_ram_bandwidth_gbps(system, &config))
+            .flatten();
             let dense_ddr_offload =
                 run_mode == RunMode::CpuOffload && !model.is_moe && gpu_bw.is_some();
-            let method = if run_mode == RunMode::CpuOnly {
+            let method = if run_mode == RunMode::CpuOnly && cpu_ram_bw.is_some() {
+                "cpu_ram_bandwidth_roofline"
+            } else if run_mode == RunMode::CpuOnly {
                 "cpu_constant"
             } else if dense_ddr_offload {
                 "gpu_ddr_offload_roofline"
@@ -1709,7 +1723,10 @@ impl ModelFit {
                 "backend_constant"
             };
             let reads_ddr = run_mode == RunMode::MoeOffload || dense_ddr_offload;
-            let efficiency = if method == "unified_ram_bandwidth_roofline" {
+            let efficiency = if matches!(
+                method,
+                "unified_ram_bandwidth_roofline" | "cpu_ram_bandwidth_roofline"
+            ) {
                 unified_ram_effective_efficiency(config.efficiency)
             } else {
                 config.efficiency
@@ -1717,7 +1734,8 @@ impl ModelFit {
             EstimateBasis {
                 method: method.to_string(),
                 gpu_bandwidth_gbps: (run_mode != RunMode::CpuOnly).then_some(gpu_bw).flatten(),
-                ddr_bandwidth_gbps: unified_ram_bw
+                ddr_bandwidth_gbps: cpu_ram_bw
+                    .or(unified_ram_bw)
                     .or_else(|| reads_ddr.then(|| ddr_bandwidth_gbps(&config))),
                 efficiency,
                 assumed_context: estimation_ctx,
@@ -2843,6 +2861,70 @@ fn ddr_bandwidth_gbps(config: &CalcConfig) -> f64 {
     crate::hardware::measured_ram_bandwidth_gbps().unwrap_or(50.0)
 }
 
+/// Configured, env-supplied, or host-measured RAM bandwidth (GB/s), or `None`
+/// when none is known and host probing is suppressed.
+fn configured_or_measured_ram_bandwidth_gbps(config: &CalcConfig) -> Option<f64> {
+    if let Some(bw) = config.ddr_bandwidth_gbps.filter(|b| *b > 0.0) {
+        return Some(bw);
+    }
+    if let Some(bw) = std::env::var("LLMFIT_DDR_BANDWIDTH")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|b| *b > 0.0)
+    {
+        return Some(bw);
+    }
+    if config.skip_host_ram_bandwidth_probe {
+        return None;
+    }
+    crate::hardware::measured_ram_bandwidth_gbps()
+}
+
+/// Host RAM bandwidth for callers without a `SystemSpecs` (issue #1554).
+pub(crate) fn host_ram_bandwidth_gbps(config: &CalcConfig) -> Option<f64> {
+    configured_or_measured_ram_bandwidth_gbps(config)
+}
+
+/// Measured system RAM bandwidth (GB/s) for dense CPU-only decode, or `None`
+/// when it is unknown (issue #1554). Unlike [`ddr_bandwidth_gbps`], this never
+/// invents a fallback: `None` keeps the per-architecture CPU constant.
+/// A simulated profile without an explicit bandwidth never inherits the
+/// host's measurement.
+pub(crate) fn cpu_only_ram_bandwidth_gbps(
+    system: &SystemSpecs,
+    config: &CalcConfig,
+) -> Option<f64> {
+    if system.cpu_name.ends_with(" (profile)")
+        || system
+            .gpu_name
+            .as_deref()
+            .is_some_and(|n| n.ends_with(" (profile)"))
+    {
+        return None;
+    }
+    configured_or_measured_ram_bandwidth_gbps(config)
+}
+
+/// Dense CPU-only tok/s from system RAM bandwidth (issue #1554): weights are
+/// streamed from RAM on every token. Q4_K_M is the reference footprint; the
+/// per-quant CPU speed multiplier (normalized to Q4_K_M) already captures the
+/// quant's relative cost, so bytes-per-param is not double-counted. Smaller
+/// i-quants therefore stay slower on CPU. This replaces the per-architecture
+/// CPU constant when bandwidth is known; the CPU-only run-mode penalty belongs
+/// to the constant fallback, not to the measured roofline.
+pub(crate) fn cpu_only_roofline_tps(
+    params_b: f64,
+    quant: &str,
+    config: &CalcConfig,
+    ram_bw: f64,
+) -> f64 {
+    let active_gb = params_b.max(0.1) * models::quant_bytes_per_param("Q4_K_M");
+    let ram_efficiency = unified_ram_effective_efficiency(config.efficiency);
+    let quant_factor = models::quant_speed_multiplier_cpu(quant)
+        / models::quant_speed_multiplier_cpu("Q4_K_M");
+    ((ram_bw / active_gb) * ram_efficiency * quant_factor).max(0.1)
+}
+
 /// Dense `CpuOffload` decode tok/s when GPU bandwidth is known (issue #1085).
 ///
 /// Weight bytes are the same `active_gb` the dense GPU roofline uses. VRAM
@@ -3233,6 +3315,21 @@ fn estimate_tps_with_bandwidth(
         let mode_factor = config.run_mode_factors.for_run_mode(run_mode);
 
         return (raw_tps * mode_factor).max(0.1);
+    }
+
+    // Dense CPU-only decode streams every weight byte from system RAM on each
+    // token, so the machine's memory speed caps it (issue #1554). Reuse the
+    // measured-bandwidth conversion from the unified-memory path (#1502); MoE
+    // models and machines whose bandwidth is unknown keep the CPU constant.
+    if run_mode == RunMode::CpuOnly
+        && !model.is_moe
+        && !matches!(
+            runtime,
+            InferenceRuntime::Unsupported | InferenceRuntime::BitNet
+        )
+        && let Some(ram_bw) = cpu_only_ram_bandwidth_gbps(system, config)
+    {
+        return cpu_only_roofline_tps(params, quant, config, ram_bw);
     }
 
     // Unified-memory GPU absent from the static GPU bandwidth table (issue #1483):
@@ -6037,6 +6134,149 @@ mod tests {
             "estimate_tps median est/measured ratio {median:.2} is outside \
              [0.5, 2.0] — systematic estimator bias against {} measured runs",
             ratios.len()
+        );
+    }
+
+    fn cpu_only_system() -> SystemSpecs {
+        test_system(32.0, false, None)
+    }
+
+    fn cpu_only_tps(params_b: f64, ram_bw_gbps: f64) -> f64 {
+        let model = test_model(&format!("{params_b}B"), 0.0, None);
+        let config = CalcConfig {
+            ddr_bandwidth_gbps: Some(ram_bw_gbps),
+            skip_host_ram_bandwidth_probe: true,
+            ..CalcConfig::default()
+        };
+        estimate_tps(
+            &model,
+            "Q4_K_M",
+            &cpu_only_system(),
+            RunMode::CpuOnly,
+            InferenceRuntime::LlamaCpp,
+            &config,
+        )
+    }
+
+    #[test]
+    fn cpu_only_dense_uses_ram_bandwidth_roofline() {
+        let bw = 40.0;
+        let model = test_model("7B", 7.0, None);
+        let config = CalcConfig {
+            ddr_bandwidth_gbps: Some(bw),
+            skip_host_ram_bandwidth_probe: true,
+            ..CalcConfig::default()
+        };
+        let system = cpu_only_system();
+        let fit = ModelFit::analyze_with_config(&model, &system, config.clone());
+        assert_eq!(fit.run_mode, RunMode::CpuOnly);
+        assert_eq!(fit.estimate_basis.method, "cpu_ram_bandwidth_roofline");
+        assert_eq!(fit.estimate_basis.ddr_bandwidth_gbps, Some(bw));
+        let eff = unified_ram_effective_efficiency(config.efficiency);
+        assert!((fit.estimate_basis.efficiency - eff).abs() < 1e-12);
+        // The direct Q4_K_M estimate uses the reference footprint; the fit may
+        // pick a larger quant for this 32 GB machine.
+        let direct = estimate_tps(
+            &model,
+            "Q4_K_M",
+            &system,
+            RunMode::CpuOnly,
+            InferenceRuntime::LlamaCpp,
+            &config,
+        );
+        let active_gb = 7.0 * models::quant_bytes_per_param("Q4_K_M");
+        let expected = (bw / active_gb) * eff;
+        assert!(
+            (direct - expected).abs() < 1e-6,
+            "{direct} vs {expected}"
+        );
+        assert!(cpu_only_tps(7.0, 80.0) > cpu_only_tps(7.0, 40.0));
+    }
+
+    #[test]
+    fn cpu_only_without_known_bandwidth_keeps_the_cpu_constant() {
+        if std::env::var_os("LLMFIT_DDR_BANDWIDTH").is_some() {
+            return;
+        }
+        let model = test_model("7B", 7.0, None);
+        let system = cpu_only_system();
+        let config = CalcConfig {
+            ddr_bandwidth_gbps: None,
+            skip_host_ram_bandwidth_probe: true,
+            ..CalcConfig::default()
+        };
+        let fit = ModelFit::analyze_with_config(&model, &system, config);
+        assert_eq!(fit.estimate_basis.method, "cpu_constant");
+        assert_eq!(fit.estimate_basis.ddr_bandwidth_gbps, None);
+        assert_eq!(fit.estimate_basis.efficiency, 0.55);
+    }
+
+    #[test]
+    fn cpu_only_moe_keeps_the_cpu_constant() {
+        let moe = bench_moe_model("moe-cpu", 8.0, 1.0, 8, 2, "Q4_K_M");
+        let system = cpu_only_system();
+        let with_bw = CalcConfig {
+            ddr_bandwidth_gbps: Some(80.0),
+            skip_host_ram_bandwidth_probe: true,
+            ..CalcConfig::default()
+        };
+        let without_bw = CalcConfig {
+            ddr_bandwidth_gbps: None,
+            skip_host_ram_bandwidth_probe: true,
+            ..CalcConfig::default()
+        };
+        let a = estimate_tps(
+            &moe,
+            "Q4_K_M",
+            &system,
+            RunMode::CpuOnly,
+            InferenceRuntime::LlamaCpp,
+            &with_bw,
+        );
+        let b = estimate_tps(
+            &moe,
+            "Q4_K_M",
+            &system,
+            RunMode::CpuOnly,
+            InferenceRuntime::LlamaCpp,
+            &without_bw,
+        );
+        assert!(
+            (a - b).abs() < 1e-9,
+            "MoE CPU-only must keep the constant: {a} vs {b}"
+        );
+        let fit = ModelFit::analyze_with_config(&moe, &system, with_bw);
+        assert_eq!(fit.estimate_basis.method, "cpu_constant");
+    }
+
+    #[test]
+    fn cpu_only_calibration_follows_measured_ram_bandwidth() {
+        // llama-bench rows from issue #1554. Raspberry Pi 5 measured copy
+        // bandwidth ~7 GB/s; i7-12700H ~40 GB/s. Q4_K_M on CPU only.
+        let ratio = |ram_bw: f64, params_b: f64, measured: f64| {
+            cpu_only_tps(params_b, ram_bw) / measured
+        };
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[(v.len() - 1) / 2]
+        };
+        let pi = median(vec![
+            ratio(7.0, 0.49, 28.1),
+            ratio(7.0, 1.24, 14.4),
+            ratio(7.0, 1.54, 12.2),
+        ]);
+        assert!(
+            (0.5..=0.75).contains(&pi),
+            "Pi 5 CPU-only median est/measured {pi:.2} drifted from the measured improvement"
+        );
+        let laptop = median(vec![
+            ratio(40.0, 1.24, 48.2),
+            ratio(40.0, 3.09, 21.0),
+            ratio(40.0, 7.62, 11.2),
+        ]);
+        assert!(
+            (0.85..=1.15).contains(&laptop),
+            "i7-12700H CPU-only median est/measured {laptop:.2} drifted from 1.0"
         );
     }
 
