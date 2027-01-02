@@ -4211,7 +4211,8 @@ fn target_info(target: &bench::BenchTarget) -> (&str, &str, &str) {
 }
 
 /// The engine declared for `--provider openai_compat`, checked against the
-/// rest of the bench flags. `None` for every other provider.
+/// rest of the bench flags. `None` for every other provider. An unknown
+/// `--provider` is refused here, before any bench path runs.
 fn declared_engine(
     provider: &str,
     url: Option<&str>,
@@ -4220,6 +4221,9 @@ fn declared_engine(
     version: Option<&str>,
     repository: Option<&str>,
 ) -> Result<Option<bench::DeclaredEngine>, String> {
+    if !is_known_bench_provider(provider) {
+        return Err(unknown_bench_provider(provider));
+    }
     if !is_openai_compat_provider(provider) {
         if name.is_some() || version.is_some() || repository.is_some() {
             return Err(
@@ -4250,6 +4254,30 @@ fn is_openai_compat_provider(provider: &str) -> bool {
     matches!(
         provider.to_lowercase().as_str(),
         "openai_compat" | "openai-compat"
+    )
+}
+
+/// Every `--provider` value `resolve_bench_target` accepts, aliases included.
+fn is_known_bench_provider(provider: &str) -> bool {
+    is_openai_compat_provider(provider)
+        || matches!(
+            provider.to_lowercase().as_str(),
+            "auto"
+                | "ollama"
+                | "vllm"
+                | "ferrum"
+                | "lmstudio"
+                | "lm-studio"
+                | "mlx"
+                | "llamacpp"
+                | "llama.cpp"
+                | "llama-server"
+        )
+}
+
+fn unknown_bench_provider(provider: &str) -> String {
+    format!(
+        "Unknown --provider '{provider}'. Valid options: auto, ollama, vllm, ferrum, lmstudio, mlx, llamacpp, openai_compat"
     )
 }
 
@@ -4808,13 +4836,19 @@ fn resolve_bench_target(
                 }
             }
         }
-        _ => match bench::auto_detect_target(model.as_deref()) {
+        "auto" => match bench::auto_detect_target(model.as_deref()) {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
             }
         },
+        // `declared_engine` has already refused these; openai_compat returned
+        // above with its declared engine.
+        _ => {
+            eprintln!("Error: {}", unknown_bench_provider(provider));
+            std::process::exit(1);
+        }
     }
 }
 
