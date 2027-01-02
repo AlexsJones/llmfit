@@ -1614,6 +1614,42 @@ impl App {
         }
     }
 
+    /// Attach measured tok/s to every fit, then calibrate the formula
+    /// estimates from the local and community runs.
+    ///
+    /// Same sources and order as [`llmfit_core::analysis::annotate_measured`],
+    /// most trustworthy first: your own runs, llmfit community submissions
+    /// with matching CPU and GPU, localmaxxing presets. Your own runs are user
+    /// state, so they are read only when `persist_user_state` is set.
+    fn annotate_measured(fits: &mut [ModelFit], specs: &SystemSpecs, persist_user_state: bool) {
+        let local_index = if persist_user_state {
+            llmfit_core::share::LocalBenchIndex::load(specs)
+        } else {
+            None
+        };
+        let community_index = llmfit_core::benchmarks::CommunityBenchIndex::for_specs(specs);
+        let measured_index = llmfit_core::benchmarks::MeasuredTpsIndex::for_specs(specs);
+        for fit in fits.iter_mut() {
+            let name = fit.model.name.as_str();
+            let layout = fit.serving_layout();
+            let measured = local_index
+                .as_ref()
+                .and_then(|idx| idx.lookup(name, layout))
+                .or_else(|| {
+                    community_index
+                        .as_ref()
+                        .and_then(|idx| idx.lookup(name, layout))
+                })
+                .or_else(|| {
+                    measured_index
+                        .as_ref()
+                        .and_then(|idx| idx.lookup(name, &fit.best_quant))
+                });
+            fit.set_measured_tps(measured);
+        }
+        llmfit_core::analysis::apply_local_calibration(fits);
+    }
+
     fn build_with_persisted(
         specs: SystemSpecs,
         context_limit: Option<u32>,
@@ -1751,15 +1787,6 @@ impl App {
         let calc_config = profile_config.unwrap_or_default();
 
         // Only analyze models that can actually run on this hardware.
-        // Measured sources, most trustworthy first: your own runs, llmfit
-        // community submissions with matching CPU and GPU, localmaxxing presets.
-        let local_index = if persist_user_state {
-            llmfit_core::share::LocalBenchIndex::load(&specs)
-        } else {
-            None
-        };
-        let community_index = llmfit_core::benchmarks::CommunityBenchIndex::for_specs(&specs);
-        let measured_index = llmfit_core::benchmarks::MeasuredTpsIndex::for_specs(&specs);
         let mut all_fits: Vec<ModelFit> =
             llmfit_core::analysis::rankable_models(db.get_all_models(), &specs)
                 .map(|m| {
@@ -1770,27 +1797,10 @@ impl App {
                         Some(&calc_config),
                     );
                     fit.installed = installed.is_installed(m);
-                    let layout = fit.serving_layout();
-                    let measured = local_index
-                        .as_ref()
-                        .and_then(|idx| idx.lookup(&m.name, layout))
-                        .or_else(|| {
-                            community_index
-                                .as_ref()
-                                .and_then(|idx| idx.lookup(&m.name, layout))
-                        })
-                        .or_else(|| {
-                            measured_index
-                                .as_ref()
-                                .and_then(|idx| idx.lookup(&m.name, &fit.best_quant))
-                        });
-                    fit.set_measured_tps(measured);
                     fit
                 })
                 .collect();
-
-        // Calibrate formula estimates from the user's own benchmark runs.
-        llmfit_core::analysis::apply_local_calibration(&mut all_fits);
+        Self::annotate_measured(&mut all_fits, &specs, persist_user_state);
 
         // Sort by fit level then RAM usage
         all_fits = llmfit_core::fit::rank_models_by_fit(all_fits);
@@ -5412,7 +5422,6 @@ impl App {
         self.backend_hidden_count =
             llmfit_core::analysis::backend_hidden_count(db.get_all_models(), &self.specs);
 
-        let measured_index = llmfit_core::benchmarks::MeasuredTpsIndex::for_specs(&self.specs);
         self.all_fits = llmfit_core::analysis::rankable_models(db.get_all_models(), &self.specs)
             .map(|m| {
                 let mut fit = llmfit_core::analysis::analyze_with_optional_config(
@@ -5422,13 +5431,10 @@ impl App {
                     Some(&self.calc_config),
                 );
                 fit.installed = self.installed.is_installed(m);
-                let measured = measured_index
-                    .as_ref()
-                    .and_then(|idx| idx.lookup(&m.name, &fit.best_quant));
-                fit.set_measured_tps(measured);
                 fit
             })
             .collect();
+        Self::annotate_measured(&mut self.all_fits, &self.specs, self.persist_user_state);
 
         self.all_fits = llmfit_core::fit::rank_models_by_fit(self.all_fits.drain(..).collect());
         self.selected_row = 0;
@@ -7799,6 +7805,68 @@ mod tests {
         app.apply_simulation();
         assert_eq!(app.specs.total_ram_gb, 64.0);
         assert_eq!(app.specs.gpu_vram_gb, Some(24.25));
+    }
+
+    /// An app on hardware that matches an embedded community submission, so it
+    /// starts with measured rows and calibrated estimates.
+    fn community_benchmarked_app() -> App {
+        let gpu = "NVIDIA GeForce RTX 4060 Laptop GPU";
+        let mut specs = unified_specs();
+        specs.total_ram_gb = 32.0;
+        specs.available_ram_gb = 28.0;
+        specs.cpu_name = "AMD Ryzen 7 7735HS with Radeon Graphics".to_string();
+        specs.gpu_vram_gb = Some(8.0);
+        specs.total_gpu_vram_gb = Some(8.0);
+        specs.gpu_name = Some(gpu.to_string());
+        specs.unified_memory = false;
+        specs.backend = GpuBackend::Cuda;
+        let app = App::for_test(specs, None, None);
+        assert!(
+            app.all_fits.iter().any(|f| {
+                f.measured_tps.as_ref().is_some_and(|m| {
+                    m.source == llmfit_core::benchmarks::MeasuredSource::CommunityLlmfit
+                }) && f.estimate_basis.local_calibration.is_some()
+            }),
+            "no embedded community run matches {gpu}"
+        );
+        app
+    }
+
+    /// Model, measured tok/s, and calibration factor of every row.
+    fn measured_speeds(app: &App) -> Vec<(String, Option<f64>, Option<f64>)> {
+        app.all_fits
+            .iter()
+            .map(|f| {
+                (
+                    f.model.name.clone(),
+                    f.measured_tps.as_ref().map(|m| m.tok_s),
+                    f.estimate_basis.local_calibration,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn simulation_reset_keeps_measured_speeds_and_calibration() {
+        let mut app = community_benchmarked_app();
+        let start = measured_speeds(&app);
+        app.open_simulation_popup();
+        app.sim_ram_input = "64".into();
+        app.apply_simulation();
+        assert!(app.sim_active);
+
+        app.reset_simulation();
+        // Not assert_eq!: a failure would print thousands of rows.
+        assert!(measured_speeds(&app) == start);
+    }
+
+    #[test]
+    fn advanced_config_keeps_measured_speeds_and_calibration() {
+        let mut app = community_benchmarked_app();
+        let start = measured_speeds(&app);
+        app.open_advanced_config_popup();
+        app.apply_advanced_config();
+        assert!(measured_speeds(&app) == start);
     }
 
     fn cached_rows_for_gpu(gpu: &str) -> Option<usize> {
