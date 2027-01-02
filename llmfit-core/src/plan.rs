@@ -248,7 +248,15 @@ fn estimate_tps_with_gpu(
     // ignored tuning and left CpuOnly 1/cpu_only-times faster than fit reported.
     base *= config.run_mode_factors.for_run_mode(path.run_mode());
 
-    base.max(0.1)
+    let mut tps = base.max(0.1);
+    if path == PlanRunPath::Gpu
+        && let Some(specs) = system
+        && !specs.cluster_mode
+        && specs.gpu_count > 1
+    {
+        tps = crate::fit::layer_split_decode_tps(tps, specs.gpu_count);
+    }
+    tps
 }
 
 /// VRAM the GPU path needs, given `model_mem` (weights + KV cache + overhead).

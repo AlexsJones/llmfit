@@ -502,6 +502,42 @@ pub(crate) fn pipeline_decode_tps(single_stage_tps: f64, pp: u32) -> f64 {
     1.0 / (1.0 / single_stage_tps + hops_s)
 }
 
+/// Fixed per-token latency (ms) added when llama.cpp splits a model across two
+/// GPUs with layer split on a single machine.
+///
+/// Calibrated from the 1 -> 2 card step measured in issue #1523 (four
+/// RX 7900 XT, Qwen3VL-4B Q8_0, `-c 8192`, 256 generated tokens):
+/// - Vulkan: 124.8 -> 99.2 tok/s (8.01 -> 10.08 ms/tok, +2.07 ms)
+/// - ROCm:   113.9 -> 85.6 tok/s (8.78 -> 11.68 ms/tok, +2.90 ms)
+///
+/// Midpoint is ~2.5 ms. Only the 4B has a 1-card baseline so far (the
+/// Qwen4-35B-A3B MoE runs started at 2 cards), so recalibrate once more
+/// 1-card baselines are added to #1523.
+pub(crate) const LAYER_SPLIT_BASE_MS: f64 = 2.5;
+
+/// Marginal per-token latency (ms) added for each GPU beyond the second in
+/// single-machine llama.cpp layer split.
+///
+/// Calibrated from the 2 -> 3 -> 4 card steps measured in issue #1523 (four
+/// RX 7900 XT, `-c 8192`, 256 generated tokens):
+/// - Qwen3VL-4B Q8_0, Vulkan: 10.08 -> 10.59 -> 11.14 ms/tok (+0.51, +0.54 ms)
+/// - Qwen3VL-4B Q8_0, ROCm:   11.68 -> 12.17 -> 12.74 ms/tok (+0.48, +0.57 ms)
+/// - Qwen4-35B-A3B,   Vulkan: 18.35 -> 18.98 -> 19.69 ms/tok (+0.63, +0.71 ms)
+/// - Qwen4-35B-A3B,   ROCm:   13.00 -> 13.30 -> 13.70 ms/tok (+0.29, +0.40 ms)
+///
+/// Mean step is ~0.52 ms -> 0.5 ms per extra card past the second.
+pub(crate) const LAYER_SPLIT_EXTRA_CARD_MS: f64 = 0.5;
+
+/// Decode tok/s for a single-machine llama.cpp run split across `gpu_count`
+/// GPUs with layer split. Leaves 1-card (and zero/invalid) estimates unchanged.
+pub(crate) fn layer_split_decode_tps(single_gpu_tps: f64, gpu_count: u32) -> f64 {
+    if single_gpu_tps <= 0.0 || gpu_count <= 1 {
+        return single_gpu_tps;
+    }
+    let overhead_ms = LAYER_SPLIT_BASE_MS + f64::from(gpu_count - 2) * LAYER_SPLIT_EXTRA_CARD_MS;
+    1.0 / (1.0 / single_gpu_tps + overhead_ms / 1000.0)
+}
+
 /// A pipeline-parallel layout whose busiest stage fits.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PipelineChoice {
@@ -2946,7 +2982,17 @@ pub(crate) fn estimate_tps(
     config: &CalcConfig,
 ) -> f64 {
     let bandwidth = speed_bandwidth(model, quant, system, run_mode, runtime, config);
-    estimate_tps_with_bandwidth(model, quant, system, run_mode, runtime, config, bandwidth)
+    let tps =
+        estimate_tps_with_bandwidth(model, quant, system, run_mode, runtime, config, bandwidth);
+    if runtime == InferenceRuntime::LlamaCpp
+        && run_mode == RunMode::Gpu
+        && !system.cluster_mode
+        && system.gpu_count > 1
+    {
+        layer_split_decode_tps(tps, system.gpu_count)
+    } else {
+        tps
+    }
 }
 
 /// GPU bandwidth `estimate_tps` uses for this model, or `None` when it falls
@@ -4384,6 +4430,116 @@ mod tests {
         // 1 / (1/20 + 0.001) per hop.
         assert!((two - 1.0 / (0.05 + PP_HOP_PLACEHOLDER_MS / 1000.0)).abs() < 1e-9);
         assert_eq!(pipeline_decode_tps(0.0, 3), 0.0);
+    }
+
+    #[test]
+    fn layer_split_decode_speed_uses_two_term_latency() {
+        assert_eq!(layer_split_decode_tps(100.0, 0), 100.0);
+        assert_eq!(layer_split_decode_tps(100.0, 1), 100.0);
+        assert_eq!(layer_split_decode_tps(0.0, 4), 0.0);
+
+        let two = layer_split_decode_tps(100.0, 2);
+        let three = layer_split_decode_tps(100.0, 3);
+        let four = layer_split_decode_tps(100.0, 4);
+        assert!(four < three && three < two && two < 100.0);
+        assert!((1000.0 / two - (10.0 + LAYER_SPLIT_BASE_MS)).abs() < 1e-9);
+        assert!(
+            (1000.0 / three - (10.0 + LAYER_SPLIT_BASE_MS + LAYER_SPLIT_EXTRA_CARD_MS)).abs()
+                < 1e-9
+        );
+        assert!(
+            (1000.0 / four - (10.0 + LAYER_SPLIT_BASE_MS + 2.0 * LAYER_SPLIT_EXTRA_CARD_MS)).abs()
+                < 1e-9
+        );
+
+        let model = test_model("4B", 4.0, Some(4.0));
+        let config = CalcConfig::default();
+        let mut one_gpu = test_system_with_gpu(64.0, 20.0, "AMD Radeon RX 7900 XT");
+        one_gpu.gpu_count = 1;
+        let mut two_gpus = one_gpu.clone();
+        two_gpus.gpu_count = 2;
+        two_gpus.total_gpu_vram_gb = Some(40.0);
+        let mut four_gpus = one_gpu.clone();
+        four_gpus.gpu_count = 4;
+        four_gpus.total_gpu_vram_gb = Some(80.0);
+
+        let tps_1 = estimate_tps(
+            &model,
+            "Q8_0",
+            &one_gpu,
+            RunMode::Gpu,
+            InferenceRuntime::LlamaCpp,
+            &config,
+        );
+        let tps_2 = estimate_tps(
+            &model,
+            "Q8_0",
+            &two_gpus,
+            RunMode::Gpu,
+            InferenceRuntime::LlamaCpp,
+            &config,
+        );
+        let tps_4 = estimate_tps(
+            &model,
+            "Q8_0",
+            &four_gpus,
+            RunMode::Gpu,
+            InferenceRuntime::LlamaCpp,
+            &config,
+        );
+        assert!((tps_2 - layer_split_decode_tps(tps_1, 2)).abs() < 1e-9);
+        assert!((tps_4 - layer_split_decode_tps(tps_1, 4)).abs() < 1e-9);
+
+        // Non-llama.cpp, cluster mode, and CPU-only runs stay untouched.
+        assert_eq!(
+            estimate_tps(
+                &model,
+                "Q8_0",
+                &one_gpu,
+                RunMode::Gpu,
+                InferenceRuntime::Vllm,
+                &config,
+            ),
+            estimate_tps(
+                &model,
+                "Q8_0",
+                &two_gpus,
+                RunMode::Gpu,
+                InferenceRuntime::Vllm,
+                &config,
+            )
+        );
+        let mut cluster_two = two_gpus.clone();
+        cluster_two.cluster_mode = true;
+        assert_eq!(
+            estimate_tps(
+                &model,
+                "Q8_0",
+                &cluster_two,
+                RunMode::Gpu,
+                InferenceRuntime::LlamaCpp,
+                &config,
+            ),
+            tps_1
+        );
+        assert_eq!(
+            estimate_tps(
+                &model,
+                "Q8_0",
+                &one_gpu,
+                RunMode::CpuOnly,
+                InferenceRuntime::LlamaCpp,
+                &config,
+            ),
+            estimate_tps(
+                &model,
+                "Q8_0",
+                &two_gpus,
+                RunMode::CpuOnly,
+                InferenceRuntime::LlamaCpp,
+                &config,
+            )
+        );
     }
 
     #[test]
