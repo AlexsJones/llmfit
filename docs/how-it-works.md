@@ -13,7 +13,8 @@ The scoring model, speed estimation, and the model database.
    - **Apple Silicon** -- Unified memory via `system_profiler`. VRAM = system RAM.
    - **Apple Silicon on Asahi Linux** -- Detected by the `asahi` DRM driver in sysfs and reported as a Vulkan GPU. VRAM = system RAM.
    - **Ascend** -- Detected via `npu-smi`.
-   - **Backend detection** -- Automatically identifies the acceleration backend (CUDA, Metal, ROCm, SYCL, CPU ARM, CPU x86, Ascend) for speed estimation.
+   - **Hailo** -- Detected via sysfs PCI enumeration (the Raspberry Pi AI HAT+ / AI HAT+ 2 accelerator and Hailo M.2 modules). Visibility only for now: no runtime in llmfit serves Hailo yet, so its memory is reported as unknown and models are still graded against the CPU path.
+   - **Backend detection** -- Automatically identifies the acceleration backend (CUDA, Metal, ROCm, SYCL, CPU ARM, CPU x86, Ascend, Hailo) for speed estimation.
 
 2. **Model database** -- Hundreds models sourced from the HuggingFace API, stored in `llmfit-core/data/hf_models.json` and embedded at compile time. Memory requirements are computed from parameter counts across a quantization hierarchy (Q8_0 through Q2_K). VRAM is the primary constraint for GPU inference; system RAM is the fallback for CPU-only execution.
 
@@ -56,6 +57,7 @@ The scoring model, speed estimation, and the model database.
    | CPU (ARM)    | 90             |
    | CPU (x86)    | 70             |
    | NPU (Ascend) | 390            |
+   | NPU (Hailo)  | 90             |
 
    Fallback formula: `K / params_b × quant_speed_multiplier`, with per-mode penalties tunable via the Advanced Configuration popup (`A` in the TUI).
 

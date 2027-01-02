@@ -4,7 +4,7 @@
 
 ## Platform support
 
-- **Linux** -- Full support. GPU detection via `nvidia-smi` (NVIDIA), `rocm-smi` (AMD), sysfs/`lspci` (Intel Arc) and `npu-smi` (Ascend).
+- **Linux** -- Full support. GPU detection via `nvidia-smi` (NVIDIA), `rocm-smi` (AMD), sysfs/`lspci` (Intel Arc), `npu-smi` (Ascend) and sysfs PCI enumeration (Hailo, e.g. the Raspberry Pi AI HAT+).
 - **macOS (Apple Silicon)** -- Full support. Detects unified memory via `system_profiler`. VRAM = system RAM (shared pool). Models run via Metal GPU acceleration.
 - **macOS (Intel)** -- RAM and CPU detection works. Discrete GPU detection if `nvidia-smi` available.
 - **Windows** -- RAM and CPU detection works. NVIDIA GPU detection via `nvidia-smi` if installed.
@@ -21,6 +21,7 @@
 | Apple Silicon          | `system_profiler`             | Unified memory (= system RAM)  |
 | Apple Silicon (Asahi)  | DRM driver `asahi` (sysfs)    | Unified memory (= system RAM)  |
 | Ascend                 | `npu-smi`                     | Detected (VRAM may be unknown) |
+| Hailo (AI HAT+, M.2)   | sysfs PCI enumeration         | Not reported (visibility only) |
 
 If autodetection fails or reports incorrect values, use `--memory`, `--ram`, or `--cpu-cores` to override (see [Hardware overrides](cli.md#hardware-overrides)).
 
